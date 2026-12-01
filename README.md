@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `T4` / `L4` / `A100`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~179 KiB raw / ~42 KiB gzip, ~3 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks.
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~183 KiB raw / ~43 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 13/13 recipes across 4 zones live & runnable** (98 automated Vitest + Python `unittest` tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
 
 ---
 
@@ -76,11 +76,11 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: Wave 1 (Live) vs. Wave 2 (Roadmap)
+## Capabilities: All 13 Live Recipes Across 4 Zones
 
-All 13 recipes are defined in [src/recipes/registry.ts](src/recipes/registry.ts) across 4 zones. Only **Wave 1** recipes have `runnable: true`; attempting to submit a Wave 2 recipe from MCP or Telegram Quick Run is cleanly rejected until implemented.
+All **13 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 7 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
-### Wave 1 — Live & Production-Verified (6 Recipes)
+### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -91,17 +91,17 @@ All 13 recipes are defined in [src/recipes/registry.ts](src/recipes/registry.ts)
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, initializes local cache layout, and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Schema-Defined Blueprint (7 Recipes, `runnable: false`)
+### Wave 2 — Big Data, Arabic Publishing, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (7 Recipes)
 
-| Zone | Planned Recipe | Target Profile | Planned Scope |
+| Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Zone 1** | `media_restore_upscale` | `l4` / `a100` | `CodeFormer`, `Real-ESRGAN`, `RIFE` + before/after `preview_chart.png`. |
-| **Zone 2** | `publish_document` | `cpu` | Print-ready Arabic RTL typesetting (`XeLaTeX`, `Typst`, `Pandoc`). |
-| | `data_crunch` | `cpu_highram` | Multi-GB CSV/Parquet analytics (`DuckDB`, `Polars`, `matplotlib`). |
-| **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A:** `CAMeL Tools`, `CAMeLBERT-CA`, `Stanza`, `bge-m3` + FAISS (2H–9H semantic shift). |
-| | `lab_acoustic_phonetics` | `t4` | **Bench B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_1$–$F_3$, VOT, `.TextGrid`). |
-| | `lab_arudh_stylometry` | `t4` / `l4` | **Bench C:** `ByT5` `'Arudh` scansion + `scikit-learn` stylometry (`tahqiq al-nisbah`). |
-| **Zone 4** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `ByT5` fine-tuning saved to `Drive:/Colab-Hub/models/`. |
+| **Zone 1: Media Restoration** | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
+| **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
+| | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
+| **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
+| | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
+| | `lab_arudh_stylometry` | `t4` / `l4` | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta stylometry. |
+| **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---
 
@@ -139,7 +139,8 @@ sequenceDiagram
 | **[docs/MCP_API.md](docs/MCP_API.md)** *(ID)* | Complete reference for all 8 anti-timeout MCP tools, Streamable HTTP JSON-RPC 2.0 compliance, and Worker HTTP/webhook routes. |
 | **[docs/RECIPES.md](docs/RECIPES.md)** *(ID)* | Developer guide for `RecipeContext`, detached runner lifecycle, atomic `.tar.zst` Drive caching, adding Wave 2 recipes, and third-party runtime license notes. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Archived architectural specification post-adversarial audit (8-table DO SQLite schema, state machine, anti-zombie defenses, Free Plan budget). |
-| **[Wave 1 TDD Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave1.md)** | Archived 9-task TDD implementation plan for Wave 1. |
+| **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Wave 2 architectural spec covering all 7 recipes, shared reporting/DriveIO enablers, and Builder Check engineering decisions. |
+| **[Wave 1 & 2 TDD Plans](docs/superpowers/plans/2026-12-01-colab-hub-wave2.md)** | Phased TDD implementation plans for Wave 1 and Wave 2 (`2A → 2B → 2C`). |
 | **[README.id.md](README.id.md)** | Full Indonesian overview. |
 
 ---
@@ -149,11 +150,11 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 46 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 50 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 
-# 2. Run the Python runner & Wave 1 recipe unit tests (12 tests)
+# 2. Run the Python runner & all 13 Wave 1 + Wave 2 recipe unit tests (48 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

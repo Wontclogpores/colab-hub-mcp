@@ -59,9 +59,11 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub`)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 13/13 Recipe Aktif)
 
-### Wave 1 — Aktif & Terverifikasi Produksi (6 Recipe)
+Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (98 test Vitest + Python `unittest`), dan berstatus `runnable: true`.
+
+### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -72,17 +74,17 @@ flowchart TB
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, cache inti, & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Blueprint Terdefinisi di Registry (7 Recipe, `runnable: false`)
+### Wave 2 — Big Data, Typesetting Arab, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (7 Recipe)
 
-| Zona | Recipe | Target Profile | Cakupan Rencana |
+| Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
-| **Zona 1** | `media_restore_upscale` | `l4` / `a100` | `CodeFormer`, `Real-ESRGAN`, `RIFE` + pratinjau before/after `preview_chart.png`. |
-| **Zona 2** | `publish_document` | `cpu` | Typesetting Arab RTL kualitas cetak (`XeLaTeX`, `Typst`, `Pandoc`). |
-| | `data_crunch` | `cpu_highram` | Analitik CSV/Parquet multi-GB (`DuckDB`, `Polars`, `matplotlib`). |
-| **Zona 3** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools`, `CAMeLBERT-CA`, `Stanza`, `bge-m3` + FAISS (evolusi semantik 2H–9H). |
-| | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_1$–$F_3$, mad/harakah, VOT, `.TextGrid`). |
-| | `lab_arudh_stylometry` | `t4` / `l4` | **Meja C:** `ByT5` taqti' `'arudhi` + `scikit-learn` stilometri (`tahqiq al-nisbah`). |
-| **Zona 4** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `ByT5` tersimpan langsung ke `Drive:/Colab-Hub/models/`. |
+| **Zona 1: Restorasi Media** | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
+| **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
+| | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
+| **Zona 3: 3 Meja Lab Arab** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
+| | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
+| | `lab_arudh_stylometry` | `t4` / `l4` | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani*. |
+| **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---
 
@@ -95,20 +97,21 @@ flowchart TB
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
 | **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 8 MCP tool, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
-| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 6 recipe Wave 1, `RecipeContext`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
-| **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur pasca-audit adversarial. |
-| **[Wave 1 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave1.md)** | Arsip rencana implementasi TDD 9 task Wave 1. |
+| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 13 recipe (Wave 1 + Wave 2), `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
+| **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
+| **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |
+| **[Wave 2 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave2.md)** | Rencana implementasi TDD bertahap Wave 2 (`2A → 2B → 2C`). |
 
 ---
 
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 46 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 50 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (12 test: runner + 6 recipes + review fixes)
+# 2. Jalankan pengujian Python (48 test: runner + reporting + 13 recipe Wave 1 & Wave 2)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

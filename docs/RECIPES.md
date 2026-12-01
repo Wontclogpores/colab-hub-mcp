@@ -8,7 +8,7 @@ Semua logika komputasi berat Python tinggal di repositori GitHub ini (`runner/` 
 
 1. **Bootstrap Base64 (`src/colab/bootstrap.ts`):**
    - Worker meng-encode `job_config.json` dalam UTF-8 Base64 (bebas bug escaping untuk teks Arab, LaTeX, maupun triple-quote Python).
-   - Mengunduh `runner/colab_runner.py`, `runner/drive_io.py`, `runner/uv_env.py`, `recipes/<recipe>.py`, dan `recipes/constraints/*.txt` (memakai `_gh_tok` di memori jika repo privat lalu langsung `del _gh_tok`).
+   - Mengunduh `runner/colab_runner.py`, `runner/drive_io.py`, `runner/uv_env.py`, `runner/reporting.py`, `recipes/<recipe>.py`, dan `recipes/constraints/<recipe>.txt` (opsional, plus `common.txt`/`ocr.txt`/`audio.txt`, memakai `_gh_tok` di memori jika repo privat lalu langsung `del _gh_tok`).
    - Meluncurkan `colab_runner.py` terpisah (`start_new_session=True`) dan mengembalikan `BOOTSTRAP_OK` dalam `<1 detik`.
 2. **Keamanan & Heartbeat Daemon:**
    - `colab_runner.py` langsung membaca lalu **`unlink("/tmp/job_config.json")`** sehingga `job_secret` hanya hidup di memori proses runner.
@@ -64,16 +64,21 @@ Properti pada `ctx` (`RecipeContext`):
 
 ---
 
-## 4. Cara Menambah Recipe Wave 2 (Contoh: `lab_acoustic_phonetics`)
+## 4. Referensi 7 Recipe Wave 2 (Aktif)
 
-1. Buat file `recipes/lab_acoustic_phonetics.py` berisi `RECIPE_META` dan `def run(ctx): ...`.
-2. Jika butuh paket khusus, gunakan `ensure_recipe_venv("lab_acoustic_phonetics", packages=[...], constraints_path=..., system_site_packages=True)` dari `runner/uv_env.py`.
-3. Tulis grafik analisis ke `ctx.output_dir / "preview_chart.png"` (usahakan **≤ 1,5 MB**) dan ringkasan ke `ctx.output_dir / "SUMMARY_FOR_GEMINI.md"` (**≤ 64 KB**).
-4. Tambahkan unit test di `tests/python/test_recipes.py` dan jalankan `python -m unittest discover -s tests/python -v`.
-5. Ubah `runnable: true` pada entri recipe tersebut di [src/recipes/registry.ts](../src/recipes/registry.ts), jalankan `npm run check`, lalu `git push` dan `npx wrangler deploy`.
+7. **[recipes/data_crunch.py](../recipes/data_crunch.py)** — Analitik tabular multi-GB (`.csv`, `.tsv`, `.parquet`, `.jsonl`, `.json`, `.xlsx`) dengan `DuckDB`, `Polars`, dan `Matplotlib` RTL-safe (`runner/reporting.py`), menghasilkan `output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png` (≤ 1,5 MB), dan `SUMMARY_FOR_GEMINI.md`.
+8. **[recipes/publish_document.py](../recipes/publish_document.py)** — Typesetting Arabic RTL kualitas cetak via `Typst` (default, biner Linux statis ter-cache di Drive), `XeLaTeX` (2-pass + font `Amiri`/`Scheherazade New`), dan `Pandoc` (PDF & opsional `book.epub`).
+9. **[recipes/lab_morphology_semantics.py](../recipes/lab_morphology_semantics.py)** *(Meja A)* — Morfologi & evolusi semantik diakronik (2H–9H): `CAMeL Tools` (`disambiguator: "bert"` CAMeLBERT-CA atau `"mle"`) + `BAAI/bge-m3` + `FAISS` (dijalankan dalam 2 subprocess terpisah agar 100% VRAM T4 bebas antar-tahap) + opsional `Stanza` UD.
+10. **[recipes/lab_acoustic_phonetics.py](../recipes/lab_acoustic_phonetics.py)** *(Meja B)* — Fonetik akustik `'Ilm al-Ashwat`: `Parselmouth` (Praat), `Librosa`, dan opsional `Wav2Vec2-XLSR-Arabic` untuk $F_0$, formant $F_1$/$F_2$/$F_3$, durasi nukleus/mad (ms), VOT, Praat `.TextGrid`, dan spektrogram 3-panel.
+11. **[recipes/lab_arudh_stylometry.py](../recipes/lab_arudh_stylometry.py)** *(Meja C)* — Mesin `'Arudh` 16 *bahr* deterministik + opsional `ByT5` neural (`arudh_model: "drive:<nama>"` / `"models/<nama>"` untuk model hasil `finetune_model`, atau repo HF) + stilometri Burrows' Delta berbasis *huruf ma'ani*.
+12. **[recipes/media_restore_upscale.py](../recipes/media_restore_upscale.py)** — Restorasi foto/video GPU modern pada Python 3.11/3.12 via `spandrel` (`RealESRGAN_x2plus`/`x4plus` bertile), `spandrel-extra-arches` (`CodeFormer`), dan `Practical-RIFE` / fallback `ffmpeg minterpolate`, dengan pratinjau Before/After `preview_chart.png`.
+13. **[recipes/finetune_model.py](../recipes/finetune_model.py)** — Fine-tuning `Unsloth` QLoRA, `PEFT` + `bitsandbytes`, atau `ByT5` Seq2Seq dengan streaming checkpoint per-epoch (`@@COLAB_HUB_EVENT` → `_ckpt_latest.tar.zst` di `job_output`), pelindung `overwrite: false`, dan penyimpanan adapter final ke `Drive:/Colab-Hub/models/<model_name>/` (langsung interoperabel dengan `lab_arudh_stylometry`).
 
 ---
 
 ## 5. Catatan Lisensi Paket Runtime Pihak Ketiga
 
-Repositori `colab-hub-mcp` berlisensi **MIT** (lihat [LICENSE](../LICENSE)) dan **tidak** membundel maupun mendistribusikan ulang library AI/ML pihak ketiga. Paket yang diinstal secara dinamis di dalam VM Google Colab milik pengguna saat runtime melalui `uv pip install` atau `recipes/constraints/*.txt` (misalnya `surya-ocr` / `marker-pdf` yang berlisensi GPL-3.0, `aria2c` GPL-2.0, `faster-whisper` / `demucs` / `genanki` MIT, `kraken` Apache-2.0) tetap tunduk pada ketentuan lisensi upstream masing-masing.
+Repositori `colab-hub-mcp` berlisensi **MIT** (lihat [LICENSE](../LICENSE)) dan **tidak** membundel maupun mendistribusikan ulang library AI/ML atau bobot model pihak ketiga. Paket dan bobot yang diinstal secara dinamis di dalam VM Google Colab pribadi pengguna saat runtime melalui `uv pip install`, `apt-get`, atau `recipes/constraints/*.txt` tetap tunduk pada ketentuan lisensi upstream masing-masing, antara lain:
+- **GPL-3.0 / GPL-2.0:** `surya-ocr`, `marker-pdf`, `praat-parselmouth` (Praat), `aria2c`.
+- **Non-Commercial Research Runtime License (S-Lab 1.0):** bobot `CodeFormer` (`codeformer.pth`) & `spandrel-extra-arches` (hanya diunduh saat pengguna memilih `media_restore_upscale` dengan `mode: "face_restore"`).
+- **Apache-2.0 / MIT / BSD:** `duckdb`, `polars`, `typst`, `camel-tools`, `faiss-cpu`, `spandrel`, `faster-whisper`, `demucs`, `kraken`, `peft`, `trl`, `transformers`, `unsloth`, `scikit-learn`.
