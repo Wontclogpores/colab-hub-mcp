@@ -1,0 +1,438 @@
+import type { Env, JobRow, ResultFileMeta, SqlStorageLike } from "../types";
+import { createTgAction } from "../do/state";
+
+export interface InlineButton {
+  text: string;
+  callback_data?: string;
+  url?: string;
+}
+
+export interface TgCallResult {
+  ok: boolean;
+  messageId?: number;
+  retryAfterSec?: number;
+  permanentBadRequest?: boolean;
+  error?: string;
+}
+
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function truncateLabel(input: string, maxLen = 48): string {
+  if (input.length <= maxLen) return input;
+  return input.slice(0, Math.max(1, maxLen - 1)) + "…";
+}
+
+function capText(input: string, maxLen = 4000): string {
+  if (input.length <= maxLen) return input;
+  return input.slice(0, maxLen - 20) + "\n… (terpotong)";
+}
+
+function formatDuration(startedAt: number | null, endMs: number): string {
+  if (!startedAt) return "-";
+  const sec = Math.max(0, Math.floor((endMs - startedAt) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}j ${m % 60}m`;
+  }
+  return `${m}m ${s}s`;
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export class TelegramClient {
+  private readonly apiBase: string;
+  private readonly chatId: string;
+
+  constructor(
+    private readonly env: Env,
+    private readonly sql: SqlStorageLike,
+    private readonly fetchImpl: typeof fetch = fetch
+  ) {
+    this.apiBase = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+    this.chatId = env.TELEGRAM_CHAT_ID;
+  }
+
+  private setRateLimit(retryAfterSec: number, nowMs: number): void {
+    const until = nowMs + Math.max(1, retryAfterSec) * 1000;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('tg_rate_limited_until', ?, ?)`,
+      String(until),
+      nowMs
+    );
+  }
+
+  private async postJson(
+    method: string,
+    body: Record<string, unknown>,
+    nowMs = Date.now()
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    result?: Record<string, unknown>;
+    description?: string;
+    retryAfterSec?: number;
+  }> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.apiBase}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      return { ok: false, status: 0, description: String(err) };
+    }
+
+    const txt = await res.text();
+    type TgApiPayload = {
+      ok?: boolean;
+      result?: Record<string, unknown>;
+      description?: string;
+      parameters?: { retry_after?: number };
+    };
+    let parsed: TgApiPayload | null = null;
+    try {
+      parsed = txt ? (JSON.parse(txt) as TgApiPayload) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (res.status === 429) {
+      const ra = parsed?.parameters?.retry_after ?? 30;
+      this.setRateLimit(ra, nowMs);
+      return {
+        ok: false,
+        status: 429,
+        description: parsed?.description ?? "Too Many Requests",
+        retryAfterSec: ra,
+      };
+    }
+
+    if (!res.ok || parsed?.ok === false) {
+      return {
+        ok: false,
+        status: res.status,
+        description: parsed?.description ?? `Telegram HTTP ${res.status}`,
+      };
+    }
+
+    return { ok: true, status: res.status, result: parsed?.result };
+  }
+
+  async answerCallbackQuery(
+    callbackQueryId: string,
+    text?: string,
+    showAlert = false
+  ): Promise<void> {
+    const capped = text ? text.slice(0, 180) : undefined;
+    await this.postJson("answerCallbackQuery", {
+      callback_query_id: callbackQueryId,
+      ...(capped ? { text: capped } : {}),
+      show_alert: showAlert,
+    });
+  }
+
+  async sendReply(
+    htmlText: string,
+    keyboard?: InlineButton[][],
+    opts: { plainTextFallback?: boolean; nowMs?: number } = {}
+  ): Promise<TgCallResult> {
+    const now = opts.nowMs ?? Date.now();
+    const text = capText(htmlText, 4000);
+    const body: Record<string, unknown> = {
+      chat_id: this.chatId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    };
+    if (keyboard && keyboard.length > 0) {
+      body.reply_markup = { inline_keyboard: keyboard };
+    }
+    const r = await this.postJson("sendMessage", body, now);
+    if (!r.ok && r.status === 400 && opts.plainTextFallback) {
+      const plain = await this.postJson(
+        "sendMessage",
+        {
+          chat_id: this.chatId,
+          text: text.replace(/<[^>]+>/g, ""),
+          disable_web_page_preview: true,
+        },
+        now
+      );
+      if (plain.ok) {
+        return { ok: true, messageId: Number(plain.result?.message_id) };
+      }
+    }
+    if (!r.ok) {
+      return {
+        ok: false,
+        retryAfterSec: r.retryAfterSec,
+        permanentBadRequest: r.status === 400,
+        error: r.description,
+      };
+    }
+    return { ok: true, messageId: Number(r.result?.message_id) };
+  }
+
+  private async editOrSendMessage(
+    existingMessageId: number | null,
+    htmlText: string,
+    keyboard: InlineButton[][],
+    nowMs: number
+  ): Promise<TgCallResult> {
+    const text = capText(htmlText, 4000);
+    const markup = keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined;
+
+    if (existingMessageId !== null) {
+      const edit = await this.postJson(
+        "editMessageText",
+        {
+          chat_id: this.chatId,
+          message_id: existingMessageId,
+          text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...(markup ? { reply_markup: markup } : {}),
+        },
+        nowMs
+      );
+      if (edit.ok) {
+        return { ok: true, messageId: existingMessageId };
+      }
+      const desc = (edit.description ?? "").toLowerCase();
+      if (edit.status === 400 && desc.includes("message is not modified")) {
+        return { ok: true, messageId: existingMessageId };
+      }
+      if (
+        edit.status === 400 &&
+        (desc.includes("message to edit not found") || desc.includes("message_id_invalid"))
+      ) {
+        // Fallback to fresh sendMessage
+        return this.sendReply(text, keyboard, { plainTextFallback: true, nowMs });
+      }
+      return {
+        ok: false,
+        retryAfterSec: edit.retryAfterSec,
+        permanentBadRequest: edit.status === 400,
+        error: edit.description,
+      };
+    }
+
+    return this.sendReply(text, keyboard, { plainTextFallback: true, nowMs });
+  }
+
+  private renderJobCard(job: JobRow, nowMs: number): { text: string; keyboard: InlineButton[][] } {
+    const safeName = escapeHtml(job.name);
+    const safeRecipe = escapeHtml(job.recipe);
+    const safeProgress = escapeHtml(job.progress_msg ?? "-");
+    const dur = formatDuration(job.started_at, job.finished_at ?? nowMs);
+    const gpuUpper = job.gpu_profile.toUpperCase();
+
+    const makeJobBtn = (label: string, op: string): InlineButton => {
+      const tok = createTgAction(this.sql, {
+        action_type: "job_action",
+        payload: { job_id: job.id, op },
+        one_time: false,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
+    };
+
+    if (job.status === "completed") {
+      let files: ResultFileMeta[] = [];
+      if (job.result_files_json) {
+        try {
+          files = JSON.parse(job.result_files_json) as ResultFileMeta[];
+        } catch {
+          files = [];
+        }
+      }
+      const fileLines = files
+        .slice(0, 8)
+        .map((f) => `  • ${escapeHtml(f.name)} (${formatBytes(f.size_bytes)})`)
+        .join("\n");
+
+      const text =
+        `✅ <b>Selesai — ${safeName}</b>\n` +
+        `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code>\n` +
+        `• GPU: <b>${gpuUpper}</b> | Durasi: ${dur}\n` +
+        (files.length > 0 ? `• Output (${files.length} file):\n${fileLines}` : `• Status: ${safeProgress}`);
+
+      const row1: InlineButton[] = [];
+      if (job.drive_output_url) {
+        row1.push({ text: "📂 Buka Drive", url: job.drive_output_url });
+      }
+      if (job.summary_file_id) {
+        row1.push(makeJobBtn("📄 Lihat Ringkasan", "summary"));
+      }
+      return { text, keyboard: row1.length > 0 ? [row1] : [] };
+    }
+
+    if (job.status === "failed" || job.status === "timed_out" || job.status === "cancelled") {
+      const icon = job.status === "cancelled" ? "🛑" : job.status === "timed_out" ? "⏱️" : "❌";
+      const label =
+        job.status === "cancelled"
+          ? "Dibatalkan"
+          : job.status === "timed_out"
+            ? "Timeout"
+            : "Gagal";
+      const err = escapeHtml((job.error_msg ?? job.progress_msg ?? "-").slice(0, 400));
+      const text =
+        `${icon} <b>${label} — ${safeName}</b>\n` +
+        `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code> | GPU: <b>${gpuUpper}</b>\n` +
+        `• Durasi: ${dur}\n` +
+        `• Keterangan: ${err}`;
+
+      const row1: InlineButton[] = [
+        makeJobBtn("🔁 Resume Checkpoint", "resume"),
+        makeJobBtn("📜 Lihat Log Error", "logs"),
+      ];
+      const keyboard: InlineButton[][] = [row1];
+      if (job.drive_output_url) {
+        keyboard.push([{ text: "📂 Buka Drive", url: job.drive_output_url }]);
+      }
+      return { text, keyboard };
+    }
+
+    // Active / queued / awaiting_auth / blocked_by_failure / starting / running / cancelling
+    const iconMap: Record<string, string> = {
+      queued: "🕒",
+      awaiting_auth: "🔑",
+      blocked_by_failure: "⛔",
+      starting: "🚀",
+      running: "⚙️",
+      cancelling: "🛑",
+    };
+    const icon = iconMap[job.status] ?? "⚙️";
+    const pctStr = typeof job.progress_pct === "number" ? ` [${job.progress_pct}%]` : "";
+    const text =
+      `${icon}${pctStr} <b>${safeName}</b>\n` +
+      `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code> | GPU: <b>${gpuUpper}</b>\n` +
+      `• Status: ${safeProgress} | Durasi: ${dur}`;
+
+    const row1: InlineButton[] = [
+      makeJobBtn("🔄 Refresh", "refresh"),
+      makeJobBtn("📜 Live Log", "logs"),
+      makeJobBtn("🛑 Stop Job", "cancel"),
+    ];
+    return { text, keyboard: [row1] };
+  }
+
+  async upsertJobCard(job: JobRow, nowMs = Date.now()): Promise<TgCallResult> {
+    const { text, keyboard } = this.renderJobCard(job, nowMs);
+    const res = await this.editOrSendMessage(job.telegram_message_id, text, keyboard, nowMs);
+    if (res.ok && res.messageId) {
+      this.sql.exec(
+        `UPDATE jobs
+         SET telegram_message_id = ?,
+             last_tg_edit_at = ?,
+             tg_notify_pending = 0,
+             tg_notify_attempts = 0,
+             next_tg_notify_at = NULL
+         WHERE id = ?`,
+        res.messageId,
+        nowMs,
+        job.id
+      );
+    }
+    return res;
+  }
+
+  async upsertMenuMessage(
+    htmlText: string,
+    keyboard: InlineButton[][],
+    opts: { forceNew?: boolean; nowMs?: number } = {}
+  ): Promise<TgCallResult> {
+    const now = opts.nowMs ?? Date.now();
+    const existingRow = this.sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'menu_message_id' LIMIT 1`)
+      .toArray()[0];
+    const existingId = !opts.forceNew && existingRow ? Number(existingRow.value) : null;
+    const res = await this.editOrSendMessage(existingId, htmlText, keyboard, now);
+    if (res.ok && res.messageId) {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('menu_message_id', ?, ?)`,
+        String(res.messageId),
+        now
+      );
+    }
+    return res;
+  }
+
+  async sendPhotoFromBytes(
+    bytes: Uint8Array,
+    filename: string,
+    captionHtml: string,
+    nowMs = Date.now()
+  ): Promise<TgCallResult> {
+    const caption = capText(captionHtml, 900);
+    const form = new FormData();
+    form.append("chat_id", this.chatId);
+    form.append("caption", caption);
+    form.append("parse_mode", "HTML");
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    form.append("photo", new Blob([copy.buffer], { type: "image/png" }), filename);
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.apiBase}/sendPhoto`, {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+    if (res.status === 429) {
+      this.setRateLimit(30, nowMs);
+      return { ok: false, retryAfterSec: 30, error: "Telegram sendPhoto 429" };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        permanentBadRequest: res.status === 400,
+        error: `Telegram sendPhoto HTTP ${res.status}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  async setupBotWebhookAndCommands(baseUrl: string): Promise<{ ok: boolean; error?: string }> {
+    const webhookUrl = `${baseUrl.replace(/\/+$/, "")}/api/telegram/webhook`;
+    const wh = await this.postJson("setWebhook", {
+      url: webhookUrl,
+      secret_token: this.env.TELEGRAM_WEBHOOK_SECRET,
+      allowed_updates: ["message", "callback_query"],
+    });
+    if (!wh.ok) {
+      return { ok: false, error: `setWebhook failed: ${wh.description}` };
+    }
+
+    const cmds = await this.postJson("setMyCommands", {
+      commands: [
+        { command: "menu", description: "Buka Colab-Hub Control Center" },
+        { command: "status", description: "Status job aktif & antrian" },
+        { command: "inbox", description: "Quick Run file dari Drive:/Colab-Hub/inbox" },
+        { command: "stopall", description: "Darurat: matikan semua GPU & antrian" },
+        { command: "auth", description: "Cek status OAuth Google & link Re-Auth 1-klik" },
+      ],
+    });
+    if (!cmds.ok) {
+      return { ok: false, error: `setMyCommands failed: ${cmds.description}` };
+    }
+    return { ok: true };
+  }
+}
