@@ -1,0 +1,3 @@
+# Pinned common Wave 1 utility constraints
+requests>=2.32.0,<3.0.0
+zstandard>=0.23.0,<1.0.0
