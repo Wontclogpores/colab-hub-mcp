@@ -57,14 +57,14 @@ export interface Env {
   CACHE_HF_TO_DRIVE: string;
 }
 
-export interface SqlCursorLike<T extends Record<string, unknown> = Record<string, unknown>> {
+export interface SqlCursorLike<T = Record<string, unknown>> {
   toArray(): T[];
   one(): T;
   rowsWritten: number;
 }
 
 export interface SqlStorageLike {
-  exec<T extends Record<string, unknown> = Record<string, unknown>>(
+  exec<T = Record<string, unknown>>(
     query: string,
     ...bindings: unknown[]
   ): SqlCursorLike<T>;

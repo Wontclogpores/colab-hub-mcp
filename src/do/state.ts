@@ -1,0 +1,674 @@
+import type {
+  GpuProfile,
+  JobRow,
+  ResultFileMeta,
+  SqlStorageLike,
+  TgActionRow,
+  TgActionType,
+  TxRunner,
+} from "../types";
+import { isTerminalStatus, profileToPool } from "../types";
+import { randomBase62 } from "../utils/crypto";
+import { appendJobLog } from "./schema";
+import { isGoogleAuthValid } from "./scheduler";
+
+export interface StageSubmitInput {
+  name: string;
+  recipe: string;
+  gpu_profile: GpuProfile;
+  params?: Record<string, unknown>;
+  custom_code?: string;
+  needs_hf_token?: boolean;
+  needs_shamela_creds?: boolean;
+  drive_input?: string | null;
+  output_subpath?: string;
+  max_runtime_minutes?: number;
+}
+
+export interface SubmissionInput extends Partial<StageSubmitInput> {
+  name: string;
+  stages?: StageSubmitInput[];
+  default_max_runtime_minutes?: number;
+}
+
+export interface SubmissionResult {
+  pipeline_id: string | null;
+  jobs: JobRow[];
+  auth_warning: boolean;
+}
+
+function slugify(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return ascii || "job";
+}
+
+function formatDatePrefix(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function clampMaxRuntimeSec(minutes: number | undefined, fallbackMinutes: number): number {
+  const raw = typeof minutes === "number" && Number.isFinite(minutes) ? minutes : fallbackMinutes;
+  const clampedMin = Math.max(5, Math.min(360, Math.round(raw)));
+  return clampedMin * 60;
+}
+
+export function enqueueSubmission(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  input: SubmissionInput,
+  nowMs = Date.now()
+): SubmissionResult {
+  const defaultMin = input.default_max_runtime_minutes ?? 90;
+  const stages: StageSubmitInput[] =
+    input.stages && input.stages.length > 0
+      ? input.stages
+      : [
+          {
+            name: input.name,
+            recipe: input.recipe!,
+            gpu_profile: input.gpu_profile!,
+            params: input.params,
+            custom_code: input.custom_code,
+            needs_hf_token: input.needs_hf_token,
+            needs_shamela_creds: input.needs_shamela_creds,
+            drive_input: input.drive_input,
+            output_subpath: input.output_subpath,
+            max_runtime_minutes: input.max_runtime_minutes,
+          },
+        ];
+
+  return tx(() => {
+    const authValid = isGoogleAuthValid(sql);
+    const isPipeline = stages.length > 1;
+    const pipelineId = isPipeline ? `pipe_${randomBase62(10)}` : null;
+
+    if (pipelineId) {
+      sql.exec(
+        `INSERT INTO pipelines (id, name, total_stages, created_at) VALUES (?, ?, ?, ?)`,
+        pipelineId,
+        input.name,
+        stages.length,
+        nowMs
+      );
+    }
+
+    const inserted: JobRow[] = [];
+    let prevJobId: string | null = null;
+    const datePrefix = formatDatePrefix(nowMs);
+
+    for (let i = 0; i < stages.length; i++) {
+      const s = stages[i]!;
+      const shortId = randomBase62(8);
+      const jobId = `job_${shortId}`;
+      const requestId = crypto.randomUUID();
+      const pool = profileToPool(s.gpu_profile);
+      const mergedParams: Record<string, unknown> = { ...(s.params ?? {}) };
+      if (s.recipe === "custom_script" && typeof s.custom_code === "string") {
+        mergedParams.custom_code = s.custom_code;
+      }
+      const needsHf =
+        s.needs_hf_token === true ||
+        (s.recipe === "audio_lecture_pipeline" && mergedParams.diarize === true)
+          ? 1
+          : 0;
+      const needsShamela =
+        s.needs_shamela_creds === true ||
+        (s.recipe === "shamela_bulk_export" &&
+          (mergedParams.source === undefined || mergedParams.source === "shamela_mcp"))
+          ? 1
+          : 0;
+
+      const driveInput =
+        s.drive_input !== undefined
+          ? s.drive_input
+          : i > 0
+            ? "$PREV_OUTPUT"
+            : null;
+
+      const outputFolder = s.output_subpath
+        ? `Colab-Hub/outputs/${s.output_subpath.replace(/^\/+|\/+$/g, "")}`
+        : `Colab-Hub/outputs/${datePrefix}_${slugify(s.name)}_${shortId.slice(0, 6)}`;
+
+      const status = i === 0 && !authValid ? "awaiting_auth" : "queued";
+      const progressMsg =
+        status === "awaiting_auth"
+          ? "Menunggu koneksi / re-auth Google OAuth"
+          : i > 0
+            ? `Menunggu tahap ${i} selesai`
+            : "Dalam antrian";
+
+      sql.exec(
+        `INSERT INTO jobs (
+          id, pipeline_id, stage_index, depends_on_job_id, name, recipe, gpu_profile, pool,
+          request_id, provision_attempts, runtime_cleanup_state, status, progress_msg,
+          params_json, needs_hf_token, needs_shamela_creds, resume_from_checkpoint,
+          drive_input, drive_output_folder, job_secret_hash, max_runtime_sec,
+          tg_notify_pending, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'none', ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?, 1, ?)`,
+        jobId,
+        pipelineId,
+        i,
+        prevJobId,
+        s.name,
+        s.recipe,
+        s.gpu_profile,
+        pool,
+        requestId,
+        status,
+        progressMsg,
+        JSON.stringify(mergedParams),
+        needsHf,
+        needsShamela,
+        driveInput,
+        outputFolder,
+        clampMaxRuntimeSec(s.max_runtime_minutes, defaultMin),
+        nowMs + i
+      );
+
+      appendJobLog(sql, jobId, "info", `Job dibuat (${s.recipe} @ ${s.gpu_profile})`, nowMs);
+      inserted.push(sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one());
+      prevJobId = jobId;
+    }
+
+    return {
+      pipeline_id: pipelineId,
+      jobs: inserted,
+      auth_warning: !authValid,
+    };
+  });
+}
+
+export function cascadeBlockedByFailure(
+  sql: SqlStorageLike,
+  pipelineId: string | null,
+  stageIndex: number
+): number {
+  if (!pipelineId) return 0;
+  const res = sql.exec(
+    `UPDATE jobs
+     SET status = 'blocked_by_failure',
+         progress_msg = 'Tertahan karena tahap sebelumnya gagal/dibatalkan',
+         tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE tg_notify_pending END
+     WHERE pipeline_id = ?
+       AND stage_index > ?
+       AND status IN ('queued', 'awaiting_auth')`,
+    pipelineId,
+    stageIndex
+  );
+  return res.rowsWritten;
+}
+
+export interface CancelResult {
+  ok: boolean;
+  error?: string;
+  already_terminal?: boolean;
+  job?: JobRow;
+}
+
+export function cancelJobState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  jobId: string,
+  nowMs = Date.now()
+): CancelResult {
+  return tx(() => {
+    const rows = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).toArray();
+    const job = rows[0];
+    if (!job) return { ok: false, error: `Job ${jobId} tidak ditemukan.` };
+
+    if (isTerminalStatus(job.status)) {
+      return { ok: true, already_terminal: true, job };
+    }
+
+    if (
+      job.status === "queued" ||
+      job.status === "awaiting_auth" ||
+      job.status === "blocked_by_failure"
+    ) {
+      sql.exec(
+        `UPDATE jobs
+         SET status = 'cancelled',
+             finished_at = ?,
+             job_secret_hash = NULL,
+             progress_msg = 'Dibatalkan oleh pengguna',
+             tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE 0 END
+         WHERE id = ?`,
+        nowMs,
+        jobId
+      );
+    } else if (
+      job.status === "running" ||
+      (job.status === "starting" && job.runtime_name !== null)
+    ) {
+      sql.exec(
+        `UPDATE jobs
+         SET status = 'cancelled',
+             finished_at = ?,
+             job_secret_hash = NULL,
+             runtime_cleanup_state = 'pending_delete',
+             next_cleanup_at = ?,
+             progress_msg = 'Dibatalkan — mematikan runtime Colab...',
+             tg_notify_pending = 1
+         WHERE id = ?`,
+        nowMs,
+        nowMs,
+        jobId
+      );
+    } else if (job.status === "starting" && job.runtime_name === null) {
+      sql.exec(
+        `UPDATE jobs
+         SET status = 'cancelling',
+             job_secret_hash = NULL,
+             progress_msg = 'Membatalkan proses pembuatan runtime...',
+             tg_notify_pending = 1
+         WHERE id = ?`,
+        jobId
+      );
+    }
+    // If already 'cancelling', leave as 'cancelling' (idempotent)
+
+    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
+    appendJobLog(sql, jobId, "warn", "Pembatalan diminta oleh pengguna", nowMs);
+    const updated = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    return { ok: true, job: updated };
+  });
+}
+
+export function stopAllJobsState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  nowMs = Date.now()
+): { cancelled_count: number; blocked_downstream_count: number } {
+  return tx(() => {
+    // Process in ascending stage_index order so cancelling root/active stage blocks never-started downstream stages cleanly
+    const targets = sql
+      .exec<JobRow>(
+        `SELECT * FROM jobs
+         WHERE status IN ('starting', 'running', 'queued', 'awaiting_auth')
+         ORDER BY stage_index ASC, created_at ASC`
+      )
+      .toArray();
+
+    let cancelled = 0;
+    let blockedDownstream = 0;
+
+    for (const row of targets) {
+      // Re-read current status in case an earlier stage in the same pipeline already blocked this downstream stage
+      const current = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, row.id).one();
+      if (
+        current.status === "blocked_by_failure" ||
+        isTerminalStatus(current.status) ||
+        current.status === "cancelling"
+      ) {
+        continue;
+      }
+
+      if (current.status === "queued" || current.status === "awaiting_auth") {
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'cancelled',
+               finished_at = ?,
+               job_secret_hash = NULL,
+               progress_msg = 'Dihentikan via STOP ALL GPUs',
+               tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE 0 END
+           WHERE id = ?`,
+          nowMs,
+          current.id
+        );
+      } else if (
+        current.status === "running" ||
+        (current.status === "starting" && current.runtime_name !== null)
+      ) {
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'cancelled',
+               finished_at = ?,
+               job_secret_hash = NULL,
+               runtime_cleanup_state = 'pending_delete',
+               next_cleanup_at = ?,
+               progress_msg = 'Dihentikan via STOP ALL GPUs — mematikan runtime...',
+               tg_notify_pending = 1
+           WHERE id = ?`,
+          nowMs,
+          nowMs,
+          current.id
+        );
+      } else if (current.status === "starting" && current.runtime_name === null) {
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'cancelling',
+               job_secret_hash = NULL,
+               progress_msg = 'Dihentikan via STOP ALL GPUs — membatalkan provision...',
+               tg_notify_pending = 1
+           WHERE id = ?`,
+          current.id
+        );
+      }
+
+      cancelled++;
+      appendJobLog(sql, current.id, "warn", "Dihentikan via STOP ALL GPUs", nowMs);
+      blockedDownstream += cascadeBlockedByFailure(sql, current.pipeline_id, current.stage_index);
+    }
+
+    return { cancelled_count: cancelled, blocked_downstream_count: blockedDownstream };
+  });
+}
+
+export interface ResumeResult {
+  ok: boolean;
+  code?:
+    | "not_found"
+    | "invalid_status"
+    | "cleanup_in_progress"
+    | "parent_not_completed";
+  error?: string;
+  job?: JobRow;
+  unblocked_stages?: number;
+}
+
+export function resumeJobState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  jobId: string,
+  nowMs = Date.now()
+): ResumeResult {
+  return tx(() => {
+    const rows = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).toArray();
+    const job = rows[0];
+    if (!job) {
+      return { ok: false, code: "not_found", error: `Job ${jobId} tidak ditemukan.` };
+    }
+    if (job.depends_on_job_id) {
+      const parent = sql
+        .exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.depends_on_job_id)
+        .toArray()[0];
+      if (!parent || parent.status !== "completed") {
+        return {
+          ok: false,
+          code: "parent_not_completed",
+          error: `Tahap sebelumnya (${job.depends_on_job_id}) belum selesai (status: ${parent?.status ?? "hilang"}). Resume tahap sebelumnya terlebih dahulu.`,
+        };
+      }
+    }
+    if (!["failed", "timed_out", "cancelled"].includes(job.status)) {
+      return {
+        ok: false,
+        code: "invalid_status",
+        error: `Job ${jobId} berstatus '${job.status}' — hanya job failed/timed_out/cancelled yang bisa di-resume.`,
+      };
+    }
+    if (!["none", "deleted"].includes(job.runtime_cleanup_state)) {
+      return {
+        ok: false,
+        code: "cleanup_in_progress",
+        error: `Runtime lama untuk ${jobId} masih dalam proses teardown (${job.runtime_cleanup_state}). Tunggu beberapa detik lalu coba lagi.`,
+      };
+    }
+
+    const authValid = isGoogleAuthValid(sql);
+    const nextStatus = authValid ? "queued" : "awaiting_auth";
+    const freshReqId = crypto.randomUUID();
+
+    sql.exec(
+      `UPDATE jobs
+       SET status = ?,
+           request_id = ?,
+           job_secret_hash = NULL,
+           resume_from_checkpoint = 1,
+           provision_attempts = 0,
+           provision_started_at = NULL,
+           next_provision_at = NULL,
+           runtime_name = NULL,
+           runtime_cleanup_state = 'none',
+           cleanup_attempts = 0,
+           next_cleanup_at = NULL,
+           error_msg = NULL,
+           progress_msg = ?,
+           finished_at = NULL,
+           started_at = NULL,
+           last_heartbeat_at = NULL,
+           tg_notify_pending = 1,
+           tg_notify_attempts = 0,
+           next_tg_notify_at = NULL,
+           tg_photo_pending = 0
+       WHERE id = ?`,
+      nextStatus,
+      freshReqId,
+      nextStatus === "awaiting_auth"
+        ? "Resume tertunda — menunggu re-auth Google OAuth"
+        : "Melanjutkan dari checkpoint...",
+      jobId
+    );
+
+    let unblocked = 0;
+    if (job.pipeline_id) {
+      const res = sql.exec(
+        `UPDATE jobs
+         SET status = 'queued',
+             progress_msg = 'Menunggu tahap sebelumnya selesai',
+             tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE tg_notify_pending END
+         WHERE pipeline_id = ?
+           AND stage_index > ?
+           AND status = 'blocked_by_failure'`,
+        job.pipeline_id,
+        job.stage_index
+      );
+      unblocked = res.rowsWritten;
+    }
+
+    appendJobLog(sql, jobId, "info", "Job di-resume dari checkpoint Drive", nowMs);
+    const updated = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    return { ok: true, job: updated, unblocked_stages: unblocked };
+  });
+}
+
+export interface ColabWebhookPayload {
+  event: "started" | "progress" | "heartbeat" | "completed" | "failed";
+  progress_pct?: number;
+  message?: string;
+  level?: "info" | "warn" | "error";
+  error?: string;
+  summary_file_id?: string | null;
+  preview_chart_file_id?: string | null;
+  result_files?: ResultFileMeta[];
+  drive_output_folder_id?: string;
+  drive_output_url?: string;
+}
+
+export function applyColabWebhook(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  jobId: string,
+  payload: ColabWebhookPayload,
+  nowMs = Date.now()
+): { accepted: boolean; reason?: string } {
+  return tx(() => {
+    const rows = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).toArray();
+    const job = rows[0];
+    if (!job) return { accepted: false, reason: "not_found" };
+    if (job.status !== "running" && job.status !== "starting") {
+      return { accepted: false, reason: `invalid_state:${job.status}` };
+    }
+
+    if (payload.event === "started" || payload.event === "heartbeat" || payload.event === "progress") {
+      const pct =
+        typeof payload.progress_pct === "number"
+          ? Math.max(0, Math.min(100, Math.round(payload.progress_pct)))
+          : job.progress_pct;
+      const msg = payload.message ? payload.message.slice(0, 500) : job.progress_msg;
+      const shouldUpdateTg =
+        payload.event === "started" ||
+        (payload.event === "progress" &&
+          (job.last_tg_edit_at === null || nowMs - job.last_tg_edit_at >= 5000));
+
+      sql.exec(
+        `UPDATE jobs
+         SET status = 'running',
+             started_at = COALESCE(started_at, ?),
+             last_heartbeat_at = ?,
+             progress_pct = ?,
+             progress_msg = ?,
+             tg_notify_pending = CASE WHEN ? = 1 THEN 1 ELSE tg_notify_pending END
+         WHERE id = ?`,
+        nowMs,
+        nowMs,
+        pct,
+        msg,
+        shouldUpdateTg ? 1 : 0,
+        jobId
+      );
+
+      if (payload.message) {
+        appendJobLog(sql, jobId, payload.level ?? "info", payload.message, nowMs);
+      } else if (payload.event === "started") {
+        appendJobLog(sql, jobId, "info", "Colab runner aktif (started heartbeat diterima)", nowMs);
+      }
+      return { accepted: true };
+    }
+
+    if (payload.event === "completed") {
+      const hasRuntime = job.runtime_name !== null;
+      const hasPhoto = Boolean(payload.preview_chart_file_id);
+      sql.exec(
+        `UPDATE jobs
+         SET status = 'completed',
+             progress_pct = 100,
+             progress_msg = ?,
+             finished_at = ?,
+             last_heartbeat_at = ?,
+             job_secret_hash = NULL,
+             summary_file_id = COALESCE(?, summary_file_id),
+             preview_chart_file_id = COALESCE(?, preview_chart_file_id),
+             result_files_json = ?,
+             drive_output_folder_id = COALESCE(?, drive_output_folder_id),
+             drive_output_url = COALESCE(?, drive_output_url),
+             runtime_cleanup_state = CASE WHEN ? = 1 THEN 'pending_delete' ELSE runtime_cleanup_state END,
+             next_cleanup_at = CASE WHEN ? = 1 THEN ? ELSE next_cleanup_at END,
+             tg_notify_pending = 1,
+             tg_notify_attempts = 0,
+             next_tg_notify_at = NULL,
+             tg_photo_pending = CASE WHEN ? = 1 THEN 1 ELSE 0 END,
+             tg_photo_attempts = 0,
+             next_tg_photo_at = NULL
+         WHERE id = ?`,
+        payload.message?.slice(0, 500) ?? "Selesai",
+        nowMs,
+        nowMs,
+        payload.summary_file_id ?? null,
+        payload.preview_chart_file_id ?? null,
+        payload.result_files ? JSON.stringify(payload.result_files) : job.result_files_json,
+        payload.drive_output_folder_id ?? null,
+        payload.drive_output_url ?? null,
+        hasRuntime ? 1 : 0,
+        hasRuntime ? 1 : 0,
+        nowMs + 2000, // 2s clean exit grace before delete_runtime
+        hasPhoto ? 1 : 0,
+        jobId
+      );
+      appendJobLog(sql, jobId, "info", "Job selesai (completed webhook)", nowMs);
+      return { accepted: true };
+    }
+
+    // payload.event === "failed"
+    const hasRuntime = job.runtime_name !== null;
+    const errText = (payload.error ?? payload.message ?? "Job gagal di Colab").slice(0, 1500);
+    sql.exec(
+      `UPDATE jobs
+       SET status = 'failed',
+           error_msg = ?,
+           progress_msg = ?,
+           finished_at = ?,
+           last_heartbeat_at = ?,
+           job_secret_hash = NULL,
+           summary_file_id = COALESCE(?, summary_file_id),
+           runtime_cleanup_state = CASE WHEN ? = 1 THEN 'pending_delete' ELSE runtime_cleanup_state END,
+           next_cleanup_at = CASE WHEN ? = 1 THEN ? ELSE next_cleanup_at END,
+           tg_notify_pending = 1,
+           tg_notify_attempts = 0,
+           next_tg_notify_at = NULL
+       WHERE id = ?`,
+      errText,
+      errText.slice(0, 300),
+      nowMs,
+      nowMs,
+      payload.summary_file_id ?? null,
+      hasRuntime ? 1 : 0,
+      hasRuntime ? 1 : 0,
+      nowMs + 2000,
+      jobId
+    );
+    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
+    appendJobLog(sql, jobId, "error", errText, nowMs);
+    return { accepted: true };
+  });
+}
+
+export function createTgAction(
+  sql: SqlStorageLike,
+  opts: {
+    token?: string;
+    action_type: TgActionType;
+    payload: Record<string, unknown>;
+    one_time: boolean;
+    ttl_ms: number;
+    nowMs?: number;
+  }
+): string {
+  const now = opts.nowMs ?? Date.now();
+  const token = opts.token ?? randomBase62(10);
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_actions (token, action_type, payload_json, one_time, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    token,
+    opts.action_type,
+    JSON.stringify(opts.payload),
+    opts.one_time ? 1 : 0,
+    now + opts.ttl_ms,
+    now
+  );
+  return token;
+}
+
+export function readTgAction(
+  sql: SqlStorageLike,
+  token: string,
+  nowMs = Date.now()
+): TgActionRow | null {
+  const rows = sql
+    .exec<TgActionRow>(
+      `SELECT * FROM tg_actions WHERE token = ? AND expires_at > ? LIMIT 1`,
+      token,
+      nowMs
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function consumeOneTimeAction(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  token: string,
+  expectedType: TgActionType,
+  nowMs = Date.now()
+): TgActionRow | null {
+  return tx(() => {
+    const rows = sql
+      .exec<TgActionRow>(
+        `SELECT * FROM tg_actions
+         WHERE token = ? AND action_type = ? AND one_time = 1 AND expires_at > ? LIMIT 1`,
+        token,
+        expectedType,
+        nowMs
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) return null;
+    const del = sql.exec(`DELETE FROM tg_actions WHERE token = ?`, token);
+    if (del.rowsWritten === 0) return null;
+    return row;
+  });
+}
