@@ -1,0 +1,323 @@
+import hashlib
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "runner"))
+
+import colab_runner  # noqa: E402
+import drive_io  # noqa: E402
+
+
+class MockBackendState:
+    def __init__(self):
+        self.webhooks = []
+        self.token_calls = 0
+        self.token_mode = "ok"  # 'ok' | 'reauth_twice' | '401'
+        self.drive_files = {}
+        self.deleted_ids = []
+        self.uploaded_files = []
+        self.next_id = 1
+
+
+def start_mock_server(state: MockBackendState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            parsed = urlparse(self.path)
+
+            if parsed.path.endswith("/webhook"):
+                body = json.loads(raw.decode("utf-8"))
+                state.webhooks.append(body)
+                if state.token_mode == "401":
+                    return self._send_json(401, {"error": "unauthorized"})
+                return self._send_json(200, {"accepted": True})
+
+            if parsed.path.endswith("/tokens"):
+                state.token_calls += 1
+                if state.token_mode == "401":
+                    return self._send_json(401, {"error": "unauthorized"})
+                if state.token_mode == "reauth_twice" and state.token_calls <= 2:
+                    return self._send_json(
+                        503, {"error": "google_reauth_required", "retry_after_sec": 0.05}
+                    )
+                return self._send_json(200, {"drive_access_token": "at_mock_drive"})
+
+            if "/upload/drive/v3/files" in parsed.path:
+                qs = parse_qs(parsed.query)
+                if qs.get("uploadType") == ["resumable"]:
+                    meta = json.loads(raw.decode("utf-8")) if raw else {}
+                    fid = f"drv_{state.next_id}"
+                    state.next_id += 1
+                    state.drive_files[fid] = {
+                        "id": fid,
+                        "name": meta.get("name", "file"),
+                        "parents": meta.get("parents", []),
+                        "appProperties": meta.get("appProperties", {}),
+                        "bytes": b"",
+                        "modifiedTime": f"2026-12-01T00:00:{state.next_id:02d}Z",
+                    }
+                    self.send_response(200)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/resumable/{fid}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                return self._send_json(200, {"id": "drv_direct"})
+
+            return self._send_json(404, {"error": "not found"})
+
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path.startswith("/resumable/"):
+                fid = self.path.split("/")[-1]
+                state.drive_files[fid]["bytes"] = raw
+                state.uploaded_files.append(state.drive_files[fid])
+                return self._send_json(
+                    200,
+                    {
+                        "id": fid,
+                        "name": state.drive_files[fid]["name"],
+                        "size": str(len(raw)),
+                    },
+                )
+            return self._send_json(404, {"error": "not found"})
+
+        def do_PATCH(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            fid = urlparse(self.path).path.split("/")[-1]
+            meta = json.loads(raw.decode("utf-8"))
+            if fid in state.drive_files:
+                state.drive_files[fid]["name"] = meta.get("name", state.drive_files[fid]["name"])
+                return self._send_json(200, {"id": fid, "name": state.drive_files[fid]["name"]})
+            return self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            fid = urlparse(self.path).path.split("/")[-1]
+            state.deleted_ids.append(fid)
+            state.drive_files.pop(fid, None)
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/drive/v3/files":
+                q = qs.get("q", [""])[0]
+                matched = []
+                for f in state.drive_files.values():
+                    if f"name = '{f['name']}'" in q or ("name =" not in q):
+                        if any(f"'{p}' in parents" in q for p in f.get("parents", [])) or "in parents" not in q:
+                            matched.append({
+                                "id": f["id"],
+                                "name": f["name"],
+                                "mimeType": f.get("mimeType", "application/octet-stream"),
+                                "appProperties": f.get("appProperties", {}),
+                                "modifiedTime": f.get("modifiedTime", ""),
+                                "size": str(len(f.get("bytes", b""))),
+                            })
+                matched.sort(key=lambda x: x["modifiedTime"], reverse=True)
+                return self._send_json(200, {"files": matched})
+
+            if parsed.path.startswith("/drive/v3/files/"):
+                fid = parsed.path.split("/")[-1]
+                f = state.drive_files.get(fid)
+                if not f:
+                    return self._send_json(404, {"error": "not found"})
+                if qs.get("alt") == ["media"]:
+                    data = f.get("bytes", b"")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                return self._send_json(200, {
+                    "id": f["id"],
+                    "name": f["name"],
+                    "mimeType": f.get("mimeType", "application/octet-stream"),
+                    "appProperties": f.get("appProperties", {}),
+                    "size": str(len(f.get("bytes", b""))),
+                })
+
+            return self._send_json(404, {"error": "not found"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+class TestColabRunner(unittest.TestCase):
+    def setUp(self):
+        self.state = MockBackendState()
+        self.server, self.base_url = start_mock_server(self.state)
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _make_drive(self, job_id="job_1"):
+        return drive_io.DriveIO(
+            worker_base_url=self.base_url,
+            job_id=job_id,
+            job_secret="sec_1",
+            drive_folder_ids={
+                "root": "f_root",
+                "inbox": "f_inbox",
+                "outputs": "f_out",
+                "cache": "f_cache",
+                "corpora": "f_corp",
+                "models": "f_mod",
+                "custom_modules": "f_cmod",
+                "job_output": "f_job",
+            },
+            drive_api_base=f"{self.base_url}/drive/v3",
+            drive_upload_base=f"{self.base_url}/upload/drive/v3",
+        )
+
+    def test_token_broker_503_retries_until_reauth_while_401_aborts(self):
+        self.state.token_mode = "reauth_twice"
+        dio = self._make_drive()
+        tok = dio.ensure_token(force_refresh=True, max_reauth_wait_sec=2.0)
+        self.assertEqual(tok, "at_mock_drive")
+        self.assertEqual(self.state.token_calls, 3)
+
+        self.state.token_mode = "401"
+        with self.assertRaises(drive_io.JobRevokedError):
+            dio.ensure_token(force_refresh=True, max_reauth_wait_sec=1.0)
+
+    def test_atomic_cache_sync_uses_app_properties_sha256_deletes_duplicates_and_heals_corrupt(self):
+        dio = self._make_drive("job_new")
+        # Seed an old duplicate in cache folder
+        self.state.drive_files["old_dup"] = {
+            "id": "old_dup",
+            "name": "test_bundle.tar.gz",
+            "parents": ["f_cache"],
+            "appProperties": {"sha256": "oldhash"},
+            "bytes": b"old",
+            "modifiedTime": "2026-11-01T00:00:00Z",
+        }
+        src_dir = Path(self.tmp.name) / "cache_src"
+        src_dir.mkdir()
+        (src_dir / "model.bin").write_bytes(b"hello-model-weights")
+
+        new_id = dio.upload_cache_bundle_atomic("test_bundle", src_dir)
+        self.assertIn("old_dup", self.state.deleted_ids)
+        self.assertEqual(self.state.drive_files[new_id]["name"], "test_bundle.tar.gz")
+        self.assertIn("sha256", self.state.drive_files[new_id]["appProperties"])
+
+        # Download & extract succeeds
+        dst_dir = Path(self.tmp.name) / "cache_dst"
+        hit = dio.sync_cache_bundle("test_bundle", dst_dir)
+        self.assertTrue(hit)
+        self.assertEqual((dst_dir / "model.bin").read_bytes(), b"hello-model-weights")
+
+        # Corrupt sha256 -> deletes corrupt file and returns False
+        self.state.drive_files[new_id]["appProperties"]["sha256"] = "0" * 64
+        dst_dir2 = Path(self.tmp.name) / "cache_dst2"
+        hit2 = dio.sync_cache_bundle("test_bundle", dst_dir2)
+        self.assertFalse(hit2)
+        self.assertIn(new_id, self.state.deleted_ids)
+
+    def test_drive_input_resolution_rejects_google_doc_and_missing_checkpoint_is_empty(self):
+        dio = self._make_drive()
+        self.state.drive_files["gdoc_1"] = {
+            "id": "gdoc_1",
+            "name": "Notes",
+            "mimeType": "application/vnd.google-apps.document",
+            "parents": ["f_inbox"],
+            "bytes": b"",
+            "modifiedTime": "2026-12-01T00:00:00Z",
+        }
+        in_dir = Path(self.tmp.name) / "in"
+        with self.assertRaises(ValueError):
+            dio.resolve_and_download_input("inbox/Notes", in_dir)
+
+        self.assertEqual(dio.load_checkpoint(), {})
+
+    def test_runner_unlinks_config_sends_started_hb_caps_summary_and_skips_oversized_png(self):
+        # Create a dummy recipe that writes >64KB summary and >1.5MB preview_chart.png
+        recipe_dir = Path(self.tmp.name) / "recipes"
+        recipe_dir.mkdir()
+        (recipe_dir / "dummy_recipe.py").write_text(
+            "from pathlib import Path\n"
+            "def run(ctx):\n"
+            "    (ctx.output_dir / 'SUMMARY_FOR_GEMINI.md').write_text('X' * 70000, encoding='utf-8')\n"
+            "    (ctx.output_dir / 'preview_chart.png').write_bytes(b'0' * 1600000)\n",
+            encoding="utf-8",
+        )
+
+        cfg_path = Path(self.tmp.name) / "job_config.json"
+        cfg_path.write_text(
+            json.dumps({
+                "job_id": "job_run1",
+                "job_secret": "sec_run1",
+                "worker_base_url": self.base_url,
+                "recipe": "dummy_recipe",
+                "params": {},
+                "drive_input": None,
+                "drive_folder_ids": {
+                    "root": "f_root",
+                    "inbox": "f_inbox",
+                    "outputs": "f_out",
+                    "cache": "f_cache",
+                    "corpora": "f_corp",
+                    "models": "f_mod",
+                    "custom_modules": "f_cmod",
+                    "job_output": "f_job",
+                },
+                "resume_from_checkpoint": False,
+                "max_runtime_sec": 300,
+                "cache_hf_to_drive": False,
+                "recipe_repo_raw_url": "",
+            }),
+            encoding="utf-8",
+        )
+
+        colab_runner.run_job(
+            config_path=str(cfg_path),
+            recipes_dir=str(recipe_dir),
+            work_root=str(Path(self.tmp.name) / "work"),
+            drive_api_base=f"{self.base_url}/drive/v3",
+            drive_upload_base=f"{self.base_url}/upload/drive/v3",
+        )
+
+        # Config unlinked immediately
+        self.assertFalse(cfg_path.exists())
+        # First webhook is 'started', last is 'completed'
+        self.assertGreaterEqual(len(self.state.webhooks), 2)
+        self.assertEqual(self.state.webhooks[0]["event"], "started")
+        completed = self.state.webhooks[-1]
+        self.assertEqual(completed["event"], "completed")
+        # Oversized preview_chart.png (>1.5MB) omitted from preview_chart_file_id
+        self.assertIsNone(completed.get("preview_chart_file_id"))
+        # Summary capped <= 65536 bytes
+        sum_id = completed.get("summary_file_id")
+        self.assertIsNotNone(sum_id)
+        self.assertLessEqual(len(self.state.drive_files[sum_id]["bytes"]), 65536)
+
+
+if __name__ == "__main__":
+    unittest.main()

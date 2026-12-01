@@ -1,0 +1,434 @@
+"""Google Drive API v3 client, token broker, atomic cache sync, and checkpoint I/O."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+class JobRevokedError(RuntimeError):
+    """Raised when the Cloudflare Worker returns HTTP 401 (job cancelled/timed out)."""
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class DriveIO:
+    def __init__(
+        self,
+        worker_base_url: str,
+        job_id: str,
+        job_secret: str,
+        drive_folder_ids: Dict[str, str],
+        drive_api_base: str = "https://www.googleapis.com/drive/v3",
+        drive_upload_base: str = "https://www.googleapis.com/upload/drive/v3",
+        token_refresh_interval_sec: float = 45 * 60,
+    ) -> None:
+        self.worker_base_url = worker_base_url.rstrip("/")
+        self.job_id = job_id
+        self.job_secret = job_secret
+        self.drive_folder_ids = dict(drive_folder_ids)
+        self.drive_api_base = drive_api_base.rstrip("/")
+        self.drive_upload_base = drive_upload_base.rstrip("/")
+        self.token_refresh_interval_sec = token_refresh_interval_sec
+        self._access_token: Optional[str] = None
+        self._token_fetched_at: float = 0.0
+        self.extra_tokens: Dict[str, str] = {}
+        self.use_zstd = os.name == "posix" and shutil.which("zstd") is not None
+
+    @property
+    def archive_ext(self) -> str:
+        return ".tar.zst" if self.use_zstd else ".tar.gz"
+
+    def ensure_token(
+        self,
+        force_refresh: bool = False,
+        max_reauth_wait_sec: float = 900.0,
+    ) -> str:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._access_token
+            and (now - self._token_fetched_at) < self.token_refresh_interval_sec
+        ):
+            return self._access_token
+
+        url = f"{self.worker_base_url}/api/jobs/{urllib.parse.quote(self.job_id)}/tokens"
+        deadline = time.monotonic() + max_reauth_wait_sec
+
+        while True:
+            req = urllib.request.Request(
+                url,
+                method="POST",
+                data=b"{}",
+                headers={
+                    "X-Job-Secret": self.job_secret,
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    tok = payload.get("drive_access_token")
+                    if not tok:
+                        raise RuntimeError("Token broker response missing drive_access_token")
+                    self._access_token = tok
+                    self._token_fetched_at = time.monotonic()
+                    for k in ("hf_token", "shamela_mcp_url", "shamela_mcp_token"):
+                        if payload.get(k):
+                            self.extra_tokens[k] = str(payload[k])
+                    return tok
+            except urllib.error.HTTPError as e:
+                body_bytes = e.read()
+                if e.code == 401:
+                    raise JobRevokedError("Job secret revoked (401 Unauthorized)") from e
+                if e.code == 503:
+                    retry_after = 30.0
+                    try:
+                        err_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+                        retry_after = float(err_json.get("retry_after_sec", 30.0))
+                    except Exception:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            "Google OAuth re-auth wait window expired (503 google_reauth_required)"
+                        ) from e
+                    sleep_s = min(max(0.01, retry_after), max(0.01, deadline - time.monotonic()))
+                    time.sleep(sleep_s)
+                    continue
+                raise RuntimeError(f"Token broker HTTP {e.code}: {body_bytes[:200]!r}") from e
+
+    def _drive_request(
+        self,
+        method: str,
+        url: str,
+        data: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: int = 60,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        for attempt in range(2):
+            tok = self.ensure_token(force_refresh=(attempt == 1))
+            hdrs = {"Authorization": f"Bearer {tok}"}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(url, method=method, data=data, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.status, dict(resp.headers.items()), resp.read()
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                return e.code, dict(e.headers.items()), e.read()
+        raise RuntimeError("Drive request failed after token refresh")
+
+    def list_files(
+        self,
+        parent_id: str,
+        name_equals: Optional[str] = None,
+        page_size: int = 50,
+    ) -> List[Dict[str, Any]]:
+        q_parts = [f"'{parent_id}' in parents", "trashed = false"]
+        if name_equals:
+            escaped = name_equals.replace("'", "\\'")
+            q_parts.append(f"name = '{escaped}'")
+        q = urllib.parse.quote(" and ".join(q_parts))
+        url = (
+            f"{self.drive_api_base}/files?q={q}"
+            f"&orderBy=modifiedTime%20desc&pageSize={page_size}"
+            f"&fields=files(id,name,mimeType,size,modifiedTime,appProperties)"
+        )
+        status, _, body = self._drive_request("GET", url)
+        if status != 200:
+            raise RuntimeError(f"Drive list_files HTTP {status}: {body[:200]!r}")
+        return json.loads(body.decode("utf-8")).get("files", [])
+
+    def get_file_meta(self, file_id: str) -> Optional[Dict[str, Any]]:
+        url = (
+            f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}"
+            f"?fields=id,name,mimeType,size,trashed,appProperties"
+        )
+        status, _, body = self._drive_request("GET", url)
+        if status == 404:
+            return None
+        if status != 200:
+            raise RuntimeError(f"Drive get_file_meta HTTP {status}: {body[:200]!r}")
+        return json.loads(body.decode("utf-8"))
+
+    def download_file(self, file_id: str, dst_path: Path) -> Path:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}?alt=media"
+        status, _, body = self._drive_request("GET", url, timeout=300)
+        if status != 200:
+            raise RuntimeError(f"Drive download_file HTTP {status} for {file_id}")
+        dst_path.write_bytes(body)
+        return dst_path
+
+    def delete_file(self, file_id: str) -> None:
+        url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}"
+        self._drive_request("DELETE", url)
+
+    def rename_file(self, file_id: str, new_name: str) -> None:
+        url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}?fields=id,name"
+        body = json.dumps({"name": new_name}).encode("utf-8")
+        status, _, resp = self._drive_request(
+            "PATCH", url, data=body, headers={"Content-Type": "application/json"}
+        )
+        if status != 200:
+            raise RuntimeError(f"Drive rename_file HTTP {status}: {resp[:200]!r}")
+
+    def upload_file_resumable(
+        self,
+        local_path: Path,
+        parent_id: str,
+        name: Optional[str] = None,
+        mime_type: str = "application/octet-stream",
+        app_properties: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {
+            "name": name or local_path.name,
+            "parents": [parent_id],
+        }
+        if app_properties:
+            meta["appProperties"] = app_properties
+
+        init_url = f"{self.drive_upload_base}/files?uploadType=resumable&fields=id,name,size"
+        status, hdrs, resp = self._drive_request(
+            "POST",
+            init_url,
+            data=json.dumps(meta).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": mime_type,
+                "X-Upload-Content-Length": str(local_path.stat().st_size),
+            },
+        )
+        if status not in (200, 201):
+            raise RuntimeError(f"Drive resumable init HTTP {status}: {resp[:200]!r}")
+
+        upload_uri = None
+        for k, v in hdrs.items():
+            if k.lower() == "location":
+                upload_uri = v
+                break
+        if not upload_uri:
+            raise RuntimeError("Drive resumable upload missing Location header")
+
+        data = local_path.read_bytes()
+        put_status, _, put_body = self._drive_request(
+            "PUT",
+            upload_uri,
+            data=data,
+            headers={
+                "Content-Type": mime_type,
+                "Content-Length": str(len(data)),
+            },
+            timeout=600,
+        )
+        if put_status not in (200, 201):
+            raise RuntimeError(f"Drive resumable PUT HTTP {put_status}: {put_body[:200]!r}")
+        return json.loads(put_body.decode("utf-8"))
+
+    # ------------------------------------------------------------------
+    # Input resolution contract (Spec Section 10 #2)
+    # ------------------------------------------------------------------
+    def resolve_and_download_input(self, drive_input: str, input_dir: Path) -> List[Path]:
+        input_dir.mkdir(parents=True, exist_ok=True)
+        raw = drive_input.strip()
+        target_meta: Optional[Dict[str, Any]] = None
+
+        # Relative path like inbox/foo.pdf or corpora/openiti/bar.txt
+        known_areas = ("inbox", "outputs", "cache", "corpora", "models", "custom_modules")
+        parts = [p for p in raw.strip("/").split("/") if p]
+        if len(parts) >= 1 and parts[0] in known_areas:
+            cur_parent = self.drive_folder_ids[parts[0]]
+            if len(parts) == 1:
+                target_meta = {
+                    "id": cur_parent,
+                    "name": parts[0],
+                    "mimeType": "application/vnd.google-apps.folder",
+                }
+            else:
+                for seg in parts[1:]:
+                    matches = self.list_files(cur_parent, name_equals=seg, page_size=1)
+                    if not matches:
+                        raise FileNotFoundError(f"Input Drive tidak ditemukan: {raw}")
+                    target_meta = matches[0]
+                    cur_parent = target_meta["id"]
+        else:
+            target_meta = self.get_file_meta(raw)
+            if not target_meta or target_meta.get("trashed"):
+                raise FileNotFoundError(f"File/folder Drive ID '{raw}' tidak ditemukan.")
+
+        assert target_meta is not None
+        mime = target_meta.get("mimeType", "")
+        if mime.startswith("application/vnd.google-apps.") and mime != "application/vnd.google-apps.folder":
+            raise ValueError(
+                f"File '{target_meta.get('name')}' adalah dokumen Google native ({mime}) yang tidak bisa diunduh biner langsung. Ekspor ke PDF/DOCX/CSV lalu letakkan di inbox/."
+            )
+
+        downloaded: List[Path] = []
+        if mime == "application/vnd.google-apps.folder":
+            children = self.list_files(target_meta["id"], page_size=50)
+            for child in children:
+                cmime = child.get("mimeType", "")
+                if cmime.startswith("application/vnd.google-apps."):
+                    continue
+                downloaded.append(self.download_file(child["id"], input_dir / child["name"]))
+        else:
+            downloaded.append(self.download_file(target_meta["id"], input_dir / target_meta["name"]))
+        return downloaded
+
+    # ------------------------------------------------------------------
+    # Duplicate-safe atomic cache sync (Spec Section 10 #4)
+    # ------------------------------------------------------------------
+    def _compress_dir(self, src_dir: Path, archive_path: Path) -> None:
+        if self.use_zstd:
+            subprocess.run(
+                ["tar", "-I", "zstd -T0 -3", "-cf", str(archive_path), "-C", str(src_dir), "."],
+                check=True,
+            )
+        else:
+            with tarfile.open(archive_path, "w:gz") as tf:
+                for item in src_dir.iterdir():
+                    tf.add(item, arcname=item.name)
+
+    def _extract_archive(self, archive_path: Path, dst_dir: Path) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        if archive_path.name.endswith(".tar.zst"):
+            subprocess.run(
+                ["tar", "-I", "zstd -d", "-xf", str(archive_path), "-C", str(dst_dir)],
+                check=True,
+            )
+        else:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(dst_dir)
+
+    def upload_cache_bundle_atomic(self, bundle_name: str, src_dir: Path) -> str:
+        cache_folder_id = self.drive_folder_ids["cache"]
+        final_name = f"{bundle_name}{self.archive_ext}"
+        tmp_name = f"{bundle_name}.{self.job_id}{self.archive_ext}.tmp"
+
+        with tempfile.TemporaryDirectory() as td:
+            local_arch = Path(td) / final_name
+            self._compress_dir(src_dir, local_arch)
+            digest = _sha256_file(local_arch)
+            uploaded = self.upload_file_resumable(
+                local_arch,
+                parent_id=cache_folder_id,
+                name=tmp_name,
+                app_properties={"sha256": digest},
+            )
+            new_id = uploaded["id"]
+
+        self.rename_file(new_id, final_name)
+        # Clean up older duplicates with the same filename in cache_folder_id
+        for item in self.list_files(cache_folder_id, name_equals=final_name, page_size=20):
+            if item["id"] != new_id:
+                self.delete_file(item["id"])
+        return new_id
+
+    def sync_cache_bundle(self, bundle_name: str, dst_dir: Path) -> bool:
+        cache_folder_id = self.drive_folder_ids["cache"]
+        final_name = f"{bundle_name}{self.archive_ext}"
+        matches = self.list_files(cache_folder_id, name_equals=final_name, page_size=1)
+        if not matches:
+            return False
+
+        latest = matches[0]
+        expected_sha = (latest.get("appProperties") or {}).get("sha256", "")
+        with tempfile.TemporaryDirectory() as td:
+            local_arch = Path(td) / final_name
+            try:
+                self.download_file(latest["id"], local_arch)
+                actual_sha = _sha256_file(local_arch)
+                if not expected_sha or actual_sha != expected_sha:
+                    raise ValueError("SHA-256 mismatch")
+                self._extract_archive(local_arch, dst_dir)
+                return True
+            except Exception:
+                # Self-heal: delete corrupt archive from Drive and clean local dst
+                self.delete_file(latest["id"])
+                if dst_dir.exists():
+                    shutil.rmtree(dst_dir, ignore_errors=True)
+                return False
+
+    # ------------------------------------------------------------------
+    # Custom modules & checkpoint helpers
+    # ------------------------------------------------------------------
+    def download_custom_modules(self, dst_dir: Path) -> List[Path]:
+        cmod_id = self.drive_folder_ids.get("custom_modules")
+        if not cmod_id:
+            return []
+        files = self.list_files(cmod_id, page_size=50)
+        downloaded: List[Path] = []
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            if str(f.get("name", "")).endswith(".py"):
+                downloaded.append(self.download_file(f["id"], dst_dir / f["name"]))
+        return downloaded
+
+    def load_checkpoint(self) -> Dict[str, Any]:
+        out_id = self.drive_folder_ids["job_output"]
+        matches = self.list_files(out_id, name_equals="_checkpoint.json", page_size=1)
+        if not matches:
+            return {}
+        with tempfile.TemporaryDirectory() as td:
+            p = self.download_file(matches[0]["id"], Path(td) / "_checkpoint.json")
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+
+    def save_checkpoint(self, data: Dict[str, Any]) -> None:
+        out_id = self.drive_folder_ids["job_output"]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "_checkpoint.json"
+            p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            uploaded = self.upload_file_resumable(
+                p,
+                parent_id=out_id,
+                name="_checkpoint.json",
+                mime_type="application/json",
+            )
+            new_id = uploaded["id"]
+        for item in self.list_files(out_id, name_equals="_checkpoint.json", page_size=10):
+            if item["id"] != new_id:
+                self.delete_file(item["id"])
+
+    def upload_output_dir(self, output_dir: Path) -> List[Dict[str, Any]]:
+        out_id = self.drive_folder_ids["job_output"]
+        uploaded: List[Dict[str, Any]] = []
+        for path in sorted(output_dir.rglob("*")):
+            if not path.is_file() or path.name == "_checkpoint.json":
+                continue
+            rel_name = path.relative_to(output_dir).as_posix().replace("/", "__")
+            meta = self.upload_file_resumable(path, parent_id=out_id, name=rel_name)
+            fid = meta["id"]
+            uploaded.append(
+                {
+                    "name": rel_name,
+                    "size_bytes": path.stat().st_size,
+                    "drive_id": fid,
+                    "url": f"https://drive.google.com/file/d/{fid}/view",
+                }
+            )
+        return uploaded
