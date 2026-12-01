@@ -102,7 +102,8 @@ export async function startGoogleOAuth(
   authUrl.searchParams.set("include_granted_scopes", "true");
   authUrl.searchParams.set("state", state);
 
-  const cookie = `${OAUTH_STATE_COOKIE}=${state}; HttpOnly; Secure; SameSite=Lax; Path=/auth/google/callback; Max-Age=600`;
+  // RFC 6265bis: __Host- cookies MUST use Path=/ or browsers silently drop them
+  const cookie = `${OAUTH_STATE_COOKIE}=${state}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600`;
   return new Response(null, {
     status: 302,
     headers: {
@@ -122,7 +123,7 @@ export async function handleGoogleOAuthCallback(
   fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
 ): Promise<{ response: Response; resumedJobs: number }> {
   const url = new URL(req.url);
-  const clearCookie = `${OAUTH_STATE_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google/callback; Max-Age=0`;
+  const clearCookie = `${OAUTH_STATE_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 
   const oauthError = url.searchParams.get("error");
   if (oauthError) {

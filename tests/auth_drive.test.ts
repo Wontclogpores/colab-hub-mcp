@@ -64,7 +64,7 @@ describe("CSRF-hardened Google OAuth and token refresh", () => {
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("Secure");
     expect(cookie).toContain("SameSite=Lax");
-    expect(cookie).toContain("Path=/auth/google/callback");
+    expect(cookie).toContain("Path=/;");
   });
 
   it("rejects CSRF cookie/state mismatch and rejects missing refresh_token or unchecked scope", async () => {
