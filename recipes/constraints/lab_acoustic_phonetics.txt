@@ -1,0 +1,10 @@
+# Pinned Wave 2 Meja B constraints (Parselmouth/Praat, Librosa, Wav2Vec2-XLSR-Arabic, Matplotlib)
+praat-parselmouth>=0.4.5,<1.0.0
+librosa>=0.10.2,<1.0.0
+soundfile>=0.12.1,<1.0.0
+scipy>=1.13.0,<2.0.0
+numpy>=1.26.0,<3.0.0
+matplotlib>=3.9.0,<4.0.0
+transformers>=4.46.0,<5.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0

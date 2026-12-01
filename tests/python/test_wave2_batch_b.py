@@ -156,5 +156,102 @@ class TestLabMorphologySemantics(unittest.TestCase):
             self.assertIn("camel_data_mle", synced)
 
 
+class TestLabAcousticPhonetics(unittest.TestCase):
+    def test_format_textgrid_emits_valid_praat_ootextfile(self):
+        import lab_acoustic_phonetics as ap
+
+        tg = ap.format_textgrid(
+            duration_sec=2.5,
+            interval_tiers={"segments": [(0.0, 0.5, ""), (0.5, 1.4, "قال"), (1.4, 2.5, "")]},
+            point_tiers={"vot_bursts": [(0.52, "VOT=38ms")]},
+        )
+        self.assertIn('File type = "ooTextFile"', tg)
+        self.assertIn('Object class = "TextGrid"', tg)
+        self.assertIn("xmax = 2.500000", tg)
+        self.assertIn('class = "IntervalTier"', tg)
+        self.assertIn('text = "قال"', tg)
+        self.assertIn('class = "TextTier"', tg)
+        self.assertIn('mark = "VOT=38ms"', tg)
+
+    def test_lab_acoustic_phonetics_raises_on_no_audio(self):
+        import lab_acoustic_phonetics as ap
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = SimpleNamespace(
+                job_id="j_meja_b_empty",
+                recipe="lab_acoustic_phonetics",
+                params={},
+                input_dir=root / "in",
+                output_dir=root / "out",
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            ctx.input_dir.mkdir()
+            ctx.output_dir.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                ap.run(ctx)
+
+    def test_lab_acoustic_phonetics_converts_mp3_and_checkpoints(self):
+        import lab_acoustic_phonetics as ap
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "tilawah.mp3").write_bytes(b"ID3mock")
+
+            ffmpeg_calls = []
+            checkpoints = []
+
+            def fake_subproc(cmd, check=True, **kwargs):
+                if "ffmpeg" in str(cmd[0]):
+                    ffmpeg_calls.append(list(cmd))
+                    Path(cmd[-1]).write_bytes(b"RIFFmockwav")
+                    return SimpleNamespace(returncode=0)
+                cfg = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+                (out_dir / "measurements.csv").write_text("file,f0_mean_hz,f1_mean_hz,f2_mean_hz,vot_mean_ms\ntilawah.mp3,132.4,520.1,1480.2,36.5\n", encoding="utf-8")
+                (out_dir / "tilawah.TextGrid").write_text('File type = "ooTextFile"\nObject class = "TextGrid"\n', encoding="utf-8")
+                (out_dir / "preview_chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                (out_dir / "report.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                Path(cfg["result_json"]).write_text(
+                    json.dumps({"rows": [{"file": "tilawah.mp3", "f0_mean_hz": 132.4, "vot_mean_ms": 36.5}], "highlights": ["Mean F0: 132.4 Hz"]}),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(returncode=0)
+
+            ctx = SimpleNamespace(
+                job_id="j_meja_b",
+                recipe="lab_acoustic_phonetics",
+                params={"measure_vot": True, "export_textgrid": True, "align_arabic": False},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: checkpoints.append(dict(d)),
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+
+            with mock.patch.object(ap, "ensure_recipe_venv", return_value=Path("/fake/python")), mock.patch.object(
+                ap.subprocess, "run", side_effect=fake_subproc
+            ):
+                ap.run(ctx)
+
+            self.assertEqual(len(ffmpeg_calls), 1)
+            self.assertIn("16000", ffmpeg_calls[0])
+            self.assertTrue(any("tilawah.mp3" in (c.get("completed_files") or []) for c in checkpoints))
+            self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
