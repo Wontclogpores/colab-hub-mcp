@@ -746,6 +746,21 @@ export class OrchestratorCore {
     });
   }
 
+  async handleAdminColabProbe(): Promise<Response> {
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, this.nowFn(), this.fetchImpl);
+    if (!tok.ok) {
+      return new Response(JSON.stringify({ ok: false, error: tok.message }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const probe = await this.colab.probeRaw(tok.accessToken);
+    return new Response(JSON.stringify({ ok: true, probe }, null, 2), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
   async handleTelegram(req: Request): Promise<Response> {
     const origin = new URL(req.url).origin;
     this.setBaseUrl(origin);

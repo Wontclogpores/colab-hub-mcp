@@ -12,11 +12,11 @@ export const STATIC_FALLBACK_PROFILES: GpuProfile[] = [
 ];
 
 export const STATIC_FALLBACK_SPECS: Record<GpuProfile, Record<string, unknown>> = {
-  cpu: { variant: "DEFAULT", accelerator: "NONE", shape: "STANDARD" },
-  cpu_highram: { variant: "DEFAULT", accelerator: "NONE", shape: "HIGHMEM" },
-  t4: { variant: "GPU", accelerator: "NVIDIA_TESLA_T4", shape: "STANDARD" },
-  l4: { variant: "GPU", accelerator: "NVIDIA_L4", shape: "HIGHMEM" },
-  a100: { variant: "GPU", accelerator: "NVIDIA_A100_80GB", shape: "HIGHMEM" },
+  cpu: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" },
+  cpu_highram: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" },
+  t4: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" },
+  l4: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_HIGHMEM" },
+  a100: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
 };
 
 interface JsonRpcResponse {
@@ -50,24 +50,35 @@ function extractMcpPayload(rpc: JsonRpcResponse): unknown {
   return parseJsonSafe<unknown>(joined) ?? { text: joined };
 }
 
+function unwrapSpecKey(s: Record<string, unknown>): Record<string, unknown> {
+  if (s.key && typeof s.key === "object" && !Array.isArray(s.key)) {
+    return s.key as Record<string, unknown>;
+  }
+  return s;
+}
+
 function matchProfileSpec(
   specs: Array<Record<string, unknown>>,
   profile: GpuProfile
 ): Record<string, unknown> | null {
-  const norm = (s: Record<string, unknown>) => JSON.stringify(s).toUpperCase();
-  for (const s of specs) {
-    const str = norm(s);
+  for (const rawSpec of specs) {
+    const s = unwrapSpecKey(rawSpec);
+    const str = JSON.stringify(s).toUpperCase();
     const hasGpu =
-      str.includes("T4") ||
-      str.includes("L4") ||
+      str.includes('"T4"') ||
+      str.includes("TESLA_T4") ||
+      str.includes('"L4"') ||
+      str.includes("NVIDIA_L4") ||
       str.includes("A100") ||
       str.includes("V100") ||
-      str.includes("TPU") ||
+      str.includes("H100") ||
+      str.includes("VARIANT_GPU") ||
+      str.includes("VARIANT_TPU") ||
       str.includes('"GPU"');
     const isHighMem = str.includes("HIGHMEM") || str.includes("HIGH_RAM") || str.includes("HIGHRAM");
 
-    if (profile === "t4" && str.includes("T4")) return s;
-    if (profile === "l4" && str.includes("L4")) return s;
+    if (profile === "t4" && (str.includes('"T4"') || str.includes("TESLA_T4"))) return s;
+    if (profile === "l4" && (str.includes('"L4"') || str.includes("NVIDIA_L4"))) return s;
     if (profile === "a100" && str.includes("A100")) return s;
     if (profile === "cpu_highram" && !hasGpu && isHighMem) return s;
     if (profile === "cpu" && !hasGpu && !isHighMem) return s;
@@ -77,10 +88,99 @@ function matchProfileSpec(
 
 export class ColabClient {
   private rpcId = 1;
+  private sessionId: string | null = null;
 
   constructor(
     private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
   ) {}
+
+  private async ensureSession(accessToken: string, signal?: AbortSignal): Promise<void> {
+    if (this.sessionId) return;
+    try {
+      const res = await this.fetchImpl(COLAB_MCP_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: this.rpcId++,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "colab-hub-mcp", version: "1.0.0" },
+          },
+        }),
+        signal,
+      });
+      const sid = res.headers.get("mcp-session-id") ?? res.headers.get("Mcp-Session-Id");
+      if (sid) {
+        this.sessionId = sid;
+        await this.fetchImpl(COLAB_MCP_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "Mcp-Session-Id": sid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          signal,
+        }).catch(() => undefined);
+      }
+      await res.text().catch(() => undefined);
+    } catch {
+      // Best-effort; fall through
+    }
+  }
+
+  async probeRaw(accessToken: string): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {};
+    const post = async (body: unknown, sid?: string | null) => {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      };
+      if (sid) headers["Mcp-Session-Id"] = sid;
+      const r = await this.fetchImpl(COLAB_MCP_URL, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      const text = await r.text();
+      return {
+        status: r.status,
+        sessionId: r.headers.get("mcp-session-id") ?? r.headers.get("Mcp-Session-Id"),
+        body: text.slice(0, 4000),
+      };
+    };
+
+    const init = await post({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "colab-hub-mcp", version: "1.0.0" },
+      },
+    });
+    out.initialize = init;
+    const sid = init.sessionId;
+    if (sid) {
+      await post({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+    }
+    out.tools_list = await post({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid);
+    out.list_runtime_specs = await post(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_runtime_specs", arguments: {} } },
+      sid
+    );
+    return out;
+  }
 
   private async callTool(
     accessToken: string,
@@ -94,21 +194,37 @@ export class ColabClient {
     const controller = timeoutMs ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
     try {
-      const res = await this.fetchImpl(COLAB_MCP_URL, {
-        method: "POST",
-        headers: {
+      const sendRpc = () => {
+        const headers: Record<string, string> = {
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: this.rpcId++,
-          method: "tools/call",
-          params: { name: toolName, arguments: args },
-        }),
-        signal: controller?.signal,
-      });
+        };
+        if (this.sessionId) {
+          headers["Mcp-Session-Id"] = this.sessionId;
+        }
+        return this.fetchImpl(COLAB_MCP_URL, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: this.rpcId++,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          }),
+          signal: controller?.signal,
+        });
+      };
+
+      let res = await sendRpc();
+      // If server requires Streamable HTTP MCP session initialization, initialize once and retry
+      if (res.status === 400 && !this.sessionId) {
+        await res.text().catch(() => undefined);
+        await this.ensureSession(accessToken, controller?.signal);
+        if (this.sessionId) {
+          res = await sendRpc();
+        }
+      }
 
       const bodyText = await res.text();
       if (res.status === 401) {
@@ -301,7 +417,7 @@ export class ColabClient {
     const res = await this.callTool(
       accessToken,
       "create_runtime",
-      { runtimeSpec: spec, requestId },
+      { runtime: { runtimeSpec: unwrapSpecKey(spec) }, requestId },
       45_000
     );
     if (!res.ok) {
@@ -333,7 +449,7 @@ export class ColabClient {
     const res = await this.callTool(
       accessToken,
       "execute_code",
-      { name: runtimeName, code },
+      { runtime: runtimeName, code },
       timeoutMs
     );
     if (!res.ok) {
@@ -353,7 +469,12 @@ export class ColabClient {
     accessToken: string,
     runtimeName: string
   ): Promise<"deleted" | "auth_expired" | "retryable_error"> {
-    const res = await this.callTool(accessToken, "delete_runtime", { name: runtimeName }, 15_000);
+    const res = await this.callTool(
+      accessToken,
+      "delete_runtime",
+      { name: runtimeName, allowMissing: true },
+      15_000
+    );
     if (res.ok || res.code === "not_found") return "deleted";
     if (res.code === "auth_expired") return "auth_expired";
     return "retryable_error";

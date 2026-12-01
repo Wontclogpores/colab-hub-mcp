@@ -35,9 +35,9 @@ Buka [wrangler.jsonc](../wrangler.jsonc) dan pastikan variabel `RECIPE_REPO_RAW_
 ## Langkah 2: Setup Google Cloud Console (OAuth 2.0 Web Application)
 
 1. Buka [Google Cloud Console](https://console.cloud.google.com/) dan buat project baru, misalnya `colab-hub-personal`.
-2. Aktifkan API yang dibutuhkan di **APIs & Services → Library**:
-   - Cari dan aktifkan **Google Drive API**.
-   - *(Catatan: Scope `https://www.googleapis.com/auth/colaboratory` digunakan langsung oleh endpoint resmi `https://colaboratory.googleapis.com/mcp` untuk akun Colab Pro Anda.)*
+2. Aktifkan **kedua API** berikut di **APIs & Services → Library**:
+   - **Google Drive API** (`drive.googleapis.com`)
+   - **Colab API** (`colaboratory.googleapis.com`) — wajib diaktifkan agar endpoint resmi `https://colaboratory.googleapis.com/mcp` bisa membuat runtime Colab Pro.
 3. Konfigurasi **APIs & Services → OAuth consent screen**:
    - Pilih **User Type: External** (mode **Testing**).
    - Isi nama aplikasi (mis. `Colab-Hub Personal`) dan email Anda.

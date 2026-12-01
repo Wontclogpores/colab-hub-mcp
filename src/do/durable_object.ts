@@ -60,6 +60,10 @@ export class JobOrchestratorDO extends DurableObject<Env> {
       return this.core.handleAdminAuthLink(request);
     }
 
+    if (url.pathname === "/admin/colab-probe" && request.method === "POST") {
+      return this.core.handleAdminColabProbe();
+    }
+
     const jobWhMatch = url.pathname.match(/^\/api\/jobs\/([^/]+)\/webhook$/);
     if (jobWhMatch?.[1] && request.method === "POST") {
       let payload: ColabWebhookPayload;
