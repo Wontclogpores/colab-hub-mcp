@@ -395,5 +395,150 @@ class TestDataCrunchRecipe(unittest.TestCase):
             self.assertIn("2 rows processed", summary)
 
 
+class TestPublishDocumentRecipe(unittest.TestCase):
+    def test_publish_document_markdown_to_typst_sets_arabic_rtl_and_escapes_title(self):
+        import publish_document
+
+        typ = publish_document.markdown_to_typst(
+            md_text="# مقدمة\n\nنص عربي **مهم** مع `كود`.\n\n> اقتباس من التراث",
+            title="بحث #1 $100 <تراث> @2026",
+            author="ابن جني #المؤلف",
+            font="Amiri",
+            rtl=True,
+            paper_size="a4",
+        )
+        self.assertIn('#set text(font: "Amiri", dir: rtl, lang: "ar"', typ)
+        self.assertIn('#set page(paper: "a4"', typ)
+        self.assertIn(r"\#1", typ)
+        self.assertIn(r"\$100", typ)
+        self.assertIn(r"\<تراث\>", typ)
+        self.assertIn(r"\@2026", typ)
+
+    def test_publish_document_raises_on_empty_input(self):
+        from types import SimpleNamespace
+        import publish_document
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = SimpleNamespace(
+                job_id="j_pub_empty",
+                recipe="publish_document",
+                params={"engine": "typst"},
+                input_dir=root / "in",
+                output_dir=root / "out",
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            ctx.input_dir.mkdir()
+            ctx.output_dir.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                publish_document.run(ctx)
+
+    def test_publish_document_typst_and_epub_invocations(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import publish_document
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "risalah.md").write_text("# رسالة في النحو\n\nهذا نص تجريبي.", encoding="utf-8")
+
+            cmds = []
+
+            def fake_subproc(cmd, check=True, **kwargs):
+                cmds.append(list(cmd))
+                if "typst" in str(cmd[0]):
+                    (out_dir / "report.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                if "pandoc" in str(cmd[0]):
+                    (out_dir / "book.epub").write_bytes(b"PK\x03\x04")
+                return SimpleNamespace(returncode=0)
+
+            ctx = SimpleNamespace(
+                job_id="j_pub_1",
+                recipe="publish_document",
+                params={"engine": "typst", "font": "Amiri", "rtl": True, "export_epub": True},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+
+            with mock.patch.object(publish_document, "ensure_typst_binary", return_value=Path("/usr/local/bin/typst")), mock.patch.object(
+                publish_document, "ensure_arabic_fonts", return_value=[root / "fonts"]
+            ), mock.patch.object(
+                publish_document, "ensure_pandoc_binary", return_value="/usr/bin/pandoc"
+            ), mock.patch.object(
+                publish_document.subprocess, "run", side_effect=fake_subproc
+            ):
+                publish_document.run(ctx)
+
+            self.assertTrue((out_dir / "document.typ").exists())
+            self.assertTrue((out_dir / "report.pdf").exists())
+            self.assertTrue((out_dir / "book.epub").exists())
+            self.assertTrue(any("typst" in str(c[0]) and "compile" in c for c in cmds))
+            self.assertTrue(any("pandoc" in str(c[0]) for c in cmds))
+            self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
+
+    def test_publish_document_xelatex_passes_two_runs_for_tex(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import publish_document
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "thesis.tex").write_text(r"\documentclass{article}\begin{document}Hi\end{document}", encoding="utf-8")
+
+            xelatex_calls = []
+
+            def fake_subproc(cmd, check=True, **kwargs):
+                if "xelatex" in str(cmd[0]):
+                    xelatex_calls.append(list(cmd))
+                    (out_dir / "report.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                return SimpleNamespace(returncode=0)
+
+            ctx = SimpleNamespace(
+                job_id="j_pub_2",
+                recipe="publish_document",
+                params={"engine": "xelatex", "font": "Amiri", "rtl": True},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+
+            with mock.patch.object(publish_document, "ensure_xelatex_toolchain", return_value="xelatex"), mock.patch.object(
+                publish_document, "ensure_arabic_fonts", return_value=[]
+            ), mock.patch.object(
+                publish_document.subprocess, "run", side_effect=fake_subproc
+            ):
+                publish_document.run(ctx)
+
+            self.assertEqual(len(xelatex_calls), 2)
+            self.assertIn("-interaction=nonstopmode", xelatex_calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()
