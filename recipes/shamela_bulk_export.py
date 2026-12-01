@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import sqlite3
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 RECIPE_META = {
     "name": "shamela_bulk_export",
@@ -137,6 +138,59 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
     return records
 
 
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _parse_shamela_open_result(
+    resp: Dict[str, Any], bid: str, fallback_page_id: int
+) -> Tuple[str, str, int, int, Optional[int]]:
+    """Parse Shamela MCP shamela_open response into (text, title, juz, page_num, next_page_id)."""
+    res = resp.get("result") or {}
+    payload: Optional[Dict[str, Any]] = None
+    if isinstance(res.get("structuredContent"), dict):
+        payload = res["structuredContent"]
+    else:
+        content_items = res.get("content") or []
+        raw_text = "\n".join(
+            c.get("text", "") for c in content_items if isinstance(c, dict)
+        ).strip()
+        if raw_text:
+            try:
+                maybe = json.loads(raw_text)
+                if isinstance(maybe, dict) and "text" in maybe:
+                    payload = maybe
+            except Exception:
+                return raw_text, f"Book {bid}", 1, fallback_page_id, fallback_page_id + 1
+
+    if not payload:
+        return "", f"Book {bid}", 1, fallback_page_id, None
+
+    page_text = str(payload.get("text") or "").strip()
+    title = f"Book {bid}"
+    juz = 1
+    page_num = fallback_page_id
+
+    cit_md = str((payload.get("citation") or {}).get("markdown") or "")
+    # Example: [الكتاب لسيبويه (١/ ٣)](https://shamela.ws/book/23018/1)
+    m_cit = re.match(r"\[(.+?)\s*\(([^)]+)\)\]", cit_md)
+    if m_cit:
+        title = m_cit.group(1).strip() or title
+        ref_nums = m_cit.group(2).translate(_ARABIC_DIGITS)
+        if "/" in ref_nums:
+            parts = [p.strip() for p in ref_nums.split("/", 1)]
+            if parts[0].isdigit():
+                juz = int(parts[0])
+            if parts[1].isdigit():
+                page_num = int(parts[1])
+        elif ref_nums.strip().isdigit():
+            page_num = int(ref_nums.strip())
+
+    nav = payload.get("navigation") or {}
+    raw_next = nav.get("next_page_id")
+    next_page_id = int(raw_next) if isinstance(raw_next, int) and raw_next > 0 else None
+    return page_text, title, juz, page_num, next_page_id
+
+
 def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, Any]]:
     mcp_url = ctx.tokens.get("shamela_mcp_url")
     mcp_token = ctx.tokens.get("shamela_mcp_token")
@@ -146,17 +200,32 @@ def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, 
             "Atau gunakan source='drive_dump' / source='openiti'."
         )
 
-    book_ids = [str(b) for b in (ctx.params.get("book_ids") or [])]
-    max_pages = int(ctx.params.get("max_pages") or DEFAULT_MAX_PAGES)
-    if not book_ids:
+    raw_book_ids = list(ctx.params.get("book_ids") or [])
+    max_pages = max(1, int(ctx.params.get("max_pages") or DEFAULT_MAX_PAGES))
+    if not raw_book_ids:
         raise ValueError("source='shamela_mcp' memerlukan daftar book_ids.")
 
-    # 3-second fail-fast probe on the first book
-    first_book = book_ids[0]
-    _mcp_call(
+    book_ids: List[int] = []
+    for raw_b in raw_book_ids:
+        try:
+            book_ids.append(int(str(raw_b).strip()))
+        except ValueError as exc:
+            raise ValueError(f"book_id Shamela harus berupa integer, diterima: '{raw_b}'") from exc
+
+    start_page = max(1, int(ctx.params.get("start_page") or 1))
+    explicit_per_book = ctx.params.get("max_pages_per_book")
+    per_book_cap = (
+        max(1, int(explicit_per_book))
+        if explicit_per_book is not None
+        else max(1, max_pages // len(book_ids))
+    )
+
+    # 3-second fail-fast probe on the first book using live Shamela MCP integer schema
+    first_book_int = book_ids[0]
+    probe_resp = _mcp_call(
         mcp_url,
         "shamela_open",
-        {"book_id": first_book, "page": 1},
+        {"book_id": first_book_int, "page_id": start_page},
         token=mcp_token,
         timeout=PROBE_TIMEOUT_SEC,
     )
@@ -164,54 +233,65 @@ def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, 
     records: List[Dict[str, Any]] = []
     pages_fetched = 0
 
-    for idx, bid in enumerate(book_ids):
+    for idx, bid_int in enumerate(book_ids):
+        bid = str(bid_int)
         if bid in completed_books:
             continue
-        page = 1
-        while pages_fetched < max_pages:
-            backoff = 2.0
-            resp = None
-            for attempt in range(4):
-                try:
-                    resp = _mcp_call(
-                        mcp_url,
-                        "shamela_open",
-                        {"book_id": bid, "page": page},
-                        token=mcp_token,
-                        timeout=15.0,
-                    )
-                    break
-                except urllib.error.HTTPError as e:
-                    if e.code == 429 or e.code >= 500:
-                        time.sleep(backoff)
-                        backoff *= 2
-                        continue
-                    raise
+
+        book_pages_fetched = 0
+        next_pid: Optional[int] = start_page
+
+        while next_pid is not None and book_pages_fetched < per_book_cap and pages_fetched < max_pages:
+            if idx == 0 and book_pages_fetched == 0 and next_pid == start_page and probe_resp is not None:
+                resp = probe_resp
+                probe_resp = None
+            else:
+                backoff = 2.0
+                resp = None
+                for attempt in range(4):
+                    try:
+                        resp = _mcp_call(
+                            mcp_url,
+                            "shamela_open",
+                            {"book_id": bid_int, "page_id": next_pid},
+                            token=mcp_token,
+                            timeout=15.0,
+                        )
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code == 429 or e.code >= 500:
+                            time.sleep(backoff)
+                            backoff *= 2
+                            continue
+                        raise
             if not resp:
                 break
-            content_items = (resp.get("result") or {}).get("content") or []
-            page_text = "\n".join(c.get("text", "") for c in content_items if isinstance(c, dict)).strip()
+
+            page_text, title, juz, page_num, nxt = _parse_shamela_open_result(resp, bid, next_pid)
             if not page_text:
                 break
             records.append(
                 {
                     "book_id": bid,
-                    "title": f"Book {bid}",
+                    "title": title,
                     "author": "",
-                    "juz": 1,
-                    "page": page,
+                    "juz": juz,
+                    "page": page_num,
+                    "page_id": next_pid,
                     "text": page_text,
                 }
             )
+            book_pages_fetched += 1
             pages_fetched += 1
-            page += 1
+            next_pid = nxt
             # Polite concurrency=1 jittered 1.0–1.5s delay
-            time.sleep(random.uniform(DEFAULT_DELAY_MIN_SEC, DEFAULT_DELAY_MAX_SEC))
+            if DEFAULT_DELAY_MAX_SEC > 0 and next_pid is not None and book_pages_fetched < per_book_cap:
+                time.sleep(random.uniform(DEFAULT_DELAY_MIN_SEC, DEFAULT_DELAY_MAX_SEC))
 
         completed_books.add(bid)
         ctx.save_checkpoint({"completed_books": sorted(completed_books), "pages_fetched": pages_fetched})
         pct = min(90, int(((idx + 1) / max(1, len(book_ids))) * 85))
-        ctx.report_progress(pct, f"Selesai tarik kitab {bid} ({pages_fetched} halaman)")
+        ctx.report_progress(pct, f"Selesai tarik kitab {bid} ({book_pages_fetched} halaman, total {pages_fetched})")
 
     return records
 

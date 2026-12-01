@@ -135,6 +135,93 @@ class TestReviewFixesPython(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_shamela_mcp_uses_int_book_id_and_page_id_parses_json_and_balances_books(self):
+        received_args = []
+
+        class LiveSchemaShamela(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                rpc = json.loads(raw.decode("utf-8"))
+                args = rpc["params"]["arguments"]
+                received_args.append(args)
+                # Enforce strict live Shamela MCP schema (additionalProperties: false)
+                if not isinstance(args.get("book_id"), int) or not isinstance(args.get("page_id"), int) or set(args.keys()) - {"book_id", "page_id", "field", "max_chars", "cursor"}:
+                    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": "invalid_arguments"}]}}).encode()
+                else:
+                    bid = args["book_id"]
+                    pid = args["page_id"]
+                    payload = {
+                        "book_id": bid,
+                        "page_id": pid,
+                        "text": f"نص عربي من الكتاب {bid} صفحة {pid}",
+                        "citation": {"markdown": f"[كتاب {bid} (٢/ {pid})](https://shamela.ws/book/{bid}/{pid})"},
+                        "navigation": {"previous_page_id": pid - 1 if pid > 1 else None, "next_page_id": pid + 1},
+                    }
+                    body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                            "structuredContent": payload,
+                        },
+                    }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LiveSchemaShamela)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "in").mkdir()
+                (root / "out").mkdir()
+                ctx = SimpleNamespace(
+                    job_id="j_sh_live",
+                    recipe="shamela_bulk_export",
+                    params={
+                        "source": "shamela_mcp",
+                        "book_ids": ["23018", "9986", "12017", "14246"],
+                        "max_pages": 8,  # Should fetch 2 balanced pages per book!
+                        "formats": ["jsonl", "markdown"],
+                    },
+                    input_dir=root / "in",
+                    output_dir=root / "out",
+                    cache_dir=root / "cache",
+                    drive_io=SimpleNamespace(drive_folder_ids={"root": "r"}),
+                    tokens={"shamela_mcp_url": f"http://127.0.0.1:{srv.server_port}/mcp"},
+                    checkpoint={},
+                    cache_hf_to_drive=False,
+                    save_checkpoint=lambda d: None,
+                    report_progress=lambda pct, msg, lvl="info": None,
+                )
+                orig_min, orig_max = shamela_bulk_export.DEFAULT_DELAY_MIN_SEC, shamela_bulk_export.DEFAULT_DELAY_MAX_SEC
+                shamela_bulk_export.DEFAULT_DELAY_MIN_SEC = 0.0
+                shamela_bulk_export.DEFAULT_DELAY_MAX_SEC = 0.0
+                try:
+                    shamela_bulk_export.run(ctx)
+                finally:
+                    shamela_bulk_export.DEFAULT_DELAY_MIN_SEC = orig_min
+                    shamela_bulk_export.DEFAULT_DELAY_MAX_SEC = orig_max
+
+                self.assertTrue(all(isinstance(a["book_id"], int) and isinstance(a["page_id"], int) and "page" not in a for a in received_args))
+                rows = [json.loads(l) for l in (root / "out" / "corpus.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+                counts = {}
+                for r in rows:
+                    counts[str(r["book_id"])] = counts.get(str(r["book_id"]), 0) + 1
+                    self.assertNotIn('"navigation"', r["text"])
+                    self.assertIn("نص عربي من الكتاب", r["text"])
+                self.assertEqual(counts, {"23018": 2, "9986": 2, "12017": 2, "14246": 2})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

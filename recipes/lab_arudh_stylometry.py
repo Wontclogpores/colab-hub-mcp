@@ -373,23 +373,49 @@ reporting.save_preview_chart(fig, output_dir, filename="preview_chart.png")
 '''
 
 
+def _strip_md_metadata(text: str) -> str:
+    """Strip YAML frontmatter and Shamela citation headings before stylometric analysis."""
+    cleaned = re.sub(r"^---\s*\n.*?\n---\s*\n?", "", text, count=1, flags=re.DOTALL)
+    cleaned = re.sub(r"^##\s*\[ج[^\n]+\]\s*$", "", cleaned, flags=re.MULTILINE)
+    return cleaned.strip()
+
+
 def _load_documents(input_dir: Path) -> Dict[str, str]:
     docs: Dict[str, str] = {}
-    for p in sorted(input_dir.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in (".txt", ".md", ".jsonl"):
-            continue
+    all_files = sorted(
+        p for p in input_dir.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in (".txt", ".md", ".jsonl")
+        and p.name != "SUMMARY_FOR_GEMINI.md"
+    )
+    text_md_files = [p for p in all_files if p.suffix.lower() in (".txt", ".md")]
+    jsonl_files = [p for p in all_files if p.suffix.lower() == ".jsonl"]
+
+    for p in text_md_files:
         rel = p.relative_to(input_dir)
         label = f"{rel.parent.name}__{p.stem}" if len(rel.parts) > 1 else p.stem
-        if p.suffix.lower() == ".jsonl":
-            lines = []
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        docs[label] = _strip_md_metadata(raw) if p.suffix.lower() == ".md" else raw
+
+    # Skip combined corpus.jsonl if per-book .md/.txt files are already loaded (prevents double-counting)
+    if not text_md_files:
+        for p in jsonl_files:
+            grouped: Dict[str, List[str]] = {}
             for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip():
+                    continue
                 try:
-                    lines.append(str(json.loads(ln).get("text") or ""))
+                    rec = json.loads(ln)
                 except Exception:
                     continue
-            docs[label] = "\n".join(lines)
-        else:
-            docs[label] = p.read_text(encoding="utf-8", errors="ignore")
+                txt = str(rec.get("text") or "").strip()
+                if not txt:
+                    continue
+                bid = str(rec.get("book_id") or p.stem)
+                grouped.setdefault(f"book_{bid}" if bid != p.stem else p.stem, []).append(txt)
+            for label, parts in grouped.items():
+                docs[label] = "\n".join(parts)
+
     return docs
 
 

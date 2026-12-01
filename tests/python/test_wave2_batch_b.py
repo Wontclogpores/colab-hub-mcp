@@ -384,6 +384,35 @@ class TestLabArudhStylometry(unittest.TestCase):
                     ap.run(ctx)
             self.assertEqual(ckpts, [])
 
+    def test_arudh_stylometry_load_documents_chains_cleanly_from_shamela_export(self):
+        import lab_arudh_stylometry as ar
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "SUMMARY_FOR_GEMINI.md").write_text("# Summary\n- Books exported: 2\n", encoding="utf-8")
+            (d / "book_23018.md").write_text("---\nbook_id: \"23018\"\n---\n\n# الكتاب\n\n## [ج 1 / ص 1]\nفي من على قال سيبويه", encoding="utf-8")
+            (d / "book_9986.md").write_text("---\nbook_id: \"9986\"\n---\n\n# الخصائص\n\n## [ج 1 / ص 1]\nبل لكن قال ابن جني", encoding="utf-8")
+            (d / "corpus.jsonl").write_text(
+                json.dumps({"book_id": "23018", "text": "في من على"}) + "\n"
+                + json.dumps({"book_id": "9986", "text": "بل لكن"}) + "\n",
+                encoding="utf-8",
+            )
+            docs = ar._load_documents(d)
+            # Must skip SUMMARY_FOR_GEMINI.md and skip combined corpus.jsonl when per-book .md files exist
+            self.assertEqual(sorted(docs.keys()), ["book_23018", "book_9986"])
+            self.assertNotIn("book_id:", docs["book_23018"])
+
+        # Also works when ONLY corpus.jsonl is present (groups by book_id!)
+        with tempfile.TemporaryDirectory() as td2:
+            d2 = Path(td2)
+            (d2 / "corpus.jsonl").write_text(
+                json.dumps({"book_id": "23018", "title": "الكتاب", "text": "في من على"}) + "\n"
+                + json.dumps({"book_id": "9986", "title": "الخصائص", "text": "بل لكن"}) + "\n",
+                encoding="utf-8",
+            )
+            docs2 = ar._load_documents(d2)
+            self.assertEqual(len(docs2), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
