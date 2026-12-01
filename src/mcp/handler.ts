@@ -1,0 +1,239 @@
+import type { Env } from "../types";
+import { timingSafeEqualStr } from "../utils/crypto";
+import type { McpToolResult } from "../do/orchestrator";
+
+export interface McpToolExecutor {
+  callMcpTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, GET, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id",
+};
+
+const MCP_TOOLS = [
+  {
+    name: "list_capabilities",
+    description:
+      "Lists Colab-Hub 4-Zone recipes, schemas, Wave 1/2 status, and recommended GPU profiles.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        zone: { type: "string", enum: ["media", "docs", "turats", "ai"] },
+        recipe: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "list_gpu_profiles",
+    description:
+      "Returns currently eligible Google Colab Pro hardware profiles from list_runtime_specs (cached 1h).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "list_drive_files",
+    description:
+      "Lists files and folders inside Drive:/Colab-Hub/ areas (inbox, outputs, corpora, models, custom_modules, or Drive folder ID).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        area: { type: "string", default: "inbox" },
+        subpath: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number", default: 20 },
+      },
+    },
+  },
+  {
+    name: "submit_colab_job",
+    description:
+      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. Requires confirm_high_cost: true for a100 or >120 min.",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      properties: {
+        name: { type: "string" },
+        recipe: { type: "string" },
+        gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+        recipe_params: { type: "object" },
+        custom_code: { type: "string" },
+        needs_hf_token: { type: "boolean" },
+        drive_input: { type: "string" },
+        output_subpath: { type: "string" },
+        max_runtime_minutes: { type: "number" },
+        confirm_high_cost: { type: "boolean" },
+        stages: {
+          type: "array",
+          maxItems: 5,
+          items: {
+            type: "object",
+            required: ["name", "recipe", "gpu_profile"],
+            properties: {
+              name: { type: "string" },
+              recipe: { type: "string" },
+              gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+              params: { type: "object" },
+              custom_code: { type: "string" },
+              needs_hf_token: { type: "boolean" },
+              drive_input: { type: "string" },
+              output_subpath: { type: "string" },
+              max_runtime_minutes: { type: "number" },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "get_job_status",
+    description:
+      "Returns status, queue state, progress, Drive folder link, and output files from local DO SQLite (<10ms). Lists recent 10 jobs if job_id omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string" },
+        pipeline_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "get_job_logs",
+    description:
+      "Returns recorded logs for a job; optional live_tail: true probes /tmp/job.log on Colab with a 5-second hard timeout.",
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string" },
+        limit: { type: "number", default: 30 },
+        live_tail: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
+    name: "read_job_summary",
+    description:
+      "Reads SUMMARY_FOR_GEMINI.md (<=64 KB via Drive Range header) for a completed job, or returns structured error + recent logs if failed.",
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "control_job",
+    description:
+      "Controls a job: action 'cancel' (async teardown via alarm) or 'resume' (resumes failed/timed_out/cancelled job from Drive _checkpoint.json).",
+    inputSchema: {
+      type: "object",
+      required: ["job_id", "action"],
+      properties: {
+        job_id: { type: "string" },
+        action: { type: "string", enum: ["cancel", "resume"] },
+      },
+    },
+  },
+];
+
+function jsonRpcOk(id: unknown, result: unknown): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status: 200,
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+  });
+}
+
+function jsonRpcErr(id: unknown, code: number, message: string, status = 200): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }), {
+    status,
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+  });
+}
+
+export async function handleMcpRequest(
+  req: Request,
+  env: Env,
+  executor: McpToolExecutor,
+  pathSecret?: string
+): Promise<Response> {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  // Constant-time auth: either path secret (/mcp/:secret) or Authorization: Bearer
+  const bearer = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  const candidate = pathSecret !== undefined ? pathSecret : bearer;
+  if (!candidate || !(await timingSafeEqualStr(candidate, env.MCP_PATH_SECRET))) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+    });
+  }
+
+  if (req.method === "GET") {
+    return new Response("Method Not Allowed (use POST for Streamable HTTP JSON-RPC)", {
+      status: 405,
+      headers: { Allow: "POST, DELETE, OPTIONS", ...CORS_HEADERS },
+    });
+  }
+  if (req.method === "DELETE") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  if (req.method !== "POST") {
+    return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
+  }
+
+  let body: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return jsonRpcErr(null, -32700, "Parse error", 400);
+  }
+
+  // JSON-RPC notifications (no id) -> 202 Accepted empty body per Streamable HTTP spec
+  if (body.id === undefined || body.method?.startsWith("notifications/")) {
+    return new Response(null, { status: 202, headers: CORS_HEADERS });
+  }
+
+  const { id, method } = body;
+
+  if (method === "initialize") {
+    return jsonRpcOk(id, {
+      protocolVersion: "2025-03-26",
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: "colab-hub-mcp", version: "1.0.0" },
+    });
+  }
+
+  if (method === "ping") {
+    return jsonRpcOk(id, {});
+  }
+
+  if (method === "tools/list") {
+    return jsonRpcOk(id, { tools: MCP_TOOLS });
+  }
+
+  if (method === "tools/call") {
+    const params = body.params ?? {};
+    const toolName = typeof params.name === "string" ? params.name : "";
+    const toolArgs =
+      params.arguments && typeof params.arguments === "object"
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    const result = await executor.callMcpTool(toolName, toolArgs);
+    return jsonRpcOk(id, {
+      isError: result.isError,
+      content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }],
+      structuredContent: result.data,
+    });
+  }
+
+  return jsonRpcErr(id, -32601, `Method not found: ${String(method)}`);
+}
