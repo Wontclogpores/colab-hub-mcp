@@ -24,7 +24,7 @@
     }
   ],
   "vars": {
-    "RECIPE_REPO_RAW_URL": "https://raw.githubusercontent.com/OWNER/colab-hub-mcp/main",
+    "RECIPE_REPO_RAW_URL": "https://raw.githubusercontent.com/Wontclogpores/colab-hub-mcp/main",
     "MAX_CONCURRENT_GPU": "1",
     "MAX_CONCURRENT_CPU": "2",
     "DEFAULT_MAX_RUNTIME_MINUTES": "90",
