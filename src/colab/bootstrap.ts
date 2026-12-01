@@ -59,12 +59,22 @@ export function buildBootstrapPython(
   if (hasGh) {
     lines.push(`_gh_tok = ${pyQuote(opts.githubToken!)}`);
     lines.push("def _dl(rel, dst, optional=False):");
-    lines.push("    req = urllib.request.Request(f'{_BASE}/{rel}', headers={'Authorization': f'Bearer {_gh_tok}'})");
-    lines.push("    try:");
-    lines.push("        with urllib.request.urlopen(req, timeout=20) as r, open(dst, 'wb') as out:");
-    lines.push("            out.write(r.read())");
-    lines.push("    except Exception:");
-    lines.push("        if not optional: raise");
+    lines.push("    urls = [f'{_BASE}/{rel}']");
+    lines.push("    if _BASE.startswith('https://raw.githubusercontent.com/'):");
+    lines.push("        _parts = _BASE.replace('https://raw.githubusercontent.com/', '').split('/')");
+    lines.push("        if len(_parts) >= 3:");
+    lines.push("            urls.insert(0, f'https://api.github.com/repos/{_parts[0]}/{_parts[1]}/contents/{rel}?ref={\"/\".join(_parts[2:])}')");
+    lines.push("    last_err = None");
+    lines.push("    for u in urls:");
+    lines.push("        hdrs = {'Authorization': f'Bearer {_gh_tok}', 'User-Agent': 'colab-hub-mcp'}");
+    lines.push("        if 'api.github.com' in u: hdrs['Accept'] = 'application/vnd.github.raw+json'");
+    lines.push("        try:");
+    lines.push("            with urllib.request.urlopen(urllib.request.Request(u, headers=hdrs), timeout=20) as r, open(dst, 'wb') as out:");
+    lines.push("                out.write(r.read())");
+    lines.push("            return");
+    lines.push("        except Exception as _e:");
+    lines.push("            last_err = _e");
+    lines.push("    if not optional and last_err is not None: raise last_err");
   } else {
     lines.push("def _dl(rel, dst, optional=False):");
     lines.push("    try:");

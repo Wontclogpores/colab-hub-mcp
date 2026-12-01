@@ -1321,7 +1321,11 @@ export class OrchestratorCore {
     );
 
     const execRes = await this.colab.executeCode(tok.accessToken, runtimeName, bootstrapCode, 20_000);
-    if (!execRes.ok) {
+    const bootstrapSucceeded = execRes.ok && execRes.output.includes("BOOTSTRAP_OK");
+    if (!bootstrapSucceeded) {
+      const detail = execRes.ok
+        ? `Bootstrap Python error: ${execRes.output.slice(0, 450)}`
+        : `Bootstrap execute_code gagal: ${execRes.error ?? "unknown"}`;
       const failExec = this.sql.exec(
         `UPDATE jobs
          SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
@@ -1329,12 +1333,13 @@ export class OrchestratorCore {
              tg_notify_pending = 1
          WHERE id = ? AND status = 'starting'`,
         now,
-        `Bootstrap execute_code gagal: ${execRes.error ?? "unknown"}`.slice(0, 500),
+        detail.slice(0, 500),
         now,
         job.id
       );
       if (failExec.rowsWritten > 0) {
         cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+        appendJobLog(this.sql, job.id, "error", detail.slice(0, 1000), now);
       }
       return;
     }

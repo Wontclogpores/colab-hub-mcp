@@ -89,7 +89,7 @@ describe("Final Review Fixes (Critical #1-#6 & Important #1-#7)", () => {
             if (mode === "cancel_during_exec") {
               await core.callMcpTool("control_job", { job_id: jobId, action: "cancel" });
             }
-            return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "OK" }] } }));
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "BOOTSTRAP_OK" }] } }));
           }
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } }));
         }
