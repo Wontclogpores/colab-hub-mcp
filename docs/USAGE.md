@@ -1,0 +1,84 @@
+# Panduan Pemakaian Sehari-Hari & Studi Kasus Colab-Hub
+
+Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sederhana dan bebas friksi:
+1. **Taruh file** (PDF scan, rekaman kajian, dataset, dump kitab) ke satu folder saja: **`Drive:/Colab-Hub/inbox/`**.
+2. **Perintahkan lewat Gemini Chat** (atau ketuk 1-klik di **Telegram `/inbox`**).
+3. **Tutup HP/laptop.** Pantau progres *live* di Telegram, terima grafik `preview_chart.png` langsung di chat, lalu minta Gemini Chat membaca hasil lewat `read_job_summary`.
+
+---
+
+## 1. Studi Kasus & Contoh Prompt di Gemini Chat
+
+### Zona 1 — Media & Audio Kajian
+- **Unduh rekaman / playlist Archive.org & YouTube ke Drive:**
+  > "Unduh audio MP3 dari link YouTube ini ke Google Drive pakai `download_to_drive` di CPU."
+- **Transkripsi kajian Arab panjang + SRT + deck Anki:**
+  > "Cek isi `inbox/` di Drive, lalu transkrip file `kajian_nahwu_01.mp3` pakai `audio_lecture_pipeline` di GPU T4 dengan `language: 'ar'`, `denoise: true`, `export_srt: true`, dan `export_anki: true`."
+- **Pipeline 2 Tahap Hemat Compute Units (CPU → GPU):**
+  > "Jalankan pipeline 2 tahap: Tahap 1 pakai CPU untuk `download_to_drive` link ceramah ini (mode audio), lalu Tahap 2 otomatis pakai GPU T4 untuk `audio_lecture_pipeline` dari hasil Tahap 1 (`$PREV_OUTPUT`)."
+
+### Zona 2 — OCR Kitab Arab & Manuskrip
+- **OCR kitab cetak multi-kolom / RTL (Surya / Marker):**
+  > "Lihat daftar PDF di `inbox/`, lalu jalankan `ocr_pdf_to_drive` (engine `surya`, GPU `l4`) untuk `al-khashaish-j1.pdf`."
+- **OCR manuskrip klasik (Kraken — Lab Meja D):**
+  > "Jalankan `ocr_pdf_to_drive` dengan `engine: 'kraken'` di GPU `t4` pada folder gambar manuskrip `inbox/ms_nahwu_04`."
+- **Membaca hasil tanpa mengunduh file besar:**
+  > "Ambil ringkasan hasil job `job_xxxxxxxx` pakai `read_job_summary`, lalu buatkan daftar isi dan catatan tahqiq dari hasilnya."
+
+### Zona 3 — Riset Arab & Turats (Shamela + OpenITI)
+- **Tarik kitab terarah dari Shamela MCP (mode sopan):**
+  > "Jalankan `shamela_bulk_export` di CPU (`source: 'shamela_mcp'`, `book_ids: ['1234']`, `max_pages: 200`, format `jsonl` dan `obsidian`, `preserve_citations: true`)."
+- **Ekstrak korpus raksasa OpenITI / Dump Drive tanpa membebani server Shamela:**
+  > "Jalankan `shamela_bulk_export` dengan `source: 'openiti'` membaca folder `corpora/openiti_nahwu` dan ekspor ke `jsonl` + vault Obsidian."
+
+### Zona 4 — Eksperimen Bebas (`custom_script`) & Modul Pribadi
+- **Menjalankan skrip Python/GPU ad-hoc:**
+  > "Jalankan `custom_script` di GPU `t4` untuk memproses file `inbox/corpus.jsonl` menggunakan Python, buat grafik distribusi frekuensi ke `/tmp/job_output/preview_chart.png` (≤ 1,5 MB), dan tulis ringkasan ke `/tmp/job_output/SUMMARY_FOR_GEMINI.md`."
+- **Memakai ulang fungsi Python pribadi (`custom_modules/`):**
+  Simpan file utilitas Anda (mis. `arabic_clean.py`) ke `Drive:/Colab-Hub/custom_modules/`. Setiap job otomatis mengunduhnya ke `/tmp/custom_modules/` dan menambahkannya ke `PYTHONPATH`, sehingga `custom_script` tinggal menulis `import arabic_clean`.
+
+---
+
+## 2. Mengoperasikan Telegram Interactive Control Center
+
+Ketik salah satu slash command berikut di chat bot Telegram Anda:
+
+| Perintah | Fungsi |
+| :--- | :--- |
+| `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, umur OAuth Google hari ke-X/7, dan tombol navigasi). |
+| `/status` | Daftar semua job aktif & antrian dengan tombol cepat `[📜 Log]` dan `[🛑 Stop]`. |
+| `/inbox` | **Inbox Quick Run:** menampilkan 10 item terbaru di `Drive:/Colab-Hub/inbox/`. |
+| `/stopall` | **Darurat:** membuka layar konfirmasi 1-tap untuk mematikan semua GPU aktif, antrian, dan job `awaiting_auth`. |
+| `/auth` | Cek umur token Google (siklus 7 hari) dan dapatkan tombol **Re-Auth 1-Klik**. |
+
+### Alur Kartu Job Live (*Live Job Cards*)
+Setiap job memiliki **kartu pesan tersendiri** (terpisah dari pesan `/menu`, sehingga progres live tidak pernah menimpa menu Anda):
+- **Saat Berjalan:**
+  - `[🔄 Refresh]` — segarkan kartu dari SQLite DO.
+  - `[📜 Live Log]` — kirim balasan baru berisi 40 baris terakhir `/tmp/job.log` dari Colab (batas 4 detik, fallback otomatis ke SQLite log).
+  - `[🛑 Stop Job]` — batalkan job secara asinkron dan langsung jadwalkan `delete_runtime`.
+- **Saat Selesai (`completed`):**
+  - Kartu menampilkan durasi total, daftar file output + ukuran, tombol `[📂 Buka Drive]`, dan `[📄 Lihat Ringkasan]` (mengirim balasan baru ≤ 3.500 karakter tanpa menghapus kartu).
+  - Jika job menghasilkan `preview_chart.png` (≤ 1,5 MB), bot otomatis mengirim gambar grafik lewat `sendPhoto` langsung ke chat Anda.
+- **Saat Gagal / Timeout / Dibatalkan:**
+  - Muncul tombol `[🔁 Resume Checkpoint]` untuk melanjutkan dari item terakhir di `_checkpoint.json` pada folder Drive yang sama, plus `[📜 Lihat Log Error]`.
+
+### Inbox Quick Run (Tanpa Membuka Gemini)
+1. Upload PDF atau MP3 ke `Drive:/Colab-Hub/inbox/` dari HP/laptop.
+2. Ketik `/inbox` di Telegram → tap nama file.
+3. Bot otomatis menebak recipe & GPU (mis. `.pdf` → `ocr_pdf_to_drive @ T4`, `.mp3` → `audio_lecture_pipeline @ T4`).
+4. Ketuk `[⚙️ Ganti GPU/Recipe]` jika ingin mengganti profil (memilih `A100` akan memunculkan peringatan `⚠️ HIGH COST (A100)`), lalu ketuk `[✅ Konfirmasi Jalankan]` (aman terhadap klik dobel!).
+
+---
+
+## 3. Guardrail Biaya, Checkpoint Resume & Siklus OAuth 7 Hari
+
+- **Guardrail Biaya Tinggi (`confirm_high_cost`):** Setiap job dari Gemini yang meminta `gpu_profile: "a100"` atau `max_runtime_minutes > 120` tidak langsung dieksekusi — MCP mengembalikan pesan konfirmasi agar Gemini meminta persetujuan Anda terlebih dahulu sebelum memanggil ulang dengan `confirm_high_cost: true`.
+- **Partial Resume pada Pipeline Multi-Tahap:**
+  - Jika Tahap 1 gagal, Tahap 2 otomatis ditahan dengan status `blocked_by_failure`.
+  - Me-resume Tahap 1 otomatis membuka kembali Tahap 2 ke `queued`.
+  - Jika Tahap 1 sudah `completed` dan Tahap 2 yang gagal, me-resume Tahap 2 hanya mengulang Tahap 2 dari checkpoint-nya tanpa mengulang Tahap 1.
+- **Siklus OAuth 7 Hari (Gmail Personal):**
+  - **Hari ke-6:** Bot otomatis mengirim tombol perpanjangan 1-klik (tetap bekerja walau 0 job berjalan sepanjang minggu).
+  - **Kedaluwarsa sebelum job mulai:** Job masuk `awaiting_auth` (tidak hilang!) dan langsung jalan otomatis begitu Anda ketuk link re-auth.
+  - **Kedaluwarsa di tengah job panjang (>60 menit):** Colab runner menerima HTTP `503 google_reauth_required`, pause sopan hingga 15 menit sambil menjaga heartbeat tetap aktif, lalu melanjutkan upload ke Drive begitu Anda ketuk link re-auth di Telegram.
