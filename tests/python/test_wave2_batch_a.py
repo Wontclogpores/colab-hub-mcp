@@ -1,0 +1,299 @@
+import http.server
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "runner"))
+sys.path.insert(0, str(REPO_ROOT / "recipes"))
+
+import drive_io  # noqa: E402
+
+
+class _MockDriveState:
+    def __init__(self):
+        self.files = {}
+        self.deleted = []
+        self.created_folders = []
+        self.next_id = 1
+
+
+def _start_mock_drive(state: _MockDriveState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            parsed = urlparse(self.path)
+            if parsed.path.endswith("/tokens"):
+                return self._send_json(200, {"drive_access_token": "at_mock"})
+            if "/upload/drive/v3/files" in parsed.path:
+                meta = json.loads(raw.decode("utf-8")) if raw else {}
+                fid = f"f_{state.next_id}"
+                state.next_id += 1
+                state.files[fid] = {
+                    "id": fid,
+                    "name": meta.get("name", "file"),
+                    "mimeType": meta.get("mimeType", "application/octet-stream"),
+                    "parents": meta.get("parents", []),
+                    "bytes": b"",
+                }
+                self.send_response(200)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/upload/{fid}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if parsed.path.endswith("/drive/v3/files"):
+                meta = json.loads(raw.decode("utf-8")) if raw else {}
+                fid = f"fld_{state.next_id}"
+                state.next_id += 1
+                entry = {
+                    "id": fid,
+                    "name": meta.get("name", "folder"),
+                    "mimeType": meta.get("mimeType", "application/vnd.google-apps.folder"),
+                    "parents": meta.get("parents", []),
+                    "bytes": b"",
+                }
+                state.files[fid] = entry
+                state.created_folders.append(entry)
+                return self._send_json(200, {"id": fid, "name": entry["name"]})
+            return self._send_json(404, {"error": "not found"})
+
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            fid = self.path.rsplit("/", 1)[-1]
+            state.files[fid]["bytes"] = raw
+            return self._send_json(200, {"id": fid, "name": state.files[fid]["name"], "size": str(len(raw))})
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path.endswith("/drive/v3/files"):
+                q = qs.get("q", [""])[0]
+                matched = []
+                for f in state.files.values():
+                    if any(f"'{p}' in parents" in q for p in f.get("parents", [])):
+                        if "name = '" in q:
+                            expected = q.split("name = '", 1)[1].split("'", 1)[0]
+                            if f["name"] != expected:
+                                continue
+                        matched.append(
+                            {
+                                "id": f["id"],
+                                "name": f["name"],
+                                "mimeType": f["mimeType"],
+                                "size": str(len(f.get("bytes", b""))),
+                            }
+                        )
+                return self._send_json(200, {"files": matched})
+            if "/drive/v3/files/" in parsed.path:
+                fid = parsed.path.rsplit("/", 1)[-1]
+                f = state.files.get(fid)
+                if not f:
+                    return self._send_json(404, {"error": "not found"})
+                if qs.get("alt") == ["media"]:
+                    data = f.get("bytes", b"")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                return self._send_json(
+                    200,
+                    {
+                        "id": f["id"],
+                        "name": f["name"],
+                        "mimeType": f["mimeType"],
+                        "trashed": False,
+                    },
+                )
+            return self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            fid = self.path.rsplit("/", 1)[-1]
+            state.deleted.append(fid)
+            state.files.pop(fid, None)
+            self.send_response(204)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+class TestWave2BatchAEnablers(unittest.TestCase):
+    def test_shape_arabic_text_fallback_safe(self):
+        import reporting
+
+        out = reporting.shape_arabic_text("كتاب الخصائص لابن جني")
+        self.assertIsInstance(out, str)
+        self.assertGreater(len(out), 0)
+
+    def test_save_preview_chart_enforces_size_cap(self):
+        import reporting
+
+        class _StubFig:
+            def savefig(self, path, dpi=150, bbox_inches="tight", **kwargs):
+                # Higher DPI writes deliberately oversized bytes; lower DPI writes compact bytes
+                size = int(dpi * 600)
+                Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + (b"0" * size))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = reporting.save_preview_chart(
+                _StubFig(), Path(td), filename="preview_chart.png", max_bytes=50_000
+            )
+            self.assertTrue(out_path.exists())
+            self.assertLessEqual(out_path.stat().st_size, 50_000)
+
+    def test_render_report_pdf_emits_valid_pdf_header(self):
+        import reporting
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = reporting.render_report_pdf(
+                Path(td),
+                title="Colab-Hub Wave 2 Report",
+                sections=[("Overview", "Rows: 1200\nColumns: 8"), ("Arabic Sample", "بسم الله الرحمن الرحيم")],
+                rtl=True,
+            )
+            self.assertTrue(pdf_path.exists())
+            raw = pdf_path.read_bytes()
+            self.assertTrue(raw.startswith(b"%PDF-"))
+            self.assertIn(b"%%EOF", raw[-64:])
+
+    def test_write_summary_markdown_formats_sections(self):
+        import reporting
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            (out / "output.parquet").write_bytes(b"PAR1")
+            md = reporting.write_summary_markdown(
+                out,
+                title="Data Crunch Report",
+                metadata={"rows": 500, "sql_query": "SELECT * FROM data"},
+                highlights=["Top category: Fiqh (42%)", "Null rate < 0.5%"],
+                notes=["Charts generated at 150 DPI."],
+            )
+            txt = md.read_text(encoding="utf-8")
+            self.assertIn("# Data Crunch Report", txt)
+            self.assertIn("## Metadata", txt)
+            self.assertIn("`rows`: `500`", txt)
+            self.assertIn("## Key Findings", txt)
+            self.assertIn("Top category: Fiqh (42%)", txt)
+            self.assertIn("output.parquet", txt)
+            self.assertIn("## Notes", txt)
+
+    def test_drive_io_ensure_subfolder_reuses_or_creates(self):
+        state = _MockDriveState()
+        state.files["fld_existing"] = {
+            "id": "fld_existing",
+            "name": "existing-model",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["models_root"],
+            "bytes": b"",
+        }
+        srv, base = _start_mock_drive(state)
+        try:
+            dio = drive_io.DriveIO(
+                worker_base_url=base,
+                job_id="j1",
+                job_secret="s1",
+                drive_folder_ids={"models": "models_root", "job_output": "out_root"},
+                drive_api_base=f"{base}/drive/v3",
+                drive_upload_base=f"{base}/upload/drive/v3",
+            )
+            self.assertEqual(dio.ensure_subfolder("models_root", "existing-model"), "fld_existing")
+            self.assertEqual(len(state.created_folders), 0)
+
+            created_id = dio.ensure_subfolder("models_root", "arudh-byt5")
+            self.assertTrue(created_id.startswith("fld_"))
+            self.assertEqual(len(state.created_folders), 1)
+            self.assertEqual(state.created_folders[0]["name"], "arudh-byt5")
+            # Subsequent call reuses created folder
+            self.assertEqual(dio.ensure_subfolder("models_root", "arudh-byt5"), created_id)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_drive_io_upload_dir_to_folder_replace_existing_deduplicates(self):
+        state = _MockDriveState()
+        srv, base = _start_mock_drive(state)
+        try:
+            dio = drive_io.DriveIO(
+                worker_base_url=base,
+                job_id="j1",
+                job_secret="s1",
+                drive_folder_ids={"models": "models_root", "job_output": "out_root"},
+                drive_api_base=f"{base}/drive/v3",
+                drive_upload_base=f"{base}/upload/drive/v3",
+            )
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                (d / "adapter.safetensors").write_bytes(b"v1")
+                first = dio.upload_dir_to_folder(d, "models_root", replace_existing=True)
+                self.assertEqual(len(first), 1)
+                first_id = first[0]["drive_id"]
+
+                (d / "adapter.safetensors").write_bytes(b"v2")
+                second = dio.upload_dir_to_folder(d, "models_root", replace_existing=True)
+                self.assertEqual(len(second), 1)
+                self.assertNotEqual(second[0]["drive_id"], first_id)
+                self.assertIn(first_id, state.deleted)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_drive_io_resolve_input_downloads_one_level_subfolders(self):
+        state = _MockDriveState()
+        state.files["sub_a"] = {
+            "id": "sub_a",
+            "name": "AuthorA",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["corpora_root"],
+            "bytes": b"",
+        }
+        state.files["doc_1"] = {
+            "id": "doc_1",
+            "name": "doc1.txt",
+            "mimeType": "text/plain",
+            "parents": ["sub_a"],
+            "bytes": "نص عربي".encode("utf-8"),
+        }
+        srv, base = _start_mock_drive(state)
+        try:
+            dio = drive_io.DriveIO(
+                worker_base_url=base,
+                job_id="j1",
+                job_secret="s1",
+                drive_folder_ids={"corpora": "corpora_root", "job_output": "out_root"},
+                drive_api_base=f"{base}/drive/v3",
+                drive_upload_base=f"{base}/upload/drive/v3",
+            )
+            with tempfile.TemporaryDirectory() as td:
+                in_dir = Path(td) / "in"
+                downloaded = dio.resolve_and_download_input("corpora", in_dir)
+                self.assertEqual(len(downloaded), 1)
+                self.assertTrue((in_dir / "AuthorA" / "doc1.txt").exists())
+                self.assertEqual((in_dir / "AuthorA" / "doc1.txt").read_text(encoding="utf-8"), "نص عربي")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

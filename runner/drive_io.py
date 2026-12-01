@@ -212,6 +212,24 @@ class DriveIO:
         if status != 200:
             raise RuntimeError(f"Drive rename_file HTTP {status}: {resp[:200]!r}")
 
+    def ensure_subfolder(self, parent_id: str, name: str) -> str:
+        """Return existing subfolder ID under parent_id, or create it if missing."""
+        folder_mime = "application/vnd.google-apps.folder"
+        for item in self.list_files(parent_id, name_equals=name, page_size=10):
+            if item.get("mimeType") == folder_mime:
+                return str(item["id"])
+        url = f"{self.drive_api_base}/files?fields=id,name"
+        meta = {"name": name, "mimeType": folder_mime, "parents": [parent_id]}
+        status, _, resp = self._drive_request(
+            "POST",
+            url,
+            data=json.dumps(meta).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=UTF-8"},
+        )
+        if status not in (200, 201):
+            raise RuntimeError(f"Drive ensure_subfolder HTTP {status}: {resp[:200]!r}")
+        return str(json.loads(resp.decode("utf-8"))["id"])
+
     def upload_file_resumable(
         self,
         local_path: Path,
@@ -334,10 +352,23 @@ class DriveIO:
             )
 
         downloaded: List[Path] = []
+        max_files = 200
         if mime == "application/vnd.google-apps.folder":
             children = self.list_files(target_meta["id"], page_size=50)
             for child in children:
+                if len(downloaded) >= max_files:
+                    break
                 cmime = child.get("mimeType", "")
+                if cmime == "application/vnd.google-apps.folder":
+                    sub_dir = input_dir / child["name"]
+                    sub_children = self.list_files(child["id"], page_size=50)
+                    for sub in sub_children:
+                        if len(downloaded) >= max_files:
+                            break
+                        if str(sub.get("mimeType", "")).startswith("application/vnd.google-apps."):
+                            continue
+                        downloaded.append(self.download_file(sub["id"], sub_dir / sub["name"]))
+                    continue
                 if cmime.startswith("application/vnd.google-apps."):
                     continue
                 downloaded.append(self.download_file(child["id"], input_dir / child["name"]))
@@ -462,15 +493,25 @@ class DriveIO:
             if item["id"] != new_id:
                 self.delete_file(item["id"])
 
-    def upload_output_dir(self, output_dir: Path) -> List[Dict[str, Any]]:
-        out_id = self.drive_folder_ids["job_output"]
+    def upload_dir_to_folder(
+        self,
+        local_dir: Path,
+        parent_id: str,
+        exclude_names: Optional[set[str]] = None,
+        replace_existing: bool = False,
+    ) -> List[Dict[str, Any]]:
+        excluded = exclude_names or set()
         uploaded: List[Dict[str, Any]] = []
-        for path in sorted(output_dir.rglob("*")):
-            if not path.is_file() or path.name == "_checkpoint.json":
+        for path in sorted(local_dir.rglob("*")):
+            if not path.is_file() or path.name in excluded:
                 continue
-            rel_name = path.relative_to(output_dir).as_posix().replace("/", "__")
-            meta = self.upload_file_resumable(path, parent_id=out_id, name=rel_name)
-            fid = meta["id"]
+            rel_name = path.relative_to(local_dir).as_posix().replace("/", "__")
+            meta = self.upload_file_resumable(path, parent_id=parent_id, name=rel_name)
+            fid = str(meta["id"])
+            if replace_existing:
+                for old in self.list_files(parent_id, name_equals=rel_name, page_size=20):
+                    if str(old.get("id")) != fid:
+                        self.delete_file(str(old["id"]))
             uploaded.append(
                 {
                     "name": rel_name,
@@ -480,3 +521,12 @@ class DriveIO:
                 }
             )
         return uploaded
+
+    def upload_output_dir(self, output_dir: Path) -> List[Dict[str, Any]]:
+        out_id = self.drive_folder_ids["job_output"]
+        return self.upload_dir_to_folder(
+            output_dir,
+            parent_id=out_id,
+            exclude_names={"_checkpoint.json"},
+            replace_existing=False,
+        )
