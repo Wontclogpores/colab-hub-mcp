@@ -137,51 +137,6 @@ export class ColabClient {
     }
   }
 
-  async probeRaw(accessToken: string): Promise<Record<string, unknown>> {
-    const out: Record<string, unknown> = {};
-    const post = async (body: unknown, sid?: string | null) => {
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      };
-      if (sid) headers["Mcp-Session-Id"] = sid;
-      const r = await this.fetchImpl(COLAB_MCP_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-      });
-      const text = await r.text();
-      return {
-        status: r.status,
-        sessionId: r.headers.get("mcp-session-id") ?? r.headers.get("Mcp-Session-Id"),
-        body: text.slice(0, 4000),
-      };
-    };
-
-    const init = await post({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-03-26",
-        capabilities: {},
-        clientInfo: { name: "colab-hub-mcp", version: "1.0.0" },
-      },
-    });
-    out.initialize = init;
-    const sid = init.sessionId;
-    if (sid) {
-      await post({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
-    }
-    out.tools_list = await post({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid);
-    out.list_runtime_specs = await post(
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_runtime_specs", arguments: {} } },
-      sid
-    );
-    return out;
-  }
-
   private async callTool(
     accessToken: string,
     toolName: string,

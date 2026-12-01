@@ -66,8 +66,7 @@ export async function handleWorkerFetch(request: Request, env: Env): Promise<Res
   // Admin endpoints (strictly Authorization: Bearer <ADMIN_SECRET>, never in URL query strings)
   if (
     url.pathname === "/admin/telegram/setup" ||
-    url.pathname === "/admin/auth-link" ||
-    url.pathname === "/admin/colab-probe"
+    url.pathname === "/admin/auth-link"
   ) {
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
