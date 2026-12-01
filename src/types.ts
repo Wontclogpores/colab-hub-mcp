@@ -1,0 +1,202 @@
+export type GpuProfile = "cpu" | "cpu_highram" | "t4" | "l4" | "a100";
+export type PoolType = "cpu" | "gpu";
+
+export type JobStatus =
+  | "queued"
+  | "awaiting_auth"
+  | "blocked_by_failure"
+  | "starting"
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "cancelled";
+
+export type CleanupState =
+  | "none"
+  | "active"
+  | "pending_delete"
+  | "deleted"
+  | "leaked_alerted";
+
+export type AuthState = "valid" | "expired";
+
+export type RecipeZone = "media" | "docs" | "turats" | "ai";
+
+export type TgActionType =
+  | "menu_nav"
+  | "job_action"
+  | "quick_run_preview"
+  | "quick_run_config"
+  | "quick_run_confirm"
+  | "stop_all_confirm"
+  | "oauth_state";
+
+export interface Env {
+  ORCHESTRATOR: DurableObjectNamespace;
+
+  // Worker secrets
+  MCP_PATH_SECRET: string;
+  ADMIN_SECRET: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  TELEGRAM_BOT_TOKEN: string;
+  TELEGRAM_CHAT_ID: string;
+  TELEGRAM_WEBHOOK_SECRET: string;
+  HF_TOKEN?: string;
+  SHAMELA_MCP_URL?: string;
+  SHAMELA_MCP_TOKEN?: string;
+  GITHUB_TOKEN?: string;
+
+  // Worker vars (wrangler.jsonc)
+  RECIPE_REPO_RAW_URL: string;
+  MAX_CONCURRENT_GPU: string;
+  MAX_CONCURRENT_CPU: string;
+  DEFAULT_MAX_RUNTIME_MINUTES: string;
+  CACHE_HF_TO_DRIVE: string;
+}
+
+export interface SqlCursorLike<T extends Record<string, unknown> = Record<string, unknown>> {
+  toArray(): T[];
+  one(): T;
+  rowsWritten: number;
+}
+
+export interface SqlStorageLike {
+  exec<T extends Record<string, unknown> = Record<string, unknown>>(
+    query: string,
+    ...bindings: unknown[]
+  ): SqlCursorLike<T>;
+}
+
+export type TxRunner = <T>(fn: () => T) => T;
+
+export interface OAuthTokenRow {
+  provider: string;
+  access_token: string;
+  refresh_token: string;
+  expires_at: number;
+  refresh_token_issued_at: number;
+  auth_state: AuthState;
+  reauth_warned_at: number | null;
+  reauth_alerted_at: number | null;
+  scopes: string;
+  updated_at: number;
+}
+
+export interface DriveFolderRow {
+  key: string;
+  folder_id: string;
+  updated_at: number;
+}
+
+export interface RuntimeSpecsCacheRow {
+  id: string;
+  specs_json: string;
+  fetched_at: number;
+}
+
+export interface PipelineRow {
+  id: string;
+  name: string;
+  total_stages: number;
+  created_at: number;
+}
+
+export interface JobRow {
+  id: string;
+  pipeline_id: string | null;
+  stage_index: number;
+  depends_on_job_id: string | null;
+  name: string;
+  recipe: string;
+  gpu_profile: GpuProfile;
+  pool: PoolType;
+  request_id: string;
+  provision_attempts: number;
+  provision_started_at: number | null;
+  next_provision_at: number | null;
+  runtime_name: string | null;
+  runtime_cleanup_state: CleanupState;
+  cleanup_attempts: number;
+  next_cleanup_at: number | null;
+  status: JobStatus;
+  progress_pct: number | null;
+  progress_msg: string | null;
+  params_json: string;
+  needs_hf_token: number;
+  needs_shamela_creds: number;
+  resume_from_checkpoint: number;
+  drive_input: string | null;
+  drive_output_folder: string;
+  drive_output_folder_id: string | null;
+  drive_output_url: string | null;
+  summary_file_id: string | null;
+  preview_chart_file_id: string | null;
+  result_files_json: string | null;
+  error_msg: string | null;
+  job_secret_hash: string | null;
+  max_runtime_sec: number;
+  telegram_message_id: number | null;
+  last_tg_edit_at: number | null;
+  tg_notify_pending: number;
+  tg_notify_attempts: number;
+  next_tg_notify_at: number | null;
+  tg_photo_pending: number;
+  tg_photo_attempts: number;
+  next_tg_photo_at: number | null;
+  created_at: number;
+  started_at: number | null;
+  last_heartbeat_at: number | null;
+  finished_at: number | null;
+}
+
+export interface JobLogRow {
+  id: number;
+  job_id: string;
+  ts: number;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface TgActionRow {
+  token: string;
+  action_type: TgActionType;
+  payload_json: string;
+  one_time: number;
+  expires_at: number;
+  created_at: number;
+}
+
+export interface ResultFileMeta {
+  name: string;
+  size_bytes: number;
+  drive_id: string;
+  url: string;
+}
+
+export function profileToPool(profile: GpuProfile): PoolType {
+  return profile === "cpu" || profile === "cpu_highram" ? "cpu" : "gpu";
+}
+
+export function isValidGpuProfile(value: string): value is GpuProfile {
+  return (
+    value === "cpu" ||
+    value === "cpu_highram" ||
+    value === "t4" ||
+    value === "l4" ||
+    value === "a100"
+  );
+}
+
+export const TERMINAL_STATUSES: ReadonlySet<JobStatus> = new Set([
+  "completed",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+
+export function isTerminalStatus(status: JobStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}

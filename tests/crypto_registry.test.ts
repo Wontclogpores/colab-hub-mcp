@@ -1,0 +1,80 @@
+import { describe, it, expect } from "vitest";
+import {
+  timingSafeEqualStr,
+  sha256Hex,
+  randomBase62,
+  signReauthUrl,
+  verifyReauthSignature,
+} from "../src/utils/crypto";
+import {
+  listCapabilities,
+  getRecipe,
+  inferRecipeFromFilename,
+} from "../src/recipes/registry";
+
+describe("crypto utilities", () => {
+  it("compares equal and different-length strings in constant time without throwing", async () => {
+    expect(await timingSafeEqualStr("secret-123", "secret-123")).toBe(true);
+    expect(await timingSafeEqualStr("secret-123", "short")).toBe(false);
+    expect(await timingSafeEqualStr("", "non-empty")).toBe(false);
+  });
+
+  it("signs and verifies 1-click HMAC re-auth URLs and rejects expired/tampered links", async () => {
+    const now = 1_700_000_000_000;
+    const url = new URL(await signReauthUrl("https://hub.example.workers.dev", "adm-sec", 3600, now));
+    const exp = url.searchParams.get("exp")!;
+    const sig = url.searchParams.get("sig")!;
+    expect(url.pathname).toBe("/auth/google");
+    expect(await verifyReauthSignature(exp, sig, "adm-sec", now + 1000)).toBe(true);
+    expect(await verifyReauthSignature(exp, sig, "adm-sec", now + 3_601_000)).toBe(false);
+    expect(await verifyReauthSignature(exp, sig + "x", "adm-sec", now + 1000)).toBe(false);
+  });
+
+  it("generates 10-char base62 tokens and SHA-256 hex digests", async () => {
+    const tok = randomBase62(10);
+    expect(tok).toMatch(/^[0-9A-Za-z]{10}$/);
+    expect(await sha256Hex("abc")).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+  });
+});
+
+describe("4-Zone recipe registry", () => {
+  it("lists all 13 recipes across 4 zones with 6 Wave 1 recipes runnable", () => {
+    const all = listCapabilities();
+    expect(all.recipes).toHaveLength(13);
+    expect(all.recipes.filter((r) => r.wave === 1).map((r) => r.name).sort()).toEqual([
+      "audio_lecture_pipeline",
+      "bootstrap_hub",
+      "custom_script",
+      "download_to_drive",
+      "ocr_pdf_to_drive",
+      "shamela_bulk_export",
+    ]);
+    expect(listCapabilities("turats").recipes.length).toBe(4);
+    expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
+  });
+
+  it("infers recipe and GPU profile from Inbox filenames and folder mimeTypes", () => {
+    expect(inferRecipeFromFilename("kitab.pdf", "application/pdf")).toEqual({
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "t4",
+    });
+    expect(inferRecipeFromFilename("kajian.mp3", "audio/mpeg")).toEqual({
+      recipe: "audio_lecture_pipeline",
+      gpu_profile: "t4",
+    });
+    expect(inferRecipeFromFilename("dataset.parquet", "application/octet-stream")).toEqual({
+      recipe: "data_crunch",
+      gpu_profile: "cpu_highram",
+    });
+    expect(inferRecipeFromFilename("shamela.bok", "application/octet-stream")).toEqual({
+      recipe: "shamela_bulk_export",
+      gpu_profile: "cpu",
+    });
+    expect(inferRecipeFromFilename("scans_dir", "application/vnd.google-apps.folder")).toEqual({
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "t4",
+    });
+  });
+});

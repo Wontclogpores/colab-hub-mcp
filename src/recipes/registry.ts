@@ -1,0 +1,322 @@
+import type { GpuProfile, RecipeZone } from "../types";
+
+export interface RecipeDefinition {
+  name: string;
+  zone: RecipeZone;
+  zone_label: string;
+  wave: 1 | 2;
+  runnable: boolean;
+  default_gpu_profile: GpuProfile;
+  recommended_profiles: GpuProfile[];
+  description: string;
+  params_schema: Record<string, string>;
+  outputs: string[];
+  requires_hf_token_when?: string;
+}
+
+export const RECIPES: readonly RecipeDefinition[] = [
+  // Zone 1: Media, Audio & GPU Restoration
+  {
+    name: "download_to_drive",
+    zone: "media",
+    zone_label: "Media, Audio & GPU Restoration",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu"],
+    description:
+      "Download media/archives via yt-dlp & aria2c (YouTube, Archive.org, Waqfeya) directly into Drive.",
+    params_schema: {
+      urls: "string[] (required)",
+      mode: "'video' | 'audio' | 'direct' (default 'video')",
+      quality: "string (optional, e.g. 'best')",
+      cookies_drive_id: "string (optional Drive ID in inbox/)",
+    },
+    outputs: ["media files", "manifest.json", "SUMMARY_FOR_GEMINI.md"],
+  },
+  {
+    name: "audio_lecture_pipeline",
+    zone: "media",
+    zone_label: "Media, Audio & GPU Restoration",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "l4"],
+    description:
+      "Faster-Whisper large-v3-turbo transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
+    params_schema: {
+      source_url: "string (optional if drive_input provided)",
+      language: "string (default 'ar')",
+      denoise: "boolean (default false)",
+      diarize: "boolean (default false, requires HF_TOKEN)",
+      export_srt: "boolean (default true)",
+      export_anki: "boolean (default false)",
+    },
+    outputs: [
+      "transcript.md",
+      "transcript.srt",
+      "segments.json",
+      "optional .apkg",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "diarize === true",
+  },
+  {
+    name: "media_restore_upscale",
+    zone: "media",
+    zone_label: "Media, Audio & GPU Restoration",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "l4",
+    recommended_profiles: ["l4", "a100"],
+    description:
+      "Wave 2: CodeFormer, Real-ESRGAN, and RIFE photo/video restoration & upscaling with before/after preview.",
+    params_schema: {
+      mode: "'face_restore' | 'upscale' | 'interpolate'",
+      scale: "number (default 2)",
+    },
+    outputs: ["restored media", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+  },
+
+  // Zone 2: Documents, OCR, Publishing & Big Data
+  {
+    name: "ocr_pdf_to_drive",
+    zone: "docs",
+    zone_label: "Documents, OCR, Publishing & Big Data",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "l4"],
+    description:
+      "Surya/Marker printed Arabic/RTL OCR + Kraken manuscript OCR (Lab Meja D) + optional CATT/CAMeLBERT-Tashkeel.",
+    params_schema: {
+      engine: "'surya' | 'marker' | 'kraken' (default 'surya')",
+      languages: "string[] (default ['ar', 'en'])",
+      tashkeel: "boolean (default false)",
+      outputs: "('markdown' | 'searchable_pdf' | 'epub')[] (default ['markdown', 'searchable_pdf'])",
+    },
+    outputs: [
+      "*.md",
+      "report.pdf / searchable PDF",
+      "optional .epub",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+  },
+  {
+    name: "publish_document",
+    zone: "docs",
+    zone_label: "Documents, OCR, Publishing & Big Data",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu"],
+    description:
+      "Wave 2: Publication-grade Arabic RTL PDF/EPUB typesetting via XeLaTeX (Amiri/Scheherazade), Typst, and Pandoc.",
+    params_schema: {
+      engine: "'xelatex' | 'typst' | 'pandoc'",
+      font: "string (default 'Amiri')",
+    },
+    outputs: ["report.pdf", "optional .epub", "SUMMARY_FOR_GEMINI.md"],
+  },
+  {
+    name: "data_crunch",
+    zone: "docs",
+    zone_label: "Documents, OCR, Publishing & Big Data",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "cpu_highram",
+    recommended_profiles: ["cpu_highram", "cpu"],
+    description:
+      "Wave 2: Multi-GB CSV/Parquet analytics using DuckDB, Polars, and Matplotlib.",
+    params_schema: {
+      sql_query: "string (optional)",
+      charts: "boolean (default true)",
+    },
+    outputs: ["output.parquet", "report.pdf", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+  },
+
+  // Zone 3: Arabic & Turats Research
+  {
+    name: "shamela_bulk_export",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu", "cpu_highram", "t4"],
+    description:
+      "Polite official Shamela MCP pull (c=1, 1.2s delay, 3s fail-fast probe, 300p default cap) + OpenITI / Drive dump bulk extraction preserving [ج X / ص Y].",
+    params_schema: {
+      source: "'shamela_mcp' | 'openiti' | 'drive_dump' (default 'shamela_mcp')",
+      book_ids: "string[] (optional)",
+      query: "string (optional)",
+      max_pages: "number (default 300)",
+      formats: "('jsonl' | 'parquet' | 'markdown' | 'obsidian' | 'epub')[] (default ['jsonl', 'markdown'])",
+      embed_bge_m3: "boolean (default false, recommends t4)",
+    },
+    outputs: [
+      "corpus.jsonl / .parquet",
+      "markdown / obsidian vault",
+      "index_manifest.json",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+  },
+  {
+    name: "lab_morphology_semantics",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "l4"],
+    description:
+      "Wave 2 (Meja A — Sharf & Nahwu): CAMeL Tools, CAMeLBERT-CA, Stanza, bge-m3 + FAISS semantic evolution (2H–9H) & morphological disambiguation.",
+    params_schema: {
+      target_root: "string",
+      century_range: "[number, number]",
+    },
+    outputs: ["results.parquet", "report.pdf", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+  },
+  {
+    name: "lab_acoustic_phonetics",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4"],
+    description:
+      "Wave 2 (Meja B — 'Ilm al-Ashwat): Parselmouth (Praat), Librosa, Wav2Vec2-XLSR-Arabic for F1/F2/F3 formants, mad/harakah ms, VOT & spectrograms.",
+    params_schema: {
+      measure_vot: "boolean (default true)",
+      export_textgrid: "boolean (default true)",
+    },
+    outputs: ["measurements.csv", "*.TextGrid", "preview_chart.png", "report.pdf", "SUMMARY_FOR_GEMINI.md"],
+  },
+  {
+    name: "lab_arudh_stylometry",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "l4"],
+    description:
+      "Wave 2 (Meja C — 'Arudh & Forensik): Byte-level ByT5 taqti' 'arudhi + scikit-learn stylometry (tahqiq al-nisbah).",
+    params_schema: {
+      task: "'arudh' | 'stylometry' | 'both'",
+    },
+    outputs: ["analysis.json", "preview_chart.png", "report.pdf", "SUMMARY_FOR_GEMINI.md"],
+  },
+
+  // Zone 4: AI Training & Open Experimentation
+  {
+    name: "bootstrap_hub",
+    zone: "ai",
+    zone_label: "AI Training & Open Experimentation",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu", "t4"],
+    description:
+      "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree, pre-warms core .tar.zst caches, and optionally fetches OpenITI metadata.",
+    params_schema: {
+      warm_caches: "string[] (optional, e.g. ['whisper', 'camel'])",
+      fetch_openiti_meta: "boolean (default false)",
+    },
+    outputs: ["bootstrap_report.json", "SUMMARY_FOR_GEMINI.md"],
+  },
+  {
+    name: "custom_script",
+    zone: "ai",
+    zone_label: "AI Training & Open Experimentation",
+    wave: 1,
+    runnable: true,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu", "cpu_highram", "t4", "l4", "a100"],
+    description:
+      "Full Python escape hatch (<= 64 KB) with automatic PYTHONPATH=/tmp/custom_modules and automatic /tmp/job_output/ upload.",
+    params_schema: {
+      custom_code: "string (required, <= 64 KB)",
+      pip_packages: "string[] (optional)",
+      needs_hf_token: "boolean (default false)",
+    },
+    outputs: ["all files in /tmp/job_output/", "SUMMARY_FOR_GEMINI.md"],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
+  {
+    name: "finetune_model",
+    zone: "ai",
+    zone_label: "AI Training & Open Experimentation",
+    wave: 2,
+    runnable: false,
+    default_gpu_profile: "l4",
+    recommended_profiles: ["l4", "a100"],
+    description:
+      "Wave 2: Unsloth QLoRA or ByT5 fine-tuning saving checkpoints & final adapter into Drive:/Colab-Hub/models/.",
+    params_schema: {
+      base_model: "string",
+      model_name: "string",
+      epochs: "number (default 3)",
+    },
+    outputs: ["adapter in Colab-Hub/models/", "loss_curve preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+  },
+] as const;
+
+const RECIPE_MAP = new Map<string, RecipeDefinition>(
+  RECIPES.map((r) => [r.name, r])
+);
+
+export function getRecipe(name: string): RecipeDefinition | undefined {
+  return RECIPE_MAP.get(name);
+}
+
+export function listCapabilities(
+  zone?: string,
+  recipe?: string
+): {
+  zones: Array<{ id: RecipeZone; label: string }>;
+  recipes: RecipeDefinition[];
+} {
+  let filtered = [...RECIPES];
+  if (zone) {
+    filtered = filtered.filter((r) => r.zone === zone);
+  }
+  if (recipe) {
+    filtered = filtered.filter((r) => r.name === recipe);
+  }
+  return {
+    zones: [
+      { id: "media", label: "Zone 1: Media, Audio & GPU Restoration" },
+      { id: "docs", label: "Zone 2: Documents, OCR, Publishing & Big Data" },
+      { id: "turats", label: "Zone 3: Arabic & Turats Research" },
+      { id: "ai", label: "Zone 4: AI Training & Open Experimentation" },
+    ],
+    recipes: filtered,
+  };
+}
+
+export function inferRecipeFromFilename(
+  name: string,
+  mimeType: string
+): { recipe: string; gpu_profile: GpuProfile } {
+  if (mimeType === "application/vnd.google-apps.folder") {
+    return { recipe: "ocr_pdf_to_drive", gpu_profile: "t4" };
+  }
+  const lower = name.toLowerCase();
+  const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".")) : "";
+
+  if ([".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"].includes(ext)) {
+    return { recipe: "ocr_pdf_to_drive", gpu_profile: "t4" };
+  }
+  if ([".mp3", ".wav", ".m4a", ".ogg", ".flac", ".opus", ".mp4", ".mkv", ".webm"].includes(ext)) {
+    return { recipe: "audio_lecture_pipeline", gpu_profile: "t4" };
+  }
+  if ([".csv", ".parquet", ".xlsx", ".tsv"].includes(ext)) {
+    return { recipe: "data_crunch", gpu_profile: "cpu_highram" };
+  }
+  if ([".zip", ".bok", ".sqlite", ".db", ".jsonl", ".txt"].includes(ext)) {
+    return { recipe: "shamela_bulk_export", gpu_profile: "cpu" };
+  }
+  return { recipe: "ocr_pdf_to_drive", gpu_profile: "t4" };
+}
