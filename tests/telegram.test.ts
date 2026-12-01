@@ -417,4 +417,100 @@ describe("Interactive Telegram Control Center", () => {
     );
     expect(store.sql.exec<JobRow>(`SELECT * FROM jobs`).one().status).toBe("cancelled");
   });
+
+  it("renders CPU-HR, excludes non-quick-runnable recipes in compact 2-col layout, and auto-updates GPU on recipe switch", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+
+    const openCfgTok = createTgAction(store.sql, {
+      action_type: "quick_run_config",
+      payload: {
+        file_id: "f_pdf",
+        name: "book.pdf",
+        recipe: "ocr_pdf_to_drive",
+        gpu_profile: "t4",
+      },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs: BASE_NOW,
+    });
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_open_cfg",
+            data: `a:${openCfgTok}`,
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW + 10,
+      }
+    );
+
+    const cfgCall = calls.find((c) => c.method === "editMessageText" || c.method === "sendMessage");
+    const kb = (cfgCall?.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    const allTexts = kb.flat().map((b) => b.text);
+
+    expect(allTexts.some((t) => t.includes("CPU-HR"))).toBe(true);
+    expect(allTexts.some((t) => t.includes("download_to_drive"))).toBe(false);
+    expect(allTexts.some((t) => t.includes("bootstrap_hub"))).toBe(false);
+    expect(allTexts.some((t) => t.includes("custom_script"))).toBe(false);
+    // Recipe rows use max 2 columns
+    const recipeRows = kb.slice(2, -1);
+    expect(recipeRows.length).toBeGreaterThan(0);
+    expect(recipeRows.every((row) => row.length <= 2)).toBe(true);
+
+    // Switching recipe from ocr_pdf_to_drive (t4) to shamela_bulk_export auto-switches GPU to cpu
+    const switchTok = createTgAction(store.sql, {
+      action_type: "quick_run_config",
+      payload: {
+        file_id: "f_pdf",
+        name: "book.pdf",
+        recipe: "ocr_pdf_to_drive",
+        gpu_profile: "t4",
+        set_recipe: "shamela_bulk_export",
+      },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs: BASE_NOW + 20,
+    });
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_switch",
+            data: `a:${switchTok}`,
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW + 30,
+      }
+    );
+
+    const previewCall = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop();
+    expect(String(previewCall?.body.text)).toContain("shamela_bulk_export");
+    expect(String(previewCall?.body.text)).toContain("GPU: <b>CPU</b>");
+  });
 });

@@ -76,5 +76,29 @@ describe("4-Zone recipe registry", () => {
       recipe: "ocr_pdf_to_drive",
       gpu_profile: "t4",
     });
+    expect(inferRecipeFromFilename("paper.md", "text/markdown")).toEqual({
+      recipe: "publish_document",
+      gpu_profile: "cpu",
+    });
+    expect(inferRecipeFromFilename("thesis.tex", "application/x-tex")).toEqual({
+      recipe: "publish_document",
+      gpu_profile: "cpu",
+    });
+    expect(inferRecipeFromFilename("manuscript.typ", "text/plain")).toEqual({
+      recipe: "publish_document",
+      gpu_profile: "cpu",
+    });
+    expect(inferRecipeFromFilename("chapter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")).toEqual({
+      recipe: "publish_document",
+      gpu_profile: "cpu",
+    });
+  });
+
+  it("marks param-required recipes as quick_runnable: false", () => {
+    for (const name of ["custom_script", "download_to_drive", "finetune_model", "bootstrap_hub"]) {
+      expect(getRecipe(name)?.quick_runnable).toBe(false);
+    }
+    expect(getRecipe("ocr_pdf_to_drive")?.quick_runnable).not.toBe(false);
+    expect(getRecipe("data_crunch")?.quick_runnable).not.toBe(false);
   });
 });

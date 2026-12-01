@@ -504,6 +504,7 @@ export class OrchestratorCore {
 
       const needsHf =
         s.needs_hf_token === true ||
+        params.needs_hf_token === true ||
         (recipeName === "audio_lecture_pipeline" && params.diarize === true);
       if (needsHf && !this.env.HF_TOKEN) {
         return {

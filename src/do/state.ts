@@ -112,6 +112,7 @@ export function enqueueSubmission(
       }
       const needsHf =
         s.needs_hf_token === true ||
+        mergedParams.needs_hf_token === true ||
         (s.recipe === "audio_lecture_pipeline" && mergedParams.diarize === true)
           ? 1
           : 0;

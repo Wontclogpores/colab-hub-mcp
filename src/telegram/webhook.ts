@@ -55,9 +55,13 @@ interface TgUpdate {
   };
 }
 
-const WAVE1_RECIPES = RECIPES.filter((r) => r.wave === 1 && r.name !== "custom_script").map(
-  (r) => r.name
-);
+function getQuickRunRecipes(): string[] {
+  return RECIPES.filter((r) => r.runnable && r.quick_runnable !== false).map((r) => r.name);
+}
+
+function gpuButtonLabel(g: GpuProfile): string {
+  return g === "cpu_highram" ? "CPU-HR" : g.toUpperCase();
+}
 
 function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
   const auth = getAuthRow(sql);
@@ -267,7 +271,7 @@ async function renderQuickRunPreview(
   const def = getRecipe(payload.recipe);
   const runnable = Boolean(def?.runnable);
   const wave2Notice = !runnable
-    ? `\n⚠️ <b>Recipe Wave 2:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif di Wave 1. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe Wave 1.\n`
+    ? `\n⚠️ <b>Recipe belum aktif:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe aktif.\n`
     : "";
   const highCostBanner =
     payload.gpu_profile === "a100"
@@ -318,33 +322,44 @@ async function renderQuickRunConfig(
     `• File: <code>${escapeHtml(payload.name)}</code>\n` +
     `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${payload.gpu_profile.toUpperCase()}</b>`;
 
-  const gpus: GpuProfile[] = ["cpu", "t4", "l4", "a100"];
-  const gpuRow: InlineButton[] = gpus.map((g) => {
-    const tok = createTgAction(deps.sql, {
-      action_type: "quick_run_config",
-      payload: { ...payload, set_gpu: g },
-      one_time: false,
-      ttl_ms: 900_000,
-      nowMs,
-    });
-    return { text: g === payload.gpu_profile ? `✓ ${g.toUpperCase()}` : g.toUpperCase(), callback_data: `a:${tok}` };
-  });
+  const gpuGroups: GpuProfile[][] = [
+    ["cpu", "cpu_highram"],
+    ["t4", "l4", "a100"],
+  ];
+  const gpuRows: InlineButton[][] = gpuGroups.map((group) =>
+    group.map((g) => {
+      const tok = createTgAction(deps.sql, {
+        action_type: "quick_run_config",
+        payload: { ...payload, set_gpu: g },
+        one_time: false,
+        ttl_ms: 900_000,
+        nowMs,
+      });
+      const lbl = gpuButtonLabel(g);
+      return { text: g === payload.gpu_profile ? `✓ ${lbl}` : lbl, callback_data: `a:${tok}` };
+    })
+  );
 
-  const recipeRows: InlineButton[][] = WAVE1_RECIPES.map((r) => {
-    const tok = createTgAction(deps.sql, {
-      action_type: "quick_run_config",
-      payload: { ...payload, set_recipe: r },
-      one_time: false,
-      ttl_ms: 900_000,
-      nowMs,
-    });
-    return [
-      {
-        text: truncateLabel(r === payload.recipe ? `✓ ${r}` : r, 48),
-        callback_data: `a:${tok}`,
-      },
-    ];
-  });
+  const quickRecipes = getQuickRunRecipes();
+  const recipeRows: InlineButton[][] = [];
+  for (let i = 0; i < quickRecipes.length; i += 2) {
+    const pair = quickRecipes.slice(i, i + 2);
+    recipeRows.push(
+      pair.map((r) => {
+        const tok = createTgAction(deps.sql, {
+          action_type: "quick_run_config",
+          payload: { ...payload, set_recipe: r },
+          one_time: false,
+          ttl_ms: 900_000,
+          nowMs,
+        });
+        return {
+          text: truncateLabel(r === payload.recipe ? `✓ ${r}` : r, 24),
+          callback_data: `a:${tok}`,
+        };
+      })
+    );
+  }
 
   const backTok = createTgAction(deps.sql, {
     action_type: "quick_run_preview",
@@ -356,7 +371,7 @@ async function renderQuickRunConfig(
 
   await deps.tg.upsertMenuMessage(
     text,
-    [gpuRow, ...recipeRows, [{ text: "⬅️ Kembali ke Konfirmasi", callback_data: `a:${backTok}` }]],
+    [...gpuRows, ...recipeRows, [{ text: "⬅️ Kembali ke Konfirmasi", callback_data: `a:${backTok}` }]],
     { forceNew: false, nowMs }
   );
 }
@@ -601,14 +616,19 @@ export async function handleTelegramWebhook(
 
       if (peek.action_type === "quick_run_config") {
         await deps.tg.answerCallbackQuery(cq.id);
-        const updatedGpu =
-          typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu)
-            ? payload.set_gpu
-            : isValidGpuProfile(String(payload.gpu_profile))
-              ? (String(payload.gpu_profile) as GpuProfile)
-              : "t4";
         const updatedRecipe =
           typeof payload.set_recipe === "string" ? payload.set_recipe : String(payload.recipe);
+        const updatedGpu: GpuProfile =
+          typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu)
+            ? payload.set_gpu
+            : typeof payload.set_recipe === "string"
+              ? (getRecipe(updatedRecipe)?.default_gpu_profile ??
+                (isValidGpuProfile(String(payload.gpu_profile))
+                  ? (String(payload.gpu_profile) as GpuProfile)
+                  : "t4"))
+              : isValidGpuProfile(String(payload.gpu_profile))
+                ? (String(payload.gpu_profile) as GpuProfile)
+                : "t4";
 
         const nextPayload = {
           file_id: String(payload.file_id),

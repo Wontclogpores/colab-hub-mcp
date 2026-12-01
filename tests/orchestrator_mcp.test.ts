@@ -475,4 +475,31 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     expect(sumRes.isError).toBe(false);
     expect(JSON.stringify(sumRes.data)).toContain("CUDA OOM");
   });
+
+  it("honors params.needs_hf_token === true for fail-fast validation and SQLite needs_hf_token flag", async () => {
+    seedValidOAuth(store);
+    const noHfCore = makeCore(makeEnv({ HF_TOKEN: undefined }));
+    const blocked = await noHfCore.callMcpTool("submit_colab_job", {
+      name: "Gated HF via params",
+      recipe: "custom_script",
+      gpu_profile: "cpu",
+      custom_code: "print('hi')",
+      recipe_params: { needs_hf_token: true },
+    });
+    expect(blocked.isError).toBe(true);
+    expect(JSON.stringify(blocked.data)).toContain("HF_TOKEN");
+
+    const okCore = makeCore(makeEnv({ HF_TOKEN: "hf_secret_ok" }));
+    const ok = await okCore.callMcpTool("submit_colab_job", {
+      name: "Gated HF via params ok",
+      recipe: "custom_script",
+      gpu_profile: "cpu",
+      custom_code: "print('hi')",
+      recipe_params: { needs_hf_token: true },
+    });
+    expect(ok.isError).toBe(false);
+    const jobId = (ok.data as { jobs: Array<{ job_id: string }> }).jobs[0]!.job_id;
+    const row = store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", jobId).one();
+    expect(row.needs_hf_token).toBe(1);
+  });
 });

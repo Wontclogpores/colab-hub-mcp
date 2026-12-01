@@ -6,6 +6,7 @@ export interface RecipeDefinition {
   zone_label: string;
   wave: 1 | 2;
   runnable: boolean;
+  quick_runnable?: boolean;
   default_gpu_profile: GpuProfile;
   recommended_profiles: GpuProfile[];
   description: string;
@@ -22,6 +23,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "Media, Audio & GPU Restoration",
     wave: 1,
     runnable: true,
+    quick_runnable: false,
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu"],
     description:
@@ -216,6 +218,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "AI Training & Open Experimentation",
     wave: 1,
     runnable: true,
+    quick_runnable: false,
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu", "t4"],
     description:
@@ -232,6 +235,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "AI Training & Open Experimentation",
     wave: 1,
     runnable: true,
+    quick_runnable: false,
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu", "cpu_highram", "t4", "l4", "a100"],
     description:
@@ -250,6 +254,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "AI Training & Open Experimentation",
     wave: 2,
     runnable: false,
+    quick_runnable: false,
     default_gpu_profile: "l4",
     recommended_profiles: ["l4", "a100"],
     description:
@@ -314,6 +319,9 @@ export function inferRecipeFromFilename(
   }
   if ([".csv", ".parquet", ".xlsx", ".tsv"].includes(ext)) {
     return { recipe: "data_crunch", gpu_profile: "cpu_highram" };
+  }
+  if ([".md", ".markdown", ".tex", ".typ", ".docx"].includes(ext)) {
+    return { recipe: "publish_document", gpu_profile: "cpu" };
   }
   if ([".zip", ".bok", ".sqlite", ".db", ".jsonl", ".txt"].includes(ext)) {
     return { recipe: "shamela_bulk_export", gpu_profile: "cpu" };

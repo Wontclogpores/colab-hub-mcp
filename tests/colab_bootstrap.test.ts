@@ -246,4 +246,41 @@ describe("Base64 detached bootstrap generator", () => {
     expect(py).toContain("recipes/custom_script.py");
     expect(py).toContain("start_new_session=True");
   });
+
+  it("downloads runner/reporting.py and dynamic per-recipe constraints file", () => {
+    const cfg: BootstrapConfig = {
+      job_id: "job_w2",
+      job_secret: "sec",
+      worker_base_url: "https://hub.example.workers.dev",
+      recipe: "data_crunch",
+      params: {},
+      drive_input: "inbox/data.csv",
+      drive_folder_ids: {
+        root: "f_root",
+        inbox: "f_inbox",
+        outputs: "f_out",
+        cache: "f_cache",
+        corpora: "f_corp",
+        models: "f_mod",
+        custom_modules: "f_cmod",
+        job_output: "f_job",
+      },
+      resume_from_checkpoint: false,
+      max_runtime_sec: 5400,
+      cache_hf_to_drive: true,
+      recipe_repo_raw_url: "https://raw.githubusercontent.com/o/r/main",
+    };
+
+    const py = buildBootstrapPython(cfg, {
+      recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main",
+    });
+
+    expect(py).toContain("_dl('runner/reporting.py', '/tmp/colab_hub/runner/reporting.py')");
+    expect(py).toContain(
+      "_dl('recipes/constraints/data_crunch.txt', '/tmp/colab_hub/recipes/constraints/data_crunch.txt', optional=True)"
+    );
+    expect(py).toContain("recipes/constraints/common.txt");
+    expect(py).toContain("recipes/constraints/ocr.txt");
+    expect(py).toContain("recipes/constraints/audio.txt");
+  });
 });
