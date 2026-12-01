@@ -1,0 +1,95 @@
+export interface BootstrapDriveFolders {
+  root: string;
+  inbox: string;
+  outputs: string;
+  cache: string;
+  corpora: string;
+  models: string;
+  custom_modules: string;
+  job_output: string;
+}
+
+export interface BootstrapConfig {
+  job_id: string;
+  job_secret: string;
+  worker_base_url: string;
+  recipe: string;
+  params: Record<string, unknown>;
+  drive_input: string | null;
+  drive_folder_ids: BootstrapDriveFolders;
+  resume_from_checkpoint: boolean;
+  max_runtime_sec: number;
+  cache_hf_to_drive: boolean;
+  recipe_repo_raw_url: string;
+}
+
+function utf8ToBase64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function pyQuote(s: string): string {
+  return JSON.stringify(s);
+}
+
+export function buildBootstrapPython(
+  config: BootstrapConfig,
+  opts: { recipeRepoRawUrl: string; githubToken?: string }
+): string {
+  const baseUrl = opts.recipeRepoRawUrl.replace(/\/+$/, "");
+  const cfgB64 = utf8ToBase64(JSON.stringify(config));
+  const safeRecipe = config.recipe.replace(/[^a-z0-9_]/gi, "");
+  const hasGh = Boolean(opts.githubToken && opts.githubToken.trim());
+
+  const lines: string[] = [
+    "import base64, os, subprocess, urllib.request",
+    "os.makedirs('/tmp/colab_hub/runner', exist_ok=True)",
+    "os.makedirs('/tmp/colab_hub/recipes/constraints', exist_ok=True)",
+    `_CFG_B64 = "${cfgB64}"`,
+    "with open('/tmp/job_config.json', 'wb') as _f:",
+    "    _f.write(base64.b64decode(_CFG_B64))",
+    `_BASE = ${pyQuote(baseUrl)}`,
+  ];
+
+  if (hasGh) {
+    lines.push(`_gh_tok = ${pyQuote(opts.githubToken!)}`);
+    lines.push("def _dl(rel, dst, optional=False):");
+    lines.push("    req = urllib.request.Request(f'{_BASE}/{rel}', headers={'Authorization': f'Bearer {_gh_tok}'})");
+    lines.push("    try:");
+    lines.push("        with urllib.request.urlopen(req, timeout=20) as r, open(dst, 'wb') as out:");
+    lines.push("            out.write(r.read())");
+    lines.push("    except Exception:");
+    lines.push("        if not optional: raise");
+  } else {
+    lines.push("def _dl(rel, dst, optional=False):");
+    lines.push("    try:");
+    lines.push("        with urllib.request.urlopen(f'{_BASE}/{rel}', timeout=20) as r, open(dst, 'wb') as out:");
+    lines.push("            out.write(r.read())");
+    lines.push("    except Exception:");
+    lines.push("        if not optional: raise");
+  }
+
+  lines.push("_dl('runner/colab_runner.py', '/tmp/colab_hub/runner/colab_runner.py')");
+  lines.push("_dl('runner/drive_io.py', '/tmp/colab_hub/runner/drive_io.py')");
+  lines.push("_dl('runner/uv_env.py', '/tmp/colab_hub/runner/uv_env.py')");
+  lines.push(`_dl('recipes/${safeRecipe}.py', '/tmp/colab_hub/recipes/${safeRecipe}.py')`);
+  lines.push("_dl('recipes/constraints/common.txt', '/tmp/colab_hub/recipes/constraints/common.txt', optional=True)");
+  lines.push("_dl('recipes/constraints/ocr.txt', '/tmp/colab_hub/recipes/constraints/ocr.txt', optional=True)");
+  lines.push("_dl('recipes/constraints/audio.txt', '/tmp/colab_hub/recipes/constraints/audio.txt', optional=True)");
+
+  if (hasGh) {
+    lines.push("del _gh_tok");
+  }
+
+  lines.push("del _CFG_B64");
+  lines.push("_log = open('/tmp/job.log', 'w', encoding='utf-8')");
+  lines.push("subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, stdout=_log, stderr=subprocess.STDOUT)");
+  lines.push("print('BOOTSTRAP_OK')");
+
+  return lines.join("\n");
+}

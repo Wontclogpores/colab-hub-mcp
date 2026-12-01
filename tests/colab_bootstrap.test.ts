@@ -1,0 +1,148 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { createMockSqlStorage, type MockDoSqlite } from "./helpers/sqlite_do";
+import { initSchema } from "../src/do/schema";
+import { ColabClient } from "../src/colab/client";
+import { buildBootstrapPython, type BootstrapConfig } from "../src/colab/bootstrap";
+
+const BASE_NOW = 1_700_000_000_000;
+
+describe("Official Colab MCP JSON-RPC client", () => {
+  let store: MockDoSqlite;
+
+  beforeEach(() => {
+    store = createMockSqlStorage();
+    initSchema(store.sql);
+  });
+
+  it("caches list_runtime_specs for 1 hour, maps aliases, and falls back to static profiles on error", async () => {
+    let calls = 0;
+    const mockFetch: typeof fetch = async () => {
+      calls++;
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  specs: [
+                    { variant: "DEFAULT", accelerator: "NONE", shape: "STANDARD" },
+                    { variant: "DEFAULT", accelerator: "NONE", shape: "HIGHMEM" },
+                    { variant: "GPU", accelerator: "NVIDIA_TESLA_T4", shape: "STANDARD" },
+                    { variant: "GPU", accelerator: "NVIDIA_L4", shape: "HIGHMEM" },
+                    { variant: "GPU", accelerator: "NVIDIA_A100_80GB", shape: "HIGHMEM" },
+                  ],
+                }),
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const client = new ColabClient(mockFetch);
+    const first = await client.listRuntimeSpecs("at_1", store.sql, { nowMs: BASE_NOW });
+    const second = await client.listRuntimeSpecs("at_1", store.sql, { nowMs: BASE_NOW + 60_000 });
+    expect(calls).toBe(1);
+    expect(first.stale).toBe(false);
+    expect(second.specs.length).toBe(5);
+
+    const t4Spec = await client.resolveRuntimeSpec("t4", "at_1", store.sql, BASE_NOW + 60_000);
+    expect(t4Spec.ok).toBe(true);
+    if (t4Spec.ok) expect(JSON.stringify(t4Spec.spec)).toContain("T4");
+
+    // Fallback when cold and Colab returns HTML 502
+    const freshStore = createMockSqlStorage();
+    initSchema(freshStore.sql);
+    const failClient = new ColabClient(async () => new Response("<html>502</html>", { status: 502 }));
+    const fallback = await failClient.listRuntimeSpecs("at_1", freshStore.sql, { nowMs: BASE_NOW });
+    expect(fallback.stale).toBe(true);
+    expect(fallback.available_profiles).toEqual(["cpu", "cpu_highram", "t4", "l4", "a100"]);
+  });
+
+  it("treats delete_runtime 404/NOT_FOUND as deleted, 401 as auth_expired, and 502/503 as retryable_error", async () => {
+    const c404 = new ColabClient(async () => new Response("Not Found", { status: 404 }));
+    expect(await c404.deleteRuntime("at_1", "runtimes/r1")).toBe("deleted");
+
+    const cRpcNotFound = new ColabClient(async () =>
+      new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "NOT_FOUND: runtime gone" } }),
+        { status: 200 }
+      )
+    );
+    expect(await cRpcNotFound.deleteRuntime("at_1", "runtimes/r1")).toBe("deleted");
+
+    const c401 = new ColabClient(async () => new Response("Unauthorized", { status: 401 }));
+    expect(await c401.deleteRuntime("at_1", "runtimes/r1")).toBe("auth_expired");
+
+    const c502 = new ColabClient(async () => new Response("<html>502 Bad Gateway</html>", { status: 502 }));
+    expect(await c502.deleteRuntime("at_1", "runtimes/r1")).toBe("retryable_error");
+  });
+
+  it("aborts execute_code cleanly when timeoutMs expires", async () => {
+    const slowClient = new ColabClient(async (_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    });
+
+    const res = await slowClient.executeCode("at_1", "runtimes/r1", "print(1)", 40);
+    expect(res.ok).toBe(false);
+    expect(res.timedOut).toBe(true);
+  });
+});
+
+describe("Base64 detached bootstrap generator", () => {
+  it("base64-encodes Arabic/LaTeX/triple-quote custom_code safely and scrubs GITHUB_TOKEN before spawn", () => {
+    const cfg: BootstrapConfig = {
+      job_id: "job_test1",
+      job_secret: "raw_secret_xyz",
+      worker_base_url: "https://hub.example.workers.dev",
+      recipe: "custom_script",
+      params: {
+        title: 'كتاب "الخصائص" \\textbf{عربي}',
+        custom_code: 'x = """triple quotes \\n عربي"""\nprint(x)',
+      },
+      drive_input: "inbox/test.pdf",
+      drive_folder_ids: {
+        root: "f_root",
+        inbox: "f_inbox",
+        outputs: "f_out",
+        cache: "f_cache",
+        corpora: "f_corp",
+        models: "f_mod",
+        custom_modules: "f_cmod",
+        job_output: "f_job",
+      },
+      resume_from_checkpoint: false,
+      max_runtime_sec: 5400,
+      cache_hf_to_drive: true,
+      recipe_repo_raw_url: "https://raw.githubusercontent.com/o/r/main",
+    };
+
+    const py = buildBootstrapPython(cfg, {
+      recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main",
+      githubToken: "ghp_super_secret_token",
+    });
+
+    // Extract base64 string from bootstrap and verify UTF-8 round-trip
+    const m = py.match(/_CFG_B64\s*=\s*"([A-Za-z0-9+/=]+)"/);
+    expect(m?.[1]).toBeTruthy();
+    const decodedJson = Buffer.from(m![1]!, "base64").toString("utf-8");
+    const parsed = JSON.parse(decodedJson) as BootstrapConfig;
+    expect(parsed.params.custom_code).toBe(cfg.params.custom_code);
+    expect(parsed.params.title).toBe(cfg.params.title);
+    expect(decodedJson).not.toContain("ghp_super_secret_token");
+
+    // GITHUB_TOKEN used in memory and deleted BEFORE subprocess.Popen
+    const delIdx = py.indexOf("del _gh_tok");
+    const popenIdx = py.indexOf("subprocess.Popen");
+    expect(delIdx).toBeGreaterThan(-1);
+    expect(popenIdx).toBeGreaterThan(delIdx);
+    expect(py).toContain("recipes/custom_script.py");
+    expect(py).toContain("start_new_session=True");
+  });
+});
