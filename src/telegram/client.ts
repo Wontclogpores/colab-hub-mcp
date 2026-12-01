@@ -60,7 +60,7 @@ export class TelegramClient {
   constructor(
     private readonly env: Env,
     private readonly sql: SqlStorageLike,
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
   ) {
     this.apiBase = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
     this.chatId = env.TELEGRAM_CHAT_ID;

@@ -75,7 +75,7 @@ export class OrchestratorCore {
     private readonly tx: TxRunner,
     private readonly alarm: AlarmAdapter,
     initialBaseUrl: string,
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
     private readonly nowFn: () => number = () => Date.now()
   ) {
     this.drive = new DriveClient(sql, fetchImpl);

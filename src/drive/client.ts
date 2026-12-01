@@ -71,7 +71,7 @@ export class DriveClient {
 
   constructor(
     private readonly sql: SqlStorageLike,
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
   ) {}
 
   private authHeaders(accessToken: string, extra?: Record<string, string>): HeadersInit {

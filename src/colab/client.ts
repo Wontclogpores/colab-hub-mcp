@@ -78,7 +78,9 @@ function matchProfileSpec(
 export class ColabClient {
   private rpcId = 1;
 
-  constructor(private readonly fetchImpl: typeof fetch = fetch) {}
+  constructor(
+    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
+  ) {}
 
   private async callTool(
     accessToken: string,

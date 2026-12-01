@@ -119,7 +119,7 @@ export async function handleGoogleOAuthCallback(
   sql: SqlStorageLike,
   tx: TxRunner,
   nowMs = Date.now(),
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
 ): Promise<{ response: Response; resumedJobs: number }> {
   const url = new URL(req.url);
   const clearCookie = `${OAUTH_STATE_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google/callback; Max-Age=0`;
@@ -266,7 +266,7 @@ export async function getValidGoogleAccessToken(
   env: Env,
   sql: SqlStorageLike,
   nowMs = Date.now(),
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init)
 ): Promise<TokenResult> {
   const row: OAuthTokenRow | null = getAuthRow(sql);
   if (!row) {
