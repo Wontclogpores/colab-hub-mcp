@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "colab-hub-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORCHESTRATOR",
+        "class_name": "JobOrchestratorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["JobOrchestratorDO"]
+    }
+  ],
+  "vars": {
+    "RECIPE_REPO_RAW_URL": "https://raw.githubusercontent.com/OWNER/colab-hub-mcp/main",
+    "MAX_CONCURRENT_GPU": "1",
+    "MAX_CONCURRENT_CPU": "2",
+    "DEFAULT_MAX_RUNTIME_MINUTES": "90",
+    "CACHE_HF_TO_DRIVE": "true"
+  }
+}

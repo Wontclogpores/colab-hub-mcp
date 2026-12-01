@@ -1,0 +1,98 @@
+# Referensi MCP Tools & HTTP API — Colab-Hub
+
+## 1. Streamable HTTP MCP Endpoint
+
+| Rute | Autentikasi | Klien |
+| :--- | :--- | :--- |
+| `POST /mcp/<MCP_PATH_SECRET>` | Path secret (constant-time SHA-256 compare) | Gemini Chat (URL-only Custom Streamable HTTP MCP) |
+| `POST /mcp` | Header `Authorization: Bearer <MCP_PATH_SECRET>` | CLI / Klien MCP kustom |
+
+### Kepatuhan Protokol Streamable HTTP (JSON-RPC 2.0)
+- `POST` dengan `method: "initialize"` → mengembalikan `protocolVersion: "2025-03-26"`, `serverInfo: { name: "colab-hub-mcp", version: "1.0.0" }`.
+- `POST` dengan `method: "notifications/*"` atau tanpa field `id` → **`202 Accepted`** (body kosong).
+- `GET` → **`405 Method Not Allowed`** (`Allow: POST, DELETE, OPTIONS`).
+- `DELETE` → **`204 No Content`**.
+- `OPTIONS` → **`204 No Content`** dengan header CORS standar.
+- Secret salah / malformed percent-encoding → **`401 Unauthorized`**.
+- Body JSON `null` / array / primitif → JSON-RPC error **`-32600 Invalid Request`**.
+
+---
+
+## 2. Daftar Lengkap 8 Anti-Timeout MCP Tools
+
+### 1. `list_capabilities` *(Latensi: `<5 ms`)*
+Mengembalikan katalog 13 recipe (6 aktif Wave 1 + 7 roadmap Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan.
+- **Parameter:**
+  - `zone?: "media" | "docs" | "turats" | "ai"`
+  - `recipe?: string`
+
+### 2. `list_gpu_profiles` *(Latensi: `<10 ms` cached 1 jam)*
+Mengembalikan profil hardware Colab Pro dari `list_runtime_specs`. Jika cache dingin dan OAuth belum aktif/gagal, jatuh kembali (*fallback*) ke daftar profil statis (`cpu`, `cpu_highram`, `t4`, `l4`, `a100`) dengan flag `stale: true`.
+- **Parameter:**
+  - `refresh?: boolean` (default `false`)
+
+### 3. `list_drive_files` *(Latensi: `~300 ms`)*
+Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = false`).
+- **Parameter:**
+  - `area?: "inbox" | "outputs" | "corpora" | "models" | "custom_modules" | "root" | <DriveFolderID>` (default `"inbox"`)
+  - `subpath?: string` — subfolder relatif di dalam `area` (mis. `"openiti"` di dalam `corpora`)
+  - `query?: string` — filter substring nama file
+  - `limit?: number` — default `20`, maksimal `50`
+
+### 4. `submit_colab_job` *(Latensi: **`<150 ms`**)*
+Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
+- **Parameter (Single Job):**
+  - `name: string` *(wajib)*
+  - `recipe: string` — salah satu recipe Wave 1 (`bootstrap_hub`, `shamela_bulk_export`, `download_to_drive`, `ocr_pdf_to_drive`, `audio_lecture_pipeline`, `custom_script`)
+  - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "l4" | "a100"`
+  - `recipe_params?: object`
+  - `custom_code?: string` — wajib jika `recipe = "custom_script"` (maks **64 KB**)
+  - `needs_hf_token?: boolean` — otomatis `true` jika `audio_lecture_pipeline` dengan `diarize: true` (fail-fast jika secret `HF_TOKEN` belum disetel)
+  - `drive_input?: string` — Drive ID, URL `drive.google.com`, atau path relatif (`"inbox/file.pdf"`)
+  - `output_subpath?: string` — subfolder kustom di bawah `Colab-Hub/outputs/` (mendukung nested path seperti `"turats/run1"`)
+  - `max_runtime_minutes?: number` — dibatasi `5..360`, default `90`
+  - `confirm_high_cost?: boolean` — wajib `true` jika memakai `a100` atau `max_runtime_minutes > 120` (jika belum, mengembalikan `isError: false` dengan `requires_confirmation: true`)
+- **Parameter (Pipeline Multi-Tahap):**
+  - `stages: Stage[]` (1–5 tahap; tahap `i > 0` otomatis mendapat `depends_on_job_id` ke tahap `i - 1` dan default `drive_input: "$PREV_OUTPUT"`).
+- **Batas Payload:** `custom_code <= 64 KB`, `params_json <= 80 KB`, `stages.length <= 5`.
+
+### 5. `get_job_status` *(Latensi: `<10 ms`)*
+Membaca status job/pipeline dari SQLite lokal DO (selalu menyembunyikan isi `custom_code` agar respons tidak membengkak). Jika parameter kosong, mengembalikan 10 job terakhir beserta utilisasi pool (`gpu` & `cpu`).
+- **Parameter:**
+  - `job_id?: string`
+  - `pipeline_id?: string`
+
+### 6. `get_job_logs` *(Latensi: `<10 ms`, atau ≤ 5 detik dengan `live_tail`)*
+Mengambil log tersimpan di DO SQLite (maks 100 entri terakhir per job).
+- **Parameter:**
+  - `job_id: string` *(wajib)*
+  - `limit?: number` (default `30`, maks `100`)
+  - `live_tail?: boolean` — jika `true` dan job sedang `running`, mengambil 40 baris terakhir `/tmp/job.log` lewat `execute_code` dengan hard timeout `AbortController` 5 detik (fallback bersih ke log SQLite jika sibuk).
+
+### 7. `read_job_summary` *(Latensi: `~400 ms`)*
+Membaca `SUMMARY_FOR_GEMINI.md` langsung via `jobs.summary_file_id` menggunakan Drive API `Range: bytes=0-65535` (maks 64 KB). Jika job gagal tanpa file ringkasan, otomatis mengembalikan `error_msg` + 20 baris log terakhir dari SQLite.
+- **Parameter:**
+  - `job_id: string` *(wajib)*
+
+### 8. `control_job` *(Latensi: **`<100 ms`**)*
+Kontrol terpadu untuk pembatalan dan pelanjutan dari checkpoint:
+- **Parameter:**
+  - `job_id: string` *(wajib)*
+  - `action: "cancel" | "resume"` *(wajib)*
+- **Perilaku `cancel`:** Membatalkan job (`queued`/`awaiting_auth`/`blocked_by_failure` → langsung `cancelled`; `running` → `cancelled` + `pending_delete` + revokasi `job_secret_hash`; in-flight `starting` → `cancelling`), menandai tahap lanjutan menjadi `blocked_by_failure`, dan menjadwalkan teardown asinkron. Idempoten jika dipanggil lebih dari sekali.
+- **Perilaku `resume`:** Menolak jika parent stage belum `completed` (`parent_not_completed`) atau teardown runtime lama masih berjalan (`cleanup_in_progress`). Mengatur `resume_from_checkpoint = 1`, mempertahankan `drive_output_folder_id` lama agar runner membaca `_checkpoint.json`, dan membuka kembali tahap `blocked_by_failure` ke `queued`.
+
+---
+
+## 3. Endpoint HTTP Worker Lainnya
+
+| Method & Path | Autentikasi | Fungsi |
+| :--- | :--- | :--- |
+| `GET /health` | Publik | Liveness check (`{"ok":true,"service":"colab-hub-mcp"}`). |
+| `POST /admin/telegram/setup` | `Authorization: Bearer <ADMIN_SECRET>` | Mendaftarkan webhook Telegram, slash commands, & mengirim link OAuth 1-klik ke Telegram. |
+| `POST /admin/auth-link` | `Authorization: Bearer <ADMIN_SECRET>` | Menghasilkan & mengirim link Re-Auth Google 1-klik baru ke Telegram. |
+| `GET /auth/google?exp=...&sig=...` | HMAC-SHA256 (TTL 60m) | Memulai alur Google OAuth dengan cookie `__Host-oauth_state` & DB state 10 menit. |
+| `GET /auth/google/callback` | Cookie + atomic DB CSRF `state` | Menukar `code`, memvalidasi `refresh_token` + kedua scope (`colaboratory`, `drive`), mempromosikan job `awaiting_auth` → `queued`. |
+| `POST /api/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `TELEGRAM_CHAT_ID` | Interactive Telegram Control Center (selalu membalas `200 OK` pasca-auth). |
+| `POST /api/jobs/:id/webhook` | `X-Job-Secret` (SHA-256) | Menerima event `started`, `progress`, `heartbeat`, `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
+| `POST /api/jobs/:id/tokens` | `X-Job-Secret` (SHA-256) | Broker token ephemeral Drive (+ opsional `hf_token` / `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |

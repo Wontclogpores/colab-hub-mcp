@@ -1,0 +1,291 @@
+"""Detached Colab-Hub runner executed inside Google Colab Pro VM."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from drive_io import DriveIO, JobRevokedError
+
+MAX_SUMMARY_BYTES = 65_536
+MAX_PREVIEW_CHART_BYTES = 1_500_000
+HEARTBEAT_INTERVAL_SEC = 180.0
+
+
+@dataclass
+class RecipeContext:
+    job_id: str
+    recipe: str
+    params: Dict[str, Any]
+    input_dir: Path
+    output_dir: Path
+    cache_dir: Path
+    drive_io: DriveIO
+    tokens: Dict[str, str]
+    checkpoint: Dict[str, Any]
+    cache_hf_to_drive: bool
+    save_checkpoint: Callable[[Dict[str, Any]], None]
+    report_progress: Callable[[Optional[int], str, str], None]
+
+
+def _post_webhook(
+    worker_base_url: str,
+    job_id: str,
+    job_secret: str,
+    payload: Dict[str, Any],
+    max_attempts: int = 4,
+    retry_delay_base: float = 2.0,
+) -> None:
+    url = f"{worker_base_url.rstrip('/')}/api/jobs/{urllib.parse.quote(job_id)}/webhook"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    is_critical = payload.get("event") in ("started", "completed", "failed")
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            url,
+            method="POST",
+            data=data,
+            headers={
+                "X-Job-Secret": job_secret,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise JobRevokedError("Webhook returned 401 Unauthorized (job cancelled/timed out)") from e
+            last_err = e
+            if e.code not in (429, 500, 502, 503, 504):
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+
+        if attempt + 1 < max_attempts:
+            time.sleep(retry_delay_base * (2**attempt))
+
+    if is_critical and last_err is not None:
+        raise RuntimeError(f"Gagal mengirim webhook '{payload.get('event')}' setelah {max_attempts} percobaan: {last_err}") from last_err
+
+
+def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
+    summary_path = output_dir / "SUMMARY_FOR_GEMINI.md"
+    if not summary_path.exists():
+        files = [
+            f"- `{p.name}` ({p.stat().st_size} B)"
+            for p in sorted(output_dir.iterdir())
+            if p.is_file() and p.name != "_checkpoint.json"
+        ]
+        summary_path.write_text(
+            f"# Summary — {recipe} ({job_id})\n\n## Output Files\n" + ("\n".join(files) or "- (none)") + "\n",
+            encoding="utf-8",
+        )
+    raw = summary_path.read_bytes()
+    if len(raw) > MAX_SUMMARY_BYTES:
+        notice = "\n\n... (truncated to 64 KB cap — open full output in Google Drive)\n".encode("utf-8")
+        trimmed = raw[: MAX_SUMMARY_BYTES - len(notice)].decode("utf-8", errors="ignore").encode("utf-8")
+        summary_path.write_bytes(trimmed + notice)
+    return summary_path
+
+
+def _load_recipe_module(recipe: str, recipes_dir: Path):
+    safe = "".join(c for c in recipe if c.isalnum() or c == "_")
+    mod_path = recipes_dir / f"{safe}.py"
+    if not mod_path.exists():
+        raise FileNotFoundError(f"Recipe module not found: {mod_path}")
+    spec = importlib.util.spec_from_file_location(f"colab_recipe_{safe}", mod_path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Cannot load recipe module: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_job(
+    config_path: str = "/tmp/job_config.json",
+    recipes_dir: str = "/tmp/colab_hub/recipes",
+    work_root: str = "/tmp",
+    drive_api_base: str = "https://www.googleapis.com/drive/v3",
+    drive_upload_base: str = "https://www.googleapis.com/upload/drive/v3",
+    heartbeat_interval_sec: float = HEARTBEAT_INTERVAL_SEC,
+) -> None:
+    cfg_file = Path(config_path)
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    # Security (H6): unlink job_config.json immediately so job_secret never lingers on disk
+    try:
+        cfg_file.unlink()
+    except OSError:
+        pass
+
+    job_id = str(cfg["job_id"])
+    job_secret = str(cfg["job_secret"])
+    worker_base_url = str(cfg["worker_base_url"])
+    recipe = str(cfg["recipe"])
+    params = dict(cfg.get("params") or {})
+    drive_input = cfg.get("drive_input")
+    folder_ids = dict(cfg["drive_folder_ids"])
+    resume = bool(cfg.get("resume_from_checkpoint", False))
+    cache_hf = bool(cfg.get("cache_hf_to_drive", True))
+
+    # Immediate started heartbeat (~2s after launch, BEFORE uv/cache sync — prevents 3m false kills!)
+    _post_webhook(
+        worker_base_url,
+        job_id,
+        job_secret,
+        {"event": "started", "message": f"Colab runner aktif ({recipe})"},
+    )
+
+    stop_hb = threading.Event()
+    revoked_flag = threading.Event()
+
+    def _hb_loop() -> None:
+        while not stop_hb.wait(heartbeat_interval_sec):
+            try:
+                _post_webhook(worker_base_url, job_id, job_secret, {"event": "heartbeat"})
+            except JobRevokedError:
+                revoked_flag.set()
+                # Terminate process group on POSIX before exiting so child CUDA/Python processes don't linger
+                if os.name == "posix":
+                    try:
+                        os.killpg(0, signal.SIGTERM)
+                    except Exception:
+                        pass
+                os._exit(0)
+            except Exception:
+                pass
+
+    hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+    hb_thread.start()
+
+    work = Path(work_root)
+    input_dir = work / "job_input"
+    output_dir = work / "job_output"
+    cache_dir = work / "lab_cache"
+    custom_mod_dir = work / "custom_modules"
+    for d in (input_dir, output_dir, cache_dir, custom_mod_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    os.environ["HF_HOME"] = str(cache_dir / "hf")
+    os.environ["CAMEL_TOOLS_DATA"] = str(cache_dir / "camel")
+
+    dio = DriveIO(
+        worker_base_url=worker_base_url,
+        job_id=job_id,
+        job_secret=job_secret,
+        drive_folder_ids=folder_ids,
+        drive_api_base=drive_api_base,
+        drive_upload_base=drive_upload_base,
+    )
+
+    def report_progress(pct: Optional[int], message: str, level: str = "info") -> None:
+        _post_webhook(
+            worker_base_url,
+            job_id,
+            job_secret,
+            {
+                "event": "progress",
+                "progress_pct": pct,
+                "message": message,
+                "level": level,
+            },
+        )
+
+    try:
+        dio.ensure_token(force_refresh=True)
+
+        # Download reusable custom user modules and add to PYTHONPATH
+        try:
+            mods = dio.download_custom_modules(custom_mod_dir)
+            if mods and str(custom_mod_dir) not in sys.path:
+                sys.path.insert(0, str(custom_mod_dir))
+                os.environ["PYTHONPATH"] = (
+                    f"{custom_mod_dir}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+                )
+        except Exception:
+            pass
+
+        if drive_input:
+            report_progress(5, f"Mengunduh input dari Drive ({drive_input})...")
+            dio.resolve_and_download_input(str(drive_input), input_dir)
+
+        checkpoint = dio.load_checkpoint() if resume else {}
+
+        ctx = RecipeContext(
+            job_id=job_id,
+            recipe=recipe,
+            params=params,
+            input_dir=input_dir,
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            drive_io=dio,
+            tokens=dict(dio.extra_tokens),
+            checkpoint=checkpoint,
+            cache_hf_to_drive=cache_hf,
+            save_checkpoint=dio.save_checkpoint,
+            report_progress=report_progress,
+        )
+
+        mod = _load_recipe_module(recipe, Path(recipes_dir))
+        mod.run(ctx)
+
+        _cap_summary_file(output_dir, job_id, recipe)
+        report_progress(95, "Mengunggah hasil ke Google Drive...")
+        uploaded = dio.upload_output_dir(output_dir)
+
+        summary_file_id: Optional[str] = None
+        preview_chart_file_id: Optional[str] = None
+        for f in uploaded:
+            if f["name"] == "SUMMARY_FOR_GEMINI.md":
+                summary_file_id = f["drive_id"]
+            if f["name"] == "preview_chart.png" and int(f["size_bytes"]) <= MAX_PREVIEW_CHART_BYTES:
+                preview_chart_file_id = f["drive_id"]
+
+        out_folder_id = folder_ids["job_output"]
+        _post_webhook(
+            worker_base_url,
+            job_id,
+            job_secret,
+            {
+                "event": "completed",
+                "message": f"Selesai ({len(uploaded)} file diunggah)",
+                "summary_file_id": summary_file_id,
+                "preview_chart_file_id": preview_chart_file_id,
+                "result_files": uploaded,
+                "drive_output_folder_id": out_folder_id,
+                "drive_output_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
+            },
+        )
+    except JobRevokedError:
+        return
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1000:]}"
+        try:
+            _post_webhook(
+                worker_base_url,
+                job_id,
+                job_secret,
+                {"event": "failed", "error": err_text[:1500]},
+            )
+        except Exception:
+            pass
+    finally:
+        stop_hb.set()
+
+
+if __name__ == "__main__":
+    run_job()

@@ -1,0 +1,737 @@
+import type {
+  Env,
+  GpuProfile,
+  JobLogRow,
+  JobRow,
+  SqlStorageLike,
+  TxRunner,
+} from "../types";
+import { isValidGpuProfile } from "../types";
+import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
+import { getAuthRow, getPoolOccupancy } from "../do/scheduler";
+import {
+  cancelJobState,
+  consumeOneTimeAction,
+  createTgAction,
+  enqueueSubmission,
+  readTgAction,
+  resumeJobState,
+  stopAllJobsState,
+} from "../do/state";
+import { getRecipe, inferRecipeFromFilename, RECIPES } from "../recipes/registry";
+import type { DriveFileItem } from "../drive/client";
+import {
+  escapeHtml,
+  truncateLabel,
+  type InlineButton,
+  type TelegramClient,
+} from "./client";
+
+export interface TelegramWebhookDeps {
+  sql: SqlStorageLike;
+  tx: TxRunner;
+  tg: TelegramClient;
+  baseUrl: string;
+  scheduleAlarm: () => void | Promise<void>;
+  listInboxFiles?: () => Promise<DriveFileItem[]>;
+  readSummaryText?: (summaryFileId: string) => Promise<string>;
+  fetchLiveLogTail?: (job: JobRow) => Promise<string | null>;
+  nowMs?: number;
+}
+
+interface TgUpdate {
+  message?: {
+    message_id?: number;
+    chat?: { id?: number | string };
+    text?: string;
+  };
+  callback_query?: {
+    id: string;
+    data?: string;
+    message?: {
+      message_id?: number;
+      chat?: { id?: number | string };
+    };
+  };
+}
+
+const WAVE1_RECIPES = RECIPES.filter((r) => r.wave === 1 && r.name !== "custom_script").map(
+  (r) => r.name
+);
+
+function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
+  const auth = getAuthRow(sql);
+  if (!auth) return "Belum terhubung ❌";
+  if (auth.auth_state === "expired") return "Kedaluwarsa (Perlu Re-Auth) ⚠️";
+  const days = Math.max(1, Math.min(7, Math.floor((nowMs - auth.refresh_token_issued_at) / 86_400_000) + 1));
+  return `Hari ke-${days}/7 ✅`;
+}
+
+function makeNavBtn(
+  sql: SqlStorageLike,
+  label: string,
+  view: string,
+  nowMs: number
+): InlineButton {
+  const tok = createTgAction(sql, {
+    action_type: "menu_nav",
+    payload: { view },
+    one_time: false,
+    ttl_ms: 86_400_000,
+    nowMs,
+  });
+  return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
+}
+
+async function renderMainMenu(
+  env: Env,
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const occ = getPoolOccupancy(deps.sql);
+  const queued = deps.sql
+    .exec<{ c: number }>(`SELECT COUNT(*) as c FROM jobs WHERE status IN ('queued', 'awaiting_auth')`)
+    .one().c;
+  const authTxt = formatOAuthStatus(deps.sql, nowMs);
+
+  const text =
+    `🎛️ <b>Colab-Hub Control Center</b>\n` +
+    `• Pool: <b>GPU ${occ.gpu}/${env.MAX_CONCURRENT_GPU}</b> | <b>CPU ${occ.cpu}/${env.MAX_CONCURRENT_CPU}</b>\n` +
+    `• Antrian/Tertunda: <b>${queued}</b>\n` +
+    `• Google OAuth: ${authTxt}`;
+
+  const keyboard: InlineButton[][] = [
+    [
+      makeNavBtn(deps.sql, "📊 Job Aktif & Antrian", "active", nowMs),
+      makeNavBtn(deps.sql, "📥 Inbox Quick Run", "inbox", nowMs),
+    ],
+    [
+      makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
+      makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
+    ],
+    [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
+  ];
+
+  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
+}
+
+async function renderActiveJobs(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const rows = deps.sql
+    .exec<JobRow>(
+      `SELECT * FROM jobs
+       WHERE status IN ('running', 'starting', 'cancelling', 'queued', 'awaiting_auth')
+       ORDER BY created_at ASC LIMIT 8`
+    )
+    .toArray();
+
+  const keyboard: InlineButton[][] = [];
+  let text = `📊 <b>Job Aktif & Antrian (${rows.length})</b>\n`;
+  if (rows.length === 0) {
+    text += `\n<i>Tidak ada job yang sedang berjalan atau antri.</i>`;
+  } else {
+    for (const j of rows) {
+      const pct = typeof j.progress_pct === "number" ? ` [${j.progress_pct}%]` : "";
+      text += `\n• <b>${escapeHtml(j.name)}</b> (<code>${j.id}</code>)\n  ${j.status}${pct} · ${escapeHtml(j.recipe)} @ ${j.gpu_profile.toUpperCase()}`;
+      const logTok = createTgAction(deps.sql, {
+        action_type: "job_action",
+        payload: { job_id: j.id, op: "logs" },
+        one_time: false,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      const stopTok = createTgAction(deps.sql, {
+        action_type: "job_action",
+        payload: { job_id: j.id, op: "cancel" },
+        one_time: false,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      keyboard.push([
+        { text: truncateLabel(`📜 Log ${j.name}`, 24), callback_data: `a:${logTok}` },
+        { text: truncateLabel(`🛑 Stop ${j.name}`, 24), callback_data: `a:${stopTok}` },
+      ]);
+    }
+  }
+  keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
+}
+
+async function renderHistory(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const rows = deps.sql
+    .exec<JobRow>(
+      `SELECT * FROM jobs
+       WHERE status IN ('completed', 'failed', 'timed_out', 'cancelled')
+       ORDER BY COALESCE(finished_at, created_at) DESC LIMIT 5`
+    )
+    .toArray();
+
+  const keyboard: InlineButton[][] = [];
+  let text = `🕒 <b>Riwayat Terakhir (${rows.length})</b>\n`;
+  if (rows.length === 0) {
+    text += `\n<i>Belum ada riwayat job selesai.</i>`;
+  } else {
+    for (const j of rows) {
+      const icon = j.status === "completed" ? "✅" : j.status === "cancelled" ? "🛑" : "❌";
+      text += `\n${icon} <b>${escapeHtml(j.name)}</b> (<code>${j.id}</code>) · ${j.status}`;
+      const rowBtns: InlineButton[] = [];
+      if (j.drive_output_url) {
+        rowBtns.push({ text: truncateLabel(`📂 ${j.name}`, 24), url: j.drive_output_url });
+      }
+      if (j.status !== "completed") {
+        const resTok = createTgAction(deps.sql, {
+          action_type: "job_action",
+          payload: { job_id: j.id, op: "resume" },
+          one_time: false,
+          ttl_ms: 86_400_000,
+          nowMs,
+        });
+        rowBtns.push({ text: "🔁 Resume", callback_data: `a:${resTok}` });
+      }
+      if (rowBtns.length > 0) keyboard.push(rowBtns);
+    }
+  }
+  keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
+}
+
+async function renderInboxList(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  if (!deps.listInboxFiles) {
+    await deps.tg.upsertMenuMessage(
+      `📥 <b>Inbox Quick Run</b>\n\n⚠️ Google Drive belum terhubung. Gunakan /auth terlebih dahulu.`,
+      [[makeNavBtn(deps.sql, "🔑 Hubungkan Google OAuth", "auth", nowMs)]],
+      { forceNew, nowMs }
+    );
+    return;
+  }
+
+  let files: DriveFileItem[];
+  try {
+    files = await deps.listInboxFiles();
+  } catch (err) {
+    await deps.tg.upsertMenuMessage(
+      `📥 <b>Inbox Quick Run</b>\n\n❌ Gagal membaca <code>Drive:/Colab-Hub/inbox/</code>: ${escapeHtml(String(err).slice(0, 200))}`,
+      [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
+      { forceNew, nowMs }
+    );
+    return;
+  }
+
+  const keyboard: InlineButton[][] = [];
+  let text = `📥 <b>Inbox Quick Run (Drive:/Colab-Hub/inbox/)</b>\n`;
+  if (files.length === 0) {
+    text += `\n<i>Inbox kosong. Upload PDF/audio/dataset ke folder Colab-Hub/inbox di Google Drive.</i>`;
+  } else {
+    text += `\nPilih file untuk dijalankan cepat:`;
+    for (const f of files.slice(0, 10)) {
+      const isFolder = f.mimeType === "application/vnd.google-apps.folder";
+      const prefix = isFolder ? "📁 " : "📄 ";
+      const inferred = inferRecipeFromFilename(f.name, f.mimeType);
+      const tok = createTgAction(deps.sql, {
+        action_type: "quick_run_preview",
+        payload: {
+          file_id: f.id,
+          name: f.name,
+          mime_type: f.mimeType,
+          recipe: inferred.recipe,
+          gpu_profile: inferred.gpu_profile,
+        },
+        one_time: false,
+        ttl_ms: 900_000,
+        nowMs,
+      });
+      keyboard.push([{ text: truncateLabel(`${prefix}${f.name}`, 48), callback_data: `a:${tok}` }]);
+    }
+  }
+  keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
+}
+
+async function renderQuickRunPreview(
+  deps: TelegramWebhookDeps,
+  payload: { file_id: string; name: string; recipe: string; gpu_profile: GpuProfile },
+  nowMs: number
+): Promise<void> {
+  const def = getRecipe(payload.recipe);
+  const runnable = Boolean(def?.runnable);
+  const wave2Notice = !runnable
+    ? `\n⚠️ <b>Recipe Wave 2:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif di Wave 1. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe Wave 1.\n`
+    : "";
+  const highCostBanner =
+    payload.gpu_profile === "a100"
+      ? `\n⚠️ <b>HIGH COST (A100):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
+      : "";
+
+  const text =
+    `⚡ <b>Konfirmasi Quick Run</b>\n` +
+    `• File: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
+    `• Recipe: <code>${escapeHtml(payload.recipe)}</code>\n` +
+    `• GPU: <b>${payload.gpu_profile.toUpperCase()}</b>` +
+    wave2Notice +
+    highCostBanner;
+
+  const cfgTok = createTgAction(deps.sql, {
+    action_type: "quick_run_config",
+    payload,
+    one_time: false,
+    ttl_ms: 900_000,
+    nowMs,
+  });
+
+  const keyboard: InlineButton[][] = [];
+  if (runnable) {
+    const confirmTok = createTgAction(deps.sql, {
+      action_type: "quick_run_confirm",
+      payload,
+      one_time: true,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    keyboard.push([{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }]);
+  }
+  keyboard.push([
+    { text: "⚙️ Ganti GPU/Recipe", callback_data: `a:${cfgTok}` },
+    makeNavBtn(deps.sql, "❌ Batal", "inbox", nowMs),
+  ]);
+  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew: false, nowMs });
+}
+
+async function renderQuickRunConfig(
+  deps: TelegramWebhookDeps,
+  payload: { file_id: string; name: string; recipe: string; gpu_profile: GpuProfile },
+  nowMs: number
+): Promise<void> {
+  const text =
+    `⚙️ <b>Pilih GPU / Recipe untuk Quick Run</b>\n` +
+    `• File: <code>${escapeHtml(payload.name)}</code>\n` +
+    `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${payload.gpu_profile.toUpperCase()}</b>`;
+
+  const gpus: GpuProfile[] = ["cpu", "t4", "l4", "a100"];
+  const gpuRow: InlineButton[] = gpus.map((g) => {
+    const tok = createTgAction(deps.sql, {
+      action_type: "quick_run_config",
+      payload: { ...payload, set_gpu: g },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    return { text: g === payload.gpu_profile ? `✓ ${g.toUpperCase()}` : g.toUpperCase(), callback_data: `a:${tok}` };
+  });
+
+  const recipeRows: InlineButton[][] = WAVE1_RECIPES.map((r) => {
+    const tok = createTgAction(deps.sql, {
+      action_type: "quick_run_config",
+      payload: { ...payload, set_recipe: r },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    return [
+      {
+        text: truncateLabel(r === payload.recipe ? `✓ ${r}` : r, 48),
+        callback_data: `a:${tok}`,
+      },
+    ];
+  });
+
+  const backTok = createTgAction(deps.sql, {
+    action_type: "quick_run_preview",
+    payload,
+    one_time: false,
+    ttl_ms: 900_000,
+    nowMs,
+  });
+
+  await deps.tg.upsertMenuMessage(
+    text,
+    [gpuRow, ...recipeRows, [{ text: "⬅️ Kembali ke Konfirmasi", callback_data: `a:${backTok}` }]],
+    { forceNew: false, nowMs }
+  );
+}
+
+async function renderAuthStatus(
+  env: Env,
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const link = await signReauthUrl(deps.baseUrl, env.ADMIN_SECRET, 3600, nowMs);
+  const status = formatOAuthStatus(deps.sql, nowMs);
+  const text =
+    `🔑 <b>Status Google OAuth</b>\n` +
+    `• Status: ${status}\n` +
+    `• Link re-auth 1-klik berlaku 60 menit (menggunakan proteksi CSRF state).`;
+
+  await deps.tg.upsertMenuMessage(
+    text,
+    [
+      [{ text: "🔗 Login / Re-Auth Google (1-Klik)", url: link }],
+      [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
+    ],
+    { forceNew, nowMs }
+  );
+}
+
+async function renderStopAllConfirm(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const count = deps.sql
+    .exec<{ c: number }>(
+      `SELECT COUNT(*) as c FROM jobs WHERE status IN ('starting', 'running', 'queued', 'awaiting_auth')`
+    )
+    .one().c;
+
+  const confirmTok = createTgAction(deps.sql, {
+    action_type: "stop_all_confirm",
+    payload: { count },
+    one_time: true,
+    ttl_ms: 900_000,
+    nowMs,
+  });
+
+  const text =
+    `🚨 <b>Konfirmasi STOP ALL GPUs</b>\n` +
+    `Yakin matikan semua <b>${count}</b> job aktif/antrian/tertunda dan hentikan runtime Colab?`;
+
+  await deps.tg.upsertMenuMessage(
+    text,
+    [
+      [{ text: "🚨 YA, MATIKAN SEMUA", callback_data: `a:${confirmTok}` }],
+      [makeNavBtn(deps.sql, "❌ Batal", "main", nowMs)],
+    ],
+    { forceNew, nowMs }
+  );
+}
+
+export async function handleTelegramWebhook(
+  req: Request,
+  env: Env,
+  deps: TelegramWebhookDeps
+): Promise<Response> {
+  const nowMs = deps.nowMs ?? Date.now();
+  const secretHdr = req.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
+  if (!(await timingSafeEqualStr(secretHdr, env.TELEGRAM_WEBHOOK_SECRET))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  let update: TgUpdate;
+  try {
+    update = (await req.json()) as TgUpdate;
+  } catch {
+    return new Response("OK", { status: 200 });
+  }
+
+  const chatId =
+    update.message?.chat?.id ?? update.callback_query?.message?.chat?.id ?? null;
+  if (chatId === null || String(chatId) !== String(env.TELEGRAM_CHAT_ID)) {
+    // Silently ignore foreign chats
+    return new Response("OK", { status: 200 });
+  }
+
+  try {
+    if (update.message?.text) {
+      const cmd = update.message.text.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+      if (cmd === "/menu" || cmd === "/start") {
+        await renderMainMenu(env, deps, true, nowMs);
+      } else if (cmd === "/status") {
+        await renderActiveJobs(deps, true, nowMs);
+      } else if (cmd === "/inbox") {
+        await renderInboxList(deps, true, nowMs);
+      } else if (cmd === "/stopall") {
+        await renderStopAllConfirm(deps, true, nowMs);
+      } else if (cmd === "/auth") {
+        await renderAuthStatus(env, deps, true, nowMs);
+      }
+      return new Response("OK", { status: 200 });
+    }
+
+    if (update.callback_query) {
+      const cq = update.callback_query;
+      const rawData = cq.data ?? "";
+      if (!rawData.startsWith("a:")) {
+        await deps.tg.answerCallbackQuery(cq.id, "Tombol tidak dikenal.");
+        return new Response("OK", { status: 200 });
+      }
+      const token = rawData.slice(2);
+
+      // Peek first to handle one_time atomically for confirm tokens
+      const peek = readTgAction(deps.sql, token, nowMs);
+      if (!peek) {
+        // Distinguish already-consumed one-time vs expired cleanly
+        await deps.tg.answerCallbackQuery(
+          cq.id,
+          "Tombol kedaluwarsa / Sudah diproses. Ketik /menu untuk refresh."
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      const payload = JSON.parse(peek.payload_json) as Record<string, unknown>;
+
+      if (peek.action_type === "quick_run_confirm") {
+        // Atomic double-tap defense + runnable Wave 1 guard inside ONE transactionSync
+        const outcome = deps.tx(() => {
+          const consumed = consumeOneTimeAction(
+            deps.sql,
+            deps.tx,
+            token,
+            "quick_run_confirm",
+            nowMs
+          );
+          if (!consumed) return { kind: "duplicate" as const };
+          const p = JSON.parse(consumed.payload_json) as {
+            file_id: string;
+            name: string;
+            recipe: string;
+            gpu_profile: GpuProfile;
+          };
+          const def = getRecipe(p.recipe);
+          if (!def || !def.runnable) {
+            return { kind: "not_runnable" as const, recipe: p.recipe };
+          }
+          const sub = enqueueSubmission(
+            deps.sql,
+            deps.tx,
+            {
+              name: p.name,
+              recipe: p.recipe,
+              gpu_profile: p.gpu_profile,
+              drive_input: p.file_id,
+              params: p.recipe === "shamela_bulk_export" ? { source: "drive_dump" } : {},
+              default_max_runtime_minutes: Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
+            },
+            nowMs
+          );
+          return { kind: "ok" as const, result: sub };
+        });
+
+        if (outcome.kind === "duplicate") {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+        if (outcome.kind === "not_runnable") {
+          await deps.tg.answerCallbackQuery(
+            cq.id,
+            `Recipe ${outcome.recipe} belum aktif di Wave 1. Pilih recipe Wave 1.`,
+            true
+          );
+          return new Response("OK", { status: 200 });
+        }
+
+        await deps.scheduleAlarm();
+        await deps.tg.answerCallbackQuery(cq.id, "Job masuk antrian!");
+        const j = outcome.result.jobs[0]!;
+        await deps.tg.upsertMenuMessage(
+          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Status: <code>${j.status}</code>`,
+          [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
+          { forceNew: false, nowMs }
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "stop_all_confirm") {
+        const stopRes = deps.tx(() => {
+          const consumed = consumeOneTimeAction(
+            deps.sql,
+            deps.tx,
+            token,
+            "stop_all_confirm",
+            nowMs
+          );
+          if (!consumed) return null;
+          return stopAllJobsState(deps.sql, deps.tx, nowMs);
+        });
+
+        if (!stopRes) {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+
+        await deps.scheduleAlarm();
+        await deps.tg.answerCallbackQuery(cq.id, `Menghentikan ${stopRes.cancelled_count} job.`);
+        await deps.tg.upsertMenuMessage(
+          `🛑 <b>STOP ALL GPUs Dieksekusi</b>\n• Dibatalkan: <b>${stopRes.cancelled_count}</b> job\n• Tahap lanjutan ditahan: <b>${stopRes.blocked_downstream_count}</b>\n• Runtime aktif sedang dimatikan otomatis.`,
+          [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
+          { forceNew: false, nowMs }
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "menu_nav") {
+        const view = String(payload.view ?? "main");
+        await deps.tg.answerCallbackQuery(cq.id, view === "inbox" ? "⏳ Memuat Inbox..." : undefined);
+        if (view === "active") await renderActiveJobs(deps, false, nowMs);
+        else if (view === "inbox") await renderInboxList(deps, false, nowMs);
+        else if (view === "history") await renderHistory(deps, false, nowMs);
+        else if (view === "auth") await renderAuthStatus(env, deps, false, nowMs);
+        else if (view === "stopall") await renderStopAllConfirm(deps, false, nowMs);
+        else await renderMainMenu(env, deps, false, nowMs);
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "quick_run_preview") {
+        await deps.tg.answerCallbackQuery(cq.id);
+        await renderQuickRunPreview(
+          deps,
+          {
+            file_id: String(payload.file_id),
+            name: String(payload.name),
+            recipe: String(payload.recipe),
+            gpu_profile: isValidGpuProfile(String(payload.gpu_profile))
+              ? (String(payload.gpu_profile) as GpuProfile)
+              : "t4",
+          },
+          nowMs
+        );
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "quick_run_config") {
+        await deps.tg.answerCallbackQuery(cq.id);
+        const updatedGpu =
+          typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu)
+            ? payload.set_gpu
+            : isValidGpuProfile(String(payload.gpu_profile))
+              ? (String(payload.gpu_profile) as GpuProfile)
+              : "t4";
+        const updatedRecipe =
+          typeof payload.set_recipe === "string" ? payload.set_recipe : String(payload.recipe);
+
+        const nextPayload = {
+          file_id: String(payload.file_id),
+          name: String(payload.name),
+          recipe: updatedRecipe,
+          gpu_profile: updatedGpu,
+        };
+
+        if (payload.set_gpu || payload.set_recipe) {
+          await renderQuickRunPreview(deps, nextPayload, nowMs);
+        } else {
+          await renderQuickRunConfig(deps, nextPayload, nowMs);
+        }
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "job_action") {
+        const jobId = String(payload.job_id ?? "");
+        const op = String(payload.op ?? "");
+        const job = deps.sql
+          .exec<JobRow>(`SELECT * FROM jobs WHERE id = ? LIMIT 1`, jobId)
+          .toArray()[0];
+        if (!job) {
+          await deps.tg.answerCallbackQuery(cq.id, "Job tidak ditemukan.");
+          return new Response("OK", { status: 200 });
+        }
+
+        if (op === "refresh") {
+          await deps.tg.answerCallbackQuery(cq.id, "Diperbarui.");
+          await deps.tg.upsertJobCard(job, nowMs);
+        } else if (op === "cancel") {
+          const c = cancelJobState(deps.sql, deps.tx, jobId, nowMs);
+          await deps.scheduleAlarm();
+          await deps.tg.answerCallbackQuery(
+            cq.id,
+            c.already_terminal ? "Job sudah selesai/dibatalkan." : "Pembatalan dikirim."
+          );
+          if (c.job) await deps.tg.upsertJobCard(c.job, nowMs);
+        } else if (op === "resume") {
+          const r = resumeJobState(deps.sql, deps.tx, jobId, nowMs);
+          if (r.ok) {
+            await deps.scheduleAlarm();
+            await deps.tg.answerCallbackQuery(cq.id, "Melanjutkan dari checkpoint!");
+            if (r.job) await deps.tg.upsertJobCard(r.job, nowMs);
+          } else {
+            await deps.tg.answerCallbackQuery(cq.id, r.error ?? "Gagal resume.", true);
+          }
+        } else if (op === "summary") {
+          await deps.tg.answerCallbackQuery(cq.id, "⏳ Memuat ringkasan...");
+          if (!job.summary_file_id || !deps.readSummaryText) {
+            await deps.tg.sendReply(
+              `📄 <b>Ringkasan (${escapeHtml(truncateLabel(job.name, 100))})</b>\n<i>File SUMMARY_FOR_GEMINI.md tidak tersedia.</i>`,
+              undefined,
+              { nowMs }
+            );
+          } else {
+            try {
+              const raw = await deps.readSummaryText(job.summary_file_id);
+              // Budget escaped length <= 3500 chars cleanly without splitting HTML entities/tags
+              const rawChars = Array.from(raw);
+              let sliceLen = Math.min(rawChars.length, 3200);
+              let escapedBody = escapeHtml(rawChars.slice(0, sliceLen).join(""));
+              while (escapedBody.length > 3400 && sliceLen > 200) {
+                sliceLen = Math.floor(sliceLen * 0.75);
+                escapedBody = escapeHtml(rawChars.slice(0, sliceLen).join(""));
+              }
+              const truncated = sliceLen < rawChars.length;
+              const footer = truncated
+                ? `\n\n<i>… (dipotong — baca penuh di Drive${job.drive_output_url ? `: ${escapeHtml(job.drive_output_url)}` : ""})</i>`
+                : "";
+              await deps.tg.sendReply(
+                `📄 <b>Ringkasan: ${escapeHtml(truncateLabel(job.name, 100))}</b>\n\n${escapedBody}${footer}`,
+                undefined,
+                { plainTextFallback: true, nowMs }
+              );
+            } catch (err) {
+              await deps.tg.sendReply(
+                `❌ <b>Gagal memuat ringkasan</b> (${escapeHtml(truncateLabel(job.name, 100))}): ${escapeHtml(String(err).slice(0, 200))}`,
+                undefined,
+                { nowMs }
+              );
+            }
+          }
+        } else if (op === "logs") {
+          await deps.tg.answerCallbackQuery(cq.id, "⏳ Mengambil log...");
+          let logText = "";
+          if (job.status === "running" && deps.fetchLiveLogTail) {
+            const tail = await deps.fetchLiveLogTail(job).catch(() => null);
+            if (tail) logText = tail;
+          }
+          if (!logText) {
+            const rows = deps.sql
+              .exec<JobLogRow>(
+                `SELECT * FROM job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 20`,
+                jobId
+              )
+              .toArray()
+              .reverse();
+            logText =
+              rows.length > 0
+                ? rows.map((l) => `[${l.level}] ${l.message}`).join("\n")
+                : "(Belum ada log tercatat)";
+          }
+          const rawChars = Array.from(logText);
+          let take = Math.min(rawChars.length, 3200);
+          let escapedLog = escapeHtml(rawChars.slice(-take).join(""));
+          while (escapedLog.length > 3400 && take > 200) {
+            take = Math.floor(take * 0.75);
+            escapedLog = escapeHtml(rawChars.slice(-take).join(""));
+          }
+          await deps.tg.sendReply(
+            `📜 <b>Log: ${escapeHtml(truncateLabel(job.name, 100))}</b> (<code>${job.id}</code>)\n<pre>${escapedLog}</pre>`,
+            undefined,
+            { plainTextFallback: true, nowMs }
+          );
+        }
+        return new Response("OK", { status: 200 });
+      }
+    }
+  } catch {
+    // Always return 200 OK post-auth so Telegram never enters retry storms
+    return new Response("OK", { status: 200 });
+  }
+
+  return new Response("OK", { status: 200 });
+}

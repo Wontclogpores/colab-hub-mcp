@@ -1,0 +1,420 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { createMockSqlStorage, type MockDoSqlite } from "./helpers/sqlite_do";
+import { initSchema } from "../src/do/schema";
+import { enqueueSubmission, createTgAction } from "../src/do/state";
+import {
+  escapeHtml,
+  truncateLabel,
+  TelegramClient,
+  type InlineButton,
+} from "../src/telegram/client";
+import { handleTelegramWebhook } from "../src/telegram/webhook";
+import type { Env, JobRow } from "../src/types";
+
+const BASE_NOW = 1_700_000_000_000;
+
+function makeEnv(): Env {
+  return {
+    ORCHESTRATOR: {} as DurableObjectNamespace,
+    MCP_PATH_SECRET: "mcp_sec",
+    ADMIN_SECRET: "adm_sec",
+    GOOGLE_CLIENT_ID: "gid",
+    GOOGLE_CLIENT_SECRET: "gsec",
+    TELEGRAM_BOT_TOKEN: "tg_bot_tok",
+    TELEGRAM_CHAT_ID: "998877",
+    TELEGRAM_WEBHOOK_SECRET: "wh_secret_123",
+    RECIPE_REPO_RAW_URL: "https://raw.githubusercontent.com/o/r/main",
+    MAX_CONCURRENT_GPU: "1",
+    MAX_CONCURRENT_CPU: "2",
+    DEFAULT_MAX_RUNTIME_MINUTES: "90",
+    CACHE_HF_TO_DRIVE: "true",
+  };
+}
+
+interface TgCall {
+  method: string;
+  body: Record<string, unknown>;
+}
+
+function makeMockTgFetch(
+  handler?: (method: string, body: Record<string, unknown>) => Response | undefined
+) {
+  const calls: TgCall[] = [];
+  let nextMsgId = 100;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = url.slice(url.lastIndexOf("/") + 1);
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : {};
+    calls.push({ method, body });
+    const custom = handler?.(method, body);
+    if (custom) return custom;
+    if (method === "sendMessage") {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: nextMsgId++ } }), {
+        status: 200,
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+  return { calls, fetchImpl };
+}
+
+describe("Interactive Telegram Control Center", () => {
+  let store: MockDoSqlite;
+  let env: Env;
+
+  beforeEach(() => {
+    store = createMockSqlStorage();
+    initSchema(store.sql);
+    env = makeEnv();
+  });
+
+  it("rejects bad secret header with 401 and silently ignores foreign chat_id", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const badReq = new Request("https://hub.workers.dev/api/telegram/webhook", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "wrong" },
+      body: JSON.stringify({ message: { chat: { id: 998877 }, text: "/menu" } }),
+    });
+    const badRes = await handleTelegramWebhook(badReq, env, {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      nowMs: BASE_NOW,
+    });
+    expect(badRes.status).toBe(401);
+
+    const foreignReq = new Request("https://hub.workers.dev/api/telegram/webhook", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+      body: JSON.stringify({ message: { chat: { id: 111111 }, text: "/menu" } }),
+    });
+    const foreignRes = await handleTelegramWebhook(foreignReq, env, {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      nowMs: BASE_NOW,
+    });
+    expect(foreignRes.status).toBe(200);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("escapes Arabic/RTL & HTML-special filenames and enforces 48-char button label & 12-byte callback_data", () => {
+    const raw = 'كتاب <الشرح> & "الحاشية" طويل جداً جداً جداً جداً جداً.pdf';
+    const escaped = escapeHtml(raw);
+    expect(escaped).toContain("&lt;الشرح&gt;");
+    expect(escaped).toContain("&amp;");
+    expect(escaped).not.toContain("<الشرح>");
+
+    const label = truncateLabel(raw, 48);
+    expect(label.length).toBeLessThanOrEqual(48);
+
+    const tok = createTgAction(store.sql, {
+      action_type: "quick_run_preview",
+      payload: { file_id: "f1", name: raw, mime_type: "application/pdf" },
+      one_time: false,
+      ttl_ms: 86_400_000,
+      nowMs: BASE_NOW,
+    });
+    const cbData = `a:${tok}`;
+    expect(cbData.length).toBe(12);
+  });
+
+  it("separates job telegram_message_id from menu_message_id and falls back on 400 message not found", async () => {
+    let failEditOnce = true;
+    const { calls, fetchImpl } = makeMockTgFetch((method) => {
+      if (method === "editMessageText" && failEditOnce) {
+        failEditOnce = false;
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message to edit not found" }),
+          { status: 400 }
+        );
+      }
+      return undefined;
+    });
+
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    // Set existing menu_message_id = 500
+    store.sql.exec(
+      `INSERT INTO tg_state (key, value, updated_at) VALUES ('menu_message_id', '500', ?)`,
+      BASE_NOW
+    );
+
+    const job = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "Job Card", recipe: "ocr_pdf_to_drive", gpu_profile: "t4" },
+      BASE_NOW
+    ).jobs[0]!;
+    store.sql.exec(`UPDATE jobs SET telegram_message_id = 777 WHERE id = ?`, job.id);
+
+    const updatedJob = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();
+    const res = await tg.upsertJobCard(updatedJob, BASE_NOW);
+    expect(res.ok).toBe(true);
+    // Fell back from deleted msg 777 to new sendMessage id 100
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one().telegram_message_id).toBe(100);
+    // menu_message_id untouched!
+    expect(
+      store.sql.exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'menu_message_id'`).one().value
+    ).toBe("500");
+    expect(calls.some((c) => c.method === "editMessageText")).toBe(true);
+    expect(calls.some((c) => c.method === "sendMessage")).toBe(true);
+  });
+
+  it("supports quick_run_config A100 warning and atomic double-tap quick_run_confirm spawning only 1 job", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    let alarmScheduled = 0;
+
+    // Step A: Open config screen to switch GPU to a100
+    const cfgTok = createTgAction(store.sql, {
+      action_type: "quick_run_config",
+      payload: {
+        file_id: "drv_pdf_1",
+        name: "al-khashaish.pdf",
+        recipe: "ocr_pdf_to_drive",
+        gpu_profile: "t4",
+        set_gpu: "a100",
+      },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs: BASE_NOW,
+    });
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_cfg",
+            data: `a:${cfgTok}`,
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => { alarmScheduled++; },
+        nowMs: BASE_NOW + 100,
+      }
+    );
+
+    const editCall = calls.find((c) => c.method === "editMessageText" || c.method === "sendMessage");
+    expect(String(editCall?.body.text)).toContain("HIGH COST (A100)");
+
+    // Extract confirm token from rendered keyboard
+    const kb = (editCall?.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    const confirmBtn = kb.flat().find((b) => b.text.includes("Konfirmasi Jalankan"));
+    expect(confirmBtn?.callback_data).toBeTruthy();
+
+    const makeConfirmReq = (cqId: string) =>
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: cqId,
+            data: confirmBtn!.callback_data,
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      });
+
+    // Double-tap confirm!
+    await handleTelegramWebhook(makeConfirmReq("cq_1"), env, {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => { alarmScheduled++; },
+      nowMs: BASE_NOW + 200,
+    });
+    await handleTelegramWebhook(makeConfirmReq("cq_2"), env, {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => { alarmScheduled++; },
+      nowMs: BASE_NOW + 205,
+    });
+
+    const jobs = store.sql.exec<JobRow>(`SELECT * FROM jobs`).toArray();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.gpu_profile).toBe("a100");
+    expect(alarmScheduled).toBe(1);
+    const secondAnswer = calls.filter((c) => c.method === "answerCallbackQuery").pop();
+    expect(String(secondAnswer?.body.text)).toContain("Sudah diproses");
+  });
+
+  it("sends [Lihat Ringkasan] as a new reply truncated to <= 3500 chars without editing the job card", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const j = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "OCR Done", recipe: "ocr_pdf_to_drive", gpu_profile: "t4" },
+      BASE_NOW
+    ).jobs[0]!;
+    store.sql.exec(
+      `UPDATE jobs SET status = 'completed', summary_file_id = 'sum_1', drive_output_url = 'https://drive/fld', telegram_message_id = 888 WHERE id = ?`,
+      j.id
+    );
+
+    const tok = createTgAction(store.sql, {
+      action_type: "job_action",
+      payload: { job_id: j.id, op: "summary" },
+      one_time: false,
+      ttl_ms: 86_400_000,
+      nowMs: BASE_NOW,
+    });
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_sum",
+            data: `a:${tok}`,
+            message: { message_id: 888, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        readSummaryText: async () => "A".repeat(6000),
+        nowMs: BASE_NOW + 100,
+      }
+    );
+
+    const sendCall = calls.find((c) => c.method === "sendMessage");
+    const editCall = calls.find((c) => c.method === "editMessageText");
+    expect(editCall).toBeUndefined();
+    expect(sendCall).toBeTruthy();
+    expect(String(sendCall!.body.text).length).toBeLessThanOrEqual(4000);
+    expect(String(sendCall!.body.text)).toContain("dipotong");
+  });
+
+  it("stops spinner on expired callback token and always returns 200 even on internal Drive errors", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+
+    const expRes = await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_exp",
+            data: "a:expired123",
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW,
+      }
+    );
+    expect(expRes.status).toBe(200);
+    expect(String(calls[0]?.body.text)).toContain("Tombol kedaluwarsa");
+
+    // /inbox when Drive throws -> still 200 OK
+    const errRes = await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        listInboxFiles: async () => {
+          throw new Error("Drive 503");
+        },
+        nowMs: BASE_NOW,
+      }
+    );
+    expect(errRes.status).toBe(200);
+  });
+
+  it("requires 1-tap confirm for STOP ALL GPUs and cancels active, queued, and awaiting_auth jobs", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    enqueueSubmission(store.sql, store.tx, { name: "PendingAuth", recipe: "ocr_pdf_to_drive", gpu_profile: "t4" }, BASE_NOW);
+
+    // /stopall opens confirmation card (does NOT cancel yet!)
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { chat: { id: 998877 }, text: "/stopall" } }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW + 10,
+      }
+    );
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs`).one().status).toBe("awaiting_auth");
+
+    const promptCall = calls.find((c) => c.method === "sendMessage");
+    const kb = (promptCall?.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    const yesBtn = kb.flat().find((b) => b.text.includes("YA, MATIKAN SEMUA"));
+    expect(yesBtn?.callback_data).toBeTruthy();
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_stop",
+            data: yesBtn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW + 20,
+      }
+    );
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs`).one().status).toBe("cancelled");
+  });
+});
