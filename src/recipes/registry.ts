@@ -221,15 +221,23 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone: "turats",
     zone_label: "Arabic & Turats Research",
     wave: 2,
-    runnable: false,
+    runnable: true,
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "l4"],
     description:
-      "Wave 2 (Meja C — 'Arudh & Forensik): Byte-level ByT5 taqti' 'arudhi + scikit-learn stylometry (tahqiq al-nisbah).",
+      "Meja C ('Arudh & Forensik): Classical 16-bahr Arabic scansion + optional ByT5 neural scansion (Drive models/ or HF) & Burrows' Delta stylometry.",
     params_schema: {
-      task: "'arudh' | 'stylometry' | 'both'",
+      task: "'arudh' | 'stylometry' | 'both' (default 'both')",
+      arudh_model: "string (optional 'drive:<name>', 'models/<name>', or HF repo ID)",
+      arudh_prompt_prefix: "string (default 'arudh: ')",
+      needs_hf_token: "boolean (default false, for private/gated HF models)",
+      poem_lines: "string[] (optional direct verses when no drive_input)",
+      function_words: "string[] (optional custom huruf ma'ani list)",
+      n_mfw: "number (default 100)",
+      target_doc: "string (optional disputed text label for ranking)",
     },
     outputs: ["analysis.json", "preview_chart.png", "report.pdf", "SUMMARY_FOR_GEMINI.md"],
+    requires_hf_token_when: "needs_hf_token === true",
   },
 
   // Zone 4: AI Training & Open Experimentation

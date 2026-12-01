@@ -253,5 +253,92 @@ class TestLabAcousticPhonetics(unittest.TestCase):
             self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
 
 
+class TestLabArudhStylometry(unittest.TestCase):
+    def test_resolve_arudh_model_ref_disambiguates_drive_and_hf(self):
+        import lab_arudh_stylometry as ar
+
+        self.assertEqual(ar.resolve_arudh_model_ref("drive:arudh-byt5"), ("drive", "arudh-byt5"))
+        self.assertEqual(ar.resolve_arudh_model_ref("models/arudh-byt5"), ("drive", "arudh-byt5"))
+        self.assertEqual(ar.resolve_arudh_model_ref("org/byt5-arudh"), ("hf", "org/byt5-arudh"))
+        with self.assertRaises(ValueError):
+            ar.resolve_arudh_model_ref("drive:../escape")
+
+    def test_parse_byt5_arudh_output_handles_all_three_schemas(self):
+        import lab_arudh_stylometry as ar
+
+        p1 = ar.parse_byt5_arudh_output("101101010110")
+        self.assertEqual(p1["pattern"], "101101010110")
+
+        p2 = ar.parse_byt5_arudh_output("bahr: الطويل | pattern: 110101101010")
+        self.assertEqual(p2["bahr"], "الطويل")
+        self.assertEqual(p2["pattern"], "110101101010")
+
+        p3 = ar.parse_byt5_arudh_output("قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبِنْ")
+        self.assertTrue(len(p3["pattern"]) >= 8)
+        self.assertTrue(set(p3["pattern"]).issubset({"0", "1"}))
+
+    def test_scan_arabic_verse_detects_hemistichs_and_meter(self):
+        import lab_arudh_stylometry as ar
+
+        res = ar.scan_arabic_verse(
+            "قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ *** بِسِقْطِ اللِّوَى بَيْنَ الدَّخُولِ فَحَوْمَلِ"
+        )
+        self.assertTrue(len(res["kitabah_arudhiyyah"]) > 10)
+        self.assertTrue(len(res["pattern"]) > 10)
+        self.assertTrue(res["bahr"])
+        self.assertTrue(res["rawi"])
+        self.assertGreaterEqual(res["confidence"], 0.0)
+        self.assertLessEqual(res["confidence"], 1.0)
+
+    def test_compute_burrows_delta_ranks_same_author_closest(self):
+        import lab_arudh_stylometry as ar
+
+        docs = {
+            "AuthorA__1": "في من على إلى عن في من على قد ثم إن أن في من على قد",
+            "AuthorA__2": "في من على إلى عن في من على قد ثم إن أن في من على",
+            "AuthorB__1": "بل لكن حيث إذ إذا لم لن ما لا ليس بل لكن حيث إذ إذا لم لن",
+        }
+        res = ar.compute_burrows_delta(docs, function_words=ar.DEFAULT_HURUF_MAANI, n_mfw=30)
+        dist = res["distance_matrix"]
+        self.assertLess(dist["AuthorA__1"]["AuthorA__2"], dist["AuthorA__1"]["AuthorB__1"])
+
+    def test_lab_arudh_stylometry_runs_offline_deterministic_path(self):
+        import lab_arudh_stylometry as ar
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+
+            ctx = SimpleNamespace(
+                job_id="j_meja_c",
+                recipe="lab_arudh_stylometry",
+                params={
+                    "task": "arudh",
+                    "poem_lines": [
+                        "قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ *** بِسِقْطِ اللِّوَى بَيْنَ الدَّخُولِ فَحَوْمَلِ",
+                        "عَلَى قَدْرِ أَهْلِ العَزْمِ تَأْتِي العَزَائِمُ *** وَتَأْتِي عَلَى قَدْرِ الكِرَامِ المَكَارِمُ",
+                    ],
+                },
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            ar.run(ctx)
+            self.assertTrue((out_dir / "analysis.json").exists())
+            self.assertTrue((out_dir / "report.pdf").exists())
+            self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
+            analysis = json.loads((out_dir / "analysis.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(analysis["arudh"]["verses"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
