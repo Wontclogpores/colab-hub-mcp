@@ -93,6 +93,105 @@ describe("Official Colab MCP JSON-RPC client", () => {
     expect(res.ok).toBe(false);
     expect(res.timedOut).toBe(true);
   });
+
+  it("matches live Google Colab MCP nested runtimeSpecs, create_runtime, execute_code, and delete_runtime wire payloads", async () => {
+    const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const liveMockFetch: typeof fetch = async (_input, init) => {
+      const rpc = JSON.parse(String(init?.body)) as {
+        id: number;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      calls.push({ name: rpc.params.name, arguments: rpc.params.arguments });
+
+      if (rpc.params.name === "list_runtime_specs") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    runtimeSpecs: [
+                      { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" } },
+                      { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" } },
+                      { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" } },
+                      { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_HIGHMEM" } },
+                      { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" } },
+                    ],
+                  }),
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (rpc.params.name === "create_runtime") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ runtime: { name: "runtimes/r-live-1" } }) }],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: "BOOTSTRAP_OK" }] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const client = new ColabClient(liveMockFetch);
+    const resolved = await client.resolveRuntimeSpec("t4", "at_live", store.sql, BASE_NOW);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    expect(resolved.spec).toEqual({
+      variant: "VARIANT_GPU",
+      accelerator: "T4",
+      shape: "SHAPE_STANDARD",
+    });
+
+    const created = await client.createRuntime("at_live", resolved.spec, "req-uuid-1");
+    expect(created).toEqual({ ok: true, runtimeName: "runtimes/r-live-1" });
+
+    const exec = await client.executeCode("at_live", "runtimes/r-live-1", "print('BOOTSTRAP_OK')");
+    expect(exec.ok).toBe(true);
+
+    const del = await client.deleteRuntime("at_live", "runtimes/r-live-1");
+    expect(del).toBe("deleted");
+
+    const createCall = calls.find((c) => c.name === "create_runtime");
+    expect(createCall?.arguments).toEqual({
+      runtime: {
+        runtimeSpec: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" },
+      },
+      requestId: "req-uuid-1",
+    });
+
+    const execCall = calls.find((c) => c.name === "execute_code");
+    expect(execCall?.arguments).toEqual({
+      runtime: "runtimes/r-live-1",
+      code: "print('BOOTSTRAP_OK')",
+    });
+    expect(execCall?.arguments).not.toHaveProperty("name");
+
+    const delCall = calls.find((c) => c.name === "delete_runtime");
+    expect(delCall?.arguments).toEqual({
+      name: "runtimes/r-live-1",
+      allowMissing: true,
+    });
+  });
 });
 
 describe("Base64 detached bootstrap generator", () => {
@@ -137,11 +236,13 @@ describe("Base64 detached bootstrap generator", () => {
     expect(parsed.params.title).toBe(cfg.params.title);
     expect(decodedJson).not.toContain("ghp_super_secret_token");
 
-    // GITHUB_TOKEN used in memory and deleted BEFORE subprocess.Popen
+    // GITHUB_TOKEN used in memory with GitHub REST API fallback and deleted BEFORE subprocess.Popen
     const delIdx = py.indexOf("del _gh_tok");
     const popenIdx = py.indexOf("subprocess.Popen");
     expect(delIdx).toBeGreaterThan(-1);
     expect(popenIdx).toBeGreaterThan(delIdx);
+    expect(py).toContain("https://api.github.com/repos/");
+    expect(py).toContain("application/vnd.github.raw+json");
     expect(py).toContain("recipes/custom_script.py");
     expect(py).toContain("start_new_session=True");
   });

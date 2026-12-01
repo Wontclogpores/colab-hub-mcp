@@ -104,11 +104,11 @@ flowchart TB
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 44 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 46 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (11 test: runner + 6 recipes + review fixes)
+# 2. Jalankan pengujian Python (12 test: runner + 6 recipes + review fixes)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

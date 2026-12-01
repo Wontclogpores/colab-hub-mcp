@@ -12,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "runner"))
 sys.path.insert(0, str(REPO_ROOT / "recipes"))
 
 import colab_runner  # noqa: E402
+import drive_io  # noqa: E402
 import shamela_bulk_export  # noqa: E402
 
 
@@ -93,6 +94,46 @@ class TestReviewFixesPython(unittest.TestCase):
         src = (REPO_ROOT / "runner" / "uv_env.py").read_text(encoding="utf-8")
         self.assertIn('"-c"', src)
         self.assertNotIn('"-r"', src)
+
+    def test_runner_and_token_broker_send_custom_user_agent_for_cloudflare_edge(self):
+        seen_uas = {}
+
+        class HeaderCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen_uas[self.path] = self.headers.get("User-Agent", "")
+                if self.path.endswith("/tokens"):
+                    body = json.dumps({"drive_access_token": "at_edge_ok", "expires_in_sec": 3600}).encode()
+                else:
+                    body = b'{"accepted":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeaderCaptureHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            colab_runner._post_webhook(base_url, "job_ua", "sec_ua", {"event": "started"})
+            dio = drive_io.DriveIO(
+                worker_base_url=base_url,
+                job_id="job_ua",
+                job_secret="sec_ua",
+                drive_folder_ids={"root": "r", "cache": "c", "job_output": "o"},
+            )
+            tok = dio.ensure_token(force_refresh=True)
+            self.assertEqual(tok, "at_edge_ok")
+            self.assertEqual(seen_uas.get("/api/jobs/job_ua/webhook"), "ColabHubRunner/1.0")
+            self.assertEqual(seen_uas.get("/api/jobs/job_ua/tokens"), "ColabHubRunner/1.0")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

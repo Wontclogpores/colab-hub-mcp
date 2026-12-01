@@ -260,5 +260,100 @@ describe("Final Review Fixes (Critical #1-#6 & Important #1-#7)", () => {
     );
     const j = (await nullBodyRes.json()) as { error?: { code?: number } };
     expect(j.error?.code).toBe(-32600);
+
+    // Removed diagnostic endpoint /admin/colab-probe must stay 404
+    const probeRes = await handleWorkerFetch(
+      new Request("https://hub.workers.dev/admin/colab-probe", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.ADMIN_SECRET}` },
+      }),
+      env
+    );
+    expect(probeRes.status).toBe(404);
+  });
+
+  it("L1: fails job, schedules teardown, revokes secret, and cascades pipeline when bootstrap lacks BOOTSTRAP_OK", async () => {
+    seedOAuth(store);
+    const core = new OrchestratorCore(
+      env,
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.workers.dev",
+      async (input, init) => {
+        const url = String(input);
+        if (url.includes("drive/v3/files")) {
+          if ((init?.method ?? "GET") === "POST") return new Response(JSON.stringify({ id: "fld_1" }));
+          if (url.includes("fields=id,trashed")) return new Response(JSON.stringify({ id: "fld_1", trashed: false }));
+          return new Response(JSON.stringify({ files: [{ id: "fld_1" }] }));
+        }
+        if (url.includes("colaboratory")) {
+          const body = String(init?.body ?? "");
+          if (body.includes("list_runtime_specs")) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        runtimeSpecs: [
+                          { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" } },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              })
+            );
+          }
+          if (body.includes("create_runtime")) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: { content: [{ type: "text", text: JSON.stringify({ name: "runtimes/r-boot-fail" }) }] },
+              })
+            );
+          }
+          if (body.includes("execute_code")) {
+            // HTTP 200 & JSON-RPC ok, but Python raised HTTPError 404 before printing BOOTSTRAP_OK
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: { content: [{ type: "text", text: "urllib.error.HTTPError: HTTP Error 404: Not Found" }] },
+              })
+            );
+          }
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+      },
+      () => BASE_NOW
+    );
+
+    const sub = await core.callMcpTool("submit_colab_job", {
+      name: "PipeBootFail",
+      stages: [
+        { name: "S1", recipe: "bootstrap_hub", gpu_profile: "cpu" },
+        { name: "S2", recipe: "bootstrap_hub", gpu_profile: "cpu" },
+      ],
+    });
+    expect(sub.isError).toBe(false);
+    const jobs = (sub.data as { jobs: Array<{ job_id: string }> }).jobs;
+    const s1Id = jobs[0]!.job_id;
+    const s2Id = jobs[1]!.job_id;
+
+    await core.runAlarmTick();
+
+    const s1 = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, s1Id).one();
+    const s2 = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, s2Id).one();
+    expect(s1.status).toBe("failed");
+    expect(s1.error_msg).toContain("Bootstrap Python error");
+    expect(s1.job_secret_hash).toBeNull();
+    expect(s1.runtime_cleanup_state).toBe("pending_delete");
+    expect(s2.status).toBe("blocked_by_failure");
   });
 });
