@@ -179,13 +179,13 @@ describe("Final Review Fixes (Critical #1-#6 & Important #1-#7)", () => {
     expect(editAttempts).toBe(2);
   });
 
-  it("C6: blocks non-runnable Wave 2 recipe in Telegram Inbox Quick Run confirm while allowing runnable data_crunch", async () => {
+  it("C6: blocks unknown/disabled recipe in Telegram Inbox Quick Run confirm while allowing runnable data_crunch", async () => {
     const tg = new TelegramClient(env, store.sql, async () =>
       new Response(JSON.stringify({ ok: true, result: { message_id: 10 } }), { status: 200 })
     );
     const lockedTok = createTgAction(store.sql, {
       action_type: "quick_run_confirm",
-      payload: { file_id: "f_ft", name: "train.jsonl", recipe: "finetune_model", gpu_profile: "l4" },
+      payload: { file_id: "f_bad", name: "x.bin", recipe: "nonexistent_recipe", gpu_profile: "cpu" },
       one_time: true,
       ttl_ms: 900_000,
       nowMs: BASE_NOW,

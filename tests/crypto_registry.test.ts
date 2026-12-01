@@ -40,16 +40,17 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 13 recipes across 4 zones with Batch 2B progress runnable", () => {
+  it("lists all 13 recipes across 4 zones with all 13/13 recipes runnable", () => {
     const all = listCapabilities();
     expect(all.recipes).toHaveLength(13);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(12);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(13);
     expect(getRecipe("data_crunch")?.runnable).toBe(true);
     expect(getRecipe("publish_document")?.runnable).toBe(true);
     expect(getRecipe("lab_morphology_semantics")?.runnable).toBe(true);
     expect(getRecipe("lab_acoustic_phonetics")?.runnable).toBe(true);
     expect(getRecipe("lab_arudh_stylometry")?.runnable).toBe(true);
     expect(getRecipe("media_restore_upscale")?.runnable).toBe(true);
+    expect(getRecipe("finetune_model")?.runnable).toBe(true);
     expect(all.recipes.filter((r) => r.wave === 1).map((r) => r.name).sort()).toEqual([
       "audio_lecture_pipeline",
       "bootstrap_hub",
