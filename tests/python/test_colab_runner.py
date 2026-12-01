@@ -210,10 +210,11 @@ class TestColabRunner(unittest.TestCase):
 
     def test_atomic_cache_sync_uses_app_properties_sha256_deletes_duplicates_and_heals_corrupt(self):
         dio = self._make_drive("job_new")
+        expected_name = f"test_bundle{dio.archive_ext}"
         # Seed an old duplicate in cache folder
         self.state.drive_files["old_dup"] = {
             "id": "old_dup",
-            "name": "test_bundle.tar.gz",
+            "name": expected_name,
             "parents": ["f_cache"],
             "appProperties": {"sha256": "oldhash"},
             "bytes": b"old",
@@ -225,7 +226,7 @@ class TestColabRunner(unittest.TestCase):
 
         new_id = dio.upload_cache_bundle_atomic("test_bundle", src_dir)
         self.assertIn("old_dup", self.state.deleted_ids)
-        self.assertEqual(self.state.drive_files[new_id]["name"], "test_bundle.tar.gz")
+        self.assertEqual(self.state.drive_files[new_id]["name"], expected_name)
         self.assertIn("sha256", self.state.drive_files[new_id]["appProperties"])
 
         # Download & extract succeeds
