@@ -179,11 +179,31 @@ describe("Final Review Fixes (Critical #1-#6 & Important #1-#7)", () => {
     expect(editAttempts).toBe(2);
   });
 
-  it("C6: blocks Wave 2 non-runnable data_crunch in Telegram Inbox Quick Run confirm", async () => {
+  it("C6: blocks non-runnable Wave 2 recipe in Telegram Inbox Quick Run confirm while allowing runnable data_crunch", async () => {
     const tg = new TelegramClient(env, store.sql, async () =>
       new Response(JSON.stringify({ ok: true, result: { message_id: 10 } }), { status: 200 })
     );
-    const tok = createTgAction(store.sql, {
+    const lockedTok = createTgAction(store.sql, {
+      action_type: "quick_run_confirm",
+      payload: { file_id: "f_ft", name: "train.jsonl", recipe: "finetune_model", gpu_profile: "l4" },
+      one_time: true,
+      ttl_ms: 900_000,
+      nowMs: BASE_NOW,
+    });
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: { id: "cq_w2", data: `a:${lockedTok}`, message: { message_id: 10, chat: { id: 998877 } } },
+        }),
+      }),
+      env,
+      { sql: store.sql, tx: store.tx, tg, baseUrl: "https://hub.workers.dev", scheduleAlarm: async () => {}, nowMs: BASE_NOW }
+    );
+    expect(store.sql.exec("SELECT * FROM jobs").toArray()).toHaveLength(0);
+
+    const dcTok = createTgAction(store.sql, {
       action_type: "quick_run_confirm",
       payload: { file_id: "f_csv", name: "big.csv", recipe: "data_crunch", gpu_profile: "cpu_highram" },
       one_time: true,
@@ -195,13 +215,13 @@ describe("Final Review Fixes (Critical #1-#6 & Important #1-#7)", () => {
         method: "POST",
         headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
         body: JSON.stringify({
-          callback_query: { id: "cq_w2", data: `a:${tok}`, message: { message_id: 10, chat: { id: 998877 } } },
+          callback_query: { id: "cq_dc", data: `a:${dcTok}`, message: { message_id: 10, chat: { id: 998877 } } },
         }),
       }),
       env,
       { sql: store.sql, tx: store.tx, tg, baseUrl: "https://hub.workers.dev", scheduleAlarm: async () => {}, nowMs: BASE_NOW }
     );
-    expect(store.sql.exec("SELECT * FROM jobs").toArray()).toHaveLength(0);
+    expect(store.sql.exec("SELECT * FROM jobs").toArray()).toHaveLength(1);
   });
 
   it("I1 & I2 & I5: Drive findOrCreateFolder throws on 5xx, listDriveFiles supports subpath, and fetchDriveFileBytes streams with cap", async () => {

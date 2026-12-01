@@ -1,0 +1,8 @@
+# Pinned Wave 2 Data Crunch constraints (DuckDB, Polars, Matplotlib, Arabic chart shaping)
+duckdb>=1.1.0,<2.0.0
+polars>=1.12.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+matplotlib>=3.9.0,<4.0.0
+openpyxl>=3.1.0,<4.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0

@@ -125,16 +125,19 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone: "docs",
     zone_label: "Documents, OCR, Publishing & Big Data",
     wave: 2,
-    runnable: false,
+    runnable: true,
     default_gpu_profile: "cpu_highram",
     recommended_profiles: ["cpu_highram", "cpu"],
     description:
-      "Wave 2: Multi-GB CSV/Parquet analytics using DuckDB, Polars, and Matplotlib.",
+      "Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics using DuckDB, Polars, and Matplotlib with auto-profiling & RTL-safe charts.",
     params_schema: {
-      sql_query: "string (optional)",
+      sql_query: "string (optional DuckDB SQL; primary table aliased as 'data')",
       charts: "boolean (default true)",
+      chart_x: "string (optional X column)",
+      chart_y: "string (optional Y column)",
+      export_csv: "boolean (default false, capped at 500k rows)",
     },
-    outputs: ["output.parquet", "report.pdf", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+    outputs: ["output.parquet", "profile.json", "report.pdf", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
   },
 
   // Zone 3: Arabic & Turats Research

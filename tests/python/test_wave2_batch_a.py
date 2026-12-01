@@ -295,5 +295,105 @@ class TestWave2BatchAEnablers(unittest.TestCase):
             srv.server_close()
 
 
+class TestDataCrunchRecipe(unittest.TestCase):
+    def test_data_crunch_sanitize_table_name_handles_arabic_and_punctuation(self):
+        import re
+        import data_crunch
+
+        for raw in ("مبيعات 2026-Q1.csv", "123-report", "my data (v2)!", ""):
+            ident = data_crunch.sanitize_table_name(raw)
+            self.assertRegex(ident, r"^[a-z_][a-z0-9_]*$")
+
+    def test_data_crunch_raises_on_empty_input(self):
+        import data_crunch
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = SimpleNamespace(
+                job_id="j_dc_empty",
+                recipe="data_crunch",
+                params={},
+                input_dir=root / "in",
+                output_dir=root / "out",
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            ctx.input_dir.mkdir()
+            ctx.output_dir.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                data_crunch.run(ctx)
+
+    def test_data_crunch_run_orchestrates_venv_and_writes_summary(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import data_crunch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "مبيعات 2026.csv").write_text("col_a,col_b\n1,10\n2,20\n", encoding="utf-8")
+
+            captured_cfg = {}
+
+            def fake_subproc(cmd, check=True, **kwargs):
+                # Last argument is worker config json path
+                cfg_path = Path(cmd[-1])
+                captured_cfg.update(json.loads(cfg_path.read_text(encoding="utf-8")))
+                (out_dir / "output.parquet").write_bytes(b"PAR1")
+                (out_dir / "preview_chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                (out_dir / "report.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+                (out_dir / "profile.json").write_text(
+                    json.dumps(
+                        {
+                            "row_count": 2,
+                            "column_count": 2,
+                            "columns": ["col_a", "col_b"],
+                            "tables_registered": ["data", captured_cfg["tables"][0]["name"]],
+                            "highlights": ["2 rows processed across 2 columns"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(returncode=0)
+
+            ctx = SimpleNamespace(
+                job_id="j_dc_1",
+                recipe="data_crunch",
+                params={"sql_query": "SELECT * FROM data", "charts": True, "export_csv": True},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+
+            with mock.patch.object(data_crunch, "ensure_recipe_venv", return_value=Path("/fake/python")), mock.patch.object(
+                data_crunch.subprocess, "run", side_effect=fake_subproc
+            ):
+                data_crunch.run(ctx)
+
+            self.assertEqual(captured_cfg["sql_query"], "SELECT * FROM data")
+            self.assertTrue(captured_cfg["charts"])
+            self.assertTrue(captured_cfg["export_csv"])
+            self.assertEqual(len(captured_cfg["tables"]), 1)
+            self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
+            summary = (out_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
+            self.assertIn("SELECT * FROM data", summary)
+            self.assertIn("2 rows processed", summary)
+
+
 if __name__ == "__main__":
     unittest.main()
