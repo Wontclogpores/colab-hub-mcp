@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-01  
 **Version:** v2.1 (Post-Comprehensive Adversarial Audit — All Critical/High/Medium Loopholes Patched)  
-**Status:** Ready for Final User Approval  
+**Status:** Implemented — Wave 1 Live in Production *(archived design specification; see [README.md](../../../README.md) & [docs/](../../) for current runtime behavior)*  
 **Target Stack:** Cloudflare Workers (Free Plan, \$0/month) + SQLite Durable Object (`JobOrchestratorDO`) + Google Colab Pro (`colaboratory.googleapis.com/mcp`) + Google Drive API v3 (5 TB Hub) + Telegram Bot API (Interactive Webhook) + GitHub Recipe Repo
 
 ---

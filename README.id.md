@@ -1,0 +1,132 @@
+# Colab-Hub: Cloudflare–Colab Async MCP Orchestrator & Interactive Control Center
+
+**[English](README.md)** | **Bahasa Indonesia**
+
+[![CI](https://github.com/Wontclogpores/colab-hub-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Wontclogpores/colab-hub-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Cloudflare Workers Free Plan](https://img.shields.io/badge/Cloudflare%20Workers-Free%20Plan%20(%240%2Fmo)-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+
+**Colab-Hub** adalah server **Remote Streamable HTTP MCP** pribadi (**\$0/bulan di Cloudflare Workers Free Plan**) yang mengubah **Google Colab Pro** (CPU / T4 / L4 / A100) menjadi mesin komputasi asinkron jarak jauh yang dikendalikan langsung dari **Gemini Chat**, dengan **Google Drive 5 TB (`Drive:/Colab-Hub/`)** sebagai gudang input/output & cache persisten, serta **Telegram** sebagai **Interactive Control Center** secara *real-time*.
+
+---
+
+## Mengapa Colab-Hub?
+
+Gemini Chat sangat kuat untuk penalaran dan sintesis, tetapi membentur batas fisik ketika harus:
+- Menjalankan model spesialis CUDA GPU (OCR kitab Arab/manuskrip via `Surya`/`Marker`/`Kraken`, transkripsi kajian panjang via `Faster-Whisper` + `Demucs` + `Pyannote`, fonetik akustik `Parselmouth`/Praat, morfologi Arab klasik `CAMeL Tools`/`CAMeLBERT-CA`, prosodi `ByT5`, restorasi video `CodeFormer`/`Real-ESRGAN`, hingga fine-tuning `Unsloth` QLoRA).
+- Menggunakan bandwidth datacenter & binary sistem (`yt-dlp`, `aria2c`, `XeLaTeX`/`Typst`, `DuckDB`/`Polars`, `.apkg` Anki).
+- Menjalankan job berdurasi menit hingga berjam-jam tanpa menyebabkan timeout pada MCP Gemini Chat atau kebocoran Compute Units (CU) Colab Pro.
+
+---
+
+## Arsitektur "4 Rumah"
+
+```mermaid
+flowchart TB
+    subgraph UX["Klien & Kontrol Interaktif"]
+        Gemini["Gemini Chat\nStreamable HTTP MCP\nPOST /mcp/:secret (<150ms write)"]
+        TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
+    end
+
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~42 KiB gzip)"]
+        Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
+        DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
+        Router --> DO
+    end
+
+    subgraph REPO["Rumah 2: GitHub Recipe Repo"]
+        GH["runner/colab_runner.py\nrecipes/*.py + constraints/*.txt\n(Tambah recipe = 0 redeploy Worker)"]
+    end
+
+    subgraph EXEC["Rumah 3: Google Colab Pro VM (Ephemeral)"]
+        Colab["Colab MCP Resmi (colaboratory.googleapis.com/mcp)\n1. create_runtime (idempoten UUID)\n2. execute_code (UTF-8 Base64 bootstrap)\n3. Detached runner + 180s heartbeat + uv venv\n4. delete_runtime (teardown asinkron terjamin)"]
+    end
+
+    subgraph STORE["Rumah 4: Google Drive 5 TB (Drive:/Colab-Hub/)"]
+        Drive["inbox/ · outputs/<tanggal>_<slug>_<id>/\ncache/ (.tar.zst atomik + appProperties.sha256)\ncorpora/ · models/ · custom_modules/"]
+    end
+
+    Gemini -->|JSON-RPC 2.0| Router
+    TG <-->|Webhook + Bot API| Router
+    DO <-->|JSON-RPC · 0ms CPU wait| Colab
+    Colab -->|HTTPS Raw / API Fetch| GH
+    Colab -->|Pure-SQLite Webhook + Token Broker| Router
+    Colab <-->|Direct Drive API v3 ~150-300 MB/s| Drive
+    DO -->|Range <=64KB Summary & <=1.5MB PNG| Drive
+```
+
+---
+
+## Peta Kemampuan 4 Zona (`Colab-Hub`)
+
+### Wave 1 — Aktif & Terverifikasi Produksi (6 Recipe)
+
+| Zona | Recipe | Default Profile | Ringkasan Kemampuan |
+| :--- | :--- | :--- | :--- |
+| **Zona 1: Media & Audio** | `download_to_drive` | `cpu` | Unduh cepat `yt-dlp` / `aria2c` (YouTube, Archive.org, Waqfeya) langsung ke Drive. |
+| | `audio_lecture_pipeline` | `t4` / `l4` | `Faster-Whisper large-v3-turbo` (CUDA `float16` / CPU `int8`) + opsional `Demucs`, `Pyannote` (`HF_TOKEN`), `.srt`, Anki `.apkg`. |
+| **Zona 2: Dokumen & OCR** | `ocr_pdf_to_drive` | `t4` / `l4` | `Surya`/`Marker` (PDF Arab/RTL) + `Kraken` (manuskrip — Meja D) + checkpoint per file. |
+| **Zona 3: Riset Arab & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Tarik sopan Shamela MCP (`c=1`, jeda 1,0–1,5s, probe 3s, cap 300 hal) + `openiti` (`-ara1`) / `drive_dump` menjaga `[ج X / ص Y]`. |
+| **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, cache inti, & metadata OpenITI. |
+| | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
+
+### Wave 2 — Blueprint Terdefinisi di Registry (7 Recipe, `runnable: false`)
+
+| Zona | Recipe | Target Profile | Cakupan Rencana |
+| :--- | :--- | :--- | :--- |
+| **Zona 1** | `media_restore_upscale` | `l4` / `a100` | `CodeFormer`, `Real-ESRGAN`, `RIFE` + pratinjau before/after `preview_chart.png`. |
+| **Zona 2** | `publish_document` | `cpu` | Typesetting Arab RTL kualitas cetak (`XeLaTeX`, `Typst`, `Pandoc`). |
+| | `data_crunch` | `cpu_highram` | Analitik CSV/Parquet multi-GB (`DuckDB`, `Polars`, `matplotlib`). |
+| **Zona 3** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools`, `CAMeLBERT-CA`, `Stanza`, `bge-m3` + FAISS (evolusi semantik 2H–9H). |
+| | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_1$–$F_3$, mad/harakah, VOT, `.TextGrid`). |
+| | `lab_arudh_stylometry` | `t4` / `l4` | **Meja C:** `ByT5` taqti' `'arudhi` + `scikit-learn` stilometri (`tahqiq al-nisbah`). |
+| **Zona 4** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `ByT5` tersimpan langsung ke `Drive:/Colab-Hub/models/`. |
+
+---
+
+## Indeks Dokumentasi Lengkap
+
+| Dokumen | Isi |
+| :--- | :--- |
+| **[README.md](README.md)** | Ringkasan flagship berbahasa Inggris untuk audiens global. |
+| **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, batas payload, dan pelaporan kerentanan. |
+| **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
+| **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
+| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 8 MCP tool, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
+| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 6 recipe Wave 1, `RecipeContext`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
+| **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur pasca-audit adversarial. |
+| **[Wave 1 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave1.md)** | Arsip rencana implementasi TDD 9 task Wave 1. |
+
+---
+
+## Quickstart & Verifikasi Lokal
+
+```bash
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 44 test Vitest + dry-run)
+npm ci
+npm run check
+
+# 2. Jalankan pengujian Python (11 test: runner + 6 recipes + review fixes)
+python -m unittest discover -s tests/python -v
+
+# 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)
+npx wrangler login
+npx wrangler deploy
+
+# 4. Aktifkan Telegram Interactive Control Center + kirim link OAuth 1-klik ke Telegram
+curl -X POST "https://<NAMA-WORKER>.<SUBDOMAIN>.workers.dev/admin/telegram/setup" \
+  -H "Authorization: Bearer <ADMIN_SECRET>"
+```
+
+Tempel URL berikut ke **Gemini Chat → Custom Streamable HTTP MCP**:
+```text
+https://<NAMA-WORKER>.<SUBDOMAIN>.workers.dev/mcp/<MCP_PATH_SECRET>
+```
+
+---
+
+## Lisensi
+
+Dirilis di bawah [Lisensi MIT](LICENSE). Paket Python pihak ketiga yang diunduh secara dinamis di dalam VM Colab saat runtime tidak dibundel dalam repositori ini dan tetap mengikuti lisensi upstream masing-masing.

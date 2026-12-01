@@ -70,4 +70,10 @@ Properti pada `ctx` (`RecipeContext`):
 2. Jika butuh paket khusus, gunakan `ensure_recipe_venv("lab_acoustic_phonetics", packages=[...], constraints_path=..., system_site_packages=True)` dari `runner/uv_env.py`.
 3. Tulis grafik analisis ke `ctx.output_dir / "preview_chart.png"` (usahakan **≤ 1,5 MB**) dan ringkasan ke `ctx.output_dir / "SUMMARY_FOR_GEMINI.md"` (**≤ 64 KB**).
 4. Tambahkan unit test di `tests/python/test_recipes.py` dan jalankan `python -m unittest discover -s tests/python -v`.
-5. Ubah `runnable: true` pada entri recipe tersebut di [src/recipes/registry.ts](../src/recipes/registry.ts), jalankan `npm test && npm run typecheck && npm run dry-run`, lalu `git push` dan `npx wrangler deploy`.
+5. Ubah `runnable: true` pada entri recipe tersebut di [src/recipes/registry.ts](../src/recipes/registry.ts), jalankan `npm run check`, lalu `git push` dan `npx wrangler deploy`.
+
+---
+
+## 5. Catatan Lisensi Paket Runtime Pihak Ketiga
+
+Repositori `colab-hub-mcp` berlisensi **MIT** (lihat [LICENSE](../LICENSE)) dan **tidak** membundel maupun mendistribusikan ulang library AI/ML pihak ketiga. Paket yang diinstal secara dinamis di dalam VM Google Colab milik pengguna saat runtime melalui `uv pip install` atau `recipes/constraints/*.txt` (misalnya `surya-ocr` / `marker-pdf` yang berlisensi GPL-3.0, `aria2c` GPL-2.0, `faster-whisper` / `demucs` / `genanki` MIT, `kraken` Apache-2.0) tetap tunduk pada ketentuan lisensi upstream masing-masing.

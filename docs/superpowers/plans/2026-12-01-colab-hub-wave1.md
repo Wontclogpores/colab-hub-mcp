@@ -1,14 +1,14 @@
 # Colab-Hub Wave 1 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Archival Note:** This 9-task TDD implementation plan guided Wave 1 development (now implemented and live in production). See [README.md](../../../README.md) and [docs/](../../) for current runtime behavior and operational reference.
 
 **Goal:** Build and verify Wave 1 of **Colab-Hub** — a \$0/month Cloudflare Workers + SQLite Durable Object async MCP orchestrator connecting Gemini Chat, Google Colab Pro, Google Drive 5 TB (`Drive:/Colab-Hub/`), and an Interactive Telegram Control Center, paired with a detached Python Colab runner and 6 foundational recipes.
 
 **Architecture:** A lightweight TypeScript Cloudflare Worker (<1 MB, <10 ms active CPU/invocation) routes Streamable HTTP MCP (8 tools), Telegram webhooks, CSRF-hardened Google OAuth, and Colab callbacks into a single SQLite Durable Object (`JobOrchestratorDO`, named `"owner"`). All long-running operations (Colab provisioning, `delete_runtime`, Telegram card/photo delivery, watchdogs, Day-6 OAuth reminders) run asynchronously via a deterministic `recomputeNextAlarm()` scheduler capped at 1 provision per tick, while Colab executes detached `runner/colab_runner.py` + `recipes/*.py` directly against Google Drive API v3.
 
-**Tech Stack:** TypeScript, Cloudflare Workers (Free Plan, `wrangler.jsonc`, `new_sqlite_classes`), SQLite Durable Objects, Web Crypto API, Vitest + Node 26 `node:sqlite` (SQLite DO test harness), Python 3.11+ (`runner/colab_runner.py`, `recipes/*.py`, `uv`, `unittest`).
+**Tech Stack:** TypeScript, Cloudflare Workers (Free Plan, `wrangler.jsonc`, `new_sqlite_classes`), SQLite Durable Objects, Web Crypto API, Vitest + Node `node:sqlite` (SQLite DO test harness), Python 3.11+ (`runner/colab_runner.py`, `recipes/*.py`, `uv`, `unittest`).
 
-**Spec:** [2026-12-01-cloudflare-colab-mcp-design.md](file:///c:/AI%20Projects/6/docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)
+**Spec:** [2026-12-01-cloudflare-colab-mcp-design.md](../specs/2026-12-01-cloudflare-colab-mcp-design.md)
 
 ## Global Constraints
 - Cloudflare Workers Free Plan ceilings: **10 ms active CPU/invocation**, **50 subrequests/invocation**, **128 MB RAM**, **1 GB DO SQLite**, **\$0/month** (no D1).
@@ -30,7 +30,7 @@
 ## File Structure
 
 ```text
-c:\AI Projects\6\
+colab-hub-mcp/
 ├── package.json                  # Worker deps, Vitest, typecheck & dry-run scripts
 ├── tsconfig.json                 # Strict TS config for Cloudflare Workers
 ├── wrangler.jsonc                # Worker config, DO binding, new_sqlite_classes, observability, vars
