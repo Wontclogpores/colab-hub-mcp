@@ -192,6 +192,46 @@ describe("Official Colab MCP JSON-RPC client", () => {
       allowMissing: true,
     });
   });
+
+  it("prefers SHAPE_STANDARD for t4 when Google Colab lists T4 SHAPE_HIGHMEM first, and skips ineligible specs", async () => {
+    const liveOrderFetch: typeof fetch = async (_input, init) => {
+      const rpc = JSON.parse(String(init?.body)) as { id: number };
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  runtimeSpecs: [
+                    { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" } },
+                    { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" } },
+                    { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_HIGHMEM" } },
+                    { key: { variant: "VARIANT_GPU", accelerator: "H100", shape: "SHAPE_STANDARD" } },
+                    { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" } },
+                    { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" } },
+                  ],
+                }),
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const client = new ColabClient(liveOrderFetch);
+    const resolved = await client.resolveRuntimeSpec("t4", "at_live", store.sql, BASE_NOW);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    expect(resolved.spec).toEqual({
+      variant: "VARIANT_GPU",
+      accelerator: "T4",
+      shape: "SHAPE_STANDARD",
+    });
+  });
 });
 
 describe("Base64 detached bootstrap generator", () => {

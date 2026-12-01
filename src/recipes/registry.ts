@@ -225,10 +225,10 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "Arabic & Turats Research",
     wave: 2,
     runnable: true,
-    default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "l4"],
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu", "t4", "l4"],
     description:
-      "Meja C ('Arudh & Forensik): Classical 16-bahr Arabic scansion + optional ByT5 neural scansion (Drive models/ or HF) & Burrows' Delta stylometry.",
+      "Meja C ('Arudh & Forensik): Classical 16-bahr Arabic scansion & Burrows' Delta stylometry (runs fast on CPU; use t4/l4 only when passing neural ByT5 arudh_model).",
     params_schema: {
       task: "'arudh' | 'stylometry' | 'both' (default 'both')",
       arudh_model: "string (optional 'drive:<name>', 'models/<name>', or HF repo ID)",

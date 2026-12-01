@@ -15,7 +15,7 @@ export const STATIC_FALLBACK_SPECS: Record<GpuProfile, Record<string, unknown>> 
   cpu: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" },
   cpu_highram: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" },
   t4: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" },
-  l4: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_HIGHMEM" },
+  l4: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
   a100: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
 };
 
@@ -61,7 +61,14 @@ function matchProfileSpec(
   specs: Array<Record<string, unknown>>,
   profile: GpuProfile
 ): Record<string, unknown> | null {
-  for (const rawSpec of specs) {
+  const hasEligibilityFlags = specs.some((raw) => typeof raw.eligible === "boolean");
+  const eligibleSpecs = hasEligibilityFlags
+    ? specs.filter((raw) => raw.eligible === true)
+    : specs;
+
+  let fallbackMatch: Record<string, unknown> | null = null;
+
+  for (const rawSpec of eligibleSpecs) {
     const s = unwrapSpecKey(rawSpec);
     const str = JSON.stringify(s).toUpperCase();
     const hasGpu =
@@ -77,13 +84,22 @@ function matchProfileSpec(
       str.includes('"GPU"');
     const isHighMem = str.includes("HIGHMEM") || str.includes("HIGH_RAM") || str.includes("HIGHRAM");
 
-    if (profile === "t4" && (str.includes('"T4"') || str.includes("TESLA_T4"))) return s;
-    if (profile === "l4" && (str.includes('"L4"') || str.includes("NVIDIA_L4"))) return s;
-    if (profile === "a100" && str.includes("A100")) return s;
+    if (profile === "t4" && (str.includes('"T4"') || str.includes("TESLA_T4"))) {
+      if (!isHighMem) return s;
+      if (!fallbackMatch) fallbackMatch = s;
+    }
+    if (profile === "l4" && (str.includes('"L4"') || str.includes("NVIDIA_L4"))) {
+      if (!isHighMem) return s;
+      if (!fallbackMatch) fallbackMatch = s;
+    }
+    if (profile === "a100" && str.includes("A100")) {
+      if (isHighMem) return s;
+      if (!fallbackMatch) fallbackMatch = s;
+    }
     if (profile === "cpu_highram" && !hasGpu && isHighMem) return s;
     if (profile === "cpu" && !hasGpu && !isHighMem) return s;
   }
-  return null;
+  return fallbackMatch;
 }
 
 export class ColabClient {
