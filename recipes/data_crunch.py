@@ -41,6 +41,26 @@ def discover_tabular_files(input_dir: Path) -> List[Path]:
     )
 
 
+def assign_table_names(files: List[Path]) -> List[str]:
+    """Assign collision-free SQL table names while reserving 'data' for the primary alias."""
+    used: set[str] = set()
+    names: List[str] = []
+    for idx, f in enumerate(files):
+        base = sanitize_table_name(f.name)
+        if idx > 0 and base == "data":
+            base = "data_file"
+        candidate = base
+        suffix = 1
+        while candidate in used or (idx > 0 and candidate == "data"):
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        if idx == 0:
+            used.add("data")
+        names.append(candidate)
+    return names
+
+
 _WORKER_SCRIPT = r'''
 import json
 import sys
@@ -68,17 +88,17 @@ for idx, entry in enumerate(cfg["tables"]):
     ext = fpath.suffix.lower()
     quoted = str(fpath).replace("'", "''")
     if ext in (".csv", ".tsv"):
-        con.execute(f"CREATE VIEW {tname} AS SELECT * FROM read_csv_auto('{quoted}')")
+        con.execute(f'CREATE VIEW "{tname}" AS SELECT * FROM read_csv_auto(\'{quoted}\')')
     elif ext == ".parquet":
-        con.execute(f"CREATE VIEW {tname} AS SELECT * FROM read_parquet('{quoted}')")
+        con.execute(f'CREATE VIEW "{tname}" AS SELECT * FROM read_parquet(\'{quoted}\')')
     elif ext in (".json", ".jsonl"):
-        con.execute(f"CREATE VIEW {tname} AS SELECT * FROM read_json_auto('{quoted}')")
+        con.execute(f'CREATE VIEW "{tname}" AS SELECT * FROM read_json_auto(\'{quoted}\')')
     elif ext == ".xlsx":
-        df_xl = pl.read_excel(fpath)
+        df_xl = pl.read_excel(fpath, engine="openpyxl")
         con.register(tname, df_xl.to_arrow())
     tables_registered.append(tname)
     if idx == 0 and tname != "data":
-        con.execute(f"CREATE VIEW data AS SELECT * FROM {tname}")
+        con.execute(f'CREATE VIEW "data" AS SELECT * FROM "{tname}"')
         tables_registered.insert(0, "data")
 
 sql_query = (cfg.get("sql_query") or "").strip()
@@ -114,7 +134,7 @@ for c in numeric_cols[:8]:
 
 top_categories = {}
 for c in cat_cols[:4]:
-    vc = df[c].drop_nulls().value_counts().sort("count", descending=True).head(8)
+    vc = df[c].drop_nulls().value_counts(name="_freq").sort("_freq", descending=True).head(8)
     top_categories[c] = [(str(r[0]), int(r[1])) for r in vc.iter_rows()]
 
 chart_path = None
@@ -125,7 +145,8 @@ if cfg.get("charts", True) and row_count > 0:
     ax1, ax2 = axes[0], axes[1]
 
     if chart_x and chart_y and chart_x in df.columns and chart_y in df.columns:
-        sample = df.select([chart_x, chart_y]).drop_nulls().head(1000)
+        cols_sel = [chart_x] if chart_x == chart_y else [chart_x, chart_y]
+        sample = df.select(cols_sel).drop_nulls().head(1000)
         xs = [reporting.shape_arabic_text(str(v)) for v in sample[chart_x].to_list()]
         ys = sample[chart_y].to_list()
         if len(xs) <= 25:
@@ -246,14 +267,10 @@ def run(ctx: Any) -> None:
         system_site_packages=True,
     )
 
-    used_names: Dict[str, int] = {}
-    tables: List[Dict[str, str]] = []
-    for f in files:
-        base = sanitize_table_name(f.name)
-        count = used_names.get(base, 0)
-        used_names[base] = count + 1
-        tname = base if count == 0 else f"{base}_{count}"
-        tables.append({"name": tname, "path": str(f)})
+    table_names = assign_table_names(files)
+    tables: List[Dict[str, str]] = [
+        {"name": tname, "path": str(f)} for tname, f in zip(table_names, files)
+    ]
 
     worker_cfg = {
         "runner_dir": str(Path(__file__).resolve().parents[1] / "runner"),

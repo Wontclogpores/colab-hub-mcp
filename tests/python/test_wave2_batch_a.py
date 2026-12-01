@@ -539,6 +539,36 @@ class TestPublishDocumentRecipe(unittest.TestCase):
             self.assertEqual(len(xelatex_calls), 2)
             self.assertIn("-interaction=nonstopmode", xelatex_calls[0])
 
+    def test_review_fixes_batch_a_drive_sanitization_and_escaping_and_data_crunch(self):
+        import data_crunch
+        import publish_document
+
+        # Review Fix: DriveIO sanitizes traversal filenames from Drive metadata
+        self.assertNotIn("..", drive_io._safe_local_name("../../evil.txt", "f1"))
+        self.assertNotIn("/", drive_io._safe_local_name("a/b/c.txt", "f1"))
+        self.assertEqual(drive_io._safe_local_name("..", "fallback_id"), "fallback_id")
+
+        # Review Fix: Typst escapes '//' comment markers and LaTeX escapes #, $, %, &, _
+        self.assertNotIn("//", publish_document.escape_typst("Title // Subtitle https://x.com"))
+        esc_tex = publish_document.escape_latex("بحث #1 $100 50% a_b & {c}")
+        for tok in (r"\#", r"\$", r"\%", r"\_", r"\&", r"\{", r"\}"):
+            self.assertIn(tok, esc_tex)
+
+        # Review Fix: publish_document pandoc engine avoids Pandoc 2.9 unsupported --pdf-engine=typst
+        src_pub = Path(publish_document.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('--pdf-engine={pdf_engine}"', src_pub)
+        self.assertIn("escape_latex", src_pub)
+
+        # Review Fix: data_crunch worker uses engine="openpyxl", quoted SQL views, and value_counts(name="_freq")
+        src_dc = Path(data_crunch.__file__).read_text(encoding="utf-8")
+        self.assertIn('engine="openpyxl"', src_dc)
+        self.assertIn('CREATE VIEW "{tname}"', src_dc)
+        self.assertIn('value_counts(name="_freq")', src_dc)
+        # Ensure second file named data.csv cannot collide with primary alias 'data'
+        names = data_crunch.assign_table_names([Path("sales.csv"), Path("data.csv"), Path("order.csv")])
+        self.assertEqual(len(set(names)), 3)
+        self.assertNotIn("data", names[1:])
+
 
 if __name__ == "__main__":
     unittest.main()

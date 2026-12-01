@@ -394,8 +394,6 @@ def run(ctx: Any) -> None:
                     stderr=subprocess.DEVNULL,
                 )
             wav_items.append({"orig_name": src.name, "wav_path": str(dst_wav)})
-            completed.add(src.name)
-            ctx.save_checkpoint({"completed_files": sorted(completed)})
 
         result_json = tdir / "result.json"
         worker_py = tdir / "meja_b_worker.py"
@@ -422,6 +420,10 @@ def run(ctx: Any) -> None:
         )
         ctx.report_progress(60, "Menjalankan ekstraksi F0, Formant F1/F2/F3, VOT, dan TextGrid...")
         subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
+        # Checkpoint completed_files ONLY after acoustic extraction succeeds!
+        for item in wav_items:
+            completed.add(item["orig_name"])
+        ctx.save_checkpoint({"completed_files": sorted(completed)})
         res_data = json.loads(result_json.read_text(encoding="utf-8")) if result_json.exists() else {}
 
     if ctx.cache_hf_to_drive and ctx.drive_io and align_arabic and (ctx.cache_dir / "hf").exists():

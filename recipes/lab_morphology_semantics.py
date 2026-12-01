@@ -20,7 +20,11 @@ RECIPE_META = {
     "default_gpu_profile": "t4",
 }
 
-CORPUS_EXTS = (".jsonl", ".parquet", ".txt", ".md", ".markdown", ".ara1")
+CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
+
+
+def discover_parquet_files(input_dir: Path) -> List[Path]:
+    return sorted(p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".parquet")
 
 
 def extract_hijri_century(record: Dict[str, Any], filename: str) -> Optional[int]:
@@ -132,30 +136,62 @@ def _norm_ar(s: str) -> str:
 
 
 if stage == "morphology":
+    import shutil
     passages = json.loads(Path(cfg["passages_path"]).read_text(encoding="utf-8"))
+    parquet_files = cfg.get("parquet_files") or []
+    max_passages = int(cfg.get("max_passages") or 2000)
+    if parquet_files and len(passages) < max_passages:
+        import polars as pl
+        for pf in parquet_files:
+            if len(passages) >= max_passages:
+                break
+            df_p = pl.read_parquet(pf)
+            text_col = next((c for c in ("text", "body", "content") if c in df_p.columns), None)
+            if not text_col:
+                continue
+            for idx, row in enumerate(df_p.head(max_passages - len(passages)).iter_rows(named=True)):
+                txt = str(row.get(text_col) or "").strip()
+                if not txt:
+                    continue
+                ch = row.get("century_h") or row.get("author_century_h")
+                passages.append(
+                    {
+                        "doc_id": str(row.get("book_id") or Path(pf).stem),
+                        "source_file": Path(pf).name,
+                        "citation": str(row.get("citation") or f"{Path(pf).stem}:{idx + 1}"),
+                        "century_h": int(ch) if isinstance(ch, (int, float)) and ch > 0 else None,
+                        "text": txt[:2000],
+                    }
+                )
     disambig_mode = cfg.get("disambiguator", "bert")
     target_root = _norm_ar(cfg.get("target_root") or "")
 
-    # Ensure camel_data package is present
-    pkg_name = "disambig-bert-unfactored-ca" if disambig_mode == "bert" else "disambig-mle-calima-msa-r13"
-    db_name = "morphology-db-msa-s31" if disambig_mode == "bert" else "morphology-db-msa-r13"
+    # Resolve camel_data inside the active uv venv bin directory (not bare PATH)
+    venv_camel_data = Path(sys.executable).parent / ("camel_data.exe" if os.name == "nt" else "camel_data")
+    camel_data_bin = str(venv_camel_data) if venv_camel_data.exists() else shutil.which("camel_data")
     camel_data_dir = Path(os.environ.get("CAMEL_TOOLS_DATA", "/tmp/lab_cache/camel"))
-    if not camel_data_dir.exists() or not any(camel_data_dir.rglob("*")):
-        subprocess.run(["camel_data", "-i", db_name], check=False)
-        subprocess.run(["camel_data", "-i", pkg_name], check=False)
+    if camel_data_bin and (not camel_data_dir.exists() or not any(camel_data_dir.rglob("*"))):
+        try:
+            # Always install publicly available MSA r13 DB + MLE fallback; add BERT MSA if requested
+            subprocess.run([camel_data_bin, "-i", "morphology-db-msa-r13"], check=False)
+            subprocess.run([camel_data_bin, "-i", "disambig-mle-calima-msa-r13"], check=False)
+            if disambig_mode == "bert":
+                subprocess.run([camel_data_bin, "-i", "disambig-bert-unfactored-msa"], check=False)
+        except Exception:
+            pass
 
     disambig = None
     try:
         if disambig_mode == "bert":
             from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
-            disambig = BERTUnfactoredDisambiguator.pretrained("ca")
+            disambig = BERTUnfactoredDisambiguator.pretrained("msa")
         else:
             from camel_tools.disambig.mle import MLEDisambiguator
             disambig = MLEDisambiguator.pretrained("calima-msa-r13")
     except Exception:
         try:
             from camel_tools.disambig.mle import MLEDisambiguator
-            disambig = MLEDisambiguator.pretrained()
+            disambig = MLEDisambiguator.pretrained("calima-msa-r13")
         except Exception:
             disambig = None
 
@@ -383,8 +419,9 @@ def run(ctx: Any) -> None:
     max_passages = max(1, min(10_000, int(ctx.params.get("max_passages") or 2000)))
 
     passages = load_corpus_passages(ctx.input_dir, max_passages=max_passages)
-    if not passages:
-        raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.mARkdown/.txt/.md) ditemukan pada drive_input.")
+    parquet_files = [str(p) for p in discover_parquet_files(ctx.input_dir)]
+    if not passages and not parquet_files:
+        raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.parquet/.mARkdown/.txt/.md) ditemukan pada drive_input.")
 
     if ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
@@ -442,6 +479,8 @@ def run(ctx: Any) -> None:
                         "runner_dir": runner_dir,
                         "output_dir": str(ctx.output_dir),
                         "passages_path": str(passages_path),
+                        "parquet_files": parquet_files,
+                        "max_passages": max_passages,
                         "morph_out": str(morph_out),
                         "target_root": target_root,
                         "disambiguator": disambiguator,

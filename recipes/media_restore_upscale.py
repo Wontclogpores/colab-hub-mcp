@@ -51,9 +51,11 @@ def normalize_restore_params(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _WORKER_SCRIPT = r'''
+import inspect
 import json
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -103,15 +105,22 @@ def infer_tiled_rgb(model, img_rgb: np.ndarray, out_scale: int, tile: int) -> np
     out = np.zeros((h * out_scale, w * out_scale, 3), dtype=np.float32)
     weight_map = np.zeros((h * out_scale, w * out_scale, 1), dtype=np.float32)
     overlap = 16
+    pad_mult = 4  # Prevents RealESRGAN_x2plus pixel_unshuffle crashes on odd tile/image dimensions
 
     for y in range(0, h, max(1, tile - overlap)):
         for x in range(0, w, max(1, tile - overlap)):
             y2 = min(h, y + tile)
             x2 = min(w, x + tile)
             patch = img_rgb[y:y2, x:x2].astype(np.float32) / 255.0
+            ph, pw, _ = patch.shape
+            pad_h = (pad_mult - (ph % pad_mult)) % pad_mult
+            pad_w = (pad_mult - (pw % pad_mult)) % pad_mult
+            if pad_h or pad_w:
+                patch = np.pad(patch, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
             tensor = torch.from_numpy(patch).permute(2, 0, 1).unsqueeze(0).to(device)
             with torch.no_grad():
                 pred = model(tensor).clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0).cpu().numpy()
+            pred = pred[: ph * out_scale, : pw * out_scale, :]
             oy, oy2 = y * out_scale, y2 * out_scale
             ox, ox2 = x * out_scale, x2 * out_scale
             out[oy:oy2, ox:ox2] += pred
@@ -119,6 +128,33 @@ def infer_tiled_rgb(model, img_rgb: np.ndarray, out_scale: int, tile: int) -> np
 
     merged = (out / np.maximum(weight_map, 1.0) * 255.0).clip(0, 255).astype(np.uint8)
     return merged
+
+
+def run_codeformer(cf_model, tensor: torch.Tensor, w_fidelity: float) -> torch.Tensor:
+    """Invoke spandrel CodeFormer respecting fidelity w without breaking ImageModelDescriptor.__call__."""
+    inner = getattr(cf_model, "model", None)
+    if inner is not None and hasattr(inner, "forward"):
+        sig = inspect.signature(inner.forward)
+        if "w" in sig.parameters:
+            out = inner(tensor, w=w_fidelity)
+            return out[0] if isinstance(out, tuple) else out
+    return cf_model(tensor)
+
+
+def probe_video_meta(video_path: Path):
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=r_frame_rate,width,height", "-of", "json", str(video_path),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    stream = (json.loads(probe.stdout).get("streams") or [{}])[0]
+    w, h = int(stream.get("width", 0)), int(stream.get("height", 0))
+    fps_str = str(stream.get("r_frame_rate", "30/1"))
+    num, den = (fps_str.split("/") + ["1"])[:2]
+    src_fps = float(num) / max(1.0, float(den))
+    return w, h, src_fps
 
 
 def make_before_after(before_rgb: np.ndarray, after_rgb: np.ndarray, title: str):
@@ -158,32 +194,35 @@ if mode == "upscale":
         if cfg.get("make_preview"):
             make_before_after(img, restored, f"Real-ESRGAN {scale}x")
     else:
-        frames_in = output_dir / "_frames_in"
-        frames_out = output_dir / "_frames_out"
-        frames_in.mkdir(exist_ok=True)
-        frames_out.mkdir(exist_ok=True)
-        subprocess.run(["ffmpeg", "-y", "-i", str(src_path), str(frames_in / "f_%06d.png")], check=True)
-        frame_files = sorted(frames_in.glob("*.png"))
-        first_before, first_after = None, None
-        for fp in frame_files:
-            rgb = np.array(Image.open(fp).convert("RGB"))
-            res = infer_tiled_rgb(model, rgb, scale, tile_size)
-            Image.fromarray(res).save(frames_out / fp.name)
-            if first_before is None:
-                first_before, first_after = rgb, res
-                in_size = [int(rgb.shape[1]), int(rgb.shape[0])]
-                out_size = [int(res.shape[1]), int(res.shape[0])]
-        out_vid = output_dir / f"{src_path.stem}_restored.mp4"
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(frames_out / "f_%06d.png"), "-i", str(src_path),
-                "-map", "0:v:0", "-map", "1:a?", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                str(out_vid),
-            ],
-            check=True,
-        )
-        if first_before is not None and first_after is not None and cfg.get("make_preview"):
-            make_before_after(first_before, first_after, f"Video Real-ESRGAN {scale}x")
+        _, _, src_fps = probe_video_meta(src_path)
+        with tempfile.TemporaryDirectory() as ftd:
+            frames_in = Path(ftd) / "frames_in"
+            frames_out = Path(ftd) / "frames_out"
+            frames_in.mkdir()
+            frames_out.mkdir()
+            subprocess.run(["ffmpeg", "-y", "-i", str(src_path), str(frames_in / "f_%06d.png")], check=True)
+            frame_files = sorted(frames_in.glob("*.png"))
+            first_before, first_after = None, None
+            for fp in frame_files:
+                rgb = np.array(Image.open(fp).convert("RGB"))
+                res = infer_tiled_rgb(model, rgb, scale, tile_size)
+                Image.fromarray(res).save(frames_out / fp.name)
+                if first_before is None:
+                    first_before, first_after = rgb, res
+                    in_size = [int(rgb.shape[1]), int(rgb.shape[0])]
+                    out_size = [int(res.shape[1]), int(res.shape[0])]
+            out_vid = output_dir / f"{src_path.stem}_restored.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-framerate", f"{src_fps:.6f}", "-i", str(frames_out / "f_%06d.png"),
+                    "-i", str(src_path),
+                    "-map", "0:v:0", "-map", "1:a?", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                    str(out_vid),
+                ],
+                check=True,
+            )
+            if first_before is not None and first_after is not None and cfg.get("make_preview"):
+                make_before_after(first_before, first_after, f"Video Real-ESRGAN {scale}x")
 
 elif mode == "face_restore":
     cf_model = load_spandrel_model("codeformer.pth", register_extra=True)
@@ -201,9 +240,8 @@ elif mode == "face_restore":
         crop = cv2.resize(img, (512, 512))
         t = torch.from_numpy(crop.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
         with torch.no_grad():
-            pred = cf_model(t, weight=fidelity) if hasattr(cf_model.model, "forward") else cf_model(t)
-            pred_np = pred.clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0).cpu().numpy()
-        restored = cv2.resize((pred_np * 255.0).astype(np.uint8), (img.shape[1], img.shape[0]))
+            pred = run_codeformer(cf_model, t, fidelity).clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0).cpu().numpy()
+        restored = cv2.resize((pred * 255.0).astype(np.uint8), (img.shape[1], img.shape[0]))
     else:
         for (x, y, w, h) in faces:
             pad_px = int(max(w, h) * 0.25)
@@ -212,7 +250,7 @@ elif mode == "face_restore":
             crop = cv2.resize(img[y1:y2, x1:x2], (512, 512))
             t = torch.from_numpy(crop.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
             with torch.no_grad():
-                pred = cf_model(t).clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0).cpu().numpy()
+                pred = run_codeformer(cf_model, t, fidelity).clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0).cpu().numpy()
             restored[y1:y2, x1:x2] = cv2.resize((pred * 255.0).astype(np.uint8), (x2 - x1, y2 - y1))
 
     out_size = [int(restored.shape[1]), int(restored.shape[0])]
@@ -221,36 +259,28 @@ elif mode == "face_restore":
         make_before_after(img, restored, f"CodeFormer w={fidelity}")
 
 elif mode == "interpolate":
-    # Probe source FPS
-    probe = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=r_frame_rate,width,height", "-of", "json", str(src_path),
-        ],
-        capture_output=True, text=True, check=True,
-    )
-    stream = (json.loads(probe.stdout).get("streams") or [{}])[0]
-    w, h = int(stream.get("width", 0)), int(stream.get("height", 0))
+    w, h, src_fps = probe_video_meta(src_path)
     in_size = [w, h]
     out_size = [w, h]
-    fps_str = str(stream.get("r_frame_rate", "30/1"))
-    num, den = (fps_str.split("/") + ["1"])[:2]
-    src_fps = float(num) / max(1.0, float(den))
     target_fps = min(120, int(round(src_fps * fps_mult)))
-
     out_vid = output_dir / f"{src_path.stem}_interp_{target_fps}fps.mp4"
-    # Attempt Practical-RIFE CUDA weight check; fall back gracefully to ffmpeg minterpolate optical flow
+
+    # Use Practical-RIFE CLI if present in cached weights_dir on CUDA, else ffmpeg optical-flow minterpolate
+    rife_repo = weights_dir / "Practical-RIFE"
     used_rife = False
-    try:
-        if torch.cuda.is_available():
-            ensure_weight("rife_flownet.pkl")
-            # Execute Practical-RIFE CUDA interpolation when RIFE runtime is available; fallback cleanly if module absent
-            import rife_infer  # type: ignore
-            rife_infer.interpolate_video(str(src_path), str(out_vid), multiplier=fps_mult, weights=str(weights_dir / "rife_flownet.pkl"))
-            used_rife = True
-            backend_used = f"practical-rife-cuda({fps_mult}x)"
-    except Exception:
-        used_rife = False
+    if torch.cuda.is_available() and (rife_repo / "inference_video.py").exists():
+        try:
+            exp_val = 2 if fps_mult >= 4 else 1
+            subprocess.run(
+                [sys.executable, str(rife_repo / "inference_video.py"), f"--exp={exp_val}", f"--video={src_path}", f"--output={out_vid}"],
+                cwd=str(rife_repo),
+                check=True,
+            )
+            used_rife = out_vid.exists()
+            if used_rife:
+                backend_used = f"practical-rife-cuda({fps_mult}x)"
+        except Exception:
+            used_rife = False
 
     if not used_rife:
         backend_used = f"ffmpeg-minterpolate({target_fps}fps)"
@@ -264,20 +294,18 @@ elif mode == "interpolate":
             check=True,
         )
 
-    # Extract sample frame for preview_chart.png
     if cfg.get("make_preview"):
-        b_png = output_dir / "_before_frame.png"
-        a_png = output_dir / "_after_frame.png"
-        subprocess.run(["ffmpeg", "-y", "-i", str(src_path), "-vframes", "1", str(b_png)], check=False)
-        subprocess.run(["ffmpeg", "-y", "-i", str(out_vid), "-vframes", "1", str(a_png)], check=False)
-        if b_png.exists() and a_png.exists():
-            make_before_after(
-                np.array(Image.open(b_png).convert("RGB")),
-                np.array(Image.open(a_png).convert("RGB")),
-                f"Interpolate {fps_mult}x ({target_fps}fps)",
-            )
-            b_png.unlink(missing_ok=True)
-            a_png.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory() as ptd:
+            b_png = Path(ptd) / "before.png"
+            a_png = Path(ptd) / "after.png"
+            subprocess.run(["ffmpeg", "-y", "-i", str(src_path), "-vframes", "1", str(b_png)], check=False)
+            subprocess.run(["ffmpeg", "-y", "-i", str(out_vid), "-vframes", "1", str(a_png)], check=False)
+            if b_png.exists() and a_png.exists():
+                make_before_after(
+                    np.array(Image.open(b_png).convert("RGB")),
+                    np.array(Image.open(a_png).convert("RGB")),
+                    f"Interpolate {fps_mult}x ({target_fps}fps)",
+                )
 
 Path(cfg["result_json"]).write_text(
     json.dumps({"backend": backend_used, "in_size": in_size, "out_size": out_size}),

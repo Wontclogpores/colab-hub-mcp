@@ -32,6 +32,17 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _safe_local_name(raw_name: str, fallback: str) -> str:
+    """Sanitize untrusted Google Drive file/folder names against local path traversal."""
+    cleaned = (raw_name or "").replace("/", "_").replace("\\", "_").replace("\x00", "").strip()
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip(". ")
+    if not cleaned or not cleaned.strip("_"):
+        return fallback
+    return cleaned[:180]
+
+
 class DriveIO:
     def __init__(
         self,
@@ -360,20 +371,23 @@ class DriveIO:
                     break
                 cmime = child.get("mimeType", "")
                 if cmime == "application/vnd.google-apps.folder":
-                    sub_dir = input_dir / child["name"]
+                    sub_dir = input_dir / _safe_local_name(str(child.get("name", "")), str(child["id"]))
                     sub_children = self.list_files(child["id"], page_size=50)
                     for sub in sub_children:
                         if len(downloaded) >= max_files:
                             break
                         if str(sub.get("mimeType", "")).startswith("application/vnd.google-apps."):
                             continue
-                        downloaded.append(self.download_file(sub["id"], sub_dir / sub["name"]))
+                        safe_sub = _safe_local_name(str(sub.get("name", "")), str(sub["id"]))
+                        downloaded.append(self.download_file(sub["id"], sub_dir / safe_sub))
                     continue
                 if cmime.startswith("application/vnd.google-apps."):
                     continue
-                downloaded.append(self.download_file(child["id"], input_dir / child["name"]))
+                safe_child = _safe_local_name(str(child.get("name", "")), str(child["id"]))
+                downloaded.append(self.download_file(child["id"], input_dir / safe_child))
         else:
-            downloaded.append(self.download_file(target_meta["id"], input_dir / target_meta["name"]))
+            safe_target = _safe_local_name(str(target_meta.get("name", "")), str(target_meta["id"]))
+            downloaded.append(self.download_file(target_meta["id"], input_dir / safe_target))
         return downloaded
 
     # ------------------------------------------------------------------
@@ -461,8 +475,10 @@ class DriveIO:
         downloaded: List[Path] = []
         dst_dir.mkdir(parents=True, exist_ok=True)
         for f in files:
-            if str(f.get("name", "")).endswith(".py"):
-                downloaded.append(self.download_file(f["id"], dst_dir / f["name"]))
+            raw_name = str(f.get("name", ""))
+            if raw_name.endswith(".py"):
+                safe_py = _safe_local_name(raw_name, f"{f['id']}.py")
+                downloaded.append(self.download_file(f["id"], dst_dir / safe_py))
         return downloaded
 
     def load_checkpoint(self) -> Dict[str, Any]:

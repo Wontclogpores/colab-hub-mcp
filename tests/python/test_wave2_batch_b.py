@@ -339,6 +339,51 @@ class TestLabArudhStylometry(unittest.TestCase):
             analysis = json.loads((out_dir / "analysis.json").read_text(encoding="utf-8"))
             self.assertEqual(len(analysis["arudh"]["verses"]), 2)
 
+    def test_review_fixes_batch_b_security_parquet_camel_and_checkpoint_order(self):
+        import lab_acoustic_phonetics as ap
+        import lab_arudh_stylometry as ar
+        import lab_morphology_semantics as ms
+
+        # Review Fix: arudh rejects '.' and '..' in drive:/models/ refs
+        for bad in ("drive:..", "drive:.", "models/..", "models/."):
+            with self.assertRaises(ValueError):
+                ar.resolve_arudh_model_ref(bad)
+
+        # Review Fix: Meja A resolves camel_data from venv bin (not bare PATH) & handles .parquet without read_text
+        src_ms = Path(ms.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('pretrained("ca")', src_ms)
+        self.assertNotIn('subprocess.run(["camel_data"', src_ms)
+        self.assertIn("parquet_files", src_ms)
+
+        # Review Fix: Meja B does NOT save completed_files checkpoint before worker succeeds
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir, out_dir = root / "in", root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "clip.wav").write_bytes(b"RIFFmock")
+            ckpts = []
+            ctx = SimpleNamespace(
+                job_id="j_b_fail",
+                recipe="lab_acoustic_phonetics",
+                params={"align_arabic": False},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: ckpts.append(dict(d)),
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            with mock.patch.object(ap, "ensure_recipe_venv", return_value=Path("/fake/python")), mock.patch.object(
+                ap.subprocess, "run", side_effect=RuntimeError("worker crashed")
+            ):
+                with self.assertRaises(RuntimeError):
+                    ap.run(ctx)
+            self.assertEqual(ckpts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

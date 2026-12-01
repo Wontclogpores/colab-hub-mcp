@@ -29,11 +29,29 @@ TYPST_LINUX_URL = (
 
 
 def escape_typst(text: str) -> str:
-    """Escape Typst markup meta-characters cleanly while preserving Arabic Unicode."""
+    """Escape Typst markup & comment meta-characters cleanly while preserving Arabic Unicode."""
     out = text.replace("\\", r"\\")
+    out = out.replace("//", r"\/\/")
     for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
         out = out.replace(ch, f"\\{ch}")
     return out
+
+
+def escape_latex(text: str) -> str:
+    """Escape LaTeX special characters for safe XeLaTeX / Pandoc metadata variables."""
+    repl = {
+        "\\": r"\textbackslash{}",
+        "#": r"\#",
+        "$": r"\$",
+        "%": r"\%",
+        "&": r"\&",
+        "_": r"\_",
+        "{": r"\{",
+        "}": r"\}",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+    }
+    return "".join(repl.get(ch, ch) for ch in text)
 
 
 def _convert_inline_md_to_typst(line: str) -> str:
@@ -185,6 +203,19 @@ def ensure_arabic_fonts(cache_dir: Path, input_dir: Path, drive_io: Any = None, 
                 stderr=subprocess.DEVNULL,
             )
             subprocess.run(["fc-cache", "-f"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Populate local font cache and sync to Drive for fast warm starts
+            cached_fonts.mkdir(parents=True, exist_ok=True)
+            copied = False
+            for ttf in sys_fonts.rglob("*.ttf"):
+                lname = ttf.name.lower()
+                if "amiri" in lname or "scheherazade" in lname:
+                    shutil.copy2(ttf, cached_fonts / ttf.name)
+                    copied = True
+            if copied and drive_io and cache_to_drive:
+                try:
+                    drive_io.upload_cache_bundle_atomic("fonts_arabic", cached_fonts)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -272,97 +303,131 @@ def run(ctx: Any) -> None:
     out_pdf = ctx.output_dir / "report.pdf"
     notes: List[str] = []
 
-    if engine == "typst":
-        typst_bin = ensure_typst_binary(ctx.cache_dir, ctx.drive_io, ctx.cache_hf_to_drive)
-        typ_path = ctx.output_dir / "document.typ"
-        if src.suffix.lower() == ".typ":
-            typ_path.write_text(raw_text, encoding="utf-8")
-        else:
-            md_source = raw_text
-            if src.suffix.lower() == ".docx":
-                pandoc_bin = ensure_pandoc_binary()
-                md_tmp = ctx.output_dir / "_converted.md"
-                subprocess.run([pandoc_bin, str(src), "-t", "markdown", "-o", str(md_tmp)], check=True)
-                md_source = md_tmp.read_text(encoding="utf-8", errors="replace")
-            typ_content = markdown_to_typst(md_source, title=title, author=author, font=font, rtl=rtl, paper_size=paper_size)
-            typ_path.write_text(typ_content, encoding="utf-8")
+    safe_tex_title = escape_latex(title)
+    safe_tex_author = escape_latex(author)
 
-        ctx.report_progress(55, "Mengompilasi PDF Arabic RTL dengan Typst...")
-        cmd = [str(typst_bin), "compile"]
-        for fd in font_dirs:
-            cmd.extend(["--font-path", str(fd)])
-        cmd.extend([str(typ_path), str(out_pdf)])
-        subprocess.run(cmd, check=True)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        if engine == "typst":
+            typst_bin = ensure_typst_binary(ctx.cache_dir, ctx.drive_io, ctx.cache_hf_to_drive)
+            typ_path = ctx.output_dir / "document.typ"
+            if src.suffix.lower() == ".typ":
+                typ_path.write_text(raw_text, encoding="utf-8")
+            else:
+                md_source = raw_text
+                if src.suffix.lower() == ".docx":
+                    pandoc_bin = ensure_pandoc_binary()
+                    md_tmp = tmp_dir / "_converted.md"
+                    subprocess.run([pandoc_bin, str(src), "-t", "markdown", "-o", str(md_tmp)], check=True)
+                    md_source = md_tmp.read_text(encoding="utf-8", errors="replace")
+                typ_content = markdown_to_typst(md_source, title=title, author=author, font=font, rtl=rtl, paper_size=paper_size)
+                typ_path.write_text(typ_content, encoding="utf-8")
 
-    elif engine == "xelatex":
-        xelatex_bin = ensure_xelatex_toolchain()
-        if src.suffix.lower() == ".tex":
-            tex_path = ctx.output_dir / "document.tex"
-            tex_path.write_text(raw_text, encoding="utf-8")
-            ctx.report_progress(55, "Mengompilasi dokumen LaTeX (2 pass XeLaTeX)...")
-            for _ in range(2):
-                subprocess.run(
-                    [
-                        xelatex_bin,
-                        "-interaction=nonstopmode",
-                        f"-output-directory={ctx.output_dir}",
-                        str(tex_path),
-                    ],
-                    check=True,
-                )
-            compiled = ctx.output_dir / "document.pdf"
-            if compiled.exists() and not out_pdf.exists():
-                compiled.replace(out_pdf)
-        else:
-            pandoc_bin = ensure_pandoc_binary()
-            ctx.report_progress(55, "Mengonversi dokumen ke PDF via Pandoc + XeLaTeX...")
-            cmd = [
-                pandoc_bin,
-                str(src),
-                "--pdf-engine=xelatex",
-                "-V",
-                f"mainfont={font}",
-                "-V",
-                f"papersize={paper_size}",
-                "-V",
-                f"title={title}",
-            ]
-            if rtl:
-                cmd.extend(["-V", "dir=rtl", "-V", "lang=ar"])
-            if author:
-                cmd.extend(["-V", f"author={author}"])
-            cmd.extend(["-o", str(out_pdf)])
+            ctx.report_progress(55, "Mengompilasi PDF Arabic RTL dengan Typst...")
+            cmd = [str(typst_bin), "compile"]
+            for fd in font_dirs:
+                cmd.extend(["--font-path", str(fd)])
+            cmd.extend([str(typ_path), str(out_pdf)])
             subprocess.run(cmd, check=True)
 
-    else:  # pandoc
-        pandoc_bin = ensure_pandoc_binary()
-        pdf_engine = "xelatex" if shutil.which("xelatex") else str(ensure_typst_binary(ctx.cache_dir, ctx.drive_io, ctx.cache_hf_to_drive))
-        ctx.report_progress(55, f"Mengonversi dokumen via Pandoc (--pdf-engine={pdf_engine})...")
-        cmd = [
-            pandoc_bin,
-            str(src),
-            f"--pdf-engine={pdf_engine}",
-            "-V",
-            f"mainfont={font}",
-            "-V",
-            f"title={title}",
-            "-o",
-            str(out_pdf),
-        ]
-        if rtl:
-            cmd.extend(["-V", "dir=rtl", "-V", "lang=ar"])
-        subprocess.run(cmd, check=True)
+        elif engine == "xelatex":
+            xelatex_bin = ensure_xelatex_toolchain()
+            if src.suffix.lower() == ".tex":
+                tex_path = ctx.output_dir / "document.tex"
+                tex_path.write_text(raw_text, encoding="utf-8")
+                ctx.report_progress(55, "Mengompilasi dokumen LaTeX (2 pass XeLaTeX)...")
+                for _ in range(2):
+                    subprocess.run(
+                        [
+                            xelatex_bin,
+                            "-interaction=nonstopmode",
+                            f"-output-directory={ctx.output_dir}",
+                            str(tex_path),
+                        ],
+                        check=True,
+                    )
+                compiled = ctx.output_dir / "document.pdf"
+                if compiled.exists() and not out_pdf.exists():
+                    compiled.replace(out_pdf)
+            else:
+                pandoc_bin = ensure_pandoc_binary()
+                ctx.report_progress(55, "Mengonversi dokumen ke PDF via Pandoc + XeLaTeX...")
+                cmd = [
+                    pandoc_bin,
+                    str(src),
+                    "--pdf-engine=xelatex",
+                    "-V",
+                    f"mainfont={font}",
+                    "-V",
+                    f"papersize={paper_size}",
+                    "-V",
+                    f"title={safe_tex_title}",
+                ]
+                if rtl:
+                    cmd.extend(["-V", "dir=rtl", "-V", "lang=ar"])
+                if author:
+                    cmd.extend(["-V", f"author={safe_tex_author}"])
+                cmd.extend(["-o", str(out_pdf)])
+                subprocess.run(cmd, check=True)
 
-    if export_epub:
-        ctx.report_progress(80, "Menghasilkan publikasi EPUB via Pandoc...")
-        pandoc_bin = ensure_pandoc_binary()
-        epub_out = ctx.output_dir / "book.epub"
-        cmd = [pandoc_bin, str(src), "-o", str(epub_out), "--metadata", f"title={title}"]
-        if author:
-            cmd.extend(["--metadata", f"author={author}"])
-        if rtl:
-            cmd.extend(["--metadata", "lang=ar", "--metadata", "page-progression-direction=rtl"])
-        subprocess.run(cmd, check=True)
+        else:  # pandoc (compatible with Ubuntu 22.04 Pandoc 2.9.x by compiling PDF via XeLaTeX if present, else Pandoc->Markdown->Typst)
+            pandoc_bin = ensure_pandoc_binary()
+            if shutil.which("xelatex"):
+                ctx.report_progress(55, "Mengonversi dokumen via Pandoc (--pdf-engine=xelatex)...")
+                cmd = [
+                    pandoc_bin,
+                    str(src),
+                    "--pdf-engine=xelatex",
+                    "-V",
+                    f"mainfont={font}",
+                    "-V",
+                    f"title={safe_tex_title}",
+                    "-o",
+                    str(out_pdf),
+                ]
+                if rtl:
+                    cmd.extend(["-V", "dir=rtl", "-V", "lang=ar"])
+                if author:
+                    cmd.extend(["-V", f"author={safe_tex_author}"])
+                subprocess.run(cmd, check=True)
+            else:
+                ctx.report_progress(55, "Mengonversi dokumen via Pandoc -> Markdown -> Typst...")
+                md_tmp = tmp_dir / "pandoc_out.md"
+                if src.suffix.lower() in (".md", ".markdown", ".txt"):
+                    md_source = raw_text
+                else:
+                    subprocess.run([pandoc_bin, str(src), "-t", "markdown", "-o", str(md_tmp)], check=True)
+                    md_source = md_tmp.read_text(encoding="utf-8", errors="replace")
+                typ_path = ctx.output_dir / "document.typ"
+                typ_path.write_text(
+                    markdown_to_typst(md_source, title=title, author=author, font=font, rtl=rtl, paper_size=paper_size),
+                    encoding="utf-8",
+                )
+                typst_bin = ensure_typst_binary(ctx.cache_dir, ctx.drive_io, ctx.cache_hf_to_drive)
+                cmd = [str(typst_bin), "compile"]
+                for fd in font_dirs:
+                    cmd.extend(["--font-path", str(fd)])
+                cmd.extend([str(typ_path), str(out_pdf)])
+                subprocess.run(cmd, check=True)
+
+        if export_epub:
+            ctx.report_progress(80, "Menghasilkan publikasi EPUB via Pandoc...")
+            pandoc_bin = ensure_pandoc_binary()
+            epub_out = ctx.output_dir / "book.epub"
+            epub_src = src
+            extra_fmt: List[str] = []
+            if src.suffix.lower() in (".txt", ".typ"):
+                # Pandoc 2.9 does not support .typ/.txt directly; feed as markdown
+                epub_md = tmp_dir / "epub_source.md"
+                epub_md.write_text(raw_text, encoding="utf-8")
+                epub_src = epub_md
+                extra_fmt = ["-f", "markdown"]
+            cmd = [pandoc_bin, *extra_fmt, str(epub_src), "-o", str(epub_out), "--metadata", f"title={title}"]
+            if author:
+                cmd.extend(["--metadata", f"author={author}"])
+            if rtl:
+                cmd.extend(["--metadata", "lang=ar", "--metadata", "page-progression-direction=rtl"])
+            subprocess.run(cmd, check=True)
 
     pdf_size = out_pdf.stat().st_size if out_pdf.exists() else 0
     write_summary_markdown(

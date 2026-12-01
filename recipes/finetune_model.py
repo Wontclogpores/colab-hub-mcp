@@ -86,6 +86,7 @@ def _discover_dataset(input_dir: Path) -> Path:
 
 
 _TRAIN_WORKER = r'''
+import inspect
 import json
 import os
 import sys
@@ -107,6 +108,11 @@ from finetune_model import detect_dataset_schema
 
 def emit(obj):
     print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _pick_kwarg(fn, preferred: str, fallback: str) -> str:
+    params = inspect.signature(fn).parameters
+    return preferred if preferred in params else fallback
 
 
 dataset_path = Path(cfg["dataset_path"])
@@ -200,26 +206,29 @@ if backend == "byt5":
     tr_tok = train_ds.map(tok_seq2seq, batched=True, remove_columns=train_ds.column_names)
     ev_tok = eval_ds.map(tok_seq2seq, batched=True, remove_columns=eval_ds.column_names) if eval_ds else None
 
-    args = Seq2SeqTrainingArguments(
-        output_dir=str(work_dir),
-        num_train_epochs=epochs,
-        per_device_train_batch_size=batch_size,
-        gradient_accumulation_steps=grad_accum,
-        learning_rate=lr,
-        logging_steps=5,
-        save_strategy="epoch",
-        save_total_limit=1,
-        evaluation_strategy="epoch" if ev_tok is not None else "no",
-        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
-        fp16=torch.cuda.is_available() and not torch.cuda.is_bf16_supported(),
-        report_to="none",
-    )
+    eval_kw = _pick_kwarg(Seq2SeqTrainingArguments.__init__, "eval_strategy", "evaluation_strategy")
+    tok_kw = _pick_kwarg(Seq2SeqTrainer.__init__, "processing_class", "tokenizer")
+    args_kwargs = {
+        "output_dir": str(work_dir),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": batch_size,
+        "gradient_accumulation_steps": grad_accum,
+        "learning_rate": lr,
+        "logging_steps": 5,
+        "save_strategy": "epoch",
+        "save_total_limit": 1,
+        eval_kw: "epoch" if ev_tok is not None else "no",
+        "bf16": torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+        "fp16": torch.cuda.is_available() and not torch.cuda.is_bf16_supported(),
+        "report_to": "none",
+    }
+    args = Seq2SeqTrainingArguments(**args_kwargs)
     trainer = Seq2SeqTrainer(
         model=model,
         args=args,
         train_dataset=tr_tok,
         eval_dataset=ev_tok,
-        tokenizer=tokenizer,
+        **{tok_kw: tokenizer},
         data_collator=DataCollatorForSeq2Seq(tokenizer, model=model),
         callbacks=[HubEventCallback()],
     )
@@ -267,24 +276,27 @@ else:
     tr_fmt = train_ds.map(lambda ex: format_sft_text(ex, tokenizer))
     ev_fmt = eval_ds.map(lambda ex: format_sft_text(ex, tokenizer)) if eval_ds else None
 
-    sft_args = SFTConfig(
-        output_dir=str(work_dir),
-        num_train_epochs=epochs,
-        per_device_train_batch_size=batch_size,
-        gradient_accumulation_steps=grad_accum,
-        learning_rate=lr,
-        max_seq_length=max_seq_len,
-        dataset_text_field="text",
-        logging_steps=5,
-        save_strategy="epoch",
-        save_total_limit=1,
-        report_to="none",
-        bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
-        fp16=torch.cuda.is_available() and not torch.cuda.is_bf16_supported(),
-    )
+    len_kw = _pick_kwarg(SFTConfig.__init__, "max_length", "max_seq_length")
+    sft_tok_kw = _pick_kwarg(SFTTrainer.__init__, "processing_class", "tokenizer")
+    sft_kwargs = {
+        "output_dir": str(work_dir),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": batch_size,
+        "gradient_accumulation_steps": grad_accum,
+        "learning_rate": lr,
+        len_kw: max_seq_len,
+        "dataset_text_field": "text",
+        "logging_steps": 5,
+        "save_strategy": "epoch",
+        "save_total_limit": 1,
+        "report_to": "none",
+        "bf16": torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+        "fp16": torch.cuda.is_available() and not torch.cuda.is_bf16_supported(),
+    }
+    sft_args = SFTConfig(**sft_kwargs)
     trainer = SFTTrainer(
         model=model,
-        tokenizer=tokenizer,
+        **{sft_tok_kw: tokenizer},
         train_dataset=tr_fmt,
         eval_dataset=ev_fmt,
         args=sft_args,
@@ -443,8 +455,14 @@ def run(ctx: Any) -> None:
         )
 
         assert proc.stdout is not None
+        tail_lines: List[str] = []
         for line in proc.stdout:
             if not line.startswith(EVENT_PREFIX):
+                stripped = line.rstrip()
+                if stripped:
+                    tail_lines.append(stripped)
+                    if len(tail_lines) > 40:
+                        tail_lines.pop(0)
                 continue
             try:
                 ev = json.loads(line[len(EVENT_PREFIX) :].strip())
@@ -476,7 +494,8 @@ def run(ctx: Any) -> None:
 
         rc = proc.wait()
         if rc != 0:
-            raise RuntimeError(f"Training subprocess gagal dengan exit code {rc}.")
+            diag = "\n".join(tail_lines[-20:])
+            raise RuntimeError(f"Training subprocess gagal dengan exit code {rc}.\n{diag}" if diag else f"Training subprocess gagal dengan exit code {rc}.")
 
         uploaded_model_files: List[Dict[str, Any]] = []
         if ctx.drive_io and model_folder_id and final_model_dir.exists():

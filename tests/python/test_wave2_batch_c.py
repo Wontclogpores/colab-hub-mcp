@@ -343,6 +343,61 @@ class TestFinetuneModel(unittest.TestCase):
             summary = (out_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
             self.assertIn("https://drive.google.com/drive/folders/fld_model_target", summary)
 
+    def test_review_fixes_batch_c_trainer_api_compat_traceback_and_media_restore(self):
+        import finetune_model as ft
+        import media_restore_upscale as mr
+
+        # Review Fix: finetune_model uses signature-safe eval_strategy/processing_class/max_length
+        src_ft = Path(ft.__file__).read_text(encoding="utf-8")
+        self.assertIn("inspect.signature", src_ft)
+        self.assertIn("eval_strategy", src_ft)
+        self.assertIn("processing_class", src_ft)
+        self.assertIn("max_length", src_ft)
+
+        # Review Fix: finetune_model preserves subprocess failure traceback tail in RuntimeError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir, out_dir = root / "in", root / "out"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            (in_dir / "train.jsonl").write_text(json.dumps({"text": "hi"}) + "\n", encoding="utf-8")
+
+            class _FailProc:
+                def __init__(self, *a, **kw):
+                    self.stdout = ["Loading model...\n", "RuntimeError: CUDA out of memory\n"]
+
+                def wait(self):
+                    return 1
+
+            ctx = SimpleNamespace(
+                job_id="j_ft_err",
+                recipe="finetune_model",
+                params={"base_model": "google/byt5-small", "model_name": "m1", "allow_cpu_smoke": True},
+                input_dir=in_dir,
+                output_dir=out_dir,
+                cache_dir=root / "cache",
+                drive_io=None,
+                tokens={},
+                checkpoint={},
+                cache_hf_to_drive=False,
+                save_checkpoint=lambda d: None,
+                report_progress=lambda pct, msg, lvl="info": None,
+            )
+            with mock.patch.object(ft, "ensure_recipe_venv", return_value=Path("/fake/python")), mock.patch.object(
+                ft.subprocess, "Popen", side_effect=_FailProc
+            ):
+                with self.assertRaises(RuntimeError) as cm:
+                    ft.run(ctx)
+            self.assertIn("CUDA out of memory", str(cm.exception))
+
+        # Review Fix: media_restore_upscale fixes CodeFormer call, pads odd dims, uses tempdir for video frames, drops fake rife_infer
+        src_mr = Path(mr.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("cf_model(t, weight=", src_mr)
+        self.assertNotIn("import rife_infer", src_mr)
+        self.assertIn("np.pad", src_mr)
+        self.assertIn("-framerate", src_mr)
+        self.assertNotIn('output_dir / "_frames_in"', src_mr)
+
 
 if __name__ == "__main__":
     unittest.main()

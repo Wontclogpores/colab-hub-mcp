@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `T4` / `L4` / `A100`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~183 KiB raw / ~43 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 13/13 recipes across 4 zones live & runnable** (98 automated Vitest + Python `unittest` tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~183 KiB raw / ~43 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 13/13 recipes across 4 zones live & runnable** (101 automated Vitest + Python `unittest` tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
 
 ---
 
@@ -154,7 +154,7 @@ sequenceDiagram
 npm ci
 npm run check
 
-# 2. Run the Python runner & all 13 Wave 1 + Wave 2 recipe unit tests (48 tests)
+# 2. Run the Python runner & all 13 Wave 1 + Wave 2 recipe unit tests (51 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

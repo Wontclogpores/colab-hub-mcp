@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 13/13 Recipe Aktif)
 
-Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (98 test Vitest + Python `unittest`), dan berstatus `runnable: true`.
+Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (101 test Vitest + Python `unittest`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -111,7 +111,7 @@ Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/rec
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (48 test: runner + reporting + 13 recipe Wave 1 & Wave 2)
+# 2. Jalankan pengujian Python (51 test: runner + reporting + 13 recipe Wave 1 & Wave 2)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

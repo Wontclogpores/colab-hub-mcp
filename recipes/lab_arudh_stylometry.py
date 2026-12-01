@@ -69,12 +69,12 @@ def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
     raw = ref.strip()
     if raw.startswith("drive:"):
         name = raw[len("drive:") :].strip()
-        if not MODEL_NAME_RE.match(name):
+        if not name or name in (".", "..") or ".." in name or not MODEL_NAME_RE.match(name):
             raise ValueError(f"Nama model Drive tidak valid: '{name}'")
         return ("drive", name)
     if raw.startswith("models/"):
         name = raw[len("models/") :].strip()
-        if not MODEL_NAME_RE.match(name):
+        if not name or name in (".", "..") or ".." in name or not MODEL_NAME_RE.match(name):
             raise ValueError(f"Nama model Drive tidak valid: '{name}'")
         return ("drive", name)
     if not raw or ".." in raw:
@@ -453,7 +453,7 @@ def run(ctx: Any) -> None:
                         {
                             "model_path": model_path,
                             "prefix": prompt_prefix,
-                            "hemistichs": [v["sadr"] for v in scanned],
+                            "hemistichs": [h for v in scanned for h in (v["sadr"], v["ajuz"] or v["sadr"])],
                             "preds_out": str(preds_out),
                         },
                         ensure_ascii=False,
@@ -462,12 +462,13 @@ def run(ctx: Any) -> None:
                 )
                 subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
                 preds = json.loads(preds_out.read_text(encoding="utf-8"))
-                for v, raw_pred in zip(scanned, preds):
-                    parsed = parse_byt5_arudh_output(raw_pred)
-                    v["bahr"] = parsed["bahr"]
-                    v["pattern"] = parsed["pattern"]
-                    v["confidence"] = parsed["confidence"]
-                    v["byt5_raw"] = raw_pred
+                for idx, v in enumerate(scanned):
+                    p_sadr = parse_byt5_arudh_output(preds[idx * 2])
+                    p_ajuz = parse_byt5_arudh_output(preds[idx * 2 + 1]) if v["ajuz"] else None
+                    v["bahr"] = p_sadr["bahr"]
+                    v["pattern"] = f"{p_sadr['pattern']} {p_ajuz['pattern']}".strip() if p_ajuz else p_sadr["pattern"]
+                    v["confidence"] = p_sadr["confidence"]
+                    v["byt5_raw"] = {"sadr": preds[idx * 2], "ajuz": preds[idx * 2 + 1] if v["ajuz"] else ""}
                 backend_used = f"byt5:{arudh_model}"
 
         bahr_counts = Counter(v["bahr"] for v in scanned)
@@ -512,11 +513,24 @@ def run(ctx: Any) -> None:
     analysis_path = ctx.output_dir / "analysis.json"
     analysis_path.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Render preview_chart.png via matplotlib if available in runtime
+    # Render preview_chart.png with connected Arabic RTL labels (via uv venv when running on Colab with DriveIO)
     chart_path: Optional[Path] = None
-    try:
-        import matplotlib  # noqa: F401
+    plot_py_bin = os.sys.executable
+    if ctx.drive_io is not None:
+        try:
+            constraints = Path("/tmp/colab_hub/recipes/constraints/lab_arudh_stylometry.txt")
+            plot_py_bin = str(
+                ensure_recipe_venv(
+                    "lab_arudh_stylometry",
+                    packages=["matplotlib", "numpy", "scikit-learn", "arabic-reshaper", "python-bidi"],
+                    constraints_path=constraints if constraints.exists() else None,
+                    system_site_packages=True,
+                )
+            )
+        except Exception:
+            plot_py_bin = os.sys.executable
 
+    try:
         with tempfile.TemporaryDirectory() as td:
             p_py = Path(td) / "plot.py"
             p_cfg = Path(td) / "plot_cfg.json"
@@ -531,7 +545,11 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([os.sys.executable, str(p_py), str(p_cfg)], check=False)
+            subprocess.run(
+                [plot_py_bin, str(p_py), str(p_cfg)],
+                check=False,
+                stderr=subprocess.DEVNULL if plot_py_bin == os.sys.executable else None,
+            )
             if (ctx.output_dir / "preview_chart.png").exists():
                 chart_path = ctx.output_dir / "preview_chart.png"
     except Exception:
