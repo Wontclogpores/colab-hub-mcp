@@ -1,0 +1,525 @@
+"""Wave 2 Recipe (Zone 3 — Meja A): Arabic Morphology (CAMeLBERT-CA / MLE), Stanza UD, and Diachronic Semantics (bge-m3 + FAISS)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from reporting import write_summary_markdown
+from uv_env import ensure_recipe_venv
+
+RECIPE_META = {
+    "name": "lab_morphology_semantics",
+    "zone": "turats",
+    "wave": 2,
+    "default_gpu_profile": "t4",
+}
+
+CORPUS_EXTS = (".jsonl", ".parquet", ".txt", ".md", ".markdown", ".ara1")
+
+
+def extract_hijri_century(record: Dict[str, Any], filename: str) -> Optional[int]:
+    """Extract Hijri century from JSONL metadata fields or OpenITI filename prefix (e.g. 0310Tabari -> 4)."""
+    for key in ("century_h", "author_century_h", "century"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    for key in ("death_ah", "date_ah", "year_h"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return (int(val) - 1) // 100 + 1
+
+    m = re.match(r"^(\d{4})[A-Za-z]", Path(filename).name)
+    if m:
+        year_ah = int(m.group(1))
+        if 1 <= year_ah <= 1500:
+            return (year_ah - 1) // 100 + 1
+    return None
+
+
+def _format_citation(rec: Dict[str, Any], fallback_id: str) -> str:
+    if rec.get("citation"):
+        return str(rec["citation"])
+    vol = rec.get("vol") or rec.get("volume") or rec.get("part")
+    page = rec.get("page") or rec.get("page_num")
+    if vol is not None and page is not None:
+        return f"[ج {vol} / ص {page}]"
+    if page is not None:
+        return f"[ص {page}]"
+    return fallback_id
+
+
+def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict[str, Any]]:
+    """Load Arabic corpus passages from JSONL, OpenITI mARkdown, TXT, or Markdown."""
+    files = sorted(
+        p for p in input_dir.rglob("*")
+        if p.is_file() and (p.suffix.lower() in CORPUS_EXTS or p.name.endswith(".mARkdown") or "mARkdown" in p.name)
+    )
+    passages: List[Dict[str, Any]] = []
+    for f in files:
+        if len(passages) >= max_passages:
+            break
+        ext = f.suffix.lower()
+        if ext == ".jsonl":
+            for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                if len(passages) >= max_passages:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
+                if not text:
+                    continue
+                passages.append(
+                    {
+                        "doc_id": str(rec.get("book_id") or f.stem),
+                        "source_file": f.name,
+                        "citation": _format_citation(rec, f"{f.stem}:{idx + 1}"),
+                        "century_h": extract_hijri_century(rec, f.name),
+                        "text": text[:2000],
+                    }
+                )
+        else:
+            raw = f.read_text(encoding="utf-8", errors="ignore")
+            cent = extract_hijri_century({}, f.name)
+            blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 12]
+            for idx, blk in enumerate(blocks):
+                if len(passages) >= max_passages:
+                    break
+                passages.append(
+                    {
+                        "doc_id": f.stem,
+                        "source_file": f.name,
+                        "citation": f"{f.stem}#{idx + 1}",
+                        "century_h": cent,
+                        "text": blk[:2000],
+                    }
+                )
+    return passages
+
+
+_STAGE_WORKER = r'''
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+sys.path.insert(0, cfg["runner_dir"])
+import reporting
+
+stage = cfg["stage"]
+output_dir = Path(cfg["output_dir"])
+output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _norm_ar(s: str) -> str:
+    s = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", s or "")
+    s = re.sub(r"[إأآا]", "ا", s)
+    return s.strip()
+
+
+if stage == "morphology":
+    passages = json.loads(Path(cfg["passages_path"]).read_text(encoding="utf-8"))
+    disambig_mode = cfg.get("disambiguator", "bert")
+    target_root = _norm_ar(cfg.get("target_root") or "")
+
+    # Ensure camel_data package is present
+    pkg_name = "disambig-bert-unfactored-ca" if disambig_mode == "bert" else "disambig-mle-calima-msa-r13"
+    db_name = "morphology-db-msa-s31" if disambig_mode == "bert" else "morphology-db-msa-r13"
+    camel_data_dir = Path(os.environ.get("CAMEL_TOOLS_DATA", "/tmp/lab_cache/camel"))
+    if not camel_data_dir.exists() or not any(camel_data_dir.rglob("*")):
+        subprocess.run(["camel_data", "-i", db_name], check=False)
+        subprocess.run(["camel_data", "-i", pkg_name], check=False)
+
+    disambig = None
+    try:
+        if disambig_mode == "bert":
+            from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
+            disambig = BERTUnfactoredDisambiguator.pretrained("ca")
+        else:
+            from camel_tools.disambig.mle import MLEDisambiguator
+            disambig = MLEDisambiguator.pretrained("calima-msa-r13")
+    except Exception:
+        try:
+            from camel_tools.disambig.mle import MLEDisambiguator
+            disambig = MLEDisambiguator.pretrained()
+        except Exception:
+            disambig = None
+
+    from camel_tools.tokenizers.word import simple_word_tokenize
+
+    matched = []
+    root_freq = Counter()
+    pos_freq = Counter()
+
+    for p in passages:
+        tokens = simple_word_tokenize(p["text"])[:256]
+        roots = []
+        lemmas = []
+        pos_counts = Counter()
+        if disambig is not None and tokens:
+            try:
+                disambig_out = disambig.disambiguate(tokens)
+                for dw in disambig_out:
+                    if dw.analyses:
+                        a = dw.analyses[0].analysis
+                        r = _norm_ar(str(a.get("root") or "").replace(".", ""))
+                        l = _norm_ar(str(a.get("lex") or ""))
+                        pos = str(a.get("pos") or "unk")
+                        if r and r != "ntws":
+                            roots.append(r)
+                            root_freq[r] += 1
+                        if l:
+                            lemmas.append(l)
+                        pos_counts[pos] += 1
+                        pos_freq[pos] += 1
+            except Exception:
+                pass
+        else:
+            for tok in tokens:
+                nt = _norm_ar(tok)
+                if len(nt) >= 3:
+                    roots.append(nt)
+                    root_freq[nt] += 1
+
+        is_hit = True
+        if target_root:
+            norm_text = _norm_ar(p["text"])
+            is_hit = (target_root in roots) or (target_root in lemmas) or (target_root in norm_text)
+        if is_hit:
+            matched.append(
+                {
+                    **p,
+                    "roots": roots[:40],
+                    "lemmas": lemmas[:40],
+                    "pos_counts": dict(pos_counts),
+                }
+            )
+
+    out_obj = {
+        "total_passages": len(passages),
+        "matched_count": len(matched),
+        "disambiguator_used": disambig_mode if disambig is not None else "surface_fallback",
+        "top_roots": root_freq.most_common(25),
+        "pos_distribution": dict(pos_freq.most_common(15)),
+        "matched": matched,
+        "highlights": [
+            f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}`).",
+            f"Top roots: {', '.join(f'{r} ({c})' for r, c in root_freq.most_common(6)) or 'n/a'}.",
+        ],
+    }
+    Path(cfg["morph_out"]).write_text(json.dumps(out_obj, ensure_ascii=False), encoding="utf-8")
+
+    if cfg.get("mode") == "morphology":
+        import polars as pl
+        rows = [
+            {
+                "doc_id": m["doc_id"],
+                "citation": m["citation"],
+                "century_h": m.get("century_h"),
+                "text": m["text"],
+                "roots": " ".join(m.get("roots") or []),
+            }
+            for m in matched
+        ] or [{"doc_id": "", "citation": "", "century_h": None, "text": "", "roots": ""}]
+        pl.DataFrame(rows).write_parquet(output_dir / "results.parquet")
+        reporting.render_report_pdf(
+            output_dir,
+            title=f"Meja A Morphology Report ({target_root or 'Corpus'})",
+            sections=[("Summary", "\n".join(out_obj["highlights"]))],
+            rtl=True,
+        )
+
+elif stage == "semantics":
+    import faiss
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import polars as pl
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    morph_data = json.loads(Path(cfg["morph_out"]).read_text(encoding="utf-8"))
+    matched = morph_data.get("matched") or []
+    c_start, c_end = cfg.get("century_range") or [2, 9]
+    emb_model = cfg.get("embedding_model") or "BAAI/bge-m3"
+    target_root = cfg.get("target_root") or "Corpus"
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = SentenceTransformer(emb_model, device=device)
+    if device == "cuda":
+        model.half()
+
+    texts = [m["text"] for m in matched]
+    if texts:
+        embs = model.encode(texts, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
+        embs = np.asarray(embs, dtype="float32")
+        index = faiss.IndexFlatIP(embs.shape[1])
+        index.add(embs)
+        faiss.write_index(index, str(output_dir / "semantic.index"))
+    else:
+        embs = np.zeros((0, 1), dtype="float32")
+
+    by_cent = defaultdict(list)
+    for idx, m in enumerate(matched):
+        ch = m.get("century_h")
+        if ch is not None and c_start <= ch <= c_end:
+            by_cent[int(ch)].append(idx)
+
+    centuries = sorted(by_cent.keys())
+    centroids = {}
+    for c in centuries:
+        vec = embs[by_cent[c]].mean(axis=0)
+        norm = np.linalg.norm(vec)
+        centroids[c] = vec / norm if norm > 0 else vec
+
+    drift = []
+    for i in range(1, len(centuries)):
+        c_prev, c_cur = centuries[i - 1], centuries[i]
+        cos_sim = float(np.dot(centroids[c_prev], centroids[c_cur]))
+        drift.append({"from_h": c_prev, "to_h": c_cur, "cosine_shift": round(1.0 - cos_sim, 4)})
+
+    rows = [
+        {
+            "doc_id": m["doc_id"],
+            "citation": m["citation"],
+            "century_h": m.get("century_h"),
+            "text": m["text"],
+            "roots": " ".join(m.get("roots") or []),
+        }
+        for m in matched
+    ] or [{"doc_id": "", "citation": "", "century_h": None, "text": "", "roots": ""}]
+    pl.DataFrame(rows).write_parquet(output_dir / "results.parquet")
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    if centuries:
+        axes[0].bar([f"{c}H" for c in centuries], [len(by_cent[c]) for c in centuries], color="#2563eb")
+        axes[0].set_title(reporting.shape_arabic_text(f"Occurrences by Century ({target_root})"))
+    else:
+        top_r = morph_data.get("top_roots") or []
+        if top_r:
+            axes[0].barh([reporting.shape_arabic_text(r) for r, _ in top_r[:10]][::-1], [c for _, c in top_r[:10]][::-1], color="#2563eb")
+        axes[0].set_title(reporting.shape_arabic_text("Top Morphological Roots"))
+
+    if drift:
+        axes[1].plot([f"{d['from_h']}H->{d['to_h']}H" for d in drift], [d["cosine_shift"] for d in drift], marker="o", color="#dc2626")
+        axes[1].set_title(reporting.shape_arabic_text(f"Diachronic Semantic Shift ({target_root})"))
+        axes[1].set_ylabel("1 - Cosine Similarity")
+    else:
+        pos_d = morph_data.get("pos_distribution") or {"passages": len(matched)}
+        axes[1].bar(list(pos_d.keys())[:8], list(pos_d.values())[:8], color="#0d9488")
+        axes[1].set_title("POS Distribution")
+        axes[1].tick_params(axis="x", rotation=30)
+
+    fig.tight_layout()
+    chart_path = reporting.save_preview_chart(fig, output_dir, filename="preview_chart.png")
+
+    highlights = list(morph_data.get("highlights") or [])
+    highlights.append(f"Embedded {len(texts)} passages with `{emb_model}` on `{device}` into `semantic.index`.")
+    if drift:
+        max_d = max(drift, key=lambda x: x["cosine_shift"])
+        highlights.append(
+            f"Largest semantic shift: {max_d['from_h']}H -> {max_d['to_h']}H (cosine shift = {max_d['cosine_shift']})."
+        )
+
+    rep_quotes = [f"- ({m.get('century_h') or '?'}H) {m['citation']}: {m['text'][:160]}" for m in matched[:8]]
+    reporting.render_report_pdf(
+        output_dir,
+        title=f"Meja A Morphology & Semantic Evolution ({target_root})",
+        sections=[
+            ("Key Findings", "\n".join(highlights)),
+            ("Representative Citations", "\n".join(rep_quotes) or "No matched passages."),
+        ],
+        image_paths=[chart_path],
+        rtl=True,
+    )
+    Path(cfg["sem_out"]).write_text(json.dumps({"drift": drift, "highlights": highlights}, ensure_ascii=False), encoding="utf-8")
+
+elif stage == "stanza":
+    import stanza
+
+    morph_data = json.loads(Path(cfg["morph_out"]).read_text(encoding="utf-8"))
+    matched = (morph_data.get("matched") or [])[:200]
+    nlp = stanza.Pipeline("ar", processors="tokenize,pos,lemma,depparse", verbose=False)
+    out_file = output_dir / "syntax_trees.jsonl"
+    with out_file.open("w", encoding="utf-8") as fh:
+        for m in matched:
+            doc = nlp(m["text"][:400])
+            deps = [
+                {"text": w.text, "upos": w.upos, "head": w.head, "deprel": w.deprel}
+                for s in doc.sentences
+                for w in s.words
+            ]
+            fh.write(json.dumps({"citation": m["citation"], "century_h": m.get("century_h"), "deps": deps}, ensure_ascii=False) + "\n")
+'''
+
+
+def run(ctx: Any) -> None:
+    mode = str(ctx.params.get("mode") or "full").lower()
+    if mode not in ("full", "morphology", "semantics"):
+        raise ValueError(f"Mode tidak valid: '{mode}'. Gunakan 'full', 'morphology', atau 'semantics'.")
+    disambiguator = str(ctx.params.get("disambiguator") or "bert").lower()
+    if disambiguator not in ("bert", "mle"):
+        raise ValueError(f"Disambiguator tidak valid: '{disambiguator}'. Gunakan 'bert' atau 'mle'.")
+
+    target_root = str(ctx.params.get("target_root") or "").strip()
+    century_range = list(ctx.params.get("century_range") or [2, 9])
+    enable_stanza = bool(ctx.params.get("enable_stanza", False))
+    embedding_model = str(ctx.params.get("embedding_model") or "BAAI/bge-m3")
+    max_passages = max(1, min(10_000, int(ctx.params.get("max_passages") or 2000)))
+
+    passages = load_corpus_passages(ctx.input_dir, max_passages=max_passages)
+    if not passages:
+        raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.mARkdown/.txt/.md) ditemukan pada drive_input.")
+
+    if ctx.tokens.get("hf_token"):
+        os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+
+    camel_bundle = f"camel_data_{disambiguator}"
+    if ctx.cache_hf_to_drive and ctx.drive_io:
+        ctx.report_progress(10, f"Menyinkronkan cache {camel_bundle} & HF dari Google Drive...")
+        ctx.drive_io.sync_cache_bundle(camel_bundle, ctx.cache_dir / "camel")
+        if mode in ("full", "semantics"):
+            ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", ctx.cache_dir / "hf")
+
+    packages = [
+        "camel-tools",
+        "polars",
+        "pyarrow",
+        "matplotlib",
+        "scikit-learn",
+        "arabic-reshaper",
+        "python-bidi",
+    ]
+    if mode in ("full", "semantics"):
+        packages.extend(["sentence-transformers", "faiss-cpu"])
+    if enable_stanza:
+        packages.append("stanza")
+
+    ctx.report_progress(20, "Menyiapkan environment uv untuk Meja A (CAMeL Tools + FAISS)...")
+    constraints = Path("/tmp/colab_hub/recipes/constraints/lab_morphology_semantics.txt")
+    py_bin = ensure_recipe_venv(
+        "lab_morphology_semantics",
+        packages=packages,
+        constraints_path=constraints if constraints.exists() else None,
+        system_site_packages=True,
+    )
+
+    runner_dir = str(Path(__file__).resolve().parents[1] / "runner")
+    highlights: List[str] = []
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        worker_py = tdir / "meja_a_worker.py"
+        worker_py.write_text(_STAGE_WORKER, encoding="utf-8")
+        passages_path = tdir / "passages.json"
+        passages_path.write_text(json.dumps(passages, ensure_ascii=False), encoding="utf-8")
+        morph_out = tdir / "morph_out.json"
+        sem_out = tdir / "sem_out.json"
+
+        # Stage 1: Morphology in its own subprocess so GPU VRAM is 100% freed before bge-m3!
+        if mode in ("full", "morphology"):
+            ctx.report_progress(35, f"Menjalankan analisis morfologi Arab ({disambiguator.upper()})...")
+            cfg1 = tdir / "cfg_morph.json"
+            cfg1.write_text(
+                json.dumps(
+                    {
+                        "stage": "morphology",
+                        "runner_dir": runner_dir,
+                        "output_dir": str(ctx.output_dir),
+                        "passages_path": str(passages_path),
+                        "morph_out": str(morph_out),
+                        "target_root": target_root,
+                        "disambiguator": disambiguator,
+                        "mode": mode,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([str(py_bin), str(worker_py), str(cfg1)], check=True)
+            ctx.save_checkpoint({"stage": "morphology_done", "target_root": target_root})
+            if morph_out.exists():
+                m_res = json.loads(morph_out.read_text(encoding="utf-8"))
+                highlights.extend(m_res.get("highlights") or [])
+        else:
+            morph_out.write_text(json.dumps({"matched": passages, "highlights": []}), encoding="utf-8")
+
+        # Stage 2: Semantics in a fresh subprocess (clean VRAM for bge-m3 + FAISS)
+        if mode in ("full", "semantics"):
+            ctx.report_progress(65, f"Menjalankan embedding semantik diakronik ({embedding_model}) + FAISS...")
+            cfg2 = tdir / "cfg_sem.json"
+            cfg2.write_text(
+                json.dumps(
+                    {
+                        "stage": "semantics",
+                        "runner_dir": runner_dir,
+                        "output_dir": str(ctx.output_dir),
+                        "morph_out": str(morph_out),
+                        "sem_out": str(sem_out),
+                        "target_root": target_root,
+                        "century_range": century_range,
+                        "embedding_model": embedding_model,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([str(py_bin), str(worker_py), str(cfg2)], check=True)
+            if sem_out.exists():
+                s_res = json.loads(sem_out.read_text(encoding="utf-8"))
+                highlights = list(s_res.get("highlights") or highlights)
+
+        # Stage 3: Optional Stanza dependency parsing
+        if enable_stanza:
+            ctx.report_progress(82, "Menjalankan Stanza Arabic UD dependency parsing...")
+            cfg3 = tdir / "cfg_stanza.json"
+            cfg3.write_text(
+                json.dumps(
+                    {
+                        "stage": "stanza",
+                        "runner_dir": runner_dir,
+                        "output_dir": str(ctx.output_dir),
+                        "morph_out": str(morph_out),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([str(py_bin), str(worker_py), str(cfg3)], check=True)
+
+    if ctx.cache_hf_to_drive and ctx.drive_io:
+        if (ctx.cache_dir / "camel").exists():
+            ctx.drive_io.upload_cache_bundle_atomic(camel_bundle, ctx.cache_dir / "camel")
+        if mode in ("full", "semantics") and (ctx.cache_dir / "hf").exists():
+            ctx.drive_io.upload_cache_bundle_atomic("lab_meja_a_hf", ctx.cache_dir / "hf")
+
+    write_summary_markdown(
+        ctx.output_dir,
+        title=f"Meja A — Morphology & Diachronic Semantics ({target_root or 'Full Corpus'})",
+        metadata={
+            "mode": mode,
+            "disambiguator": disambiguator,
+            "target_root": target_root or "(all)",
+            "century_range": century_range,
+            "embedding_model": embedding_model if mode in ("full", "semantics") else "none",
+            "passages_loaded": len(passages),
+            "enable_stanza": enable_stanza,
+        },
+        highlights=highlights or ["Analisis Meja A selesai."],
+    )
+    ctx.report_progress(92, "Meja A selesai.")

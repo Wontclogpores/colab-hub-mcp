@@ -1,0 +1,10 @@
+# Pinned Wave 2 Meja A constraints (CAMeL Tools, bge-m3, FAISS, Polars, Matplotlib)
+camel-tools>=1.5.5,<2.0.0
+sentence-transformers>=3.2.0,<5.0.0
+faiss-cpu>=1.9.0,<2.0.0
+polars>=1.12.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+matplotlib>=3.9.0,<4.0.0
+scikit-learn>=1.5.0,<2.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0
