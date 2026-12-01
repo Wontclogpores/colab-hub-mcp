@@ -61,6 +61,7 @@ def _post_webhook(
             headers={
                 "X-Job-Secret": job_secret,
                 "Content-Type": "application/json",
+                "User-Agent": "ColabHubRunner/1.0",
             },
         )
         try:

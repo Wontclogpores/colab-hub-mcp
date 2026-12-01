@@ -83,6 +83,7 @@ class DriveIO:
                 headers={
                     "X-Job-Secret": self.job_secret,
                     "Content-Type": "application/json",
+                    "User-Agent": "ColabHubRunner/1.0",
                 },
             )
             try:
@@ -132,7 +133,10 @@ class DriveIO:
     ) -> Tuple[int, Dict[str, str], bytes]:
         for attempt in range(4):
             tok = self.ensure_token(force_refresh=(attempt == 1))
-            hdrs = {"Authorization": f"Bearer {tok}"}
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "User-Agent": "ColabHubRunner/1.0",
+            }
             if headers:
                 hdrs.update(headers)
             req = urllib.request.Request(url, method=method, data=data, headers=hdrs)
