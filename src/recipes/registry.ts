@@ -68,16 +68,19 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone: "media",
     zone_label: "Media, Audio & GPU Restoration",
     wave: 2,
-    runnable: false,
+    runnable: true,
     default_gpu_profile: "l4",
     recommended_profiles: ["l4", "a100"],
     description:
-      "Wave 2: CodeFormer, Real-ESRGAN, and RIFE photo/video restoration & upscaling with before/after preview.",
+      "GPU photo/video restoration & upscaling via Real-ESRGAN, CodeFormer (spandrel), and Practical-RIFE / ffmpeg with Before/After preview.",
     params_schema: {
-      mode: "'face_restore' | 'upscale' | 'interpolate'",
-      scale: "number (default 2)",
+      mode: "'upscale' | 'face_restore' | 'interpolate' (default 'upscale')",
+      scale: "number (2 or 4, default 2)",
+      fidelity: "number (0.0–1.0 CodeFormer w, default 0.7)",
+      fps_multiplier: "number (2 or 4 for interpolate, default 2)",
+      tile_size: "number (128–2048 tiled GPU inference, default 512)",
     },
-    outputs: ["restored media", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+    outputs: ["*_restored.png / .mp4", "preview_chart.png (Before/After)", "SUMMARY_FOR_GEMINI.md"],
   },
 
   // Zone 2: Documents, OCR, Publishing & Big Data
