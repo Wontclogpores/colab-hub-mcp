@@ -38,11 +38,11 @@ def ensure_recipe_venv(
 
     install_args: List[str] = []
     if constraints_path and constraints_path.exists():
-        install_args.extend(["-r", str(constraints_path)])
+        install_args.extend(["-c", str(constraints_path)])
     if packages:
         install_args.extend(packages)
 
-    if install_args:
+    if packages:
         subprocess.run(
             [uv, "pip", "install", "--python", str(python_bin), *install_args],
             check=True,

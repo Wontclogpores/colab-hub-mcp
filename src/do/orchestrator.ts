@@ -187,10 +187,13 @@ export class OrchestratorCore {
       }
       try {
         const area = typeof args.area === "string" ? args.area : "inbox";
+        const subpath = typeof args.subpath === "string" ? args.subpath : undefined;
         const query = typeof args.query === "string" ? args.query : undefined;
-        const limit = typeof args.limit === "number" ? args.limit : 20;
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 20;
         const res = await this.drive.listDriveFiles(tok.accessToken, {
           area,
+          subpath,
           query,
           limit,
           nowMs: now,
@@ -245,7 +248,9 @@ export class OrchestratorCore {
 
     if (name === "get_job_logs") {
       const jobId = typeof args.job_id === "string" ? args.job_id : "";
-      const limit = Math.max(1, Math.min(100, typeof args.limit === "number" ? args.limit : 30));
+      const rawLimit =
+        typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 30;
+      const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
       const liveTail = args.live_tail === true;
       const job = this.sql
         .exec<JobRow>(`SELECT * FROM jobs WHERE id = ? LIMIT 1`, jobId)
@@ -750,8 +755,8 @@ export class OrchestratorCore {
       tx: this.tx,
       tg: this.tg,
       baseUrl: origin,
-      scheduleAlarm: () => {
-        void this.recomputeNextAlarm();
+      scheduleAlarm: async () => {
+        await this.recomputeNextAlarm();
       },
       listInboxFiles: async () => {
         const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
@@ -790,22 +795,27 @@ export class OrchestratorCore {
 
   async runAlarmTick(): Promise<void> {
     const now = this.nowFn();
+    try {
+      // STEP 1: Teardown First (max 2 due pending_delete jobs when auth_state = 'valid')
+      await this.alarmStepTeardown(now);
 
-    // STEP 1: Teardown First (max 2 due pending_delete jobs when auth_state = 'valid')
-    await this.alarmStepTeardown(now);
+      // STEP 2: Watchdogs (max 2 probes: stuck starting/cancelling, hard deadline, 3m grace, 10m HB)
+      await this.alarmStepWatchdogs(now);
 
-    // STEP 2: Watchdogs (max 2 probes: stuck starting/cancelling, hard deadline, 3m grace, 10m HB)
-    await this.alarmStepWatchdogs(now);
+      // STEP 3: Provision AT MOST 1 eligible queued job
+      await this.alarmStepProvisionOne(now);
 
-    // STEP 3: Provision AT MOST 1 eligible queued job
-    await this.alarmStepProvisionOne(now);
-
-    // STEP 4: Pending Telegram Cards (max 2), Pending Photo (max 1), Day-6 Reminder
-    await this.alarmStepTelegramAndReminders(now);
-
-    // STEP 5: Opportunistic prune + deterministic reschedule
-    pruneStorage(this.sql, now);
-    await this.recomputeNextAlarm();
+      // STEP 4: Pending Telegram Cards (max 2), Pending Photo (max 1), Day-6 Reminder
+      await this.alarmStepTelegramAndReminders(now);
+    } finally {
+      // STEP 5: Guaranteed opportunistic prune + deterministic reschedule even on error
+      try {
+        pruneStorage(this.sql, this.nowFn());
+      } catch {
+        // ignore prune failure
+      }
+      await this.recomputeNextAlarm();
+    }
   }
 
   private async alarmStepTeardown(now: number): Promise<void> {
@@ -831,6 +841,11 @@ export class OrchestratorCore {
           "OAuth kedaluwarsa saat mematikan runtime Colab",
           due[0]!.runtime_name ?? undefined
         );
+      } else {
+        // Transient OAuth error: back off 30s to prevent 250ms alarm spin loop
+        for (const job of due) {
+          this.sql.exec(`UPDATE jobs SET next_cleanup_at = ? WHERE id = ?`, now + 30_000, job.id);
+        }
       }
       return;
     }
@@ -1048,32 +1063,34 @@ export class OrchestratorCore {
 
       const listed = await this.colab.listRuntimes(tok.accessToken);
       if (listed.ok && j.runtime_name && !listed.runtimes.includes(j.runtime_name)) {
-        this.sql.exec(
+        const upd = this.sql.exec(
           `UPDATE jobs
            SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
                error_msg = 'Colab runtime preempted / terputus',
                runtime_cleanup_state = 'deleted', next_cleanup_at = NULL, tg_notify_pending = 1
-           WHERE id = ?`,
+           WHERE id = ? AND status = 'running'`,
           now,
           j.id
         );
-        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        if (upd.rowsWritten > 0) {
+          cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        }
         continue;
       }
 
-      // Runtime still exists: grab 5s tail then terminate hung job
+      // Runtime still exists: grab 5s tail then terminate hung job (guarded by AND status = 'running')
       const tail = await this.fetchLiveLogTail(j, 5000);
       if (tail) {
         appendJobLog(this.sql, j.id, "warn", `Watchdog tail: ${tail.slice(-600)}`, now);
       }
-      this.sql.exec(
+      const upd = this.sql.exec(
         `UPDATE jobs
          SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
              error_msg = ?,
              runtime_cleanup_state = CASE WHEN runtime_name IS NOT NULL THEN 'pending_delete' ELSE runtime_cleanup_state END,
              next_cleanup_at = CASE WHEN runtime_name IS NOT NULL THEN ? ELSE next_cleanup_at END,
              tg_notify_pending = 1
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'running'`,
         now,
         startupSilent
           ? "Runner tidak mengirim heartbeat awal dalam 3 menit (crash/bootstrap gagal)"
@@ -1081,7 +1098,9 @@ export class OrchestratorCore {
         now,
         j.id
       );
-      cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+      if (upd.rowsWritten > 0) {
+        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+      }
     }
   }
 
@@ -1126,8 +1145,11 @@ export class OrchestratorCore {
     try {
       folders = await this.drive.ensureDriveFolders(tok.accessToken, now);
       if (!outFolderId) {
-        const leaf = job.drive_output_folder.split("/").pop() || job.id;
-        const created = await this.drive.createJobOutputFolder(tok.accessToken, leaf, now);
+        const created = await this.drive.createJobOutputFolder(
+          tok.accessToken,
+          job.drive_output_folder,
+          now
+        );
         outFolderId = created.id;
         outFolderUrl = created.url;
         this.sql.exec(
@@ -1160,39 +1182,56 @@ export class OrchestratorCore {
       return;
     }
 
-    // Mark starting BEFORE create_runtime (crash-safe)
+    // Mark starting BEFORE create_runtime, guarded by AND status = 'queued' (prevents resurrecting a job cancelled during Drive/spec await!)
     const nextAttempt = job.provision_attempts + 1;
-    this.sql.exec(
+    const claimed = this.sql.exec(
       `UPDATE jobs
        SET status = 'starting', provision_started_at = ?, provision_attempts = ?, next_provision_at = NULL,
            progress_msg = 'Menyalakan runtime Colab...'
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'queued'`,
       now,
       nextAttempt,
       job.id
     );
+    if (claimed.rowsWritten === 0) {
+      return;
+    }
 
     const created = await this.colab.createRuntime(tok.accessToken, specRes.spec, job.request_id);
     if (!created.ok) {
+      // CRITICAL RACE CHECK: re-read status before writing retry/failed state so a concurrent cancel is NEVER resurrected!
+      const cur = this.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();
+      if (cur.status === "cancelling" || cur.status === "cancelled") {
+        this.sql.exec(
+          `UPDATE jobs
+           SET status = 'cancelled', finished_at = COALESCE(finished_at, ?), job_secret_hash = NULL, tg_notify_pending = 1
+           WHERE id = ?`,
+          now,
+          job.id
+        );
+        return;
+      }
       if (created.authExpired) {
         this.sql.exec(`UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`, now);
-        this.sql.exec(`UPDATE jobs SET status = 'awaiting_auth', tg_notify_pending = 1 WHERE id = ?`, job.id);
+        this.sql.exec(`UPDATE jobs SET status = 'awaiting_auth', tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`, job.id);
         await this.maybeSendReauthAlert("OAuth kedaluwarsa saat create_runtime");
       } else if (created.retryable && nextAttempt < 3) {
         this.sql.exec(
-          `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ?`,
+          `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
           now + provisionBackoffMs(nextAttempt),
           `Colab sibuk (${created.message.slice(0, 100)}), mencoba ulang...`,
           job.id
         );
       } else {
-        this.sql.exec(
-          `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ?`,
+        const failedUpd = this.sql.exec(
+          `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
           now,
           created.message.slice(0, 500),
           job.id
         );
-        cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+        if (failedUpd.rowsWritten > 0) {
+          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+        }
       }
       return;
     }
@@ -1268,28 +1307,34 @@ export class OrchestratorCore {
 
     const execRes = await this.colab.executeCode(tok.accessToken, runtimeName, bootstrapCode, 20_000);
     if (!execRes.ok) {
-      this.sql.exec(
+      const failExec = this.sql.exec(
         `UPDATE jobs
          SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
              error_msg = ?, runtime_cleanup_state = 'pending_delete', next_cleanup_at = ?,
              tg_notify_pending = 1
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'starting'`,
         now,
         `Bootstrap execute_code gagal: ${execRes.error ?? "unknown"}`.slice(0, 500),
         now,
         job.id
       );
-      cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+      if (failExec.rowsWritten > 0) {
+        cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+      }
       return;
     }
 
-    this.sql.exec(
+    // Guard against concurrent cancel during 20s execute_code await!
+    const startedUpd = this.sql.exec(
       `UPDATE jobs
        SET status = 'running', started_at = ?, progress_msg = 'Menjalankan Colab runner...', tg_notify_pending = 0
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'starting'`,
       now,
       job.id
     );
+    if (startedUpd.rowsWritten === 0) {
+      return;
+    }
     appendJobLog(this.sql, job.id, "info", `Runtime ${runtimeName} aktif, bootstrap terkirim`, now);
 
     // Upsert live Telegram card directly (avoids queued->starting flicker)
@@ -1355,7 +1400,15 @@ export class OrchestratorCore {
 
     if (pendingPhoto && pendingPhoto.preview_chart_file_id) {
       const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
-      if (tok.ok) {
+      if (!tok.ok) {
+        if (tok.reason === "transient") {
+          this.sql.exec(
+            `UPDATE jobs SET next_tg_photo_at = ? WHERE id = ?`,
+            now + 30_000,
+            pendingPhoto.id
+          );
+        }
+      } else {
         const img = await this.drive.fetchDriveFileBytes(
           tok.accessToken,
           pendingPhoto.preview_chart_file_id,
@@ -1378,7 +1431,7 @@ export class OrchestratorCore {
             );
           }
         } else {
-          const caption = `📊 <b>Preview Grafik — ${escapeHtml(pendingPhoto.name)}</b>\n<code>${pendingPhoto.id}</code>`;
+          const caption = `📊 <b>Preview Grafik — ${escapeHtml(pendingPhoto.name.slice(0, 200))}</b>\n<code>${pendingPhoto.id}</code>`;
           const sent = await this.tg.sendPhotoFromBytes(img.bytes, img.name, caption, now);
           if (sent.ok || pendingPhoto.tg_photo_attempts + 1 >= 3 || sent.permanentBadRequest) {
             this.sql.exec(
@@ -1398,13 +1451,18 @@ export class OrchestratorCore {
       }
     }
 
-    // 3. Proactive Day-6 OAuth reminder (idle-safe)
+    // 3. Proactive Day-6 OAuth reminder (idle-safe, with 60s failure backoff to prevent 250ms spin)
     const auth = getAuthRow(this.sql);
+    const day6RetryRow = this.sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'day6_retry_after' LIMIT 1`)
+      .toArray()[0];
+    const day6RetryAfter = day6RetryRow ? Number(day6RetryRow.value) : 0;
     if (
       auth &&
       auth.auth_state === "valid" &&
       auth.reauth_warned_at === null &&
-      now - auth.refresh_token_issued_at >= DAY_6_MS
+      now - auth.refresh_token_issued_at >= DAY_6_MS &&
+      now >= (Number.isFinite(day6RetryAfter) ? day6RetryAfter : 0)
     ) {
       const link = await signReauthUrl(this.getBaseUrl(), this.env.ADMIN_SECRET, 3600, now);
       const sent = await this.tg.sendReply(
@@ -1415,6 +1473,14 @@ export class OrchestratorCore {
       if (sent.ok) {
         this.sql.exec(
           `UPDATE oauth_tokens SET reauth_warned_at = ? WHERE provider = 'google'`,
+          now
+        );
+        this.sql.exec(`DELETE FROM tg_state WHERE key = 'day6_retry_after'`);
+      } else {
+        const delayMs = sent.retryAfterSec ? sent.retryAfterSec * 1000 : 60_000;
+        this.sql.exec(
+          `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('day6_retry_after', ?, ?)`,
+          String(now + Math.max(60_000, delayMs)),
           now
         );
       }

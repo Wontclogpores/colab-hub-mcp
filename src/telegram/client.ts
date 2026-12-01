@@ -24,13 +24,15 @@ export function escapeHtml(input: string): string {
 }
 
 export function truncateLabel(input: string, maxLen = 48): string {
-  if (input.length <= maxLen) return input;
-  return input.slice(0, Math.max(1, maxLen - 1)) + "…";
+  const chars = Array.from(input);
+  if (chars.length <= maxLen) return input;
+  return chars.slice(0, Math.max(1, maxLen - 1)).join("") + "…";
 }
 
 function capText(input: string, maxLen = 4000): string {
-  if (input.length <= maxLen) return input;
-  return input.slice(0, maxLen - 20) + "\n… (terpotong)";
+  const chars = Array.from(input);
+  if (chars.length <= maxLen) return input;
+  return chars.slice(0, Math.max(1, maxLen - 20)).join("") + "\n… (terpotong)";
 }
 
 function formatDuration(startedAt: number | null, endMs: number): string {
@@ -222,6 +224,22 @@ export class TelegramClient {
         // Fallback to fresh sendMessage
         return this.sendReply(text, keyboard, { plainTextFallback: true, nowMs });
       }
+      if (edit.status === 400 && desc.includes("can't parse entities")) {
+        const plainEdit = await this.postJson(
+          "editMessageText",
+          {
+            chat_id: this.chatId,
+            message_id: existingMessageId,
+            text: text.replace(/<[^>]+>/g, ""),
+            disable_web_page_preview: true,
+            ...(markup ? { reply_markup: markup } : {}),
+          },
+          nowMs
+        );
+        if (plainEdit.ok) {
+          return { ok: true, messageId: existingMessageId };
+        }
+      }
       return {
         ok: false,
         retryAfterSec: edit.retryAfterSec,
@@ -335,16 +353,32 @@ export class TelegramClient {
     const { text, keyboard } = this.renderJobCard(job, nowMs);
     const res = await this.editOrSendMessage(job.telegram_message_id, text, keyboard, nowMs);
     if (res.ok && res.messageId) {
+      // Always record telegram_message_id, but only clear tg_notify_pending if job state hasn't moved during await
       this.sql.exec(
         `UPDATE jobs
          SET telegram_message_id = ?,
              last_tg_edit_at = ?,
-             tg_notify_pending = 0,
-             tg_notify_attempts = 0,
-             next_tg_notify_at = NULL
+             tg_notify_pending = CASE
+               WHEN status = ? AND COALESCE(progress_msg, '') = COALESCE(?, '') THEN 0
+               ELSE tg_notify_pending
+             END,
+             tg_notify_attempts = CASE
+               WHEN status = ? AND COALESCE(progress_msg, '') = COALESCE(?, '') THEN 0
+               ELSE tg_notify_attempts
+             END,
+             next_tg_notify_at = CASE
+               WHEN status = ? AND COALESCE(progress_msg, '') = COALESCE(?, '') THEN NULL
+               ELSE next_tg_notify_at
+             END
          WHERE id = ?`,
         res.messageId,
         nowMs,
+        job.status,
+        job.progress_msg,
+        job.status,
+        job.progress_msg,
+        job.status,
+        job.progress_msg,
         job.id
       );
     }
@@ -378,23 +412,35 @@ export class TelegramClient {
     captionHtml: string,
     nowMs = Date.now()
   ): Promise<TgCallResult> {
-    const caption = capText(captionHtml, 900);
-    const form = new FormData();
-    form.append("chat_id", this.chatId);
-    form.append("caption", caption);
-    form.append("parse_mode", "HTML");
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    form.append("photo", new Blob([copy.buffer], { type: "image/png" }), filename);
-
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.apiBase}/sendPhoto`, {
+    const sendAttempt = async (caption: string, useHtml: boolean): Promise<Response> => {
+      const form = new FormData();
+      form.append("chat_id", this.chatId);
+      form.append("caption", caption);
+      if (useHtml) form.append("parse_mode", "HTML");
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      form.append("photo", new Blob([copy.buffer], { type: "image/png" }), filename);
+      return this.fetchImpl(`${this.apiBase}/sendPhoto`, {
         method: "POST",
         body: form,
       });
+    };
+
+    const caption = capText(captionHtml, 900);
+    let res: Response;
+    try {
+      res = await sendAttempt(caption, true);
     } catch (err) {
       return { ok: false, error: String(err) };
+    }
+    if (res.status === 400) {
+      // Retry plain text without HTML parse_mode in case caption had entity edge cases
+      try {
+        const plainCap = capText(caption.replace(/<[^>]+>/g, ""), 900);
+        res = await sendAttempt(plainCap, false);
+      } catch (err) {
+        return { ok: false, error: String(err) };
+      }
     }
     if (res.status === 429) {
       this.setRateLimit(30, nowMs);

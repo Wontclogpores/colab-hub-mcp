@@ -206,7 +206,7 @@ describe("Interactive Telegram Control Center", () => {
         tx: store.tx,
         tg,
         baseUrl: "https://hub.workers.dev",
-        scheduleAlarm: () => alarmScheduled++,
+        scheduleAlarm: () => { alarmScheduled++; },
         nowMs: BASE_NOW + 100,
       }
     );
@@ -238,7 +238,7 @@ describe("Interactive Telegram Control Center", () => {
       tx: store.tx,
       tg,
       baseUrl: "https://hub.workers.dev",
-      scheduleAlarm: () => alarmScheduled++,
+      scheduleAlarm: () => { alarmScheduled++; },
       nowMs: BASE_NOW + 200,
     });
     await handleTelegramWebhook(makeConfirmReq("cq_2"), env, {
@@ -246,7 +246,7 @@ describe("Interactive Telegram Control Center", () => {
       tx: store.tx,
       tg,
       baseUrl: "https://hub.workers.dev",
-      scheduleAlarm: () => alarmScheduled++,
+      scheduleAlarm: () => { alarmScheduled++; },
       nowMs: BASE_NOW + 205,
     });
 

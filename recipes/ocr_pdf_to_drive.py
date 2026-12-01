@@ -60,12 +60,9 @@ def run(ctx: Any) -> None:
                 check=True,
             )
         elif engine == "kraken":
+            kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
             subprocess.run(
-                [str(py_bin), "-m", "kraken.ketos", "--version"],
-                check=False,
-            )
-            subprocess.run(
-                [str(py_bin), "-m", "kraken", "-i", str(src), str(out_md), "binarize", "segment", "ocr"],
+                [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"],
                 check=True,
             )
         else:
@@ -91,13 +88,18 @@ def run(ctx: Any) -> None:
         ctx.report_progress(88, "Menyimpan cache OCR atomik ke Google Drive 5 TB...")
         ctx.drive_io.upload_cache_bundle_atomic(f"ocr_{engine}", ctx.cache_dir / "hf")
 
+    notes = []
+    if tashkeel:
+        notes.append("Note: auto-tashkeel requires Wave 2 CATT/CAMeLBERT model weights (skipped in Wave 1 base OCR).")
+    if "epub" in outputs:
+        notes.append("Note: EPUB conversion uses pandoc when present in environment.")
+
     (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_text(
         f"# OCR Pipeline Summary\n\n"
         f"- Engine: `{engine}`\n"
         f"- Languages: `{', '.join(languages)}`\n"
-        f"- Auto-Tashkeel: `{tashkeel}`\n"
-        f"- Requested outputs: `{', '.join(outputs)}`\n"
-        f"- Processed files ({len(processed_names)}): {', '.join(processed_names[:20])}\n",
+        f"- Processed files ({len(processed_names)}): {', '.join(processed_names[:20])}\n"
+        + ("\n".join(f"- {n}" for n in notes) + "\n" if notes else ""),
         encoding="utf-8",
     )
     ctx.report_progress(92, f"OCR selesai untuk {len(processed_names)} file.")

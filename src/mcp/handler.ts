@@ -190,12 +190,21 @@ export async function handleMcpRequest(
     return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
   }
 
-  let body: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+  let rawBody: unknown;
   try {
-    body = (await req.json()) as typeof body;
+    rawBody = await req.json();
   } catch {
     return jsonRpcErr(null, -32700, "Parse error", 400);
   }
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return jsonRpcErr(null, -32600, "Invalid Request", 400);
+  }
+  const body = rawBody as {
+    jsonrpc?: string;
+    id?: unknown;
+    method?: string;
+    params?: Record<string, unknown>;
+  };
 
   // JSON-RPC notifications (no id) -> 202 Accepted empty body per Streamable HTTP spec
   if (body.id === undefined || body.method?.startsWith("notifications/")) {

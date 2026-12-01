@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import signal
 import sys
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -43,23 +45,42 @@ def _post_webhook(
     job_id: str,
     job_secret: str,
     payload: Dict[str, Any],
+    max_attempts: int = 4,
+    retry_delay_base: float = 2.0,
 ) -> None:
     url = f"{worker_base_url.rstrip('/')}/api/jobs/{urllib.parse.quote(job_id)}/webhook"
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "X-Job-Secret": job_secret,
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            resp.read()
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            raise JobRevokedError("Webhook returned 401 Unauthorized (job cancelled/timed out)") from e
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    is_critical = payload.get("event") in ("started", "completed", "failed")
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            url,
+            method="POST",
+            data=data,
+            headers={
+                "X-Job-Secret": job_secret,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise JobRevokedError("Webhook returned 401 Unauthorized (job cancelled/timed out)") from e
+            last_err = e
+            if e.code not in (429, 500, 502, 503, 504):
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+
+        if attempt + 1 < max_attempts:
+            time.sleep(retry_delay_base * (2**attempt))
+
+    if is_critical and last_err is not None:
+        raise RuntimeError(f"Gagal mengirim webhook '{payload.get('event')}' setelah {max_attempts} percobaan: {last_err}") from last_err
 
 
 def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
@@ -138,6 +159,12 @@ def run_job(
                 _post_webhook(worker_base_url, job_id, job_secret, {"event": "heartbeat"})
             except JobRevokedError:
                 revoked_flag.set()
+                # Terminate process group on POSIX before exiting so child CUDA/Python processes don't linger
+                if os.name == "posix":
+                    try:
+                        os.killpg(0, signal.SIGTERM)
+                    except Exception:
+                        pass
                 os._exit(0)
             except Exception:
                 pass

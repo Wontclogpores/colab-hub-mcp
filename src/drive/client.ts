@@ -123,11 +123,15 @@ export class DriveClient {
     const listRes = await this.fetchImpl(listUrl, {
       headers: this.authHeaders(accessToken),
     });
-    if (listRes.ok) {
-      const listJson = await safeJson<{ files?: Array<{ id: string }> }>(listRes);
-      if (listJson?.files?.[0]?.id) {
-        return listJson.files[0].id;
-      }
+    if (!listRes.ok) {
+      throw new Error(`Drive list gagal sebelum membuat folder '${name}' (HTTP ${listRes.status})`);
+    }
+    const listJson = await safeJson<{ files?: Array<{ id: string }> }>(listRes);
+    if (!listJson) {
+      throw new Error(`Drive list mengembalikan respons non-JSON untuk folder '${name}'`);
+    }
+    if (listJson.files?.[0]?.id) {
+      return listJson.files[0].id;
     }
 
     const createRes = await this.fetchImpl(`${DRIVE_API}/files?fields=id`, {
@@ -154,7 +158,8 @@ export class DriveClient {
     if (res.status === 404) return false;
     if (!res.ok) return true; // avoid evicting on transient 5xx
     const meta = await safeJson<{ id?: string; trashed?: boolean }>(res);
-    return Boolean(meta?.id) && meta?.trashed !== true;
+    if (!meta) return true; // avoid evicting on non-JSON proxy glitch
+    return Boolean(meta.id) && meta.trashed !== true;
   }
 
   async ensureDriveFolders(accessToken: string, nowMs = Date.now()): Promise<HubFolderIds> {
@@ -228,33 +233,76 @@ export class DriveClient {
 
   async createJobOutputFolder(
     accessToken: string,
-    folderLeafName: string,
+    relativePathUnderOutputs: string,
     nowMs = Date.now()
   ): Promise<{ id: string; url: string }> {
-    const outputsParentId = await this.resolveAreaFolderId(accessToken, "outputs", nowMs);
-    const id = await this.findOrCreateFolder(accessToken, folderLeafName, outputsParentId);
+    let parentId = await this.resolveAreaFolderId(accessToken, "outputs", nowMs);
+    const segments = relativePathUnderOutputs
+      .replace(/^Colab-Hub\/outputs\//, "")
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parts = segments.length > 0 ? segments : ["job_output"];
+    for (const seg of parts) {
+      parentId = await this.findOrCreateFolder(accessToken, seg, parentId);
+    }
     return {
-      id,
-      url: `https://drive.google.com/drive/folders/${id}`,
+      id: parentId,
+      url: `https://drive.google.com/drive/folders/${parentId}`,
     };
+  }
+
+  private async findSubfolderId(
+    accessToken: string,
+    parentId: string,
+    subpath: string
+  ): Promise<string | null> {
+    let cur = parentId;
+    const segments = subpath
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const seg of segments) {
+      const escaped = seg.replace(/'/g, "\\'");
+      const q = `'${cur}' in parents and name = '${escaped}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+      const res = await this.fetchImpl(
+        `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`,
+        { headers: this.authHeaders(accessToken) }
+      );
+      if (!res.ok) throw new Error(`Drive subpath lookup HTTP ${res.status}`);
+      const json = await safeJson<{ files?: Array<{ id: string }> }>(res);
+      const next = json?.files?.[0]?.id;
+      if (!next) return null;
+      cur = next;
+    }
+    return cur;
   }
 
   async listDriveFiles(
     accessToken: string,
     opts: {
       area?: string;
+      subpath?: string;
       query?: string;
       limit?: number;
       timeoutMs?: number;
       nowMs?: number;
     } = {}
   ): Promise<{ folder_id: string; files: DriveFileItem[] }> {
-    const folderId = await this.resolveAreaFolderId(
+    let folderId = await this.resolveAreaFolderId(
       accessToken,
       opts.area ?? "inbox",
       opts.nowMs ?? Date.now()
     );
-    const limit = Math.max(1, Math.min(50, opts.limit ?? 20));
+    if (opts.subpath?.trim()) {
+      const subId = await this.findSubfolderId(accessToken, folderId, opts.subpath.trim());
+      if (!subId) {
+        return { folder_id: folderId, files: [] };
+      }
+      folderId = subId;
+    }
+    const rawLimit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : 20;
+    const limit = Math.max(1, Math.min(50, Math.floor(rawLimit)));
     const qParts = [`'${folderId}' in parents`, `trashed = false`];
     if (opts.query?.trim()) {
       const escaped = opts.query.trim().replace(/'/g, "\\'");
@@ -370,13 +418,47 @@ export class DriveClient {
       };
     }
 
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.byteLength > maxBytes) {
-      return {
-        ok: false,
-        reason: "too_large",
-        message: `Body (${bytes.byteLength} B) melebihi batas ${maxBytes} B.`,
-      };
+    // Stream body incrementally to prevent Worker 128 MB RAM OOM if Drive omits size/Content-Length
+    let bytes: Uint8Array;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel();
+              return {
+                ok: false,
+                reason: "too_large",
+                message: `Stream melebihi batas ${maxBytes} B.`,
+              };
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        bytes.set(c, offset);
+        offset += c.byteLength;
+      }
+    } else {
+      bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength > maxBytes) {
+        return {
+          ok: false,
+          reason: "too_large",
+          message: `Body (${bytes.byteLength} B) melebihi batas ${maxBytes} B.`,
+        };
+      }
     }
     return {
       ok: true,

@@ -18,7 +18,7 @@ import {
   resumeJobState,
   stopAllJobsState,
 } from "../do/state";
-import { inferRecipeFromFilename, RECIPES } from "../recipes/registry";
+import { getRecipe, inferRecipeFromFilename, RECIPES } from "../recipes/registry";
 import type { DriveFileItem } from "../drive/client";
 import {
   escapeHtml,
@@ -32,7 +32,7 @@ export interface TelegramWebhookDeps {
   tx: TxRunner;
   tg: TelegramClient;
   baseUrl: string;
-  scheduleAlarm: () => void;
+  scheduleAlarm: () => void | Promise<void>;
   listInboxFiles?: () => Promise<DriveFileItem[]>;
   readSummaryText?: (summaryFileId: string) => Promise<string>;
   fetchLiveLogTail?: (job: JobRow) => Promise<string | null>;
@@ -264,6 +264,11 @@ async function renderQuickRunPreview(
   payload: { file_id: string; name: string; recipe: string; gpu_profile: GpuProfile },
   nowMs: number
 ): Promise<void> {
+  const def = getRecipe(payload.recipe);
+  const runnable = Boolean(def?.runnable);
+  const wave2Notice = !runnable
+    ? `\n⚠️ <b>Recipe Wave 2:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif di Wave 1. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe Wave 1.\n`
+    : "";
   const highCostBanner =
     payload.gpu_profile === "a100"
       ? `\n⚠️ <b>HIGH COST (A100):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
@@ -271,18 +276,12 @@ async function renderQuickRunPreview(
 
   const text =
     `⚡ <b>Konfirmasi Quick Run</b>\n` +
-    `• File: <code>${escapeHtml(payload.name)}</code>\n` +
+    `• File: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
     `• Recipe: <code>${escapeHtml(payload.recipe)}</code>\n` +
     `• GPU: <b>${payload.gpu_profile.toUpperCase()}</b>` +
+    wave2Notice +
     highCostBanner;
 
-  const confirmTok = createTgAction(deps.sql, {
-    action_type: "quick_run_confirm",
-    payload,
-    one_time: true,
-    ttl_ms: 900_000,
-    nowMs,
-  });
   const cfgTok = createTgAction(deps.sql, {
     action_type: "quick_run_config",
     payload,
@@ -291,13 +290,21 @@ async function renderQuickRunPreview(
     nowMs,
   });
 
-  const keyboard: InlineButton[][] = [
-    [{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }],
-    [
-      { text: "⚙️ Ganti GPU/Recipe", callback_data: `a:${cfgTok}` },
-      makeNavBtn(deps.sql, "❌ Batal", "inbox", nowMs),
-    ],
-  ];
+  const keyboard: InlineButton[][] = [];
+  if (runnable) {
+    const confirmTok = createTgAction(deps.sql, {
+      action_type: "quick_run_confirm",
+      payload,
+      one_time: true,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    keyboard.push([{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }]);
+  }
+  keyboard.push([
+    { text: "⚙️ Ganti GPU/Recipe", callback_data: `a:${cfgTok}` },
+    makeNavBtn(deps.sql, "❌ Batal", "inbox", nowMs),
+  ]);
   await deps.tg.upsertMenuMessage(text, keyboard, { forceNew: false, nowMs });
 }
 
@@ -475,8 +482,8 @@ export async function handleTelegramWebhook(
       const payload = JSON.parse(peek.payload_json) as Record<string, unknown>;
 
       if (peek.action_type === "quick_run_confirm") {
-        // Atomic double-tap defense: consume one_time token + enqueue job inside ONE transactionSync
-        const result = deps.tx(() => {
+        // Atomic double-tap defense + runnable Wave 1 guard inside ONE transactionSync
+        const outcome = deps.tx(() => {
           const consumed = consumeOneTimeAction(
             deps.sql,
             deps.tx,
@@ -484,14 +491,18 @@ export async function handleTelegramWebhook(
             "quick_run_confirm",
             nowMs
           );
-          if (!consumed) return null;
+          if (!consumed) return { kind: "duplicate" as const };
           const p = JSON.parse(consumed.payload_json) as {
             file_id: string;
             name: string;
             recipe: string;
             gpu_profile: GpuProfile;
           };
-          return enqueueSubmission(
+          const def = getRecipe(p.recipe);
+          if (!def || !def.runnable) {
+            return { kind: "not_runnable" as const, recipe: p.recipe };
+          }
+          const sub = enqueueSubmission(
             deps.sql,
             deps.tx,
             {
@@ -499,23 +510,32 @@ export async function handleTelegramWebhook(
               recipe: p.recipe,
               gpu_profile: p.gpu_profile,
               drive_input: p.file_id,
-              params: {},
+              params: p.recipe === "shamela_bulk_export" ? { source: "drive_dump" } : {},
               default_max_runtime_minutes: Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
             },
             nowMs
           );
+          return { kind: "ok" as const, result: sub };
         });
 
-        if (!result) {
+        if (outcome.kind === "duplicate") {
           await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
           return new Response("OK", { status: 200 });
         }
+        if (outcome.kind === "not_runnable") {
+          await deps.tg.answerCallbackQuery(
+            cq.id,
+            `Recipe ${outcome.recipe} belum aktif di Wave 1. Pilih recipe Wave 1.`,
+            true
+          );
+          return new Response("OK", { status: 200 });
+        }
 
-        deps.scheduleAlarm();
+        await deps.scheduleAlarm();
         await deps.tg.answerCallbackQuery(cq.id, "Job masuk antrian!");
-        const j = result.jobs[0]!;
+        const j = outcome.result.jobs[0]!;
         await deps.tg.upsertMenuMessage(
-          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(j.name)}</b> (<code>${j.id}</code>)\n• Status: <code>${j.status}</code>`,
+          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Status: <code>${j.status}</code>`,
           [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
           { forceNew: false, nowMs }
         );
@@ -540,7 +560,7 @@ export async function handleTelegramWebhook(
           return new Response("OK", { status: 200 });
         }
 
-        deps.scheduleAlarm();
+        await deps.scheduleAlarm();
         await deps.tg.answerCallbackQuery(cq.id, `Menghentikan ${stopRes.cancelled_count} job.`);
         await deps.tg.upsertMenuMessage(
           `🛑 <b>STOP ALL GPUs Dieksekusi</b>\n• Dibatalkan: <b>${stopRes.cancelled_count}</b> job\n• Tahap lanjutan ditahan: <b>${stopRes.blocked_downstream_count}</b>\n• Runtime aktif sedang dimatikan otomatis.`,
@@ -621,7 +641,7 @@ export async function handleTelegramWebhook(
           await deps.tg.upsertJobCard(job, nowMs);
         } else if (op === "cancel") {
           const c = cancelJobState(deps.sql, deps.tx, jobId, nowMs);
-          deps.scheduleAlarm();
+          await deps.scheduleAlarm();
           await deps.tg.answerCallbackQuery(
             cq.id,
             c.already_terminal ? "Job sudah selesai/dibatalkan." : "Pembatalan dikirim."
@@ -630,7 +650,7 @@ export async function handleTelegramWebhook(
         } else if (op === "resume") {
           const r = resumeJobState(deps.sql, deps.tx, jobId, nowMs);
           if (r.ok) {
-            deps.scheduleAlarm();
+            await deps.scheduleAlarm();
             await deps.tg.answerCallbackQuery(cq.id, "Melanjutkan dari checkpoint!");
             if (r.job) await deps.tg.upsertJobCard(r.job, nowMs);
           } else {
@@ -640,22 +660,37 @@ export async function handleTelegramWebhook(
           await deps.tg.answerCallbackQuery(cq.id, "⏳ Memuat ringkasan...");
           if (!job.summary_file_id || !deps.readSummaryText) {
             await deps.tg.sendReply(
-              `📄 <b>Ringkasan (${escapeHtml(job.name)})</b>\n<i>File SUMMARY_FOR_GEMINI.md tidak tersedia.</i>`,
+              `📄 <b>Ringkasan (${escapeHtml(truncateLabel(job.name, 100))})</b>\n<i>File SUMMARY_FOR_GEMINI.md tidak tersedia.</i>`,
               undefined,
               { nowMs }
             );
           } else {
-            const raw = await deps.readSummaryText(job.summary_file_id);
-            const truncated = raw.length > 3500;
-            const body = escapeHtml(truncated ? raw.slice(0, 3500) : raw);
-            const footer = truncated
-              ? `\n\n<i>… (dipotong — baca penuh di Drive${job.drive_output_url ? `: ${escapeHtml(job.drive_output_url)}` : ""})</i>`
-              : "";
-            await deps.tg.sendReply(
-              `📄 <b>Ringkasan: ${escapeHtml(job.name)}</b>\n\n${body}${footer}`,
-              undefined,
-              { plainTextFallback: true, nowMs }
-            );
+            try {
+              const raw = await deps.readSummaryText(job.summary_file_id);
+              // Budget escaped length <= 3500 chars cleanly without splitting HTML entities/tags
+              const rawChars = Array.from(raw);
+              let sliceLen = Math.min(rawChars.length, 3200);
+              let escapedBody = escapeHtml(rawChars.slice(0, sliceLen).join(""));
+              while (escapedBody.length > 3400 && sliceLen > 200) {
+                sliceLen = Math.floor(sliceLen * 0.75);
+                escapedBody = escapeHtml(rawChars.slice(0, sliceLen).join(""));
+              }
+              const truncated = sliceLen < rawChars.length;
+              const footer = truncated
+                ? `\n\n<i>… (dipotong — baca penuh di Drive${job.drive_output_url ? `: ${escapeHtml(job.drive_output_url)}` : ""})</i>`
+                : "";
+              await deps.tg.sendReply(
+                `📄 <b>Ringkasan: ${escapeHtml(truncateLabel(job.name, 100))}</b>\n\n${escapedBody}${footer}`,
+                undefined,
+                { plainTextFallback: true, nowMs }
+              );
+            } catch (err) {
+              await deps.tg.sendReply(
+                `❌ <b>Gagal memuat ringkasan</b> (${escapeHtml(truncateLabel(job.name, 100))}): ${escapeHtml(String(err).slice(0, 200))}`,
+                undefined,
+                { nowMs }
+              );
+            }
           }
         } else if (op === "logs") {
           await deps.tg.answerCallbackQuery(cq.id, "⏳ Mengambil log...");
@@ -677,9 +712,15 @@ export async function handleTelegramWebhook(
                 ? rows.map((l) => `[${l.level}] ${l.message}`).join("\n")
                 : "(Belum ada log tercatat)";
           }
-          const clipped = logText.length > 3500 ? logText.slice(-3500) : logText;
+          const rawChars = Array.from(logText);
+          let take = Math.min(rawChars.length, 3200);
+          let escapedLog = escapeHtml(rawChars.slice(-take).join(""));
+          while (escapedLog.length > 3400 && take > 200) {
+            take = Math.floor(take * 0.75);
+            escapedLog = escapeHtml(rawChars.slice(-take).join(""));
+          }
           await deps.tg.sendReply(
-            `📜 <b>Log: ${escapeHtml(job.name)}</b> (<code>${job.id}</code>)\n<pre>${escapeHtml(clipped)}</pre>`,
+            `📜 <b>Log: ${escapeHtml(truncateLabel(job.name, 100))}</b> (<code>${job.id}</code>)\n<pre>${escapedLog}</pre>`,
             undefined,
             { plainTextFallback: true, nowMs }
           );

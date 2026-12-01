@@ -52,7 +52,18 @@ def _mcp_call(
                     "Server Shamela MCP mengembalikan challenge Cloudflare/anti-bot. "
                     "Gunakan source='openiti' atau source='drive_dump' (Drive:/Colab-Hub/corpora/) tanpa bypass."
                 )
-            return json.loads(raw)
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Server Shamela MCP mengembalikan respons non-JSON (kemungkinan halaman blokir/HTML): {raw[:160]}"
+                ) from exc
+            if isinstance(parsed, dict) and parsed.get("error"):
+                err_msg = parsed["error"].get("message", str(parsed["error"])) if isinstance(parsed["error"], dict) else str(parsed["error"])
+                raise RuntimeError(f"Shamela MCP JSON-RPC error: {err_msg}")
+            if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict) and parsed["result"].get("isError"):
+                raise RuntimeError(f"Shamela MCP tool error: {parsed['result']}")
+            return parsed
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise RuntimeError(
@@ -108,8 +119,8 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
                         )
             finally:
                 conn.close()
-        elif suffix in (".txt", ".md", ".mARkdown"):
-            bid = path.stem
+        elif suffix in (".txt", ".md", ".markdown", ".completed", ".inprogress", "") or "-ara" in path.name.lower():
+            bid = path.stem if suffix else path.name
             if bid in completed_books:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")

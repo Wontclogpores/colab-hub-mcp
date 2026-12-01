@@ -146,10 +146,13 @@ export function computeNextAlarmAt(
   for (const r of runningRows) {
     const start = r.started_at ?? r.created_at;
     push(start + r.max_runtime_sec * 1000);
-    if (r.last_heartbeat_at === null) {
-      push(start + STARTUP_GRACE_MS);
-    } else {
-      push(r.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS);
+    // Heartbeat & startup-grace probes require valid Google OAuth; pause when expired to prevent spin loops
+    if (authValid) {
+      if (r.last_heartbeat_at === null) {
+        push(start + STARTUP_GRACE_MS);
+      } else {
+        push(r.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS);
+      }
     }
   }
 
@@ -194,19 +197,31 @@ export function computeNextAlarmAt(
     push(Math.max(nowMs + 250, tgRateUntil, nextTgCard));
   }
 
-  const nextTgPhoto = sql
-    .exec<{ t: number | null }>(
-      `SELECT MIN(COALESCE(next_tg_photo_at, ?)) as t FROM jobs WHERE tg_photo_pending = 1`,
-      nowMs + 250
-    )
-    .one().t;
-  if (nextTgPhoto !== null) {
-    push(Math.max(nowMs + 250, tgRateUntil, nextTgPhoto));
+  if (authValid) {
+    const nextTgPhoto = sql
+      .exec<{ t: number | null }>(
+        `SELECT MIN(COALESCE(next_tg_photo_at, ?)) as t FROM jobs WHERE tg_photo_pending = 1`,
+        nowMs + 250
+      )
+      .one().t;
+    if (nextTgPhoto !== null) {
+      push(Math.max(nowMs + 250, tgRateUntil, nextTgPhoto));
+    }
   }
 
-  // 6. Idle-safe proactive Day-6 OAuth reminder
+  // 6. Idle-safe proactive Day-6 OAuth reminder (respects retry backoff if TG send failed)
   if (authRow && authRow.auth_state === "valid" && authRow.reauth_warned_at === null) {
-    push(Math.max(nowMs + 250, authRow.refresh_token_issued_at + DAY_6_MS));
+    const day6RetryRow = sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'day6_retry_after' LIMIT 1`)
+      .toArray()[0];
+    const retryAfter = day6RetryRow ? Number(day6RetryRow.value) : 0;
+    push(
+      Math.max(
+        nowMs + 250,
+        Number.isFinite(retryAfter) ? retryAfter : 0,
+        authRow.refresh_token_issued_at + DAY_6_MS
+      )
+    );
   }
 
   if (candidates.length === 0) return null;

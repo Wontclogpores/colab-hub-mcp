@@ -28,12 +28,21 @@ function parseCookies(cookieHeader: string | null): Record<string, string> {
   return out;
 }
 
+function escapeHtmlBasic(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function htmlPage(title: string, body: string, status = 200): Response {
+  const safeTitle = escapeHtmlBasic(title);
   const html = `<!doctype html>
 <html lang="id">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 16px;line-height:1.5">
-<h2>${title}</h2>
+<h2>${safeTitle}</h2>
 <p>${body}</p>
 </body>
 </html>`;
@@ -119,7 +128,7 @@ export async function handleGoogleOAuthCallback(
   if (oauthError) {
     const resp = htmlPage(
       "Otorisasi Google Dibatalkan",
-      `Google mengembalikan error: <code>${oauthError}</code>. Silakan coba lagi dari Telegram (/auth).`,
+      `Google mengembalikan error: <code>${escapeHtmlBasic(oauthError)}</code>. Silakan coba lagi dari Telegram (/auth).`,
       400
     );
     resp.headers.set("Set-Cookie", clearCookie);
@@ -163,11 +172,22 @@ export async function handleGoogleOAuthCallback(
     grant_type: "authorization_code",
   });
 
-  const tokenRes = await fetchImpl(GOOGLE_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: form.toString(),
-  });
+  let tokenRes: Response;
+  try {
+    tokenRes = await fetchImpl(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+  } catch (err) {
+    const resp = htmlPage(
+      "Gagal Menghubungi Google OAuth",
+      `Terjadi kesalahan jaringan sementara: <code>${escapeHtmlBasic(String(err).slice(0, 200))}</code>. Silakan ulangi dari Telegram (/auth).`,
+      502
+    );
+    resp.headers.set("Set-Cookie", clearCookie);
+    return { response: resp, resumedJobs: 0 };
+  }
   const tokenJson = await safeParseJson(tokenRes);
   if (!tokenRes.ok || !tokenJson) {
     const resp = htmlPage(

@@ -101,21 +101,26 @@ class DriveIO:
                 body_bytes = e.read()
                 if e.code == 401:
                     raise JobRevokedError("Job secret revoked (401 Unauthorized)") from e
-                if e.code == 503:
-                    retry_after = 30.0
+                if e.code in (429, 500, 502, 503, 504):
+                    retry_after = 30.0 if e.code == 503 else 5.0
                     try:
                         err_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
-                        retry_after = float(err_json.get("retry_after_sec", 30.0))
+                        retry_after = float(err_json.get("retry_after_sec", retry_after))
                     except Exception:
                         pass
                     if time.monotonic() >= deadline:
                         raise RuntimeError(
-                            "Google OAuth re-auth wait window expired (503 google_reauth_required)"
+                            f"Token broker HTTP {e.code} wait window expired"
                         ) from e
                     sleep_s = min(max(0.01, retry_after), max(0.01, deadline - time.monotonic()))
                     time.sleep(sleep_s)
                     continue
                 raise RuntimeError(f"Token broker HTTP {e.code}: {body_bytes[:200]!r}") from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Token broker network error: {e}") from e
+                time.sleep(min(5.0, max(0.01, deadline - time.monotonic())))
+                continue
 
     def _drive_request(
         self,
@@ -125,7 +130,7 @@ class DriveIO:
         headers: Optional[Dict[str, str]] = None,
         timeout: int = 60,
     ) -> Tuple[int, Dict[str, str], bytes]:
-        for attempt in range(2):
+        for attempt in range(4):
             tok = self.ensure_token(force_refresh=(attempt == 1))
             hdrs = {"Authorization": f"Bearer {tok}"}
             if headers:
@@ -137,8 +142,16 @@ class DriveIO:
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 0:
                     continue
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(min(15.0, 2.0 * (2**attempt)))
+                    continue
                 return e.code, dict(e.headers.items()), e.read()
-        raise RuntimeError("Drive request failed after token refresh")
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt < 3:
+                    time.sleep(min(15.0, 2.0 * (2**attempt)))
+                    continue
+                raise
+        raise RuntimeError("Drive request failed after retries")
 
     def list_files(
         self,
@@ -232,20 +245,51 @@ class DriveIO:
         if not upload_uri:
             raise RuntimeError("Drive resumable upload missing Location header")
 
-        data = local_path.read_bytes()
-        put_status, _, put_body = self._drive_request(
-            "PUT",
-            upload_uri,
-            data=data,
-            headers={
-                "Content-Type": mime_type,
-                "Content-Length": str(len(data)),
-            },
-            timeout=600,
-        )
-        if put_status not in (200, 201):
-            raise RuntimeError(f"Drive resumable PUT HTTP {put_status}: {put_body[:200]!r}")
-        return json.loads(put_body.decode("utf-8"))
+        total_size = local_path.stat().st_size
+        chunk_size = 8 * 1024 * 1024  # 8 MB multiple of 256 KB per Google Drive resumable upload spec
+        if total_size <= chunk_size:
+            data = local_path.read_bytes()
+            put_status, _, put_body = self._drive_request(
+                "PUT",
+                upload_uri,
+                data=data,
+                headers={
+                    "Content-Type": mime_type,
+                    "Content-Length": str(len(data)),
+                },
+                timeout=600,
+            )
+            if put_status not in (200, 201):
+                raise RuntimeError(f"Drive resumable PUT HTTP {put_status}: {put_body[:200]!r}")
+            return json.loads(put_body.decode("utf-8"))
+
+        # Stream large files (e.g. multi-GB .tar.zst caches) in 8 MB chunks without blowing VM RAM
+        offset = 0
+        with local_path.open("rb") as f:
+            while offset < total_size:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                end = offset + len(chunk) - 1
+                put_status, _, put_body = self._drive_request(
+                    "PUT",
+                    upload_uri,
+                    data=chunk,
+                    headers={
+                        "Content-Type": mime_type,
+                        "Content-Length": str(len(chunk)),
+                        "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                    },
+                    timeout=600,
+                )
+                if put_status in (200, 201):
+                    return json.loads(put_body.decode("utf-8"))
+                if put_status != 308:
+                    raise RuntimeError(
+                        f"Drive resumable chunk PUT HTTP {put_status} at {offset}: {put_body[:200]!r}"
+                    )
+                offset += len(chunk)
+        raise RuntimeError("Drive resumable upload finished without 200/201 response")
 
     # ------------------------------------------------------------------
     # Input resolution contract (Spec Section 10 #2)
