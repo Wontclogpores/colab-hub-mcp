@@ -35,12 +35,15 @@ except Exception:
 
 def load_wav_16k_float32(path: str) -> Any:
     """Decode 16kHz mono PCM16 WAV via stdlib wave + numpy, bypassing PyAV version incompatibilities."""
-    import numpy as np
+    try:
+        with wave.open(path, "rb") as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+                import numpy as np
 
-    with wave.open(path, "rb") as wf:
-        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-            raw = wf.readframes(wf.getnframes())
-            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                raw = wf.readframes(wf.getnframes())
+                return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        pass
     return path
 
 
