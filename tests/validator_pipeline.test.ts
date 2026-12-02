@@ -291,4 +291,191 @@ describe("Recipe Validator & Pipeline Module", () => {
       .toArray();
     expect(allLogs.some((l) => l.level === "error" && l.message.includes("Provision gagal permanen"))).toBe(true);
   });
+
+  it("validates video_multimodal_intel schema, HF_TOKEN diarize rule, CPU guard, and download_to_drive enhancements", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    // Rejects invalid visual_mode
+    const badMode = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", params: { visual_mode: "invalid_mode" } },
+      opts
+    );
+    expect(badMode.ok).toBe(false);
+
+    // Sprint 2 'omni' requires L4/A100 (rejects T4 and CPU profiles)
+    const t4Omni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "t4", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(t4Omni.ok).toBe(false);
+    if (!t4Omni.ok && t4Omni.isError) {
+      expect(t4Omni.error).toContain("hybrid");
+      expect(t4Omni.error).toContain("L4");
+    }
+    const cpuOmni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "cpu", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(cpuOmni.ok).toBe(false);
+    const l4Omni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "l4", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(l4Omni.ok).toBe(true);
+
+    // Rejects invalid sampling_strategy
+    const badSamp = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", params: { sampling_strategy: "random_walk" } },
+      opts
+    );
+    expect(badSamp.ok).toBe(false);
+
+    // Rejects out-of-range or non-integer max_keyframes
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "video_multimodal_intel", params: { max_keyframes: 0 } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "video_multimodal_intel", params: { max_keyframes: 301 } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "video_multimodal_intel", params: { max_keyframes: 12.5 } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Rejects diarize=true when HF_TOKEN missing
+    expect(
+      computeStageNeedsHfToken({ recipe: "video_multimodal_intel", params: { diarize: true } })
+    ).toBe(true);
+    const missingHf = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", params: { diarize: true } },
+      opts
+    );
+    expect(missingHf.ok).toBe(false);
+
+    // Rejects explicit CPU profile for scene_vlm / hybrid (default) with actionable suggestion
+    const cpuHybrid = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "cpu", params: { visual_mode: "hybrid" } },
+      opts
+    );
+    expect(cpuHybrid.ok).toBe(false);
+    if (!cpuHybrid.ok && cpuHybrid.isError) {
+      expect(cpuHybrid.error).toContain("audio_lecture_pipeline");
+      expect(cpuHybrid.error).toContain("slides_ocr");
+    }
+
+    const cpuVlm = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "cpu_highram", params: { visual_mode: "scene_vlm" } },
+      opts
+    );
+    expect(cpuVlm.ok).toBe(false);
+
+    // Accepts valid video_multimodal_intel submission (defaults to l4)
+    const validVideo = validateAndNormalizeSubmission(
+      {
+        name: "Kajian Nahwu Visual",
+        recipe: "video_multimodal_intel",
+        params: {
+          language: "ar",
+          visual_mode: "hybrid",
+          sampling_strategy: "smart_hybrid",
+          max_keyframes: 90,
+          tashkeel: true,
+          analysis_focus: "tabel nahwu dan sharf",
+        },
+      },
+      opts
+    );
+    expect(validVideo.ok).toBe(true);
+    if (validVideo.ok) {
+      expect(validVideo.stages[0]!.gpu_profile).toBe("l4");
+    }
+
+    // Validates download_to_drive optional params while keeping backward compatibility
+    const validDl = validateAndNormalizeSubmission(
+      {
+        recipe: "download_to_drive",
+        params: {
+          urls: ["https://youtu.be/abc"],
+          mode: "video",
+          max_height: 720,
+          prefer_h264: true,
+          extract_metadata: true,
+        },
+      },
+      opts
+    );
+    expect(validDl.ok).toBe(true);
+
+    const badDlHeight = validateAndNormalizeSubmission(
+      { recipe: "download_to_drive", params: { urls: ["https://youtu.be/abc"], max_height: 50 } },
+      opts
+    );
+    expect(badDlHeight.ok).toBe(false);
+  });
+
+  it("supports 2-stage pipeline relay download_to_drive (CPU) -> video_multimodal_intel (L4) via $PREV_OUTPUT", () => {
+    seedValidOAuth(store);
+    const validated = validateAndNormalizeSubmission(
+      {
+        name: "YouTube Multimodal Pipeline",
+        stages: [
+          {
+            name: "Download 720p H264",
+            recipe: "download_to_drive",
+            gpu_profile: "cpu",
+            params: {
+              urls: ["https://youtu.be/example"],
+              mode: "video",
+              max_height: 720,
+              prefer_h264: true,
+              extract_metadata: true,
+            },
+          },
+          {
+            name: "Multimodal Intel",
+            recipe: "video_multimodal_intel",
+            gpu_profile: "l4",
+            params: {
+              language: "ar",
+              visual_mode: "hybrid",
+              sampling_strategy: "smart_hybrid",
+              max_keyframes: 60,
+            },
+          },
+        ],
+      },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: true }
+    );
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: validated.jobName, stages: validated.stages },
+      BASE_NOW
+    );
+    const [stage0, stage1] = sub.jobs;
+    expect(stage0!.recipe).toBe("download_to_drive");
+    expect(stage0!.pool).toBe("cpu");
+    expect(stage1!.recipe).toBe("video_multimodal_intel");
+    expect(stage1!.pool).toBe("gpu");
+    expect(stage1!.drive_input).toBe("$PREV_OUTPUT");
+
+    store.sql.exec(
+      `UPDATE jobs SET status = 'completed', runtime_cleanup_state = 'deleted', drive_output_folder_id = 'fld_dl_out' WHERE id = ?`,
+      stage0!.id
+    );
+    const eligible = pickNextEligibleJob(store.sql, BASE_NOW + 5000, CAPS);
+    expect(eligible?.id).toBe(stage1!.id);
+    expect(resolveStageDriveInput(store.sql, eligible!)).toBe("fld_dl_out");
+  });
 });

@@ -13,6 +13,7 @@ import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
 import {
   extractJobFallbackPolicy,
   getComputePrefs,
+  getFallbackExhaustedHint,
   getNextFallbackProfile,
 } from "./compute_prefs";
 import { appendJobLog, pruneStorage } from "./schema";
@@ -1041,6 +1042,12 @@ export class OrchestratorCore {
     }
 
     // Resolve Colab runtime spec (with optional automatic step-down fallback)
+    let jobParamsForFallback: Record<string, unknown> = {};
+    try {
+      jobParamsForFallback = JSON.parse(job.params_json) as Record<string, unknown>;
+    } catch {
+      jobParamsForFallback = {};
+    }
     const fallbackPolicy = extractJobFallbackPolicy(
       job.params_json,
       getComputePrefs(this.sql).fallback_policy
@@ -1051,7 +1058,8 @@ export class OrchestratorCore {
         job.gpu_profile,
         job.recipe,
         fallbackPolicy,
-        specRes.available_profiles
+        specRes.available_profiles,
+        jobParamsForFallback
       );
       if (nextProfile) {
         const msg = `⚠️ ${job.gpu_profile.toUpperCase()} tidak tersedia → fallback otomatis ke ${nextProfile.toUpperCase()}...`;
@@ -1076,13 +1084,15 @@ export class OrchestratorCore {
         );
         return;
       }
+      const hint = getFallbackExhaustedHint(job.recipe, jobParamsForFallback);
+      const errMsg = hint ? `${specRes.message} ${hint}` : specRes.message;
       this.sql.exec(
         `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ?`,
         now,
-        specRes.message,
+        errMsg.slice(0, 600),
         job.id
       );
-      appendJobLog(this.sql, job.id, "error", specRes.message.slice(0, 400), now);
+      appendJobLog(this.sql, job.id, "error", errMsg.slice(0, 500), now);
       cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
       return;
     }
@@ -1116,7 +1126,13 @@ export class OrchestratorCore {
         );
         return;
       }
-      const fallbackProfile = getNextFallbackProfile(job.gpu_profile, job.recipe, fallbackPolicy);
+      const fallbackProfile = getNextFallbackProfile(
+        job.gpu_profile,
+        job.recipe,
+        fallbackPolicy,
+        undefined,
+        jobParamsForFallback
+      );
       const maxRetriesOnCurrent = fallbackProfile ? 2 : 3;
       if (created.authExpired) {
         this.sql.exec(`UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`, now);
@@ -1158,17 +1174,19 @@ export class OrchestratorCore {
           now
         );
       } else {
+        const hint = getFallbackExhaustedHint(job.recipe, jobParamsForFallback);
+        const failErr = hint ? `${created.message.slice(0, 320)} ${hint}` : created.message.slice(0, 500);
         const failedUpd = this.sql.exec(
           `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
           now,
-          created.message.slice(0, 500),
+          failErr.slice(0, 600),
           job.id
         );
         appendJobLog(
           this.sql,
           job.id,
           "error",
-          `Provision gagal permanen (${job.gpu_profile}): ${created.message.slice(0, 400)}`,
+          `Provision gagal permanen (${job.gpu_profile}): ${failErr.slice(0, 480)}`,
           now
         );
         if (failedUpd.rowsWritten > 0) {

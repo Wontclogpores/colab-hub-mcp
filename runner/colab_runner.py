@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from drive_io import DriveIO, JobRevokedError
+from reporting import truncate_utf8_bytes
 
 MAX_SUMMARY_BYTES = 65_536
 MAX_PREVIEW_CHART_BYTES = 1_500_000
@@ -98,9 +99,10 @@ def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
         )
     raw = summary_path.read_bytes()
     if len(raw) > MAX_SUMMARY_BYTES:
-        notice = "\n\n... (truncated to 64 KB cap — open full output in Google Drive)\n".encode("utf-8")
-        trimmed = raw[: MAX_SUMMARY_BYTES - len(notice)].decode("utf-8", errors="ignore").encode("utf-8")
-        summary_path.write_bytes(trimmed + notice)
+        text = raw.decode("utf-8", errors="replace")
+        notice = "\n\n... (truncated to 64 KB cap — open full output in Google Drive)\n"
+        capped = truncate_utf8_bytes(text, MAX_SUMMARY_BYTES, notice)
+        summary_path.write_bytes(capped.encode("utf-8"))
     return summary_path
 
 

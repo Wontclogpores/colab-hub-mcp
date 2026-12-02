@@ -25,6 +25,71 @@ const DEFAULT_PREFS: ComputePrefs = {
  */
 const CUDA_ONLY_RECIPES: ReadonlySet<string> = new Set(["finetune_model"]);
 
+export const VIDEO_VISUAL_MODES = ["slides_ocr", "scene_vlm", "hybrid", "omni"] as const;
+export type VideoVisualMode = (typeof VIDEO_VISUAL_MODES)[number];
+
+export const VIDEO_SAMPLING_STRATEGIES = ["smart_hybrid", "scene_only", "interval"] as const;
+export type VideoSamplingStrategy = (typeof VIDEO_SAMPLING_STRATEGIES)[number];
+
+export function resolveVideoVisualMode(params?: Record<string, unknown>): string {
+  const raw = params?.visual_mode;
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim().toLowerCase();
+  }
+  return "hybrid";
+}
+
+/**
+ * Determines whether a recipe + params combination requires high-VRAM GPU (>= L4 24GB)
+ * and must NEVER auto-step-down to T4 (15GB) or CPU to prevent CUDA OOM.
+ */
+export function isHighVramOnlyJob(recipe: string, params?: Record<string, unknown>): boolean {
+  if (recipe === "video_multimodal_intel") {
+    return resolveVideoVisualMode(params) === "omni";
+  }
+  return false;
+}
+
+/**
+ * Determines whether a recipe + params combination strictly requires CUDA GPU
+ * and must NEVER auto-step-down to CPU / CPU-HighRAM (even under `step_down_cpu`).
+ */
+export function isCudaOnlyJob(recipe: string, params?: Record<string, unknown>): boolean {
+  if (CUDA_ONLY_RECIPES.has(recipe)) return true;
+  if (recipe === "video_multimodal_intel") {
+    const mode = resolveVideoVisualMode(params);
+    return mode === "scene_vlm" || mode === "hybrid" || mode === "omni";
+  }
+  return false;
+}
+
+/**
+ * Returns an actionable hint when GPU fallback is blocked/exhausted for a recipe.
+ */
+export function getFallbackExhaustedHint(
+  recipe: string,
+  params?: Record<string, unknown>
+): string | null {
+  if (recipe === "video_multimodal_intel") {
+    const mode = resolveVideoVisualMode(params);
+    if (mode === "omni") {
+      return (
+        `Mode visual 'omni' (Qwen2.5-Omni-7B) memerlukan GPU L4 (24GB) atau A100 ` +
+        `dan memblokir step-down ke T4/CPU agar tidak OOM. ` +
+        `Jika L4/A100 habis, gunakan visual_mode: 'hybrid' atau 'scene_vlm' (mendukung T4), atau beralih ke 'audio_lecture_pipeline'.`
+      );
+    }
+    if (mode === "scene_vlm" || mode === "hybrid") {
+      return (
+        `Mode visual '${mode}' pada video_multimodal_intel memerlukan GPU CUDA (T4/L4/A100) ` +
+        `dan memblokir step-down ke CPU agar tidak hang. ` +
+        `Jika kuota GPU habis, beralihlah ke 'audio_lecture_pipeline' atau gunakan visual_mode: 'slides_ocr'.`
+      );
+    }
+  }
+  return null;
+}
+
 /**
  * Strict step-down chains (NEVER auto-upgrade to a more expensive GPU tier).
  */
@@ -112,16 +177,21 @@ export function getNextFallbackProfile(
   current: GpuProfile,
   recipe: string,
   policy: FallbackPolicy,
-  availableProfiles?: readonly GpuProfile[]
+  availableProfiles?: readonly GpuProfile[],
+  params?: Record<string, unknown>
 ): GpuProfile | null {
   if (policy === "strict") return null;
 
   const chain = STEP_DOWN_CHAINS[current] ?? [];
+  const highVramOnly = isHighVramOnlyJob(recipe, params);
   const allowCpu =
-    !CUDA_ONLY_RECIPES.has(recipe) &&
+    !isCudaOnlyJob(recipe, params) &&
     (policy === "step_down_cpu" || (policy === "smart_gpu" && isCpuFriendlyRecipe(recipe)));
 
-  const allowed = chain.filter((candidate) => (!isCpuProfile(candidate) ? true : allowCpu));
+  const allowed = chain.filter((candidate) => {
+    if (highVramOnly && candidate !== "l4" && candidate !== "a100") return false;
+    return !isCpuProfile(candidate) ? true : allowCpu;
+  });
   if (allowed.length === 0) return null;
 
   if (availableProfiles && availableProfiles.length > 0) {

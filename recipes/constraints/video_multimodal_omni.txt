@@ -1,0 +1,10 @@
+# Pinned Sprint 2 Omni constraints for video_multimodal_intel (visual_mode='omni', /tmp/venv_omni)
+# Isolated from /tmp/venv_audio and /tmp/venv_vision to avoid transformers/av/qwen-omni-utils conflicts.
+transformers>=4.51.3,<5.0.0
+accelerate>=1.0.0,<2.0.0
+bitsandbytes>=0.45.0,<1.0.0
+qwen-omni-utils>=0.0.4,<1.0.0
+huggingface_hub>=0.26.0,<1.0.0
+pillow>=10.0.0,<12.0.0
+av>=12.0.0,<15.0.0
+soundfile>=0.12.1,<1.0.0

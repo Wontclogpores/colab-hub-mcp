@@ -93,6 +93,15 @@ export function buildBootstrapPython(
   lines.push("_dl('recipes/constraints/ocr.txt', '/tmp/colab_hub/recipes/constraints/ocr.txt', optional=True)");
   lines.push("_dl('recipes/constraints/audio.txt', '/tmp/colab_hub/recipes/constraints/audio.txt', optional=True)");
   lines.push(`_dl('recipes/constraints/${safeRecipe}.txt', '/tmp/colab_hub/recipes/constraints/${safeRecipe}.txt', optional=True)`);
+  if (
+    safeRecipe === "video_multimodal_intel" &&
+    typeof config.params?.visual_mode === "string" &&
+    config.params.visual_mode.trim().toLowerCase() === "omni"
+  ) {
+    lines.push(
+      "_dl('recipes/constraints/video_multimodal_omni.txt', '/tmp/colab_hub/recipes/constraints/video_multimodal_omni.txt', optional=True)"
+    );
+  }
 
   if (hasGh) {
     lines.push("del _gh_tok");

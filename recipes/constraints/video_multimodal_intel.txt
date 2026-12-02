@@ -1,0 +1,14 @@
+# Pinned Sprint 1 Vision/VLM constraints for video_multimodal_intel (Surya OCR + Qwen2.5-VL-7B + Sampler/Reporting)
+# Note: Sprint 2 Omni (Qwen2.5-Omni) will live in its own separate constraints file and venv.
+surya-ocr>=0.6.0,<1.0.0
+transformers>=4.49.0,<5.0.0
+accelerate>=1.0.0,<2.0.0
+bitsandbytes>=0.44.0,<1.0.0
+qwen-vl-utils>=0.0.8,<1.0.0
+huggingface_hub>=0.26.0,<1.0.0
+pillow>=10.0.0,<12.0.0
+opencv-python-headless>=4.9.0,<5.0.0
+imagehash>=4.3.1,<5.0.0
+matplotlib>=3.9.0,<4.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.4.2,<1.0.0

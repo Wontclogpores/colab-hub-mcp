@@ -203,4 +203,195 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
       .toArray();
     expect(logs.some((l) => l.message.includes("Fallback otomatis") && l.message.includes("t4"))).toBe(true);
   });
+
+  it("blocks CPU step-down for video_multimodal_intel scene_vlm/hybrid while allowing GPU step-down to T4", async () => {
+    // scene_vlm & hybrid (and default omitted): allow a100 -> l4 -> t4, NEVER cpu_highram or cpu
+    expect(
+      getNextFallbackProfile("a100", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "hybrid" })
+    ).toBe("l4");
+    expect(
+      getNextFallbackProfile("l4", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "hybrid" })
+    ).toBe("t4");
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "hybrid" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "step_down_cpu", undefined, { visual_mode: "hybrid" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "step_down_cpu", undefined, { visual_mode: "scene_vlm" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "step_down_cpu", undefined, {})
+    ).toBeNull();
+
+    // slides_ocr: smart_gpu stops at t4 (prioritizes GPU), explicit step_down_cpu permits cpu_highram/cpu
+    expect(
+      getNextFallbackProfile("l4", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "slides_ocr" })
+    ).toBe("t4");
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "slides_ocr" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("t4", "video_multimodal_intel", "step_down_cpu", undefined, { visual_mode: "slides_ocr" })
+    ).toBe("cpu_highram");
+
+    // Sprint 2 omni: requires L4/A100 -> allows a100 -> l4, blocks step-down to t4/cpu_highram/cpu
+    expect(
+      getNextFallbackProfile("a100", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "omni" })
+    ).toBe("l4");
+    expect(
+      getNextFallbackProfile("l4", "video_multimodal_intel", "smart_gpu", undefined, { visual_mode: "omni" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("l4", "video_multimodal_intel", "step_down_cpu", undefined, { visual_mode: "omni" })
+    ).toBeNull();
+    expect(
+      getNextFallbackProfile("a100", "video_multimodal_intel", "step_down_cpu", ["t4", "cpu"], { visual_mode: "omni" })
+    ).toBeNull();
+
+    // End-to-end OrchestratorCore: fails fast when only CPU is available for scene_vlm under step_down_cpu
+    seedValidOAuth(store);
+    setComputePrefs(store.sql, { default_gpu: "auto", fallback_policy: "step_down_cpu" }, BASE_NOW);
+
+    const core = new OrchestratorCore(
+      makeEnv(),
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.example.workers.dev",
+      async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("googleapis.com/drive/v3/files")) {
+          if (url.includes("q=")) {
+            return Response.json({ files: [{ id: "fld_any", webViewLink: "https://drive/fld_any" }] });
+          }
+          return Response.json({ id: "fld_out", webViewLink: "https://drive/fld_out" });
+        }
+        if (url.includes("colaboratory.googleapis.com/mcp")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { params?: { name?: string } };
+          if (body.params?.name === "list_runtime_specs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                structuredContent: {
+                  runtimeSpecs: [{ acceleratorType: "NONE", variant: "STANDARD" }],
+                },
+              },
+            });
+          }
+        }
+        return Response.json({ ok: true });
+      },
+      () => BASE_NOW + 1000
+    );
+
+    const sub = await core.callMcpTool("submit_colab_job", {
+      name: "VLM No GPU",
+      recipe: "video_multimodal_intel",
+      gpu_profile: "t4",
+      params: { visual_mode: "scene_vlm" },
+    });
+    expect(sub.isError).toBe(false);
+    const jobId = (sub.data as { job_id: string }).job_id;
+
+    await core.runAlarmTick();
+    const row = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    expect(row.status).toBe("failed");
+    expect(row.gpu_profile).toBe("t4");
+    expect(row.error_msg).toContain("audio_lecture_pipeline");
+    expect(row.error_msg).toContain("slides_ocr");
+
+    // End-to-end OrchestratorCore: omni on L4 fails fast when only T4 + CPU are available (blocks T4 OOM fallback)
+    // Clear cached runtime specs from previous tick so coreOmni fetches the T4+CPU-only catalog
+    store.sql.exec(`DELETE FROM tg_state WHERE key = 'colab_specs_cache'`);
+    const coreOmni = new OrchestratorCore(
+      makeEnv(),
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.example.workers.dev",
+      async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("googleapis.com/drive/v3/files")) {
+          if (url.includes("q=")) {
+            return Response.json({ files: [{ id: "fld_any", webViewLink: "https://drive/fld_any" }] });
+          }
+          return Response.json({ id: "fld_out2", webViewLink: "https://drive/fld_out2" });
+        }
+        if (url.includes("colaboratory.googleapis.com/mcp")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { params?: { name?: string } };
+          if (body.params?.name === "list_runtime_specs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                structuredContent: {
+                  runtimeSpecs: [
+                    { acceleratorType: "NONE", variant: "STANDARD" },
+                    { acceleratorType: "NVIDIA_TESLA_T4", variant: "STANDARD" },
+                  ],
+                },
+              },
+            });
+          }
+        }
+        return Response.json({ ok: true });
+      },
+      () => BASE_NOW + 2000
+    );
+
+    const subOmni = await coreOmni.callMcpTool("submit_colab_job", {
+      name: "Omni L4 Only",
+      recipe: "video_multimodal_intel",
+      gpu_profile: "l4",
+      params: { visual_mode: "omni" },
+    });
+    expect(subOmni.isError).toBe(false);
+    const omniJobId = (subOmni.data as { job_id: string }).job_id;
+
+    await coreOmni.runAlarmTick();
+    const omniRow = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, omniJobId).one();
+    expect(omniRow.status).toBe("failed");
+    expect(omniRow.gpu_profile).toBe("l4");
+    expect(omniRow.error_msg).toContain("hybrid");
+  });
+
+  it("exhaustively enforces the 60-cell fallback matrix (4 visual modes x 3 policies x 5 profiles)", () => {
+    const modes = ["slides_ocr", "scene_vlm", "hybrid", "omni"] as const;
+    const policies = ["smart_gpu", "step_down_cpu", "strict"] as const;
+    const profiles = ["a100", "l4", "t4", "cpu_highram", "cpu"] as const;
+
+    for (const mode of modes) {
+      for (const policy of policies) {
+        for (const start of profiles) {
+          const next = getNextFallbackProfile(start, "video_multimodal_intel", policy, undefined, {
+            visual_mode: mode,
+          });
+          // Invariant 1: strict NEVER falls back
+          if (policy === "strict") {
+            expect(next).toBeNull();
+            continue;
+          }
+          // Invariant 2: NEVER auto-upgrade
+          if (next !== null) {
+            expect(profiles.indexOf(next)).toBeGreaterThan(profiles.indexOf(start));
+          }
+          // Invariant 3: scene_vlm & hybrid NEVER step down to CPU/CPU-HighRAM
+          if (mode === "scene_vlm" || mode === "hybrid") {
+            expect(next === "cpu" || next === "cpu_highram").toBe(false);
+          }
+          // Invariant 4: omni ONLY permits L4/A100 (NEVER T4, CPU-HighRAM, or CPU)
+          if (mode === "omni") {
+            expect(next === null || next === "l4" || next === "a100").toBe(true);
+          }
+          // Invariant 5: slides_ocr under smart_gpu NEVER steps down to CPU
+          if (mode === "slides_ocr" && policy === "smart_gpu") {
+            expect(next === "cpu" || next === "cpu_highram").toBe(false);
+          }
+        }
+      }
+    }
+  });
 });

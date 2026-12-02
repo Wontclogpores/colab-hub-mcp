@@ -323,4 +323,42 @@ describe("Base64 detached bootstrap generator", () => {
     expect(py).toContain("recipes/constraints/ocr.txt");
     expect(py).toContain("recipes/constraints/audio.txt");
   });
+
+  it("downloads separate video_multimodal_omni.txt constraints only when visual_mode is 'omni'", () => {
+    const baseCfg: BootstrapConfig = {
+      job_id: "job_omni",
+      job_secret: "sec",
+      worker_base_url: "https://hub.example.workers.dev",
+      recipe: "video_multimodal_intel",
+      params: { visual_mode: "omni" },
+      drive_input: "inbox/video.mp4",
+      drive_folder_ids: {
+        root: "f_root",
+        inbox: "f_inbox",
+        outputs: "f_out",
+        cache: "f_cache",
+        corpora: "f_corp",
+        models: "f_mod",
+        custom_modules: "f_cmod",
+        job_output: "f_job",
+      },
+      resume_from_checkpoint: false,
+      max_runtime_sec: 5400,
+      cache_hf_to_drive: true,
+      recipe_repo_raw_url: "https://raw.githubusercontent.com/o/r/main",
+    };
+
+    const pyOmni = buildBootstrapPython(baseCfg, {
+      recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main",
+    });
+    expect(pyOmni).toContain(
+      "_dl('recipes/constraints/video_multimodal_omni.txt', '/tmp/colab_hub/recipes/constraints/video_multimodal_omni.txt', optional=True)"
+    );
+
+    const pyHybrid = buildBootstrapPython(
+      { ...baseCfg, params: { visual_mode: "hybrid" } },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyHybrid).not.toContain("video_multimodal_omni.txt");
+  });
 });

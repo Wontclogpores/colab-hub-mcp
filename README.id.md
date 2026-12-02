@@ -59,26 +59,27 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 13/13 Recipe Aktif)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (101 test Vitest + Python `unittest`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (145 test: 73 Vitest + 72 Python `unittest`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
-| **Zona 1: Media & Audio** | `download_to_drive` | `cpu` | Unduh cepat `yt-dlp` / `aria2c` (YouTube, Archive.org, Waqfeya) langsung ke Drive. |
+| **Zona 1: Media & Audio** | `download_to_drive` | `cpu` | Unduh cepat `yt-dlp` (default cap 720p H.264/MP4 via `max_height`/`prefer_h264` + `yt_metadata.json` chapters/heatmap/subtitel) & `aria2c` langsung ke Drive. |
 | | `audio_lecture_pipeline` | `t4` / `l4` | `Faster-Whisper large-v3-turbo` (CUDA `float16` / CPU `int8`) + opsional `Demucs`, `Pyannote` (`HF_TOKEN`), `.srt`, Anki `.apkg`. |
 | **Zona 2: Dokumen & OCR** | `ocr_pdf_to_drive` | `t4` / `l4` | `Surya`/`Marker` (PDF Arab/RTL) + `Kraken` (manuskrip — Meja D) + checkpoint per file. |
 | **Zona 3: Riset Arab & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Tarik sopan Shamela MCP (`c=1`, jeda 1,0–1,5s, probe 3s, cap 300 hal) + `openiti` (`-ara1`) / `drive_dump` menjaga `[ج X / ص Y]`. |
-| **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, cache inti, & metadata OpenITI. |
+| **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Big Data, Typesetting Arab, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (7 Recipe)
+### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (8 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
-| **Zona 1: Restorasi Media** | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
+| **Zona 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Analisis video multimodal terisolasi multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`): `Faster-Whisper large-v3-turbo` + sampler keyframe 3-lapis VFR-safe (scene + heartbeat + deictic trigger AR/ID/EN) + pluggable backend (`slides_ocr` Surya + opsional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B di L4/A100) + temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). Memblokir step-down CPU/T4 yang tidak aman per mode visual. |
+| | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
 | **Zona 3: 3 Meja Lab Arab** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
@@ -107,11 +108,11 @@ Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 68 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 73 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (55 test: runner + reporting + 13 recipe + kontrak Shamela MCP)
+# 2. Jalankan pengujian Python (72 test: runner + reporting + 14 recipe + kontrak Shamela MCP)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

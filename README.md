@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `T4` / `L4` / `A100`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~207 KiB raw / ~49 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 13/13 recipes across 4 zones live & runnable** (123 automated tests: 68 Vitest + 55 Python `unittest` including TS ↔ Python schema & golden external MCP contract tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~215 KiB raw / ~51 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (145 automated tests: 73 Vitest + 72 Python `unittest` including TS ↔ Python schema & golden external MCP contract tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
 
 ---
 
@@ -76,26 +76,27 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 13 Live Recipes Across 4 Zones
+## Capabilities: All 14 Live Recipes Across 4 Zones
 
-All **13 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 7 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 8 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Zone 1: Media & Audio** | `download_to_drive` | `cpu` | `yt-dlp` (video/MP3) & `aria2c` (`mode: "direct"`) directly to Drive with per-URL checkpointing and `manifest.json`. |
+| **Zone 1: Media & Audio** | `download_to_drive` | `cpu` | `yt-dlp` (720p H.264/MP4 default cap via `max_height`/`prefer_h264`, optional `yt_metadata.json` chapters/heatmap/subtitles) & `aria2c` (`mode: "direct"`) directly to Drive with per-URL checkpointing and `manifest.json`. |
 | | `audio_lecture_pipeline` | `t4` / `l4` | `Faster-Whisper large-v3-turbo` (CUDA `float16` / CPU `int8`), optional `Demucs` denoise, `Pyannote` diarization (`HF_TOKEN`), `.srt`, `.transcript.md`, and `.apkg` Anki decks. |
 | **Zone 2: Documents & OCR** | `ocr_pdf_to_drive` | `t4` / `l4` | `Surya` / `Marker` (printed Arabic/RTL multi-column PDFs) + `Kraken` (manuscript OCR via isolated console binary) with atomic Drive cache & per-file checkpointing. |
 | **Zone 3: Arabic & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Polite official Shamela MCP mode (`concurrency=1`, `1.0–1.5s` delay, 3s fail-fast probe on `401`/`403`, 300-page default cap) plus `openiti` (`-ara1`) and `drive_dump` extractors preserving `[ج X / ص Y]` citations. |
-| **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, initializes local cache layout, and optionally fetches `OpenITI_metadata_light.csv`. |
+| **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Big Data, Arabic Publishing, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (7 Recipes)
+### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (8 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Zone 1: Media Restoration** | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
+| **Zone 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Isolated multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) multimodal video analysis: `Faster-Whisper large-v3-turbo` ASR + 3-layer VFR-safe smart keyframe sampler (scene + heartbeat + AR/ID/EN deictic triggers) + pluggable backend (`slides_ocr` Surya + optional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B on L4/A100) + temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). Blocks unsafe CPU/T4 step-down per visual mode. |
+| | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
 | **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
@@ -150,11 +151,11 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 68 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 73 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 
-# 2. Run the Python runner, all 13 recipe tests, and Shamela MCP contract tests (55 tests)
+# 2. Run the Python runner, all 14 recipe tests, and Shamela MCP contract tests (72 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

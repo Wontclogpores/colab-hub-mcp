@@ -3,11 +3,38 @@
 from __future__ import annotations
 
 import textwrap
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 MAX_PREVIEW_CHART_BYTES = 1_500_000
 MAX_SUMMARY_BYTES = 65_536
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "") -> str:
+    """Truncate text so its UTF-8 byte length is <= max_bytes without splitting multi-byte chars or combining marks."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    if budget == 0:
+        if max_bytes <= 0:
+            return ""
+        end = min(max_bytes, len(suffix_bytes))
+        if end < len(suffix_bytes):
+            while end > 0 and (suffix_bytes[end] & 0xC0) == 0x80:
+                end -= 1
+        return suffix_bytes[:end].decode("utf-8", errors="ignore")
+
+    end = budget
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    prefix = raw[:end].decode("utf-8", errors="strict")
+    # Avoid leaving a dangling combining diacritic (e.g. Arabic harakat/tashkeel) at the truncation edge
+    while prefix and unicodedata.category(prefix[-1]) in ("Mn", "Mc", "Me"):
+        prefix = prefix[:-1]
+    return prefix + suffix
 
 
 def shape_arabic_text(text: str) -> str:
@@ -233,11 +260,6 @@ def write_summary_markdown(
         parts.append("")
 
     text = "\n".join(parts)
-    raw = text.encode("utf-8")
-    if len(raw) > MAX_SUMMARY_BYTES:
-        suffix = "\n\n... (truncated to 64 KB cap)\n".encode("utf-8")
-        trimmed = raw[: MAX_SUMMARY_BYTES - len(suffix)].decode("utf-8", errors="ignore").encode("utf-8")
-        summary_path.write_bytes(trimmed + suffix)
-    else:
-        summary_path.write_bytes(raw)
+    capped = truncate_utf8_bytes(text, MAX_SUMMARY_BYTES, "\n\n... (truncated to 64 KB cap)\n")
+    summary_path.write_bytes(capped.encode("utf-8"))
     return summary_path

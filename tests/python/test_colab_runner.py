@@ -319,6 +319,55 @@ class TestColabRunner(unittest.TestCase):
         self.assertIsNotNone(sum_id)
         self.assertLessEqual(len(self.state.drive_files[sum_id]["bytes"]), 65536)
 
+    def test_cap_summary_file_handles_multibyte_arabic_utf8_bytes_safely(self):
+        out_dir = Path(self.tmp.name) / "arabic_sum"
+        out_dir.mkdir()
+        # Each Arabic letter + harakah is 4 UTF-8 bytes; construct > 70 KB UTF-8
+        arabic_chunk = "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ — شَرْحُ الأَجُرُّومِيَّةِ\n"
+        (out_dir / "SUMMARY_FOR_GEMINI.md").write_text(arabic_chunk * 900, encoding="utf-8")
+        self.assertGreater((out_dir / "SUMMARY_FOR_GEMINI.md").stat().st_size, 65536)
+
+        capped_path = colab_runner._cap_summary_file(out_dir, "job_ar", "video_multimodal_intel")
+        raw = capped_path.read_bytes()
+        self.assertLessEqual(len(raw), 65536)
+        # Must decode strictly as valid UTF-8 with zero replacement characters
+        decoded = raw.decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", decoded)
+        self.assertIn("truncated to 64 KB cap", decoded)
+
+    def test_upload_output_dir_preserves_keyframes_subfolder(self):
+        # Add folder creation handling to mock backend by testing ensure_subfolder + upload_output_dir
+        dio = self._make_drive("job_kf")
+        out_dir = Path(self.tmp.name) / "out_kf"
+        (out_dir / "keyframes").mkdir(parents=True)
+        (out_dir / "SUMMARY_FOR_GEMINI.md").write_text("# ok\n", encoding="utf-8")
+        (out_dir / "keyframes" / "kf_0001_0001500ms.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+
+        created_folders = []
+
+        def fake_ensure_subfolder(parent_id, name):
+            created_folders.append((parent_id, name))
+            return f"fld_{name}"
+
+        dio.ensure_subfolder = fake_ensure_subfolder  # type: ignore[method-assign]
+        uploaded = dio.upload_output_dir(out_dir)
+        names = [u["name"] for u in uploaded]
+        self.assertIn("SUMMARY_FOR_GEMINI.md", names)
+        self.assertIn("keyframes/kf_0001_0001500ms.jpg", names)
+        # Top-level deliverables must precede subfolder keyframes so Telegram top-8 card stays clean
+        self.assertLess(names.index("SUMMARY_FOR_GEMINI.md"), names.index("keyframes/kf_0001_0001500ms.jpg"))
+        self.assertEqual(created_folders, [("f_job", "keyframes")])
+        kf_entry = next(f for f in self.state.uploaded_files if f["name"] == "kf_0001_0001500ms.jpg")
+        self.assertEqual(kf_entry["parents"], ["fld_keyframes"])
+
+        # Re-uploading output_dir (e.g. after batch checkpoint) deduplicates existing files instead of creating duplicates
+        (out_dir / "visual_events.json").write_text("[]", encoding="utf-8")
+        dio.upload_output_dir(out_dir)
+        second = dio.upload_output_dir(out_dir)
+        ve_files = [f for f in self.state.drive_files.values() if f["name"] == "visual_events.json"]
+        self.assertEqual(len(ve_files), 1)
+        self.assertTrue(any(u["name"] == "visual_events.json" for u in second))
+
 
 if __name__ == "__main__":
     unittest.main()

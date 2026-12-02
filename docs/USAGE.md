@@ -9,13 +9,18 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
 
 ## 1. Studi Kasus & Contoh Prompt di Gemini Chat
 
-### Zona 1 — Media & Audio Kajian
-- **Unduh rekaman / playlist Archive.org & YouTube ke Drive:**
-  > "Unduh audio MP3 dari link YouTube ini ke Google Drive pakai `download_to_drive` di CPU."
+### Zona 1 — Media, Audio & Video Multimodal
+- **Unduh video/audio ke Drive (default 720p H.264/MP4 + `yt_metadata.json`):**
+  > "Unduh video YouTube ini ke Google Drive pakai `download_to_drive` di CPU (`mode: 'video'`, `max_height: 720`, `prefer_h264: true`, `extract_metadata: true`)."
 - **Transkripsi kajian Arab panjang + SRT + deck Anki:**
   > "Cek isi `inbox/` di Drive, lalu transkrip file `kajian_nahwu_01.mp3` pakai `audio_lecture_pipeline` di GPU T4 dengan `language: 'ar'`, `denoise: true`, `export_srt: true`, dan `export_anki: true`."
+- **Analisis Video Multimodal (Audio + Slide OCR / VLM Scene / Omni Audio-Visual):**
+  > "Jalankan `video_multimodal_intel` di GPU `l4` pada `inbox/kuliah_sharf.mp4` dengan `language: 'ar'`, `visual_mode: 'hybrid'`, `sampling_strategy: 'smart_hybrid'`, `max_keyframes: 90`, `tashkeel: true`, dan `analysis_focus: 'tabel wazan sharf dan papan tulis'`."
+  *(Untuk analisis serentak video + isyarat akustik/intonasi/musik/pacing dengan Qwen2.5-Omni-7B, gunakan `visual_mode: 'omni'` di GPU `l4` atau `a100`.)*
 - **Pipeline 2 Tahap Hemat Compute Units (CPU → GPU):**
-  > "Jalankan pipeline 2 tahap: Tahap 1 pakai CPU untuk `download_to_drive` link ceramah ini (mode audio), lalu Tahap 2 otomatis pakai GPU T4 untuk `audio_lecture_pipeline` dari hasil Tahap 1 (`$PREV_OUTPUT`)."
+  > "Jalankan pipeline 2 tahap: Tahap 1 pakai CPU untuk `download_to_drive` link YouTube kajian ini (`mode: 'video'`, `max_height: 720`, `extract_metadata: true`), lalu Tahap 2 otomatis pakai GPU `l4` untuk `video_multimodal_intel` (`visual_mode: 'hybrid'`) dari hasil Tahap 1 (`$PREV_OUTPUT`)."
+- **Pre-warm Cache `.tar.zst` Model Visi/VLM/Omni (Opsional Hari-0):**
+  > "Jalankan `bootstrap_hub` di CPU dengan `warm_caches: ['surya', 'qwen25_vl_4bit', 'qwen25_omni_7b']` agar bobot OCR, Qwen2.5-VL 4-bit, dan Qwen2.5-Omni-7B tersimpan atomik di `Drive:/Colab-Hub/cache/`."
 
 ### Zona 2 — OCR Kitab Arab & Manuskrip
 - **OCR kitab cetak multi-kolom / RTL (Surya / Marker):**

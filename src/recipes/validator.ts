@@ -1,7 +1,15 @@
 import type { GpuProfile } from "../types";
 import { isValidGpuProfile } from "../types";
 import type { DefaultGpuPref } from "../do/compute_prefs";
-import { isValidFallbackPolicy } from "../do/compute_prefs";
+import {
+  getFallbackExhaustedHint,
+  isCpuProfile,
+  isCudaOnlyJob,
+  isHighVramOnlyJob,
+  isValidFallbackPolicy,
+  VIDEO_SAMPLING_STRATEGIES,
+  VIDEO_VISUAL_MODES,
+} from "../do/compute_prefs";
 import { getRecipe } from "./registry";
 
 export const MAX_CUSTOM_CODE_BYTES = 65_536;
@@ -39,7 +47,8 @@ export function computeStageNeedsHfToken(input: {
   return (
     input.needs_hf_token === true ||
     input.params?.needs_hf_token === true ||
-    (input.recipe === "audio_lecture_pipeline" && input.params?.diarize === true)
+    ((input.recipe === "audio_lecture_pipeline" || input.recipe === "video_multimodal_intel") &&
+      input.params?.diarize === true)
   );
 }
 
@@ -167,6 +176,103 @@ export function validateAndNormalizeSubmission(
           ok: false,
           isError: true,
           error: `Stage ${i}: ukuran custom_code melebihi batas 64 KB (${byteLen(customCode)} B).`,
+        };
+      }
+    }
+
+    if (recipeName === "download_to_drive") {
+      if (params.max_height !== undefined && params.max_height !== null) {
+        if (
+          typeof params.max_height !== "number" ||
+          !Number.isFinite(params.max_height) ||
+          params.max_height < 144 ||
+          params.max_height > 4320
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_height harus berupa angka antara 144 dan 4320.`,
+          };
+        }
+      }
+      if (
+        params.prefer_h264 !== undefined &&
+        params.prefer_h264 !== null &&
+        typeof params.prefer_h264 !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: prefer_h264 harus berupa boolean.`,
+        };
+      }
+      if (
+        params.extract_metadata !== undefined &&
+        params.extract_metadata !== null &&
+        typeof params.extract_metadata !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: extract_metadata harus berupa boolean.`,
+        };
+      }
+    }
+
+    if (recipeName === "video_multimodal_intel") {
+      if (params.visual_mode !== undefined && params.visual_mode !== null) {
+        if (
+          typeof params.visual_mode !== "string" ||
+          !(VIDEO_VISUAL_MODES as readonly string[]).includes(params.visual_mode)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: visual_mode '${String(params.visual_mode)}' tidak valid. Pilihan: ${VIDEO_VISUAL_MODES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.sampling_strategy !== undefined && params.sampling_strategy !== null) {
+        if (
+          typeof params.sampling_strategy !== "string" ||
+          !(VIDEO_SAMPLING_STRATEGIES as readonly string[]).includes(params.sampling_strategy)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: sampling_strategy '${String(params.sampling_strategy)}' tidak valid. Pilihan: ${VIDEO_SAMPLING_STRATEGIES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.max_keyframes !== undefined && params.max_keyframes !== null) {
+        if (
+          typeof params.max_keyframes !== "number" ||
+          !Number.isFinite(params.max_keyframes) ||
+          !Number.isInteger(params.max_keyframes) ||
+          params.max_keyframes < 1 ||
+          params.max_keyframes > 300
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_keyframes harus bilangan bulat antara 1 dan 300.`,
+          };
+        }
+      }
+      if (isHighVramOnlyJob(recipeName, params) && (rawGpu === "t4" || isCpuProfile(rawGpu))) {
+        const hint = getFallbackExhaustedHint(recipeName, params);
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: gpu_profile '${rawGpu}' ditolak untuk mode 'omni'. ${hint ?? "Gunakan profil L4 atau A100."}`,
+        };
+      }
+      if (isCudaOnlyJob(recipeName, params) && isCpuProfile(rawGpu)) {
+        const hint = getFallbackExhaustedHint(recipeName, params);
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: gpu_profile '${rawGpu}' ditolak. ${hint ?? "Gunakan profil GPU (t4/l4/a100)."}`,
         };
       }
     }

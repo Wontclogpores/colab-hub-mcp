@@ -40,10 +40,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 13 recipes across 4 zones with all 13/13 recipes runnable", () => {
+  it("lists all 14 recipes across 4 zones with all 14/14 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(13);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(13);
+    expect(all.recipes).toHaveLength(14);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(14);
     expect(getRecipe("data_crunch")?.runnable).toBe(true);
     expect(getRecipe("publish_document")?.runnable).toBe(true);
     expect(getRecipe("lab_morphology_semantics")?.runnable).toBe(true);
@@ -51,6 +51,9 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("lab_arudh_stylometry")?.runnable).toBe(true);
     expect(getRecipe("media_restore_upscale")?.runnable).toBe(true);
     expect(getRecipe("finetune_model")?.runnable).toBe(true);
+    expect(getRecipe("video_multimodal_intel")?.runnable).toBe(true);
+    expect(getRecipe("video_multimodal_intel")?.default_gpu_profile).toBe("l4");
+    expect(getRecipe("video_multimodal_intel")?.recommended_profiles).toEqual(["t4", "l4", "a100"]);
     expect(all.recipes.filter((r) => r.wave === 1).map((r) => r.name).sort()).toEqual([
       "audio_lecture_pipeline",
       "bootstrap_hub",
@@ -103,7 +106,13 @@ describe("4-Zone recipe registry", () => {
   });
 
   it("marks param-required recipes as quick_runnable: false", () => {
-    for (const name of ["custom_script", "download_to_drive", "finetune_model", "bootstrap_hub"]) {
+    for (const name of [
+      "custom_script",
+      "download_to_drive",
+      "finetune_model",
+      "bootstrap_hub",
+      "video_multimodal_intel",
+    ]) {
       expect(getRecipe(name)?.quick_runnable).toBe(false);
     }
     expect(getRecipe("ocr_pdf_to_drive")?.quick_runnable).not.toBe(false);

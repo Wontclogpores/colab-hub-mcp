@@ -515,22 +515,43 @@ class DriveIO:
         parent_id: str,
         exclude_names: Optional[set[str]] = None,
         replace_existing: bool = False,
+        preserve_subdirs: bool = False,
     ) -> List[Dict[str, Any]]:
         excluded = exclude_names or set()
         uploaded: List[Dict[str, Any]] = []
-        for path in sorted(local_dir.rglob("*")):
-            if not path.is_file() or path.name in excluded:
-                continue
-            rel_name = path.relative_to(local_dir).as_posix().replace("/", "__")
-            meta = self.upload_file_resumable(path, parent_id=parent_id, name=rel_name)
+        folder_cache: Dict[Tuple[str, ...], str] = {(): parent_id}
+
+        def _ensure_rel_folder(rel_parts: Tuple[str, ...]) -> str:
+            if rel_parts in folder_cache:
+                return folder_cache[rel_parts]
+            parent_folder = _ensure_rel_folder(rel_parts[:-1])
+            fid = self.ensure_subfolder(parent_folder, rel_parts[-1])
+            folder_cache[rel_parts] = fid
+            return fid
+
+        files = sorted(
+            (p for p in local_dir.rglob("*") if p.is_file() and p.name not in excluded),
+            key=lambda p: (len(p.relative_to(local_dir).parts) > 1, p.relative_to(local_dir).as_posix()),
+        )
+        for path in files:
+            rel_path = path.relative_to(local_dir)
+            if preserve_subdirs and len(rel_path.parts) > 1:
+                target_parent = _ensure_rel_folder(rel_path.parts[:-1])
+                upload_name = path.name
+                reported_name = rel_path.as_posix()
+            else:
+                target_parent = parent_id
+                upload_name = rel_path.as_posix().replace("/", "__")
+                reported_name = upload_name
+            meta = self.upload_file_resumable(path, parent_id=target_parent, name=upload_name)
             fid = str(meta["id"])
             if replace_existing:
-                for old in self.list_files(parent_id, name_equals=rel_name, page_size=20):
+                for old in self.list_files(target_parent, name_equals=upload_name, page_size=20):
                     if str(old.get("id")) != fid:
                         self.delete_file(str(old["id"]))
             uploaded.append(
                 {
-                    "name": rel_name,
+                    "name": reported_name,
                     "size_bytes": path.stat().st_size,
                     "drive_id": fid,
                     "url": f"https://drive.google.com/file/d/{fid}/view",
@@ -544,5 +565,6 @@ class DriveIO:
             output_dir,
             parent_id=out_id,
             exclude_names={"_checkpoint.json"},
-            replace_existing=False,
+            replace_existing=True,
+            preserve_subdirs=True,
         )
