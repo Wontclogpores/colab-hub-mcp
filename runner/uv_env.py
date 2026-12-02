@@ -43,9 +43,14 @@ def ensure_recipe_venv(
         install_args.extend(packages)
 
     if packages:
-        subprocess.run(
+        res = subprocess.run(
             [uv, "pip", "install", "--python", str(python_bin), *install_args],
-            check=True,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if res.returncode != 0:
+            detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-800:]
+            raise RuntimeError(f"uv pip install gagal (exit {res.returncode}): {detail}")
 
     return python_bin
