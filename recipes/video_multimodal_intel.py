@@ -870,12 +870,21 @@ tashkeel_fn = None
 
 
 def load_surya():
+    import inspect
+
     emit({"progress_pct": 56, "message": "Fase 3: Memuat model Surya OCR..."})
     try:
         from surya.recognition import RecognitionPredictor
         from surya.detection import DetectionPredictor
 
-        return ("v2", DetectionPredictor(), RecognitionPredictor())
+        rec_sig = inspect.signature(RecognitionPredictor.__init__)
+        if "foundation_predictor" in rec_sig.parameters:
+            from surya.foundation import FoundationPredictor
+
+            rec = RecognitionPredictor(FoundationPredictor())
+        else:
+            rec = RecognitionPredictor()
+        return ("v2", DetectionPredictor(), rec)
     except Exception:
         from surya.ocr import run_ocr
         from surya.model.detection.model import load_model as load_det_model, load_processor as load_det_proc
@@ -886,11 +895,19 @@ def load_surya():
 
 
 def run_surya_on_image(img_path: Path) -> str:
+    import inspect
+
     img = Image.open(img_path).convert("RGB")
     langs = ["ar", "en"] if language in ("ar", "auto") else [language, "en"]
     if ocr_ctx[0] == "v2":
         det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
-        preds = rec_pred([img], [langs], det_pred)
+        call_params = list(inspect.signature(rec_pred.__call__).parameters.keys())
+        if "det_predictor" in call_params and "langs" in call_params:
+            preds = rec_pred([img], langs=[langs], det_predictor=det_pred)
+        elif "det_predictor" in call_params:
+            preds = rec_pred([img], det_predictor=det_pred)
+        else:
+            preds = rec_pred([img], [langs], det_pred)
         lines = [ln.text for ln in preds[0].text_lines if getattr(ln, "text", "").strip()]
         return "\n".join(lines).strip()
     _, run_ocr_fn, det_m, det_p, rec_m, rec_p = ocr_ctx
@@ -1789,6 +1806,7 @@ def generate_preview_chart(
 _AUDIO_SUBPROCESS_SCRIPT = r'''
 import json
 import sys
+import wave
 from pathlib import Path
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -1807,6 +1825,17 @@ def emit(obj):
     print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
 
 
+def load_wav_16k_float32(path: str):
+    """Decode 16kHz mono PCM16 WAV via stdlib wave + numpy, bypassing PyAV version incompatibilities."""
+    import numpy as np
+
+    with wave.open(path, "rb") as wf:
+        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+            raw = wf.readframes(wf.getnframes())
+            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    return path
+
+
 import torch
 from faster_whisper import WhisperModel
 
@@ -1818,7 +1847,8 @@ model = WhisperModel(
     compute_type="float16" if has_cuda else "int8",
 )
 lang_arg = None if language == "auto" else language
-segs, info = model.transcribe(src_wav, language=lang_arg, vad_filter=True)
+audio_input = load_wav_16k_float32(src_wav)
+segs, info = model.transcribe(audio_input, language=lang_arg, vad_filter=True)
 items = []
 for idx, s in enumerate(segs, start=1):
     items.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()})
