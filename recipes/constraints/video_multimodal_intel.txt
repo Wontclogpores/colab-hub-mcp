@@ -1,7 +1,8 @@
 # Pinned Sprint 1 Vision/VLM constraints for video_multimodal_intel (Surya OCR + Qwen2.5-VL-7B + Sampler/Reporting)
-# Note: Sprint 2 Omni (Qwen2.5-Omni) will live in its own separate constraints file and venv.
-surya-ocr>=0.6.0,<1.0.0
-transformers>=4.49.0,<5.0.0
+# Note: surya-ocr>=0.20 dropped local PyTorch inference in favor of a vLLM/Docker client; pin <0.18.0 for local Colab GPU.
+# Sprint 2 Omni (Qwen2.5-Omni) lives in its own separate video_multimodal_omni.txt and /tmp/venv_omni.
+surya-ocr>=0.14.0,<0.18.0
+transformers>=4.56.1,<5.0.0
 accelerate>=1.0.0,<2.0.0
 bitsandbytes>=0.44.0,<1.0.0
 qwen-vl-utils>=0.0.8,<1.0.0
