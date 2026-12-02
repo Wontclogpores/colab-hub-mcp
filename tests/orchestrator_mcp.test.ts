@@ -502,4 +502,97 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     const row = store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", jobId).one();
     expect(row.needs_hf_token).toBe(1);
   });
+
+  it("B1: enforces opportunistic HF_TOKEN allowlist (blocks custom_script & non-HF recipes) and redacts live_tail secrets", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+    const { sha256Hex } = await import("../src/utils/crypto");
+    const { RECIPES } = await import("../src/recipes/registry");
+    const { OPPORTUNISTIC_HF_TOKEN_RECIPES } = await import("../src/do/orchestrator");
+
+    // Exhaustive matrix across all 14 recipes with needs_hf_token = 0 when env.HF_TOKEN is configured
+    let idx = 0;
+    for (const r of RECIPES) {
+      idx++;
+      const jobId = `job_hf_mat_${idx}`;
+      const rawSec = `secret_matrix_${idx}_abcdef`;
+      store.sql.exec(
+        `INSERT INTO jobs (id, name, recipe, gpu_profile, pool, status, params_json, needs_hf_token, needs_shamela_creds, request_id, drive_output_folder, max_runtime_sec, runtime_name, runtime_cleanup_state, job_secret_hash, created_at, started_at)
+         VALUES (?, ?, ?, 'cpu', 'cpu', 'running', '{}', 0, 0, ?, 'outputs/test', 3600, ?, 'active', ?, ?, ?)`,
+        jobId,
+        r.name,
+        r.name,
+        `req_m_${idx}`,
+        `runtimes/rt_m_${idx}`,
+        await sha256Hex(rawSec),
+        BASE_NOW,
+        BASE_NOW
+      );
+
+      const res = await core.handleTokenBroker(jobId, rawSec);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.drive_access_token).toBe("at_valid");
+      if (OPPORTUNISTIC_HF_TOKEN_RECIPES.has(r.name)) {
+        expect(body.hf_token, `Allowlisted recipe ${r.name} should receive opportunistic HF_TOKEN`).toBe(
+          "hf_live_secret"
+        );
+      } else {
+        expect(body.hf_token, `Non-allowlisted recipe ${r.name} MUST NOT receive HF_TOKEN`).toBeUndefined();
+      }
+    }
+
+    // Explicit opt-in on custom_script (needs_hf_token = 1) still receives hf_token
+    const csSec = "secret_custom_explicit_123456";
+    store.sql.exec(
+      `INSERT INTO jobs (id, name, recipe, gpu_profile, pool, status, params_json, needs_hf_token, needs_shamela_creds, request_id, drive_output_folder, max_runtime_sec, runtime_name, runtime_cleanup_state, job_secret_hash, created_at, started_at)
+       VALUES ('job_cs_optin', 'CS OptIn', 'custom_script', 'cpu', 'cpu', 'running', '{}', 1, 0, 'req_cs_optin', 'outputs/cs', 3600, 'runtimes/rt_cs', 'active', ?, ?, ?)`,
+      await sha256Hex(csSec),
+      BASE_NOW,
+      BASE_NOW
+    );
+    const csRes = await core.handleTokenBroker("job_cs_optin", csSec);
+    expect(((await csRes.json()) as Record<string, unknown>).hf_token).toBe("hf_live_secret");
+
+    // Allowlisted recipe still succeeds when env.HF_TOKEN is absent (non-gated)
+    const noHfCore = makeCore(makeEnv({ HF_TOKEN: undefined }));
+    const subNoHf = await noHfCore.callMcpTool("submit_colab_job", {
+      name: "Bootstrap No HF",
+      recipe: "bootstrap_hub",
+      gpu_profile: "cpu",
+    });
+    expect(subNoHf.isError).toBe(false);
+
+    // Server-side live_tail log redaction scrubs HF_TOKEN, OAuth tokens, Bearer headers, and Worker secrets
+    const origHandler = mockFetchHandler;
+    mockFetchHandler = async (url, init) => {
+      if (url.includes("colaboratory") && String(init?.body).includes("execute_code")) {
+        const rpc = JSON.parse(String(init?.body)) as { id: number };
+        const leakyLog = [
+          "Downloading with hf_live_secret and hf_AnotherFakeToken999999",
+          "Authorization: Bearer super_secret_bearer_token",
+          "X-Job-Secret: raw_job_secret_987654",
+          "OAuth ya29.a0AfH6SMFakeOAuthToken12345",
+          "Admin admin_secret_abc and tg_bot_tok",
+        ].join("\n");
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: leakyLog }] } }),
+          { status: 200 }
+        );
+      }
+      return origHandler(url, init);
+    };
+
+    const logRes = await core.callMcpTool("get_job_logs", { job_id: "job_cs_optin", live_tail: true });
+    expect(logRes.isError).toBe(false);
+    const tail = String((logRes.data as { live_tail: string }).live_tail);
+    expect(tail).not.toContain("hf_live_secret");
+    expect(tail).not.toContain("hf_AnotherFakeToken999999");
+    expect(tail).not.toContain("super_secret_bearer_token");
+    expect(tail).not.toContain("raw_job_secret_987654");
+    expect(tail).not.toContain("ya29.a0AfH6SMFakeOAuthToken12345");
+    expect(tail).not.toContain("admin_secret_abc");
+    expect(tail).not.toContain("tg_bot_tok");
+    expect(tail).toContain("[REDACTED");
+  });
 });

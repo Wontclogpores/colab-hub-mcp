@@ -17,6 +17,7 @@ Architecture (Sprint 1 — Sprint 2 Omni Drop-in Ready):
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -33,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from drive_io import JobRevokedError
 from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, truncate_utf8_bytes
-from uv_env import ensure_recipe_venv
+from uv_env import build_cuda_ld_library_path, ensure_recipe_venv, is_cuda_shared_lib_error
 
 RECIPE_META = {
     "name": "video_multimodal_intel",
@@ -46,6 +47,13 @@ VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts")
 EVENT_PREFIX = "@@COLAB_HUB_EVENT "
 SUMMARY_TARGET_MAX_BYTES = 58 * 1024  # 59,392 UTF-8 bytes (< 64 KB runner cap)
 HEARTBEAT_INTERVAL_SEC = 40.0  # <= 45s safety margin for STARTUP_GRACE_MS (180s) & HEARTBEAT_WATCHDOG_MS (600s)
+MAX_GPU_AUTO_CACHE_UPLOAD_BYTES = 2_500_000_000  # ~2.5 GB safe threshold for synchronous GPU cache upload
+BUNDLE_WARM_CACHE_NAME: Dict[str, str] = {
+    "audio_whisper": "whisper",
+    "vision_surya": "surya",
+    "vision_qwen25_vl_4bit": "qwen25_vl_4bit",
+    "vision_qwen25_omni_7b": "qwen25_omni_7b",
+}
 
 VALID_VISUAL_MODES = ("slides_ocr", "scene_vlm", "hybrid", "omni")
 VALID_SAMPLING_STRATEGIES = ("smart_hybrid", "scene_only", "interval")
@@ -154,6 +162,7 @@ def normalize_recipe_params(raw: Dict[str, Any]) -> Dict[str, Any]:
     tashkeel = bool(raw.get("tashkeel", False))
     analysis_focus = str(raw.get("analysis_focus") or "").strip()
     export_anki = bool(raw.get("export_anki", False))
+    cache_upload_large = bool(raw.get("cache_upload_large", False))
 
     return {
         "language": language,
@@ -165,6 +174,7 @@ def normalize_recipe_params(raw: Dict[str, Any]) -> Dict[str, Any]:
         "tashkeel": tashkeel,
         "analysis_focus": analysis_focus,
         "export_anki": export_anki,
+        "cache_upload_large": cache_upload_large,
     }
 
 
@@ -305,9 +315,17 @@ def extract_deictic_triggers(
     segments: Sequence[Dict[str, Any]],
     offset_sec: float = 1.5,
     video_duration: Optional[float] = None,
+    cooldown_sec: float = 6.0,
 ) -> List[Dict[str, Any]]:
-    """Scan ASR segments for ID/EN/AR deictic references and emit keyframe targets at t + offset_sec."""
+    """Scan ASR segments for ID/EN/AR deictic references and emit keyframe targets at t + offset_sec.
+
+    Applies a deictic cooldown window (default 6.0s) so repeated cues in rapid succession do not
+    exhaust the max_keyframes budget early in a lecture.
+    """
     triggers: List[Dict[str, Any]] = []
+    last_trigger_t: Optional[float] = None
+    cooldown = float(cooldown_sec)
+
     for seg in segments:
         raw_text = str(seg.get("text") or "").strip()
         if not raw_text:
@@ -341,9 +359,13 @@ def extract_deictic_triggers(
             target_t = base_t + float(offset_sec)
             if video_duration is not None and video_duration > 0:
                 target_t = min(target_t, max(0.0, video_duration - 0.1))
+            rounded_t = round(max(0.0, target_t), 3)
+            if cooldown > 0 and last_trigger_t is not None and (rounded_t - last_trigger_t) < cooldown:
+                continue
+            last_trigger_t = rounded_t
             triggers.append(
                 {
-                    "timestamp_sec": round(max(0.0, target_t), 3),
+                    "timestamp_sec": rounded_t,
                     "source": "deictic",
                     "priority": SOURCE_PRIORITY["deictic"],
                     "cue_keyword": matched_kw,
@@ -761,6 +783,103 @@ def run_phase2_keyframe_sampling(
 # =============================================================================
 
 
+def build_visual_prompt(language: str, analysis_focus: str = "", omni: bool = False) -> str:
+    """Build language-consistent VLM/Omni JSON extraction prompt while keeping visible_text verbatim."""
+    lang = (language or "ar").strip().lower()
+    focus = (analysis_focus or "").strip()
+
+    if lang == "en":
+        if omni:
+            base = (
+                "Analyze this video+audio clip concisely and accurately (visual scene, on-screen text, and acoustic cues such as intonation, music, or pacing). "
+                'Return valid JSON with keys: {"scene_summary": "...", "visible_text": "...", "audio_cues": "...", "visual_elements": ["..."]}. '
+                "Output language rule: You MUST write scene_summary and audio_cues strictly in English. "
+                "Always transcribe visible_text verbatim in its original on-screen script without translating it."
+            )
+        else:
+            base = (
+                "Analyze this video frame concisely and accurately. "
+                'Return valid JSON with keys: {"scene_summary": "...", "visible_text": "...", "visual_elements": ["..."]}. '
+                "Output language rule: You MUST write scene_summary strictly in English. "
+                "Always transcribe visible_text verbatim in its original on-screen script without translating it."
+            )
+        return f"{base} Special focus: {focus}." if focus else base
+
+    if lang == "id":
+        if omni:
+            base = (
+                "Analisis klip video+audio ini secara ringkas dan akurat (visual layar, teks terlihat, dan isyarat akustik/intonasi/musik/pacing). "
+                'Kembalikan JSON valid dengan kunci: {"scene_summary": "...", "visible_text": "...", "audio_cues": "...", "visual_elements": ["..."]}. '
+                "Aturan bahasa output: WAJIB tulis scene_summary dan audio_cues dalam Bahasa Indonesia secara konsisten. "
+                "Tulis visible_text SELALU verbatim sesuai aksara asli di layar tanpa diterjemahkan."
+            )
+        else:
+            base = (
+                "Analisis frame video ini secara ringkas dan akurat. "
+                'Kembalikan JSON valid dengan kunci: {"scene_summary": "...", "visible_text": "...", "visual_elements": ["..."]}. '
+                "Aturan bahasa output: WAJIB tulis scene_summary dalam Bahasa Indonesia secara konsisten. "
+                "Tulis visible_text SELALU verbatim sesuai aksara asli di layar tanpa diterjemahkan."
+            )
+        return f"{base} Fokus khusus: {focus}." if focus else base
+
+    if lang == "ar":
+        fields = (
+            '{"scene_summary": "...", "visible_text": "...", "audio_cues": "...", "visual_elements": ["..."]}'
+            if omni
+            else '{"scene_summary": "...", "visible_text": "...", "visual_elements": ["..."]}'
+        )
+        target_fields = "scene_summary and audio_cues" if omni else "scene_summary"
+        subject = (
+            "Analyze this video+audio clip concisely and accurately (visual scene, on-screen text, and acoustic cues)."
+            if omni
+            else "Analyze this video frame concisely and accurately."
+        )
+        base = (
+            f"{subject} Return valid JSON with keys: {fields}. "
+            f"Output language rule: Write {target_fields} consistently in Arabic (unless analysis_focus explicitly requests another language). "
+            "Always transcribe visible_text verbatim in its original on-screen script without translating it."
+        )
+        return f"{base} Special focus: {focus}." if focus else base
+
+    fields = (
+        '{"scene_summary": "...", "visible_text": "...", "audio_cues": "...", "visual_elements": ["..."]}'
+        if omni
+        else '{"scene_summary": "...", "visible_text": "...", "visual_elements": ["..."]}'
+    )
+    target_fields = "scene_summary and audio_cues" if omni else "scene_summary"
+    subject = (
+        "Analyze this video+audio clip concisely and accurately (visual scene, on-screen text, and acoustic cues)."
+        if omni
+        else "Analyze this video frame concisely and accurately."
+    )
+    if lang == "auto":
+        lang_rule = (
+            f"Output language rule: Write {target_fields} in one consistent language matching the video's primary language "
+            "(or the language of analysis_focus if specified), without mixing languages across frames."
+        )
+    else:
+        lang_rule = f"Output language rule: Write {target_fields} strictly in language '{lang}'."
+    base = (
+        f"{subject} Return valid JSON with keys: {fields}. "
+        f"{lang_rule} Always transcribe visible_text verbatim in its original on-screen script without translating it."
+    )
+    return f"{base} Special focus: {focus}." if focus else base
+
+
+def _resolve_worker_script_path(filename: str) -> Path:
+    """Resolve an extracted subprocess worker script in Colab (/tmp/colab_hub/runner/workers) or local repo."""
+    candidates = [
+        Path("/tmp/colab_hub/runner/workers") / filename,
+        Path(__file__).resolve().parents[1] / "runner" / "workers" / filename,
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    raise FileNotFoundError(
+        f"Worker script '{filename}' tidak ditemukan di {[str(p) for p in candidates]}."
+    )
+
+
 class VisualBackend(ABC):
     """Pluggable visual analysis backend interface.
 
@@ -772,6 +891,7 @@ class VisualBackend(ABC):
     mode_name: str = ""
     venv_name: str = "venv_vision"
     constraints_filename: str = "video_multimodal_intel.txt"
+    worker_script_filename: str = ""
     requires_cuda: bool = True
 
     @abstractmethod
@@ -785,6 +905,12 @@ class VisualBackend(ABC):
     @abstractmethod
     def get_worker_script(self) -> str:
         """Return Python worker source executed inside the isolated subprocess."""
+
+    def get_worker_script_path(self) -> Optional[Path]:
+        """Return extracted worker .py file path when backed by runner/workers/, else None for -c fallback."""
+        if not self.worker_script_filename:
+            return None
+        return _resolve_worker_script_path(self.worker_script_filename)
 
     def build_subprocess_config(
         self,
@@ -803,335 +929,22 @@ class VisualBackend(ABC):
             "language": params["language"],
             "tashkeel": params["tashkeel"],
             "analysis_focus": params["analysis_focus"],
+            "visual_prompt": build_visual_prompt(
+                language=params["language"],
+                analysis_focus=params["analysis_focus"],
+                omni=(self.mode_name == "omni"),
+            ),
             "completed_filenames": list(completed_filenames),
             "events_path": str(output_dir / "visual_events.json"),
             "video_path": str(video_path) if video_path else None,
         }
 
 
-_VISION_SUBPROCESS_SCRIPT = r'''
-import json
-import os
-import sys
-from pathlib import Path
-
-cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-mode = cfg["mode"]
-keyframes = cfg["keyframes"]
-output_dir = Path(cfg["output_dir"])
-events_path = Path(cfg["events_path"])
-language = cfg.get("language", "ar")
-tashkeel = bool(cfg.get("tashkeel", False))
-analysis_focus = str(cfg.get("analysis_focus") or "").strip()
-completed_set = set(cfg.get("completed_filenames") or [])
-
-
-def emit(obj):
-    print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
-
-
-# Load any already-completed events from previous checkpointed run
-existing_events = {}
-if events_path.exists():
-    try:
-        for ev in json.loads(events_path.read_text(encoding="utf-8")):
-            if isinstance(ev, dict) and ev.get("filename"):
-                existing_events[ev["filename"]] = ev
-    except Exception:
-        pass
-
-effective_completed = completed_set.intersection(existing_events.keys())
-pending = [kf for kf in keyframes if kf["filename"] not in effective_completed]
-if not pending:
-    emit({"progress_pct": 82, "message": "Fase 3: Semua keyframe sudah dianalisis (checkpoint hit)."})
-    sys.exit(0)
-
-from PIL import Image
-import torch
-
-has_cuda = torch.cuda.is_available()
-vram_gb = (
-    torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-    if has_cuda
-    else 0.0
-)
-
-# Determine which sub-engines are needed
-need_ocr = mode == "slides_ocr" or (
-    mode == "hybrid" and any(kf.get("suggested_route") == "slides_ocr" for kf in pending)
-)
-need_vlm = mode == "scene_vlm" or (
-    mode == "hybrid" and any(kf.get("suggested_route") != "slides_ocr" for kf in pending)
-)
-
-ocr_ctx = None
-vlm_ctx = None
-tashkeel_fn = None
-
-
-def load_surya():
-    import inspect
-
-    emit({"progress_pct": 56, "message": "Fase 3: Memuat model Surya OCR..."})
-    try:
-        from surya.recognition import RecognitionPredictor
-        from surya.detection import DetectionPredictor
-
-        rec_sig = inspect.signature(RecognitionPredictor.__init__)
-        if "foundation_predictor" in rec_sig.parameters:
-            from surya.foundation import FoundationPredictor
-
-            rec = RecognitionPredictor(FoundationPredictor())
-        else:
-            rec = RecognitionPredictor()
-        return ("v2", DetectionPredictor(), rec)
-    except Exception:
-        from surya.ocr import run_ocr
-        from surya.model.detection.model import load_model as load_det_model, load_processor as load_det_proc
-        from surya.model.recognition.model import load_model as load_rec_model
-        from surya.model.recognition.processor import load_processor as load_rec_proc
-
-        return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
-
-
-def run_surya_on_image(img_path: Path) -> str:
-    import inspect
-
-    img = Image.open(img_path).convert("RGB")
-    langs = ["ar", "en"] if language in ("ar", "auto") else [language, "en"]
-    if ocr_ctx[0] == "v2":
-        det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
-        call_params = list(inspect.signature(rec_pred.__call__).parameters.keys())
-        if "det_predictor" in call_params and "langs" in call_params:
-            preds = rec_pred([img], langs=[langs], det_predictor=det_pred)
-        elif "det_predictor" in call_params:
-            preds = rec_pred([img], det_predictor=det_pred)
-        else:
-            preds = rec_pred([img], [langs], det_pred)
-        lines = [ln.text for ln in preds[0].text_lines if getattr(ln, "text", "").strip()]
-        return "\n".join(lines).strip()
-    _, run_ocr_fn, det_m, det_p, rec_m, rec_p = ocr_ctx
-    preds = run_ocr_fn([img], [langs], det_m, det_p, rec_m, rec_p)
-    lines = [ln.text for ln in preds[0].text_lines if getattr(ln, "text", "").strip()]
-    return "\n".join(lines).strip()
-
-
-def load_tashkeel():
-    if not (tashkeel and language in ("ar", "auto")):
-        return None
-    try:
-        from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
-
-        emit({"progress_pct": 58, "message": "Fase 3: Memuat CAMeLBERT-CA Tashkeel disambiguator..."})
-        disambig = BERTUnfactoredDisambiguator.pretrained("ca")
-
-        def _diacritize_camel(txt: str) -> str:
-            out_lines = []
-            for ln in txt.splitlines():
-                tokens = ln.split()
-                if not tokens:
-                    out_lines.append("")
-                    continue
-                res = disambig.disambiguate(tokens)
-                out_lines.append(
-                    " ".join(
-                        (d.analyses[0].analysis.get("diac") if d.analyses else d.word) or d.word
-                        for d in res
-                    )
-                )
-            return "\n".join(out_lines)
-
-        return _diacritize_camel
-    except Exception:
-        pass
-
-    try:
-        from transformers import pipeline
-
-        emit({"progress_pct": 58, "message": "Fase 3: Memuat fallback Arabic Tashkeel (CATT)..."})
-        pipe = pipeline("text2text-generation", model="abjadai/catt-eo", device=0 if has_cuda else -1)
-        return lambda txt: pipe(txt[:512])[0].get("generated_text", txt)
-    except Exception:
-        emit(
-            {
-                "progress_pct": 58,
-                "message": "Fase 3: Model Tashkeel tidak tersedia di env ini — melanjutkan dengan teks OCR asli.",
-                "level": "warn",
-            }
-        )
-        return None
-
-
-def load_qwen_vl():
-    if not has_cuda:
-        raise RuntimeError(
-            "Mode 'scene_vlm'/'hybrid' memerlukan GPU CUDA (T4/L4/A100). "
-            "Beralihlah ke 'audio_lecture_pipeline' atau visual_mode='slides_ocr'."
-        )
-    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration, BitsAndBytesConfig
-
-    use_bf16 = has_cuda and vram_gb >= 32.0
-    model_id = "Qwen/Qwen2.5-VL-7B-Instruct" if use_bf16 else "unsloth/Qwen2.5-VL-7B-Instruct-bnb-4bit"
-    emit({"progress_pct": 60, "message": f"Fase 3: Memuat VLM {model_id} (VRAM={vram_gb:.1f}GB, bf16={use_bf16})..."})
-    try:
-        if use_bf16:
-            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                model_id, torch_dtype=torch.bfloat16, device_map="auto"
-            )
-        else:
-            bnb_cfg = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_use_double_quant=True,
-            )
-            try:
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                    model_id, device_map="auto"
-                )
-            except Exception:
-                model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                    model_id, quantization_config=bnb_cfg, device_map="auto"
-                )
-        processor = AutoProcessor.from_pretrained(model_id, max_pixels=1024 * 1024)
-        return (model, processor, model_id)
-    except Exception as exc:
-        raise RuntimeError(f"Gagal memuat Qwen2.5-VL-7B ({model_id}): {exc}") from exc
-
-
-def downscale_for_vlm(img_path: Path, max_side: int = 1024) -> Image.Image:
-    img = Image.open(img_path).convert("RGB")
-    w, h = img.size
-    longest = max(w, h)
-    if longest > max_side:
-        ratio = max_side / float(longest)
-        img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.LANCZOS)
-    return img
-
-
-def run_vlm_on_image(img_path: Path) -> dict:
-    model, processor, _ = vlm_ctx
-    img = downscale_for_vlm(img_path, max_side=1024)
-    focus_clause = f" Fokus khusus: {analysis_focus}." if analysis_focus else ""
-    prompt = (
-        "Analisis frame video ini secara ringkas dan akurat. Kembalikan JSON valid dengan kunci: "
-        '{"scene_summary": "...", "visible_text": "...", "visual_elements": ["..."]}.'
-        + focus_clause
-    )
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": img},
-                {"type": "text", "text": prompt},
-            ],
-        }
-    ]
-    text_in = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = processor(text=[text_in], images=[img], padding=True, return_tensors="pt").to(model.device)
-    with torch.inference_mode():
-        gen_ids = model.generate(**inputs, max_new_tokens=320, do_sample=False)
-    trimmed = gen_ids[:, inputs.input_ids.shape[1] :]
-    raw_out = processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
-
-    # Best-effort structured JSON extraction
-    parsed = {"scene_summary": raw_out, "visible_text": "", "visual_elements": []}
-    s_idx = raw_out.find("{")
-    e_idx = raw_out.rfind("}")
-    if s_idx != -1 and e_idx > s_idx:
-        try:
-            obj = json.loads(raw_out[s_idx : e_idx + 1])
-            if isinstance(obj, dict):
-                parsed["scene_summary"] = str(obj.get("scene_summary") or raw_out)
-                parsed["visible_text"] = str(obj.get("visible_text") or "")
-                els = obj.get("visual_elements")
-                parsed["visual_elements"] = [str(x) for x in els] if isinstance(els, list) else []
-        except Exception:
-            pass
-    return parsed
-
-
-# Run OCR pass first (free VRAM cleanly before loading VLM in hybrid mode!)
-ocr_targets = [kf for kf in pending if mode == "slides_ocr" or (mode == "hybrid" and kf.get("suggested_route") == "slides_ocr")]
-vlm_targets = [kf for kf in pending if mode == "scene_vlm" or (mode == "hybrid" and kf.get("suggested_route") != "slides_ocr")]
-
-processed_count = 0
-total_pending = max(1, len(pending))
-
-
-def flush_checkpoint_batch(done_list):
-    ordered_events = [existing_events[kf["filename"]] for kf in keyframes if kf["filename"] in existing_events]
-    events_path.write_text(json.dumps(ordered_events, ensure_ascii=False, indent=2), encoding="utf-8")
-    pct = 62 + int((processed_count / total_pending) * 20)
-    emit(
-        {
-            "progress_pct": pct,
-            "message": f"Fase 3: Menganalisis keyframe {processed_count}/{total_pending} ({mode})...",
-            "completed_filenames": sorted(existing_events.keys()),
-        }
-    )
-
-
-if need_ocr and ocr_targets:
-    ocr_ctx = load_surya()
-    tashkeel_fn = load_tashkeel()
-    for kf in ocr_targets:
-        img_p = output_dir / kf["rel_path"]
-        ocr_text = run_surya_on_image(img_p)
-        if tashkeel_fn and ocr_text:
-            try:
-                ocr_text = tashkeel_fn(ocr_text)
-            except Exception:
-                pass
-        existing_events[kf["filename"]] = {
-            "index": kf["index"],
-            "timestamp_sec": kf["timestamp_sec"],
-            "source": kf["source"],
-            "filename": kf["filename"],
-            "rel_path": kf["rel_path"],
-            "backend_used": "slides_ocr",
-            "scene_summary": "",
-            "visible_text": ocr_text,
-            "visual_elements": ["slide_text"] if ocr_text else [],
-        }
-        processed_count += 1
-        if processed_count % 5 == 0 or processed_count == len(ocr_targets):
-            flush_checkpoint_batch(existing_events)
-    del ocr_ctx
-    if has_cuda:
-        torch.cuda.empty_cache()
-
-if need_vlm and vlm_targets:
-    vlm_ctx = load_qwen_vl()
-    for idx_v, kf in enumerate(vlm_targets, start=1):
-        img_p = output_dir / kf["rel_path"]
-        vlm_res = run_vlm_on_image(img_p)
-        existing_events[kf["filename"]] = {
-            "index": kf["index"],
-            "timestamp_sec": kf["timestamp_sec"],
-            "source": kf["source"],
-            "filename": kf["filename"],
-            "rel_path": kf["rel_path"],
-            "backend_used": "scene_vlm",
-            "scene_summary": vlm_res["scene_summary"],
-            "visible_text": vlm_res["visible_text"],
-            "visual_elements": vlm_res["visual_elements"],
-        }
-        processed_count += 1
-        if idx_v % 5 == 0 or idx_v == len(vlm_targets):
-            flush_checkpoint_batch(existing_events)
-
-ordered_events = [existing_events[kf["filename"]] for kf in keyframes if kf["filename"] in existing_events]
-events_path.write_text(json.dumps(ordered_events, ensure_ascii=False, indent=2), encoding="utf-8")
-emit({"progress_pct": 84, "message": f"Fase 3 selesai: {len(ordered_events)} event visual diekstrak."})
-'''
-
-
 class SlidesOcrBackend(VisualBackend):
     mode_name = "slides_ocr"
     venv_name = "venv_vision"
     constraints_filename = "video_multimodal_intel.txt"
+    worker_script_filename = "video_vision_worker.py"
     requires_cuda = False
 
     def get_packages(self, params: Dict[str, Any]) -> List[str]:
@@ -1144,13 +957,14 @@ class SlidesOcrBackend(VisualBackend):
         return [("vision_surya", "surya")]
 
     def get_worker_script(self) -> str:
-        return _VISION_SUBPROCESS_SCRIPT
+        return _resolve_worker_script_path(self.worker_script_filename).read_text(encoding="utf-8")
 
 
 class SceneVlmBackend(VisualBackend):
     mode_name = "scene_vlm"
     venv_name = "venv_vision"
     constraints_filename = "video_multimodal_intel.txt"
+    worker_script_filename = "video_vision_worker.py"
     requires_cuda = True
 
     def get_packages(self, params: Dict[str, Any]) -> List[str]:
@@ -1160,13 +974,14 @@ class SceneVlmBackend(VisualBackend):
         return [("vision_qwen25_vl_4bit", "qwen25_vl_4bit")]
 
     def get_worker_script(self) -> str:
-        return _VISION_SUBPROCESS_SCRIPT
+        return _resolve_worker_script_path(self.worker_script_filename).read_text(encoding="utf-8")
 
 
 class HybridBackend(VisualBackend):
     mode_name = "hybrid"
     venv_name = "venv_vision"
     constraints_filename = "video_multimodal_intel.txt"
+    worker_script_filename = "video_vision_worker.py"
     requires_cuda = True
 
     def get_packages(self, params: Dict[str, Any]) -> List[str]:
@@ -1179,223 +994,7 @@ class HybridBackend(VisualBackend):
         ]
 
     def get_worker_script(self) -> str:
-        return _VISION_SUBPROCESS_SCRIPT
-
-
-_OMNI_SUBPROCESS_SCRIPT = r'''
-import json
-import shutil
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-
-cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-keyframes = cfg["keyframes"]
-output_dir = Path(cfg["output_dir"])
-events_path = Path(cfg["events_path"])
-video_path = Path(cfg["video_path"]) if cfg.get("video_path") else None
-analysis_focus = str(cfg.get("analysis_focus") or "").strip()
-clip_window_sec = float(cfg.get("clip_window_sec") or 12.0)
-completed_set = set(cfg.get("completed_filenames") or [])
-
-
-def emit(obj):
-    print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
-
-
-existing_events = {}
-if events_path.exists():
-    try:
-        for ev in json.loads(events_path.read_text(encoding="utf-8")):
-            if isinstance(ev, dict) and ev.get("filename"):
-                existing_events[ev["filename"]] = ev
-    except Exception:
-        pass
-
-effective_completed = completed_set.intersection(existing_events.keys())
-pending = [kf for kf in keyframes if kf["filename"] not in effective_completed]
-if not pending:
-    emit({"progress_pct": 82, "message": "Fase 3 (omni): Semua segmen sudah dianalisis (checkpoint hit)."})
-    sys.exit(0)
-
-import torch
-
-if not torch.cuda.is_available():
-    raise RuntimeError("Mode 'omni' (Qwen2.5-Omni-7B) memerlukan GPU CUDA (L4/A100).")
-
-vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-if vram_gb < 18.0:
-    raise RuntimeError(
-        f"Mode 'omni' (Qwen2.5-Omni-7B) memerlukan >= 18 GB VRAM (L4/A100), terdeteksi {vram_gb:.1f} GB. "
-        "Gunakan visual_mode='hybrid' atau 'scene_vlm' untuk GPU T4."
-    )
-
-from transformers import BitsAndBytesConfig, Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
-from qwen_omni_utils import process_mm_info
-
-model_id = "Qwen/Qwen2.5-Omni-7B"
-use_bf16 = vram_gb >= 32.0
-emit({"progress_pct": 58, "message": f"Fase 3 (omni): Memuat {model_id} (VRAM={vram_gb:.1f}GB, bf16={use_bf16})..."})
-
-if use_bf16:
-    model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
-        model_id, torch_dtype=torch.bfloat16, device_map="auto"
-    )
-else:
-    bnb_cfg = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.float16,
-        bnb_4bit_use_double_quant=True,
-    )
-    model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
-        model_id, quantization_config=bnb_cfg, device_map="auto"
-    )
-
-# Reclaim ~4 GB VRAM: text-only multimodal analysis uses Thinker without Talker speech synthesis
-if hasattr(model, "disable_talker"):
-    model.disable_talker()
-
-processor = Qwen2_5OmniProcessor.from_pretrained(model_id)
-ffmpeg_bin = shutil.which("ffmpeg")
-
-
-def extract_clip(center_t: float, dst_mp4: Path) -> bool:
-    if not (ffmpeg_bin and video_path and video_path.exists()):
-        return False
-    start_t = max(0.0, center_t - min(4.0, clip_window_sec * 0.35))
-    proc = subprocess.run(
-        [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{start_t:.3f}",
-            "-i",
-            str(video_path),
-            "-t",
-            f"{clip_window_sec:.2f}",
-            "-vf",
-            "fps=1.5,scale='min(720,iw)':-2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            str(dst_mp4),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0 and dst_mp4.exists() and dst_mp4.stat().st_size > 0
-
-
-def infer_omni(kf: dict, tmp_dir: Path) -> dict:
-    focus_clause = f" Fokus khusus: {analysis_focus}." if analysis_focus else ""
-    prompt = (
-        "Analisis klip video+audio ini secara serentak (visual layar, teks terlihat, dan isyarat akustik/intonasi/musik/pacing). "
-        'Kembalikan JSON valid: {"scene_summary": "...", "visible_text": "...", "audio_cues": "...", "visual_elements": ["..."]}.'
-        + focus_clause
-    )
-    clip_path = tmp_dir / f"clip_{kf['index']:04d}.mp4"
-    use_video_clip = extract_clip(float(kf.get("timestamp_sec") or 0.0), clip_path)
-
-    if use_video_clip:
-        media_item = {"type": "video", "video": str(clip_path)}
-    else:
-        media_item = {"type": "image", "image": str(output_dir / kf["rel_path"])}
-
-    conversation = [
-        {
-            "role": "system",
-            "content": [{"type": "text", "text": "You are a precise multimodal audio-video analyst."}],
-        },
-        {
-            "role": "user",
-            "content": [media_item, {"type": "text", "text": prompt}],
-        },
-    ]
-    text_in = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
-    audios, images, videos = process_mm_info(conversation, use_audio_in_video=use_video_clip)
-    inputs = processor(
-        text=text_in,
-        audio=audios,
-        images=images,
-        videos=videos,
-        return_tensors="pt",
-        padding=True,
-        use_audio_in_video=use_video_clip,
-    ).to(model.device)
-    with torch.inference_mode():
-        gen_out = model.generate(**inputs, use_audio_in_video=use_video_clip, return_audio=False, max_new_tokens=360)
-    seq = gen_out[0] if isinstance(gen_out, tuple) else gen_out
-    trimmed = seq[:, inputs.input_ids.shape[1] :]
-    raw_out = processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
-
-    parsed = {"scene_summary": raw_out, "visible_text": "", "audio_cues": "", "visual_elements": []}
-    s_idx = raw_out.find("{")
-    e_idx = raw_out.rfind("}")
-    if s_idx != -1 and e_idx > s_idx:
-        try:
-            obj = json.loads(raw_out[s_idx : e_idx + 1])
-            if isinstance(obj, dict):
-                parsed["scene_summary"] = str(obj.get("scene_summary") or raw_out)
-                parsed["visible_text"] = str(obj.get("visible_text") or "")
-                parsed["audio_cues"] = str(obj.get("audio_cues") or "")
-                els = obj.get("visual_elements")
-                parsed["visual_elements"] = [str(x) for x in els] if isinstance(els, list) else []
-        except Exception:
-            pass
-    if clip_path.exists():
-        try:
-            clip_path.unlink()
-        except OSError:
-            pass
-    return parsed
-
-
-total_pending = max(1, len(pending))
-with tempfile.TemporaryDirectory() as td:
-    td_path = Path(td)
-    for idx_k, kf in enumerate(pending, start=1):
-        res = infer_omni(kf, td_path)
-        existing_events[kf["filename"]] = {
-            "index": kf["index"],
-            "timestamp_sec": kf["timestamp_sec"],
-            "source": kf["source"],
-            "filename": kf["filename"],
-            "rel_path": kf["rel_path"],
-            "backend_used": "omni",
-            "scene_summary": res["scene_summary"],
-            "visible_text": res["visible_text"],
-            "audio_cues": res["audio_cues"],
-            "visual_elements": res["visual_elements"],
-        }
-        if idx_k % 5 == 0 or idx_k == len(pending):
-            ordered = [existing_events[k["filename"]] for k in keyframes if k["filename"] in existing_events]
-            events_path.write_text(json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8")
-            pct = 62 + int((idx_k / total_pending) * 20)
-            emit(
-                {
-                    "progress_pct": pct,
-                    "message": f"Fase 3 (omni): Menganalisis klip {idx_k}/{total_pending}...",
-                    "completed_filenames": sorted(existing_events.keys()),
-                }
-            )
-
-ordered = [existing_events[k["filename"]] for k in keyframes if k["filename"] in existing_events]
-events_path.write_text(json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8")
-emit({"progress_pct": 84, "message": f"Fase 3 (omni) selesai: {len(ordered)} event audio-visual diekstrak."})
-'''
+        return _resolve_worker_script_path(self.worker_script_filename).read_text(encoding="utf-8")
 
 
 class OmniBackend(VisualBackend):
@@ -1404,6 +1003,7 @@ class OmniBackend(VisualBackend):
     mode_name = "omni"
     venv_name = "venv_omni"
     constraints_filename = "video_multimodal_omni.txt"
+    worker_script_filename = "video_omni_worker.py"
     requires_cuda = True
 
     def get_packages(self, params: Dict[str, Any]) -> List[str]:
@@ -1441,7 +1041,7 @@ class OmniBackend(VisualBackend):
         return cfg
 
     def get_worker_script(self) -> str:
-        return _OMNI_SUBPROCESS_SCRIPT
+        return _resolve_worker_script_path(self.worker_script_filename).read_text(encoding="utf-8")
 
 
 VISUAL_BACKEND_REGISTRY: Dict[str, type[VisualBackend]] = {
@@ -1671,6 +1271,20 @@ def build_summary_for_gemini(
         "",
     ]
 
+    skipped_large = [
+        b for b, st in cache_status.items() if st == "miss_skipped_large_on_gpu"
+    ]
+    if skipped_large:
+        warm_keys = [BUNDLE_WARM_CACHE_NAME.get(b, b) for b in skipped_large]
+        parts.extend(
+            [
+                "## Cache Warmup Recommendation",
+                f"- Auto-upload cache besar ({', '.join(f'`{b}`' for b in skipped_large)}) dilewati di job GPU untuk menghemat Compute Units.",
+                f"- Panaskan sekali saja lewat `bootstrap_hub` pada profil `cpu` (0.08 CU/jam) dengan `warm_caches: {json.dumps(warm_keys)}` (atau set `cache_upload_large: true` bila memang ingin upload sinkron di GPU).",
+                "",
+            ]
+        )
+
     chapters = timeline.get("chapters") or []
     parts.append("## Chapter Map")
     if chapters:
@@ -1799,132 +1413,8 @@ def generate_preview_chart(
     return save_preview_chart(fig, output_dir, filename="preview_chart.png")
 
 
-# =============================================================================
-# Phase 1 Audio Subprocess Script (/tmp/venv_audio)
-# =============================================================================
-
-_AUDIO_SUBPROCESS_SCRIPT = r'''
-import json
-import sys
-import wave
-from pathlib import Path
-
-cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-src_wav = cfg["wav_path"]
-language = cfg["language"]
-diarize = bool(cfg["diarize"])
-export_anki = bool(cfg["export_anki"])
-hf_token = cfg.get("hf_token") or ""
-out_json = Path(cfg["out_json"])
-out_md = Path(cfg["out_md"])
-out_srt = Path(cfg["out_srt"])
-out_apkg = Path(cfg["out_apkg"]) if cfg.get("out_apkg") else None
-
-
-def emit(obj):
-    print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
-
-
-def load_wav_16k_float32(path: str):
-    """Decode 16kHz mono PCM16 WAV via stdlib wave + numpy, bypassing PyAV version incompatibilities."""
-    import numpy as np
-
-    with wave.open(path, "rb") as wf:
-        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-            raw = wf.readframes(wf.getnframes())
-            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    return path
-
-
-import torch
-from faster_whisper import WhisperModel
-
-has_cuda = torch.cuda.is_available()
-lang_arg = None if language == "auto" else language
-audio_input = load_wav_16k_float32(src_wav)
-
-
-def _transcribe_with(device_name: str, ctype: str):
-    emit({"progress_pct": 18, "message": f"Fase 1: Memuat Faster-Whisper large-v3-turbo (device={device_name}, {ctype})..."})
-    mdl = WhisperModel("large-v3-turbo", device=device_name, compute_type=ctype)
-    segs_iter, _info = mdl.transcribe(audio_input, language=lang_arg, vad_filter=True)
-    out = []
-    for idx, s in enumerate(segs_iter, start=1):
-        out.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()})
-        if idx % 25 == 0:
-            emit({"progress_pct": 25, "message": f"Fase 1: Mentranskrip segmen #{idx} ({int(s.end)}s)..."})
-    return out
-
-
-try:
-    items = _transcribe_with("cuda" if has_cuda else "cpu", "float16" if has_cuda else "int8")
-except RuntimeError as exc:
-    if has_cuda and ("libcublas" in str(exc).lower() or "libcudnn" in str(exc).lower() or "cuda" in str(exc).lower()):
-        emit({"progress_pct": 19, "message": f"Fase 1: Fallback ASR ke CPU int8 karena CUDA lib ({str(exc)[:120]})...", "level": "warn"})
-        items = _transcribe_with("cpu", "int8")
-    else:
-        raise
-
-if diarize and hf_token:
-    emit({"progress_pct": 31, "message": "Fase 1: Menjalankan Pyannote speaker diarization..."})
-    from pyannote.audio import Pipeline
-
-    pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
-    diar = pipe(src_wav)
-    turns = [
-        {"start": float(t.start), "end": float(t.end), "speaker": str(spk)}
-        for t, _, spk in diar.itertracks(yield_label=True)
-    ]
-    for it in items:
-        best_spk, best_ov = None, 0.0
-        for tr in turns:
-            ov = max(0.0, min(it["end"], tr["end"]) - max(it["start"], tr["start"]))
-            if ov > best_ov:
-                best_ov = ov
-                best_spk = tr["speaker"]
-        if best_spk:
-            it["speaker"] = best_spk
-
-
-def srt_ts(t):
-    h, rem = divmod(int(t), 3600)
-    m, s = divmod(rem, 60)
-    ms = int((t - int(t)) * 1000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-out_json.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-out_md.write_text(
-    "\n".join(
-        f"[{i['start']}s]{' (' + i['speaker'] + ')' if i.get('speaker') else ''} {i['text']}"
-        for i in items
-    ),
-    encoding="utf-8",
-)
-out_srt.write_text(
-    "\n\n".join(
-        f"{k + 1}\n{srt_ts(i['start'])} --> {srt_ts(i['end'])}\n{i['text']}"
-        for k, i in enumerate(items)
-    ),
-    encoding="utf-8",
-)
-
-if export_anki and out_apkg is not None:
-    import genanki
-
-    deck = genanki.Deck(2059400119, "Colab-Hub Video Multimodal Deck")
-    m = genanki.Model(
-        1607392329,
-        "Simple",
-        fields=[{"name": "Time"}, {"name": "Text"}],
-        templates=[{"name": "Card 1", "qfmt": "{{Time}}", "afmt": "{{FrontSide}}<hr>{{Text}}"}],
-    )
-    for it in items:
-        deck.add_note(genanki.Note(model=m, fields=[f"{it['start']}s-{it['end']}s", it["text"]]))
-    genanki.Package(deck).write_to_file(str(out_apkg))
-
-emit({"progress_pct": 35, "message": f"Fase 1 selesai: {len(items)} segmen audio."})
-'''
+# Phase 1 Audio Subprocess Worker lives in runner/workers/video_audio_worker.py (Task B2)
+AUDIO_WORKER_FILENAME = "video_audio_worker.py"
 
 
 # =============================================================================
@@ -1982,35 +1472,106 @@ def _fast_link_or_copy(src: str, dst: str) -> str:
         return shutil.copy2(src, dst)
 
 
+def _dir_unique_size_bytes(root: Path) -> int:
+    """Compute unique byte size of a directory tree without double-counting symlinks or hardlinks."""
+    if not root.exists():
+        return 0
+    total = 0
+    seen_inodes: set[Tuple[int, int]] = set()
+    for p in root.rglob("*"):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_ino:
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                continue
+            seen_inodes.add(key)
+        total += st.st_size
+    return total
+
+
 def stage_bundle_cache_dir(bundle_name: str, hf_root: Path, staging_root: Path) -> Optional[Path]:
-    """Filter HF_HOME/hub to only repos belonging to bundle_name so multi-bundle backends never duplicate weights."""
+    """Filter HF_HOME/hub (and surya_models/ for Surya >=0.14) to only weights belonging to bundle_name."""
     hub_dir = hf_root / "hub"
     prefixes = BUNDLE_REPO_PREFIXES.get(bundle_name)
-    if not prefixes or not hub_dir.exists():
+    surya_dir = hf_root / "surya_models" if bundle_name == "vision_surya" else None
+    has_surya_models = bool(surya_dir and surya_dir.exists() and any(surya_dir.iterdir()))
+
+    if not prefixes and not has_surya_models:
         return hf_root if hf_root.exists() and any(hf_root.iterdir()) else None
 
-    matched = [
-        p
-        for p in hub_dir.iterdir()
-        if any(p.name.lower().startswith(pref.lower()) for pref in prefixes)
-    ]
-    if not matched:
+    matched: List[Path] = []
+    if prefixes and hub_dir.exists():
+        matched = [
+            p
+            for p in hub_dir.iterdir()
+            if any(p.name.lower().startswith(pref.lower()) for pref in prefixes)
+        ]
+
+    if not matched and not has_surya_models:
+        if not hub_dir.exists() and not prefixes:
+            return hf_root if hf_root.exists() and any(hf_root.iterdir()) else None
         return None
 
-    dst_hub = staging_root / bundle_name / "hub"
-    dst_hub.mkdir(parents=True, exist_ok=True)
-    for src in matched:
-        dst = dst_hub / src.name
-        if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=_fast_link_or_copy)
-        else:
-            _fast_link_or_copy(str(src), str(dst))
-    return staging_root / bundle_name
+    bundle_root = staging_root / bundle_name
+    if matched:
+        dst_hub = bundle_root / "hub"
+        dst_hub.mkdir(parents=True, exist_ok=True)
+        for src in matched:
+            dst = dst_hub / src.name
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=_fast_link_or_copy)
+            else:
+                _fast_link_or_copy(str(src), str(dst))
+
+    if has_surya_models and surya_dir is not None:
+        dst_surya = bundle_root / "surya_models"
+        shutil.copytree(surya_dir, dst_surya, dirs_exist_ok=True, copy_function=_fast_link_or_copy)
+
+    return bundle_root
 
 
-def _restore_partial_visual_events_from_drive(ctx: Any, visual_events_path: Path) -> bool:
-    """Best-effort restore of visual_events.json from Drive job_output on cross-VM checkpoint resume."""
-    if visual_events_path.exists():
+def _persist_checkpoint_file(
+    ctx: Any,
+    local_path: Path,
+    remote_name: str,
+    mime_type: str = "application/octet-stream",
+) -> bool:
+    """Best-effort dedup upload of a lightweight checkpoint artifact into Drive job_output for cross-VM resume."""
+    if not local_path.exists():
+        return False
+    dio = getattr(ctx, "drive_io", None)
+    if not dio or not hasattr(dio, "upload_file_resumable"):
+        return False
+    out_id = (getattr(dio, "drive_folder_ids", None) or {}).get("job_output")
+    if not out_id:
+        return False
+    try:
+        uploaded = dio.upload_file_resumable(
+            local_path,
+            parent_id=out_id,
+            name=remote_name,
+            mime_type=mime_type,
+        )
+        new_id = str((uploaded or {}).get("id") or "")
+        if new_id and hasattr(dio, "list_files") and hasattr(dio, "delete_file"):
+            for old in dio.list_files(out_id, name_equals=remote_name, page_size=10):
+                if str(old.get("id")) != new_id:
+                    dio.delete_file(str(old["id"]))
+        return True
+    except JobRevokedError:
+        raise
+    except Exception:
+        return False
+
+
+def _restore_checkpoint_file(ctx: Any, local_path: Path, remote_name: str) -> bool:
+    """Best-effort download of a checkpoint artifact from Drive job_output onto a fresh VM."""
+    if local_path.exists():
         return True
     dio = getattr(ctx, "drive_io", None)
     if not dio or not hasattr(dio, "list_files") or not hasattr(dio, "download_file"):
@@ -2019,38 +1580,87 @@ def _restore_partial_visual_events_from_drive(ctx: Any, visual_events_path: Path
     if not out_id:
         return False
     try:
-        matches = dio.list_files(out_id, name_equals="visual_events.json", page_size=1)
+        matches = dio.list_files(out_id, name_equals=remote_name, page_size=1)
         if matches:
-            dio.download_file(str(matches[0]["id"]), visual_events_path)
-            return visual_events_path.exists()
+            dio.download_file(str(matches[0]["id"]), local_path)
+            return local_path.exists()
+    except JobRevokedError:
+        raise
     except Exception:
         return False
     return False
 
 
-def _build_cuda_ld_library_path(venv_python: Path, base_env: Dict[str, str]) -> str:
-    """Discover pip-installed nvidia/*/lib directories inside the venv and system packages for CTranslate2/CUDA."""
-    lib_dirs: List[str] = []
-    search_roots = [
-        venv_python.parent.parent / "lib",
-        Path("/usr/local/lib"),
-    ]
-    for root in search_roots:
-        if not root.exists():
-            continue
-        for nv_lib in root.glob("python*/site-packages/nvidia/*/lib"):
-            if nv_lib.is_dir():
-                lib_dirs.append(str(nv_lib))
-        for nv_lib in root.glob("python*/dist-packages/nvidia/*/lib"):
-            if nv_lib.is_dir():
-                lib_dirs.append(str(nv_lib))
-    existing = base_env.get("LD_LIBRARY_PATH", "")
-    if existing:
-        lib_dirs.append(existing)
-    # Preserve order while deduplicating
-    seen: set[str] = set()
-    uniq = [d for d in lib_dirs if d and not (d in seen or seen.add(d))]
-    return os.pathsep.join(uniq)
+def _restore_partial_visual_events_from_drive(ctx: Any, visual_events_path: Path) -> bool:
+    """Best-effort restore of visual_events.json from Drive job_output on cross-VM checkpoint resume."""
+    return _restore_checkpoint_file(ctx, visual_events_path, "visual_events.json")
+
+
+def _load_existing_visual_events_map(visual_events_path: Path) -> Dict[str, Dict[str, Any]]:
+    """Load already-processed visual events keyed by filename; returns empty dict if missing/corrupt."""
+    existing: Dict[str, Dict[str, Any]] = {}
+    if not visual_events_path.exists():
+        return existing
+    try:
+        parsed = json.loads(visual_events_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, list):
+            for ev in parsed:
+                if isinstance(ev, dict) and ev.get("filename"):
+                    existing[str(ev["filename"])] = ev
+    except Exception:
+        return {}
+    return existing
+
+
+def _upload_cache_bundle_safe(
+    ctx: Any,
+    bundle_name: str,
+    src_dir: Path,
+    progress_pct: int,
+    cache_status: Dict[str, str],
+    allow_large: bool = False,
+    max_auto_bytes: int = MAX_GPU_AUTO_CACHE_UPLOAD_BYTES,
+    swallow_errors: bool = False,
+) -> bool:
+    """Upload a cache bundle with <=45s heartbeat and GPU size-cap guard (>2.5 GB skipped unless overridden)."""
+    size_bytes = _dir_unique_size_bytes(src_dir)
+    if not allow_large and size_bytes > max_auto_bytes:
+        cache_status[bundle_name] = "miss_skipped_large_on_gpu"
+        warm_key = BUNDLE_WARM_CACHE_NAME.get(bundle_name, bundle_name)
+        ctx.report_progress(
+            progress_pct,
+            f"Melewati auto-upload cache besar '{bundle_name}' ({size_bytes / 1e9:.2f} GB > {max_auto_bytes / 1e9:.1f} GB) di GPU — "
+            f"panaskan via bootstrap_hub (profil cpu, warm_caches=['{warm_key}']).",
+            "warn",
+        )
+        return False
+
+    ctx.report_progress(progress_pct, f"Mengunggah cache {bundle_name} ke Drive...")
+    upload_fn = ctx.drive_io.upload_cache_bundle_atomic
+    try:
+        if "on_heartbeat" in inspect.signature(upload_fn).parameters:
+            upload_fn(
+                bundle_name,
+                src_dir,
+                on_heartbeat=lambda msg: ctx.report_progress(progress_pct, msg, "info"),
+            )
+        else:
+            upload_fn(bundle_name, src_dir)
+        return True
+    except JobRevokedError:
+        raise
+    except Exception:
+        if swallow_errors:
+            return False
+        raise
+
+
+def _append_runner_to_pythonpath(env: Dict[str, str]) -> None:
+    runner_candidates = [Path("/tmp/colab_hub/runner"), Path(__file__).resolve().parents[1] / "runner"]
+    extra = [str(p) for p in runner_candidates if p.exists()]
+    if extra:
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join([*extra, *([existing] if existing else [])])
 
 
 def _sync_bundle_with_local_check(
@@ -2073,7 +1683,7 @@ def _sync_bundle_with_local_check(
 
     if state in ("local", "drive") and merged_hf_dir is not None and local_subdir.resolve() != merged_hf_dir.resolve():
         merged_hf_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(local_subdir, merged_hf_dir, dirs_exist_ok=True)
+        shutil.copytree(local_subdir, merged_hf_dir, dirs_exist_ok=True, copy_function=_fast_link_or_copy)
     return state
 
 
@@ -2090,6 +1700,7 @@ def run(ctx: Any) -> None:
             "tashkeel": ctx.params.get("tashkeel", False),
             "analysis_focus": ctx.params.get("analysis_focus"),
             "export_anki": ctx.params.get("export_anki", False),
+            "cache_upload_large": ctx.params.get("cache_upload_large", False),
         }
     )
 
@@ -2117,6 +1728,13 @@ def run(ctx: Any) -> None:
     # -------------------------------------------------------------------------
     # FASE 1: Audio Subprocess (/tmp/venv_audio)
     # -------------------------------------------------------------------------
+    if cp.get("phase_audio_done") and not segments_path.exists():
+        _restore_checkpoint_file(ctx, segments_path, "segments.json")
+        _restore_checkpoint_file(ctx, transcript_md_path, "transcript.md")
+        _restore_checkpoint_file(ctx, transcript_srt_path, "transcript.srt")
+        if apkg_path is not None:
+            _restore_checkpoint_file(ctx, apkg_path, "lecture_deck.apkg")
+
     if not (cp.get("phase_audio_done") and segments_path.exists()):
         ctx.report_progress(8, "Fase 1: Menyinkronkan cache Faster-Whisper & menyiapkan /tmp/venv_audio...")
         audio_hf_dir = ctx.cache_dir / "hf_audio"
@@ -2204,11 +1822,15 @@ def run(ctx: Any) -> None:
                 )
                 audio_env = dict(os.environ)
                 audio_env["HF_HOME"] = str(audio_hf_dir)
-                ld_path = _build_cuda_ld_library_path(py_audio, audio_env)
+                if ctx.tokens.get("hf_token"):
+                    audio_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+                _append_runner_to_pythonpath(audio_env)
+                ld_path = build_cuda_ld_library_path(py_audio, audio_env)
                 if ld_path:
                     audio_env["LD_LIBRARY_PATH"] = ld_path
+                audio_worker_path = _resolve_worker_script_path(AUDIO_WORKER_FILENAME)
                 run_subprocess_with_heartbeat(
-                    [str(py_audio), "-c", _AUDIO_SUBPROCESS_SCRIPT, str(audio_cfg)],
+                    [str(py_audio), str(audio_worker_path), str(audio_cfg)],
                     report_progress=ctx.report_progress,
                     progress_pct=20,
                     label="Fase 1: Transkripsi Faster-Whisper",
@@ -2216,8 +1838,21 @@ def run(ctx: Any) -> None:
                 )
 
         if cache_status.get("audio_whisper") == "miss" and ctx.cache_hf_to_drive and audio_hf_dir.exists():
-            ctx.report_progress(36, "Fase 1: Mengunggah cache audio_whisper (.tar.zst) ke Drive...")
-            ctx.drive_io.upload_cache_bundle_atomic("audio_whisper", audio_hf_dir)
+            _upload_cache_bundle_safe(
+                ctx,
+                bundle_name="audio_whisper",
+                src_dir=audio_hf_dir,
+                progress_pct=36,
+                cache_status=cache_status,
+                allow_large=params["cache_upload_large"],
+                swallow_errors=False,
+            )
+
+        _persist_checkpoint_file(ctx, segments_path, "segments.json", "application/json")
+        _persist_checkpoint_file(ctx, transcript_md_path, "transcript.md", "text/markdown")
+        _persist_checkpoint_file(ctx, transcript_srt_path, "transcript.srt", "text/plain")
+        if apkg_path is not None and apkg_path.exists():
+            _persist_checkpoint_file(ctx, apkg_path, "lecture_deck.apkg", "application/octet-stream")
 
         timings["audio"] = round(time.monotonic() - t_audio0, 2)
         cp["phase_audio_done"] = True
@@ -2232,6 +1867,9 @@ def run(ctx: Any) -> None:
     # -------------------------------------------------------------------------
     # FASE 2: 3-Layer Smart Keyframe Sampler (CPU)
     # -------------------------------------------------------------------------
+    if cp.get("phase_sampling_done") and not keyframes_index_path.exists():
+        _restore_checkpoint_file(ctx, keyframes_index_path, "keyframes_index.json")
+
     if not (cp.get("phase_sampling_done") and keyframes_index_path.exists()):
         t_samp0 = time.monotonic()
         keyframes_index = run_phase2_keyframe_sampling(
@@ -2242,6 +1880,7 @@ def run(ctx: Any) -> None:
             max_keyframes=params["max_keyframes"],
             report_progress=ctx.report_progress,
         )
+        _persist_checkpoint_file(ctx, keyframes_index_path, "keyframes_index.json", "application/json")
         timings["sampling"] = round(time.monotonic() - t_samp0, 2)
         cp["phase_sampling_done"] = True
         cp["timings"] = timings
@@ -2249,109 +1888,135 @@ def run(ctx: Any) -> None:
     else:
         ctx.report_progress(49, "Fase 2 dilewati (pulih dari checkpoint keyframe).")
         keyframes_index = json.loads(keyframes_index_path.read_text(encoding="utf-8"))
+        # Re-extract any missing local keyframe JPEGs (fast single-frame seek) for pending Phase 3 or Phase 4 preview_chart
+        for kf in keyframes_index:
+            rel_p = kf.get("rel_path")
+            if not rel_p:
+                continue
+            dst_kf = ctx.output_dir / str(rel_p)
+            if not dst_kf.exists():
+                extract_single_frame(video_path, float(kf.get("timestamp_sec") or 0.0), dst_kf)
 
     # -------------------------------------------------------------------------
     # FASE 3: Pluggable VisualBackend Subprocess (/tmp/venv_vision)
     # -------------------------------------------------------------------------
+    if (cp.get("phase_visual_done") or cp.get("completed_keyframes")) and not visual_events_path.exists():
+        _restore_partial_visual_events_from_drive(ctx, visual_events_path)
+
     if not (cp.get("phase_visual_done") and visual_events_path.exists()):
-        t_vis0 = time.monotonic()
-        vision_hf_dir = ctx.cache_dir / "hf_vision"
-        vision_hf_dir.mkdir(parents=True, exist_ok=True)
-
-        for bundle_name, sub_name in backend.get_cache_bundles():
-            ctx.report_progress(51, f"Fase 3: Mengecek cache visual '{bundle_name}'...")
-            target_sub = ctx.cache_dir / sub_name
-            hit_state = _sync_bundle_with_local_check(
-                ctx, bundle_name, target_sub, merged_hf_dir=vision_hf_dir
-            )
-            cache_status[bundle_name] = hit_state
-
-        ctx.report_progress(53, f"Fase 3: Menyiapkan /{backend.venv_name} ({backend.mode_name})...")
-        vision_constraints = recipes_constraints_dir / backend.constraints_filename
-        py_vision = ensure_recipe_venv(
-            backend.venv_name,
-            packages=backend.get_packages(params),
-            constraints_path=vision_constraints if vision_constraints.exists() else None,
-            system_site_packages=True,
-            venv_root=Path("/tmp"),
-        )
-        ctx.report_progress(55, f"Fase 3: /tmp/{backend.venv_name} siap — memulai analisis visual...")
-
-        if cp.get("completed_keyframes") and not visual_events_path.exists():
+        # CRITICAL (A1): Restore partial visual_events.json and check pending_kfs BEFORE syncing multi-GB caches or building venv!
+        if not visual_events_path.exists():
             _restore_partial_visual_events_from_drive(ctx, visual_events_path)
+        existing_visual_map = _load_existing_visual_events_map(visual_events_path)
+        pending_kfs = [kf for kf in keyframes_index if kf.get("filename") not in existing_visual_map]
 
-        def _on_visual_event(ev: Dict[str, Any]) -> None:
-            if isinstance(ev.get("completed_filenames"), list):
-                cp["completed_keyframes"] = ev["completed_filenames"]
-                cp["timings"] = timings
-                cp["cache_status"] = cache_status
-                ctx.save_checkpoint(cp)
-                # Best-effort persist partial visual_events.json to Drive for true cross-VM resume
-                if (
-                    visual_events_path.exists()
-                    and hasattr(ctx.drive_io, "upload_file_resumable")
-                    and (getattr(ctx.drive_io, "drive_folder_ids", None) or {}).get("job_output")
-                ):
-                    try:
-                        out_id = ctx.drive_io.drive_folder_ids["job_output"]
-                        uploaded = ctx.drive_io.upload_file_resumable(
-                            visual_events_path,
-                            parent_id=out_id,
-                            name="visual_events.json",
-                            mime_type="application/json",
+        if not pending_kfs:
+            ordered_events = [
+                existing_visual_map[kf["filename"]]
+                for kf in keyframes_index
+                if kf.get("filename") in existing_visual_map
+            ]
+            if not visual_events_path.exists():
+                visual_events_path.write_text(
+                    json.dumps(ordered_events, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            cp["phase_visual_done"] = True
+            cp["completed_keyframes"] = sorted(existing_visual_map.keys())
+            cp["timings"] = timings
+            cp["cache_status"] = cache_status
+            ctx.save_checkpoint(cp)
+            ctx.report_progress(85, "Fase 3 dilewati (semua keyframe sudah ada di checkpoint visual_events.json).")
+        else:
+            t_vis0 = time.monotonic()
+            vision_hf_dir = ctx.cache_dir / "hf_vision"
+            vision_hf_dir.mkdir(parents=True, exist_ok=True)
+
+            for bundle_name, sub_name in backend.get_cache_bundles():
+                ctx.report_progress(51, f"Fase 3: Mengecek cache visual '{bundle_name}'...")
+                target_sub = ctx.cache_dir / sub_name
+                hit_state = _sync_bundle_with_local_check(
+                    ctx, bundle_name, target_sub, merged_hf_dir=vision_hf_dir
+                )
+                cache_status[bundle_name] = hit_state
+
+            ctx.report_progress(53, f"Fase 3: Menyiapkan /{backend.venv_name} ({backend.mode_name})...")
+            vision_constraints = recipes_constraints_dir / backend.constraints_filename
+            py_vision = ensure_recipe_venv(
+                backend.venv_name,
+                packages=backend.get_packages(params),
+                constraints_path=vision_constraints if vision_constraints.exists() else None,
+                system_site_packages=True,
+                venv_root=Path("/tmp"),
+            )
+            ctx.report_progress(55, f"Fase 3: /tmp/{backend.venv_name} siap — memulai analisis visual...")
+
+            def _on_visual_event(ev: Dict[str, Any]) -> None:
+                if isinstance(ev.get("completed_filenames"), list):
+                    cp["completed_keyframes"] = ev["completed_filenames"]
+                    cp["timings"] = timings
+                    cp["cache_status"] = cache_status
+                    ctx.save_checkpoint(cp)
+                    _persist_checkpoint_file(ctx, visual_events_path, "visual_events.json", "application/json")
+
+            with tempfile.TemporaryDirectory() as td:
+                vis_cfg_path = Path(td) / "vision_cfg.json"
+                vis_cfg = backend.build_subprocess_config(
+                    keyframes=keyframes_index,
+                    output_dir=ctx.output_dir,
+                    cache_dir=vision_hf_dir,
+                    params=params,
+                    completed_filenames=sorted(set(cp.get("completed_keyframes") or []).union(existing_visual_map.keys())),
+                    video_path=video_path,
+                )
+                vis_cfg_path.write_text(json.dumps(vis_cfg, ensure_ascii=False), encoding="utf-8")
+                vis_env = dict(os.environ)
+                vis_env["HF_HOME"] = str(vision_hf_dir)
+                vis_env["MODEL_CACHE_DIR"] = str(vision_hf_dir / "surya_models")
+                _append_runner_to_pythonpath(vis_env)
+                vis_ld = build_cuda_ld_library_path(py_vision, vis_env)
+                if vis_ld:
+                    vis_env["LD_LIBRARY_PATH"] = vis_ld
+                if ctx.tokens.get("hf_token"):
+                    vis_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+                vis_worker_path = backend.get_worker_script_path()
+                vis_cmd = (
+                    [str(py_vision), str(vis_worker_path), str(vis_cfg_path)]
+                    if vis_worker_path is not None
+                    else [str(py_vision), "-c", backend.get_worker_script(), str(vis_cfg_path)]
+                )
+                run_subprocess_with_heartbeat(
+                    vis_cmd,
+                    report_progress=ctx.report_progress,
+                    progress_pct=60,
+                    label=f"Fase 3: Visual Backend ({backend.mode_name})",
+                    env=vis_env,
+                    on_event=_on_visual_event,
+                )
+
+            with tempfile.TemporaryDirectory() as stage_td:
+                stage_root = Path(stage_td)
+                for bundle_name, _sub_name in backend.get_cache_bundles():
+                    if cache_status.get(bundle_name) == "miss" and ctx.cache_hf_to_drive and vision_hf_dir.exists():
+                        staged = stage_bundle_cache_dir(bundle_name, vision_hf_dir, stage_root)
+                        if staged is None:
+                            continue
+                        _upload_cache_bundle_safe(
+                            ctx,
+                            bundle_name=bundle_name,
+                            src_dir=staged,
+                            progress_pct=85,
+                            cache_status=cache_status,
+                            allow_large=params["cache_upload_large"],
+                            swallow_errors=True,
                         )
-                        if hasattr(ctx.drive_io, "list_files") and hasattr(ctx.drive_io, "delete_file"):
-                            for old in ctx.drive_io.list_files(out_id, name_equals="visual_events.json", page_size=10):
-                                if str(old.get("id")) != str(uploaded.get("id")):
-                                    ctx.drive_io.delete_file(str(old["id"]))
-                    except Exception:
-                        pass
 
-        with tempfile.TemporaryDirectory() as td:
-            vis_cfg_path = Path(td) / "vision_cfg.json"
-            vis_cfg = backend.build_subprocess_config(
-                keyframes=keyframes_index,
-                output_dir=ctx.output_dir,
-                cache_dir=vision_hf_dir,
-                params=params,
-                completed_filenames=cp.get("completed_keyframes") or [],
-                video_path=video_path,
-            )
-            vis_cfg_path.write_text(json.dumps(vis_cfg, ensure_ascii=False), encoding="utf-8")
-            vis_env = dict(os.environ)
-            vis_env["HF_HOME"] = str(vision_hf_dir)
-            vis_ld = _build_cuda_ld_library_path(py_vision, vis_env)
-            if vis_ld:
-                vis_env["LD_LIBRARY_PATH"] = vis_ld
-            if ctx.tokens.get("hf_token"):
-                vis_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
-            run_subprocess_with_heartbeat(
-                [str(py_vision), "-c", backend.get_worker_script(), str(vis_cfg_path)],
-                report_progress=ctx.report_progress,
-                progress_pct=60,
-                label=f"Fase 3: Visual Backend ({backend.mode_name})",
-                env=vis_env,
-                on_event=_on_visual_event,
-            )
-
-        with tempfile.TemporaryDirectory() as stage_td:
-            stage_root = Path(stage_td)
-            for bundle_name, _sub_name in backend.get_cache_bundles():
-                if cache_status.get(bundle_name) == "miss" and ctx.cache_hf_to_drive and vision_hf_dir.exists():
-                    staged = stage_bundle_cache_dir(bundle_name, vision_hf_dir, stage_root)
-                    if staged is None:
-                        continue
-                    ctx.report_progress(85, f"Fase 3: Mengunggah cache {bundle_name} (.tar.zst) ke Drive...")
-                    try:
-                        ctx.drive_io.upload_cache_bundle_atomic(bundle_name, staged)
-                    except Exception:
-                        pass
-
-        timings["visual"] = round(time.monotonic() - t_vis0, 2)
-        cp["phase_visual_done"] = True
-        cp["timings"] = timings
-        cp["cache_status"] = cache_status
-        ctx.save_checkpoint(cp)
+            _persist_checkpoint_file(ctx, visual_events_path, "visual_events.json", "application/json")
+            timings["visual"] = round(time.monotonic() - t_vis0, 2)
+            cp["phase_visual_done"] = True
+            cp["timings"] = timings
+            cp["cache_status"] = cache_status
+            ctx.save_checkpoint(cp)
     else:
         ctx.report_progress(85, "Fase 3 dilewati (pulih dari checkpoint visual).")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -15,7 +16,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from drive_io import DriveIO, JobRevokedError
 from reporting import truncate_utf8_bytes
@@ -23,6 +24,44 @@ from reporting import truncate_utf8_bytes
 MAX_SUMMARY_BYTES = 65_536
 MAX_PREVIEW_CHART_BYTES = 1_500_000
 HEARTBEAT_INTERVAL_SEC = 180.0
+
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")
+_GOOGLE_OAUTH_RE = re.compile(r"\bya29\.[A-Za-z0-9._\-]{10,}\b")
+_GH_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b")
+_BEARER_HEADER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"',;\\}\])]+")
+_JOB_SECRET_HEADER_RE = re.compile(r"(?i)(x-job-secret\s*[:=]\s*)[^\s\"',;\\}\])]+")
+
+
+def redact_secrets(text: str, secrets: Iterable[Optional[str]] = ()) -> str:
+    """Scrub runtime secrets (HF_TOKEN, job_secret, Google access tokens, Bearer headers) before webhook emission."""
+    if not text:
+        return text
+    out = str(text)
+    exact = sorted(
+        {str(s) for s in secrets if isinstance(s, str) and len(s) >= 6},
+        key=len,
+        reverse=True,
+    )
+    for sec in exact:
+        out = out.replace(sec, "[REDACTED]")
+    out = _HF_TOKEN_RE.sub("[REDACTED_HF_TOKEN]", out)
+    out = _GOOGLE_OAUTH_RE.sub("[REDACTED_OAUTH_TOKEN]", out)
+    out = _GH_TOKEN_RE.sub("[REDACTED_GH_TOKEN]", out)
+    out = _BEARER_HEADER_RE.sub(r"\1[REDACTED]", out)
+    out = _JOB_SECRET_HEADER_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+def _sanitize_webhook_payload(
+    payload: Dict[str, Any],
+    secrets: Iterable[Optional[str]],
+) -> Dict[str, Any]:
+    sanitized = dict(payload)
+    for key in ("message", "error"):
+        val = sanitized.get(key)
+        if isinstance(val, str):
+            sanitized[key] = redact_secrets(val, secrets)
+    return sanitized
 
 
 @dataclass
@@ -48,9 +87,14 @@ def _post_webhook(
     payload: Dict[str, Any],
     max_attempts: int = 4,
     retry_delay_base: float = 2.0,
+    secrets_to_redact: Iterable[Optional[str]] = (),
 ) -> None:
     url = f"{worker_base_url.rstrip('/')}/api/jobs/{urllib.parse.quote(job_id)}/webhook"
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    clean_payload = _sanitize_webhook_payload(
+        payload,
+        [job_secret, os.environ.get("HF_TOKEN"), *secrets_to_redact],
+    )
+    data = json.dumps(clean_payload, ensure_ascii=False).encode("utf-8")
     is_critical = payload.get("event") in ("started", "completed", "failed")
     last_err: Optional[Exception] = None
 
@@ -195,6 +239,14 @@ def run_job(
         drive_upload_base=drive_upload_base,
     )
 
+    def _active_secrets() -> List[Optional[str]]:
+        return [
+            job_secret,
+            getattr(dio, "_access_token", None),
+            os.environ.get("HF_TOKEN"),
+            *(dio.extra_tokens.values() if isinstance(dio.extra_tokens, dict) else ()),
+        ]
+
     def report_progress(pct: Optional[int], message: str, level: str = "info") -> None:
         _post_webhook(
             worker_base_url,
@@ -206,6 +258,7 @@ def run_job(
                 "message": message,
                 "level": level,
             },
+            secrets_to_redact=_active_secrets(),
         )
 
     try:
@@ -272,17 +325,22 @@ def run_job(
                 "drive_output_folder_id": out_folder_id,
                 "drive_output_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
             },
+            secrets_to_redact=_active_secrets(),
         )
     except JobRevokedError:
         return
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1000:]}"
+        err_text = redact_secrets(
+            f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1000:]}",
+            _active_secrets(),
+        )
         try:
             _post_webhook(
                 worker_base_url,
                 job_id,
                 job_secret,
                 {"event": "failed", "error": err_text[:1500]},
+                secrets_to_redact=_active_secrets(),
             )
         except Exception:
             pass

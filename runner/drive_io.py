@@ -9,12 +9,13 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 class JobRevokedError(RuntimeError):
@@ -248,6 +249,7 @@ class DriveIO:
         name: Optional[str] = None,
         mime_type: str = "application/octet-stream",
         app_properties: Optional[Dict[str, str]] = None,
+        on_chunk: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, Any]:
         meta: Dict[str, Any] = {
             "name": name or local_path.name,
@@ -294,6 +296,8 @@ class DriveIO:
             )
             if put_status not in (200, 201):
                 raise RuntimeError(f"Drive resumable PUT HTTP {put_status}: {put_body[:200]!r}")
+            if on_chunk is not None:
+                on_chunk(total_size, total_size)
             return json.loads(put_body.decode("utf-8"))
 
         # Stream large files (e.g. multi-GB .tar.zst caches) in 8 MB chunks without blowing VM RAM
@@ -315,13 +319,15 @@ class DriveIO:
                     },
                     timeout=600,
                 )
+                offset += len(chunk)
+                if on_chunk is not None:
+                    on_chunk(offset, total_size)
                 if put_status in (200, 201):
                     return json.loads(put_body.decode("utf-8"))
                 if put_status != 308:
                     raise RuntimeError(
-                        f"Drive resumable chunk PUT HTTP {put_status} at {offset}: {put_body[:200]!r}"
+                        f"Drive resumable chunk PUT HTTP {put_status} at {offset - len(chunk)}: {put_body[:200]!r}"
                     )
-                offset += len(chunk)
         raise RuntimeError("Drive resumable upload finished without 200/201 response")
 
     # ------------------------------------------------------------------
@@ -393,18 +399,28 @@ class DriveIO:
     # ------------------------------------------------------------------
     # Duplicate-safe atomic cache sync (Spec Section 10 #4)
     # ------------------------------------------------------------------
-    def _compress_dir(self, src_dir: Path, archive_path: Path) -> None:
+    def _compress_dir(
+        self,
+        src_dir: Path,
+        archive_path: Path,
+        proc_ref: Optional[List[Optional[subprocess.Popen[bytes]]]] = None,
+    ) -> None:
+        cmd: Optional[List[str]] = None
         if self.use_zstd:
-            subprocess.run(
-                ["tar", "-I", "zstd -T0 -3", "-cf", str(archive_path), "-C", str(src_dir), "."],
-                check=True,
-            )
+            cmd = ["tar", "-I", "zstd -T0 -3", "-cf", str(archive_path), "-C", str(src_dir), "."]
         elif os.name == "posix" and (shutil.which("pigz") or shutil.which("gzip")) and shutil.which("tar"):
             comp = "pigz -1" if shutil.which("pigz") else "gzip -1"
-            subprocess.run(
-                ["tar", "-I", comp, "-cf", str(archive_path), "-C", str(src_dir), "."],
-                check=True,
-            )
+            cmd = ["tar", "-I", comp, "-cf", str(archive_path), "-C", str(src_dir), "."]
+
+        if cmd is not None:
+            proc = subprocess.Popen(cmd)
+            if proc_ref is not None:
+                proc_ref[0] = proc
+            rc = proc.wait()
+            if proc_ref is not None:
+                proc_ref[0] = None
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
         else:
             with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
                 for item in src_dir.iterdir():
@@ -421,29 +437,89 @@ class DriveIO:
             with tarfile.open(archive_path, "r:gz") as tf:
                 tf.extractall(dst_dir)
 
-    def upload_cache_bundle_atomic(self, bundle_name: str, src_dir: Path) -> str:
+    def upload_cache_bundle_atomic(
+        self,
+        bundle_name: str,
+        src_dir: Path,
+        on_heartbeat: Optional[Callable[[str], None]] = None,
+        heartbeat_interval_sec: float = 40.0,
+    ) -> str:
         cache_folder_id = self.drive_folder_ids["cache"]
         final_name = f"{bundle_name}{self.archive_ext}"
         tmp_name = f"{bundle_name}.{self.job_id}{self.archive_ext}.tmp"
 
-        with tempfile.TemporaryDirectory() as td:
-            local_arch = Path(td) / final_name
-            self._compress_dir(src_dir, local_arch)
-            digest = _sha256_file(local_arch)
-            uploaded = self.upload_file_resumable(
-                local_arch,
-                parent_id=cache_folder_id,
-                name=tmp_name,
-                app_properties={"sha256": digest},
-            )
-            new_id = uploaded["id"]
+        stop_evt = threading.Event()
+        stage_ref = ["compressing"]
+        proc_ref: List[Optional[subprocess.Popen[bytes]]] = [None]
+        revoked_err: List[Optional[JobRevokedError]] = [None]
+        hb_thread: Optional[threading.Thread] = None
+        t0 = time.monotonic()
 
-        self.rename_file(new_id, final_name)
-        # Clean up older duplicates with the same filename in cache_folder_id
-        for item in self.list_files(cache_folder_id, name_equals=final_name, page_size=20):
-            if item["id"] != new_id:
-                self.delete_file(item["id"])
-        return new_id
+        if on_heartbeat is not None:
+            interval = max(0.05, min(float(heartbeat_interval_sec), 45.0))
+
+            def _hb_loop() -> None:
+                while not stop_evt.wait(interval):
+                    elapsed = int(time.monotonic() - t0)
+                    try:
+                        on_heartbeat(
+                            f"Cache upload '{bundle_name}' ({stage_ref[0]}, {elapsed}s)..."
+                        )
+                    except JobRevokedError as rev_exc:
+                        revoked_err[0] = rev_exc
+                        p = proc_ref[0]
+                        if p is not None and p.poll() is None:
+                            try:
+                                p.terminate()
+                            except Exception:
+                                pass
+                        return
+                    except Exception:
+                        pass
+
+            hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+            hb_thread.start()
+
+        def _on_chunk(sent_bytes: int, total_bytes: int) -> None:
+            if revoked_err[0] is not None:
+                raise revoked_err[0]
+            sent_mb = sent_bytes / (1024 * 1024)
+            total_mb = max(0.1, total_bytes / (1024 * 1024))
+            stage_ref[0] = f"uploading {sent_mb:.0f}/{total_mb:.0f} MB"
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                local_arch = Path(td) / final_name
+                self._compress_dir(src_dir, local_arch, proc_ref=proc_ref)
+                if revoked_err[0] is not None:
+                    raise revoked_err[0]
+                stage_ref[0] = "hashing"
+                digest = _sha256_file(local_arch)
+                if revoked_err[0] is not None:
+                    raise revoked_err[0]
+                stage_ref[0] = "uploading"
+                uploaded = self.upload_file_resumable(
+                    local_arch,
+                    parent_id=cache_folder_id,
+                    name=tmp_name,
+                    app_properties={"sha256": digest},
+                    on_chunk=_on_chunk,
+                )
+                new_id = uploaded["id"]
+
+            if revoked_err[0] is not None:
+                raise revoked_err[0]
+            stage_ref[0] = "finalizing"
+            self.rename_file(new_id, final_name)
+            # Clean up older duplicates with the same filename in cache_folder_id
+            for item in self.list_files(cache_folder_id, name_equals=final_name, page_size=20):
+                if item["id"] != new_id:
+                    self.delete_file(item["id"])
+            return new_id
+        finally:
+            stop_evt.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
 
     def sync_cache_bundle(self, bundle_name: str, dst_dir: Path) -> bool:
         cache_folder_id = self.drive_folder_ids["cache"]

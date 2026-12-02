@@ -6,7 +6,60 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional, Union
+
+_CUDA_SHARED_LIB_MARKERS = (
+    "libcublas",
+    "libcudnn",
+    "cannot open shared object",
+    "cublas_status_not_initialized",
+    "cudnn_status",
+)
+_CUDA_FATAL_NO_FALLBACK_MARKERS = (
+    "out of memory",
+    "oom",
+    "device-side assert",
+    "illegal memory access",
+)
+
+
+def is_cuda_shared_lib_error(exc: Union[BaseException, str]) -> bool:
+    """Return True only when an error indicates a missing/broken CUDA shared library (safe for CPU int8 fallback).
+
+    Explicitly returns False for OOM or device-side assert errors so GPU jobs fail fast instead of silently
+    falling back to slow CPU execution while GPU compute units keep ticking.
+    """
+    msg = str(exc).lower()
+    if any(fatal in msg for fatal in _CUDA_FATAL_NO_FALLBACK_MARKERS):
+        return False
+    return any(marker in msg for marker in _CUDA_SHARED_LIB_MARKERS)
+
+
+def build_cuda_ld_library_path(
+    venv_python: Path,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Discover pip-installed nvidia/*/lib directories inside the venv and system packages for CTranslate2/CUDA."""
+    lib_dirs: List[str] = []
+    search_roots = [
+        venv_python.parent.parent / "lib",
+        Path("/usr/local/lib"),
+    ]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for nv_lib in root.glob("python*/site-packages/nvidia/*/lib"):
+            if nv_lib.is_dir():
+                lib_dirs.append(str(nv_lib))
+        for nv_lib in root.glob("python*/dist-packages/nvidia/*/lib"):
+            if nv_lib.is_dir():
+                lib_dirs.append(str(nv_lib))
+    existing = (base_env or {}).get("LD_LIBRARY_PATH", "")
+    if existing:
+        lib_dirs.append(existing)
+    seen: set[str] = set()
+    uniq = [d for d in lib_dirs if d and not (d in seen or seen.add(d))]
+    return os.pathsep.join(uniq)
 
 
 def ensure_uv_installed() -> str:

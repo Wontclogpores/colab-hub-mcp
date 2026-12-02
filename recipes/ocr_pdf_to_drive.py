@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import subprocess
 from pathlib import Path
-from typing import Any, List
+from typing import Any, Dict, List
 
-from uv_env import ensure_recipe_venv
+from uv_env import build_cuda_ld_library_path, ensure_recipe_venv
 
 RECIPE_META = {
     "name": "ocr_pdf_to_drive",
@@ -15,6 +17,105 @@ RECIPE_META = {
     "wave": 1,
     "default_gpu_profile": "t4",
 }
+
+_SURYA_OCR_WORKER_SCRIPT = r'''
+import inspect
+import json
+import sys
+from pathlib import Path
+from PIL import Image
+
+src_path = Path(sys.argv[1])
+langs = [x.strip() for x in sys.argv[2].split(",") if x.strip()] or ["ar", "en"]
+out_md_path = Path(sys.argv[3])
+out_json_path = Path(sys.argv[4])
+
+
+def load_pages(path: Path):
+    if path.suffix.lower() == ".pdf":
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(str(path))
+        pages = []
+        try:
+            for idx in range(len(pdf)):
+                page = pdf[idx]
+                bitmap = page.render(scale=2.0)
+                pages.append(bitmap.to_pil().convert("RGB"))
+                page.close()
+        finally:
+            pdf.close()
+        return pages
+    return [Image.open(path).convert("RGB")]
+
+
+def load_surya():
+    try:
+        from surya.recognition import RecognitionPredictor
+        from surya.detection import DetectionPredictor
+
+        rec_sig = inspect.signature(RecognitionPredictor.__init__)
+        if "foundation_predictor" in rec_sig.parameters:
+            from surya.foundation import FoundationPredictor
+
+            rec = RecognitionPredictor(FoundationPredictor())
+        else:
+            rec = RecognitionPredictor()
+        return ("v2", DetectionPredictor(), rec)
+    except Exception:
+        from surya.ocr import run_ocr
+        from surya.model.detection.model import load_model as load_det_model, load_processor as load_det_proc
+        from surya.model.recognition.model import load_model as load_rec_model
+        from surya.model.recognition.processor import load_processor as load_rec_proc
+
+        return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
+
+
+def run_surya_pages(ocr_ctx, images, target_langs):
+    if ocr_ctx[0] == "v2":
+        det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
+        call_params = list(inspect.signature(rec_pred.__call__).parameters.keys())
+        if "det_predictor" in call_params and "langs" in call_params:
+            preds = rec_pred(images, langs=[target_langs] * len(images), det_predictor=det_pred)
+        elif "det_predictor" in call_params:
+            preds = rec_pred(images, det_predictor=det_pred)
+        else:
+            preds = rec_pred(images, [target_langs] * len(images), det_pred)
+    else:
+        _, run_ocr_fn, det_m, det_p, rec_m, rec_p = ocr_ctx
+        preds = run_ocr_fn(images, [target_langs] * len(images), det_m, det_p, rec_m, rec_p)
+
+    results = []
+    for page_idx, pred in enumerate(preds, start=1):
+        lines = [ln.text for ln in getattr(pred, "text_lines", []) if getattr(ln, "text", "").strip()]
+        results.append({"page": page_idx, "text": "\n".join(lines).strip(), "lines": lines})
+    return results
+
+
+pages = load_pages(src_path)
+ocr_ctx = load_surya()
+page_results = run_surya_pages(ocr_ctx, pages, langs)
+
+out_json_path.write_text(json.dumps(page_results, ensure_ascii=False, indent=2), encoding="utf-8")
+if len(page_results) == 1:
+    md_text = page_results[0]["text"]
+else:
+    md_text = "\n\n".join(f"## Page {p['page']}\n\n{p['text']}" for p in page_results)
+out_md_path.write_text(md_text + ("\n" if md_text else ""), encoding="utf-8")
+'''
+
+
+def _build_ocr_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> Dict[str, str]:
+    env = dict(os.environ)
+    env["HF_HOME"] = str(cache_hf_dir)
+    # surya-ocr >=0.14,<0.18 downloads Datalab checkpoints into MODEL_CACHE_DIR
+    env["MODEL_CACHE_DIR"] = str(cache_hf_dir / "surya_models")
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    ld_path = build_cuda_ld_library_path(py_bin, env)
+    if ld_path:
+        env["LD_LIBRARY_PATH"] = ld_path
+    return env
 
 
 def run(ctx: Any) -> None:
@@ -36,12 +137,22 @@ def run(ctx: Any) -> None:
 
     constraints = Path("/tmp/colab_hub/recipes/constraints/ocr.txt")
     ctx.report_progress(20, f"Menyiapkan environment uv untuk engine OCR '{engine}'...")
-    packages = ["kraken"] if engine == "kraken" else ["marker-pdf" if engine == "marker" else "surya-ocr"]
+    if engine == "kraken":
+        packages = ["kraken"]
+    elif engine == "marker":
+        packages = ["marker-pdf"]
+    else:
+        packages = ["surya-ocr", "pillow", "pypdfium2"]
     py_bin = ensure_recipe_venv(
         f"ocr_{engine}",
         packages=packages,
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=(engine != "kraken"),
+    )
+    worker_env = _build_ocr_env(
+        py_bin,
+        ctx.cache_dir / "hf",
+        hf_token=str((ctx.tokens or {}).get("hf_token") or ""),
     )
 
     completed_files = set(ctx.checkpoint.get("completed_files") or [])
@@ -57,26 +168,29 @@ def run(ctx: Any) -> None:
         if engine == "marker":
             subprocess.run(
                 [str(py_bin), "-m", "marker.scripts.convert_single", str(src), "--output_dir", str(ctx.output_dir)],
+                env=worker_env,
                 check=True,
             )
         elif engine == "kraken":
             kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
             subprocess.run(
                 [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"],
+                env=worker_env,
                 check=True,
             )
         else:
+            out_json = ctx.output_dir / f"{src.stem}.surya.json"
             subprocess.run(
                 [
                     str(py_bin),
-                    "-m",
-                    "surya.scripts.ocr_text",
+                    "-c",
+                    _SURYA_OCR_WORKER_SCRIPT,
                     str(src),
-                    "--langs",
                     ",".join(languages),
-                    "--output_dir",
-                    str(ctx.output_dir),
+                    str(out_md),
+                    str(out_json),
                 ],
+                env=worker_env,
                 check=True,
             )
 
@@ -86,7 +200,15 @@ def run(ctx: Any) -> None:
 
     if ctx.cache_hf_to_drive and (ctx.cache_dir / "hf").exists():
         ctx.report_progress(88, "Menyimpan cache OCR atomik ke Google Drive 5 TB...")
-        ctx.drive_io.upload_cache_bundle_atomic(f"ocr_{engine}", ctx.cache_dir / "hf")
+        upload_fn = ctx.drive_io.upload_cache_bundle_atomic
+        if "on_heartbeat" in inspect.signature(upload_fn).parameters:
+            upload_fn(
+                f"ocr_{engine}",
+                ctx.cache_dir / "hf",
+                on_heartbeat=lambda msg: ctx.report_progress(88, msg, "info"),
+            )
+        else:
+            upload_fn(f"ocr_{engine}", ctx.cache_dir / "hf")
 
     notes = []
     if tashkeel:

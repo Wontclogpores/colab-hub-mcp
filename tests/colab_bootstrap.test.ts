@@ -360,5 +360,15 @@ describe("Base64 detached bootstrap generator", () => {
       { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
     );
     expect(pyHybrid).not.toContain("video_multimodal_omni.txt");
+    expect(pyHybrid).toContain("_dl('runner/workers/video_audio_worker.py', '/tmp/colab_hub/runner/workers/video_audio_worker.py')");
+    expect(pyHybrid).toContain("_dl('runner/workers/video_vision_worker.py', '/tmp/colab_hub/runner/workers/video_vision_worker.py')");
+    expect(pyHybrid).toContain("_dl('runner/workers/video_omni_worker.py', '/tmp/colab_hub/runner/workers/video_omni_worker.py')");
+
+    // Non-video recipes must NOT download video workers
+    const pyOther = buildBootstrapPython(
+      { ...baseCfg, recipe: "ocr_pdf_to_drive", params: {} },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyOther).not.toContain("runner/workers/video_");
   });
 });

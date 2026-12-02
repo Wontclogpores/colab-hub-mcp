@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -32,12 +33,11 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "surya": {
         "bundle": "vision_surya",
-        "kind": "surya",
-        "repo_ids": [
-            "vikp/surya_det3",
-            "vikp/surya_rec2",
-        ],
-        "packages": ["huggingface_hub"],
+        "kind": "surya_datalab",
+        # surya-ocr>=0.14.0,<0.18.0 fetches checkpoints from Datalab S3 into MODEL_CACHE_DIR (surya_models/)
+        "model_cache_subdir": "surya_models",
+        "constraints": "ocr.txt",
+        "packages": ["surya-ocr", "pillow"],
     },
     "qwen25_vl_4bit": {
         "bundle": "vision_qwen25_vl_4bit",
@@ -86,6 +86,45 @@ def _warm_hf_repos(
     )
 
 
+def _warm_surya_models(
+    cache_name: str,
+    target_dir: Path,
+    hf_token: str = "",
+) -> None:
+    """Warm Surya >=0.14,<0.18 checkpoints via official Surya predictors into MODEL_CACHE_DIR (Datalab S3)."""
+    constraints = Path("/tmp/colab_hub/recipes/constraints/ocr.txt")
+    if not constraints.exists():
+        constraints = Path(__file__).resolve().parent / "constraints" / "ocr.txt"
+
+    py_bin = ensure_recipe_venv(
+        f"bootstrap_{cache_name}",
+        packages=["surya-ocr", "pillow"],
+        constraints_path=constraints if constraints.exists() else None,
+        system_site_packages=True,
+    )
+    surya_cache = target_dir / "surya_models"
+    surya_cache.mkdir(parents=True, exist_ok=True)
+    script = (
+        "import inspect\n"
+        "from surya.detection import DetectionPredictor\n"
+        "from surya.recognition import RecognitionPredictor\n"
+        "DetectionPredictor()\n"
+        "rec_sig = inspect.signature(RecognitionPredictor.__init__)\n"
+        "if 'foundation_predictor' in rec_sig.parameters:\n"
+        "    from surya.foundation import FoundationPredictor\n"
+        "    RecognitionPredictor(FoundationPredictor())\n"
+        "else:\n"
+        "    RecognitionPredictor()\n"
+    )
+    env = dict(os.environ)
+    env["HF_HOME"] = str(target_dir)
+    env["MODEL_CACHE_DIR"] = str(surya_cache)
+    env.setdefault("TORCH_DEVICE", "cpu")
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    subprocess.run([str(py_bin), "-c", script], env=env, check=True)
+
+
 def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     """Warm a single named cache into local cache_dir and upload atomic .tar.zst bundle to Drive when supported."""
     key = name.strip().lower()
@@ -108,13 +147,24 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
             "status": "already_cached",
         }
 
-    repo_ids = list(spec.get("repo_ids") or ([spec["repo_id"]] if spec.get("repo_id") else []))
     hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
-    _warm_hf_repos(key, repo_ids, sub, hf_token=hf_token)
+    if spec.get("kind") == "surya_datalab":
+        _warm_surya_models(key, sub, hf_token=hf_token)
+    else:
+        repo_ids = list(spec.get("repo_ids") or ([spec["repo_id"]] if spec.get("repo_id") else []))
+        _warm_hf_repos(key, repo_ids, sub, hf_token=hf_token)
 
     uploaded_id = None
     if has_sync:
-        uploaded_id = drive_io.upload_cache_bundle_atomic(bundle, sub)
+        upload_fn = drive_io.upload_cache_bundle_atomic
+        if "on_heartbeat" in inspect.signature(upload_fn).parameters:
+            uploaded_id = upload_fn(
+                bundle,
+                sub,
+                on_heartbeat=lambda msg: ctx.report_progress(75, msg, "info"),
+            )
+        else:
+            uploaded_id = upload_fn(bundle, sub)
 
     return {
         "name": name,

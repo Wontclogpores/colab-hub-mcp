@@ -259,6 +259,17 @@ export function validateAndNormalizeSubmission(
           };
         }
       }
+      if (
+        params.cache_upload_large !== undefined &&
+        params.cache_upload_large !== null &&
+        typeof params.cache_upload_large !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: cache_upload_large harus berupa boolean.`,
+        };
+      }
       if (isHighVramOnlyJob(recipeName, params) && (rawGpu === "t4" || isCpuProfile(rawGpu))) {
         const hint = getFallbackExhaustedHint(recipeName, params);
         return {

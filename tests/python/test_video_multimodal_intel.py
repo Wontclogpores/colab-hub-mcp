@@ -691,6 +691,309 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertEqual([c[0] for c in warmed_calls], ["qwen25_vl_4bit", "qwen25_omni_7b"])
         self.assertEqual([u[0] for u in ctx.drive_io.uploaded_caches], ["vision_qwen25_vl_4bit", "vision_qwen25_omni_7b"])
 
+    def test_a1_cross_vm_checkpoint_resume_skips_venv_and_cache_when_all_keyframes_done(self):
+        ctx, saved_cp, progress = make_ctx(
+            self.tmp_path,
+            params={
+                "language": "en",
+                "visual_mode": "hybrid",
+                "sampling_strategy": "smart_hybrid",
+                "max_keyframes": 10,
+            },
+            checkpoint={
+                "phase_audio_done": True,
+                "phase_sampling_done": True,
+                "phase_visual_done": False,
+                "completed_keyframes": ["kf_0001_0001500ms.jpg"],
+            },
+            cache_hf=True,
+        )
+        (ctx.input_dir / "lecture.mp4").write_bytes(b"fake-mp4")
+
+        # Simulate fresh VM: local output_dir is empty, but Drive job_output holds checkpoint artifacts
+        remote_files = {
+            "segments.json": json.dumps([{"start": 0.0, "end": 12.0, "text": "Look at the chart"}]).encode("utf-8"),
+            "transcript.md": b"[0.0s] Look at the chart\n",
+            "transcript.srt": b"1\n00:00:00,000 --> 00:00:12,000\nLook at the chart\n",
+            "keyframes_index.json": json.dumps(
+                [
+                    {
+                        "index": 1,
+                        "timestamp_sec": 1.5,
+                        "source": "deictic",
+                        "priority": 3,
+                        "filename": "kf_0001_0001500ms.jpg",
+                        "rel_path": "keyframes/kf_0001_0001500ms.jpg",
+                        "suggested_route": "scene_vlm",
+                    }
+                ]
+            ).encode("utf-8"),
+            "visual_events.json": json.dumps(
+                [
+                    {
+                        "index": 1,
+                        "timestamp_sec": 1.5,
+                        "source": "deictic",
+                        "filename": "kf_0001_0001500ms.jpg",
+                        "rel_path": "keyframes/kf_0001_0001500ms.jpg",
+                        "backend_used": "scene_vlm",
+                        "scene_summary": "A line chart showing growth.",
+                        "visible_text": "Q1-Q4 Revenue",
+                        "visual_elements": ["chart"],
+                    }
+                ]
+            ).encode("utf-8"),
+        }
+
+        def fake_list_files(parent_id, name_equals=None, page_size=50):
+            if parent_id == "jo" and name_equals in remote_files:
+                return [{"id": f"id_{name_equals}", "name": name_equals}]
+            return []
+
+        def fake_download_file(file_id, dst_path):
+            name = file_id.replace("id_", "", 1)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            dst_path.write_bytes(remote_files[name])
+            return dst_path
+
+        ctx.drive_io.list_files = fake_list_files
+        ctx.drive_io.download_file = fake_download_file
+
+        extracted_frames = []
+
+        def fake_extract_frame(vp, ts, dst):
+            extracted_frames.append((ts, dst.name))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(b"\xff\xd8\xff\xd9")
+            return True
+
+        with (
+            mock.patch.object(vmi, "ensure_recipe_venv") as mock_venv,
+            mock.patch.object(vmi, "run_subprocess_with_heartbeat") as mock_subproc,
+            mock.patch.object(vmi, "extract_single_frame", side_effect=fake_extract_frame),
+            mock.patch.object(vmi, "generate_preview_chart", return_value=None),
+        ):
+            vmi.run(ctx)
+
+        # CRITICAL A1 acceptance criteria: zero venv builds, zero subprocesses, zero multi-GB cache syncs!
+        mock_venv.assert_not_called()
+        mock_subproc.assert_not_called()
+        self.assertEqual(ctx.drive_io.synced, [])
+        self.assertEqual(extracted_frames, [(1.5, "kf_0001_0001500ms.jpg")])
+        self.assertTrue(saved_cp.get("phase_visual_done"))
+        self.assertTrue(saved_cp.get("phase_align_done"))
+        self.assertTrue((ctx.output_dir / "multimodal_timeline.json").exists())
+        self.assertTrue((ctx.output_dir / "SUMMARY_FOR_GEMINI.md").exists())
+
+    def test_a2_uv_env_cuda_ld_library_path_and_sibling_recipes(self):
+        import audio_lecture_pipeline
+        import ocr_pdf_to_drive
+        import uv_env
+
+        # 1. Verify build_cuda_ld_library_path in runner/uv_env.py
+        venv_root = self.tmp_path / "venv_test"
+        py_bin = venv_root / "bin" / "python"
+        py_bin.parent.mkdir(parents=True)
+        py_bin.write_text("", encoding="utf-8")
+        cublas_lib = venv_root / "lib" / "python3.13" / "site-packages" / "nvidia" / "cublas" / "lib"
+        cudnn_lib = venv_root / "lib" / "python3.13" / "site-packages" / "nvidia" / "cudnn" / "lib"
+        cublas_lib.mkdir(parents=True)
+        cudnn_lib.mkdir(parents=True)
+
+        ld = uv_env.build_cuda_ld_library_path(py_bin, {"LD_LIBRARY_PATH": "/custom/lib"})
+        parts = ld.split(uv_env.os.pathsep)
+        self.assertIn(str(cublas_lib), parts)
+        self.assertIn(str(cudnn_lib), parts)
+        self.assertIn("/custom/lib", parts)
+        # Ensure video_multimodal_intel uses uv_env directly (no local duplicate)
+        self.assertFalse(hasattr(vmi, "_build_cuda_ld_library_path"))
+
+        # 2. Verify audio_lecture_pipeline installs cublas/cudnn, sets LD_LIBRARY_PATH, and bypasses PyAV via wave+numpy
+        ctx_a, _, _ = make_ctx(self.tmp_path / "audio_case", params={"language": "auto", "export_srt": True})
+        (ctx_a.input_dir / "lecture.mp3").write_bytes(b"fake-mp3")
+        seen_audio_pkgs = []
+        seen_audio_envs = []
+
+        def fake_audio_venv(recipe, packages=None, constraints_path=None, system_site_packages=True, venv_root=Path("/tmp/colab_hub_venvs")):
+            seen_audio_pkgs.extend(packages or [])
+            return py_bin
+
+        def fake_audio_subproc(cmd, **kwargs):
+            seen_audio_envs.append(kwargs.get("env") or {})
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", side_effect=fake_audio_venv),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_audio_subproc),
+        ):
+            audio_lecture_pipeline.run(ctx_a)
+
+        self.assertIn("nvidia-cublas-cu12", seen_audio_pkgs)
+        self.assertIn("nvidia-cudnn-cu12", seen_audio_pkgs)
+        self.assertTrue(any(str(cublas_lib) in e.get("LD_LIBRARY_PATH", "") for e in seen_audio_envs))
+        self.assertIn("load_wav_16k_float32", audio_lecture_pipeline._AUDIO_WORKER_SCRIPT)
+        self.assertIn("is_cuda_shared_lib_error", audio_lecture_pipeline._AUDIO_WORKER_SCRIPT)
+
+        # 3. Verify ocr_pdf_to_drive uses Surya FoundationPredictor + inspect.signature adaptor and sets MODEL_CACHE_DIR
+        ctx_o, _, _ = make_ctx(self.tmp_path / "ocr_case", params={"engine": "surya", "languages": ["ar", "en"]})
+        (ctx_o.input_dir / "kitab.pdf").write_bytes(b"%PDF-1.4")
+        seen_ocr_cmds = []
+        seen_ocr_envs = []
+
+        def fake_ocr_subproc(cmd, **kwargs):
+            seen_ocr_cmds.append(cmd)
+            seen_ocr_envs.append(kwargs.get("env") or {})
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(ocr_pdf_to_drive, "ensure_recipe_venv", return_value=py_bin),
+            mock.patch.object(ocr_pdf_to_drive.subprocess, "run", side_effect=fake_ocr_subproc),
+        ):
+            ocr_pdf_to_drive.run(ctx_o)
+
+        self.assertEqual(len(seen_ocr_cmds), 1)
+        self.assertNotIn("surya.scripts.ocr_text", seen_ocr_cmds[0])
+        self.assertIn("FoundationPredictor", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
+        self.assertIn("inspect.signature", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
+        self.assertIn("det_predictor", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
+        self.assertIn("pypdfium2", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
+        self.assertTrue(seen_ocr_envs[0].get("MODEL_CACHE_DIR", "").endswith("surya_models"))
+
+    def test_a3_narrow_cuda_shared_lib_fallback_allows_cublas_and_blocks_oom(self):
+        import uv_env
+
+        # Missing shared libraries -> allowed to fall back to CPU int8
+        self.assertTrue(uv_env.is_cuda_shared_lib_error(RuntimeError("Library libcublas.so.12 is not found")))
+        self.assertTrue(uv_env.is_cuda_shared_lib_error(RuntimeError("libcudnn_ops.so.9: cannot open shared object file")))
+        self.assertTrue(uv_env.is_cuda_shared_lib_error(RuntimeError("CUBLAS_STATUS_NOT_INITIALIZED")))
+        self.assertTrue(uv_env.is_cuda_shared_lib_error(RuntimeError("CUDNN_STATUS_EXECUTION_FAILED")))
+
+        # Fatal GPU errors (OOM / device-side assert) -> MUST fail-fast (raise), never fall back to CPU
+        self.assertFalse(uv_env.is_cuda_shared_lib_error(RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")))
+        self.assertFalse(uv_env.is_cuda_shared_lib_error(RuntimeError("RuntimeError: OOM on cuda:0")))
+        self.assertFalse(uv_env.is_cuda_shared_lib_error(RuntimeError("CUDA error: device-side assert triggered")))
+        self.assertFalse(uv_env.is_cuda_shared_lib_error(RuntimeError("libcublas out of memory")))
+
+    def test_a4_gpu_cache_size_cap_skips_large_bundle_and_surya_warmup_uses_model_cache_dir(self):
+        ctx, _, progress = make_ctx(self.tmp_path / "a4_case", cache_hf=True)
+        staged_dir = self.tmp_path / "staged_big"
+        staged_dir.mkdir()
+        (staged_dir / "weights.safetensors").write_bytes(b"0" * 2048)
+
+        # 1. Exceeding threshold -> skipped with status 'miss_skipped_large_on_gpu' and recommendation in summary
+        cache_status = {"vision_qwen25_vl_4bit": "miss"}
+        uploaded = vmi._upload_cache_bundle_safe(
+            ctx,
+            bundle_name="vision_qwen25_vl_4bit",
+            src_dir=staged_dir,
+            progress_pct=85,
+            cache_status=cache_status,
+            allow_large=False,
+            max_auto_bytes=1024,
+        )
+        self.assertFalse(uploaded)
+        self.assertEqual(cache_status["vision_qwen25_vl_4bit"], "miss_skipped_large_on_gpu")
+        self.assertEqual(ctx.drive_io.uploaded_caches, [])
+
+        summary = vmi.build_summary_for_gemini(
+            video_name="demo.mp4",
+            params=vmi.normalize_recipe_params({"visual_mode": "hybrid"}),
+            timeline={"segments": [], "standalone_visuals": [], "chapters": [], "stats": {"segment_count": 0, "visual_event_count": 0, "enclosing_count": 0, "standalone_count": 0}},
+            timings={},
+            cache_status=cache_status,
+            output_dir=ctx.output_dir,
+        )
+        self.assertIn("bootstrap_hub", summary)
+        self.assertIn("qwen25_vl_4bit", summary)
+        self.assertIn("0.08 CU/jam", summary)
+
+        # 2. Override allow_large=True (or small cache <= threshold) -> uploads with heartbeat support
+        hb_msgs = []
+
+        def fake_upload_with_hb(bundle_name, src_dir, on_heartbeat=None, heartbeat_interval_sec=40.0):
+            if on_heartbeat:
+                on_heartbeat(f"hb:{bundle_name}")
+            ctx.drive_io.uploaded_caches.append((bundle_name, str(src_dir)))
+            return "drv_ok"
+
+        ctx.drive_io.upload_cache_bundle_atomic = fake_upload_with_hb
+        cache_status2 = {"vision_surya": "miss"}
+        uploaded2 = vmi._upload_cache_bundle_safe(
+            ctx,
+            bundle_name="vision_surya",
+            src_dir=staged_dir,
+            progress_pct=85,
+            cache_status=cache_status2,
+            allow_large=False,
+            max_auto_bytes=4096,
+        )
+        self.assertTrue(uploaded2)
+        self.assertTrue(any("hb:vision_surya" in msg for _, msg, _ in progress))
+
+        # 3. Verify Surya staging supports surya_models/ (MODEL_CACHE_DIR) and bootstrap_hub calls _warm_surya_models
+        hf_surya = self.tmp_path / "hf_surya_new"
+        (hf_surya / "surya_models" / "text_recognition").mkdir(parents=True)
+        (hf_surya / "surya_models" / "text_recognition" / "model.safetensors").write_bytes(b"surya17")
+        staged_surya = vmi.stage_bundle_cache_dir("vision_surya", hf_surya, self.tmp_path / "stg_surya")
+        self.assertIsNotNone(staged_surya)
+        self.assertTrue((staged_surya / "surya_models" / "text_recognition" / "model.safetensors").exists())
+
+        ctx_b, _, _ = make_ctx(self.tmp_path / "a4_boot", params={"warm_caches": ["surya"]})
+        surya_warm_calls = []
+        with mock.patch.object(bootstrap_hub, "_warm_surya_models", side_effect=lambda k, d, hf_token="": surya_warm_calls.append((k, d))):
+            bootstrap_hub.run(ctx_b)
+        self.assertEqual(len(surya_warm_calls), 1)
+        self.assertEqual(surya_warm_calls[0][0], "surya")
+        self.assertEqual(bootstrap_hub.WARM_CACHE_SPECS["surya"]["kind"], "surya_datalab")
+
+    def test_a5_deictic_cooldown_window_and_vlm_omni_language_directive(self):
+        # 1. Rapid Arabic/Indonesian deictic cues every 2-3s must be throttled by 6.0s cooldown
+        rapid_segments = [
+            {"start": 10.0, "end": 12.0, "text": "انظر إلى هذا الشكل"},
+            {"start": 12.5, "end": 14.0, "text": "انظر مرة أخرى إلى الجدول"},
+            {"start": 15.0, "end": 16.5, "text": "الشكل هنا واضح جدا"},
+            {"start": 16.2, "end": 18.0, "text": "لاحظ الجدول الجديد"},  # +6.2s from first -> allowed!
+            {"start": 19.0, "end": 21.0, "text": "lihat grafik lagi"},  # +2.8s from previous -> suppressed!
+            {"start": 23.0, "end": 25.0, "text": "lihat slide berikutnya"},  # +6.8s from previous -> allowed!
+        ]
+        triggers = vmi.extract_deictic_triggers(rapid_segments, offset_sec=1.5, cooldown_sec=6.0)
+        self.assertEqual([t["timestamp_sec"] for t in triggers], [11.5, 17.7, 24.5])
+
+        # 2. Language directives injected cleanly into VLM and Omni prompts while keeping visible_text verbatim
+        en_vlm = vmi.build_visual_prompt("en", analysis_focus="diagrams", omni=False)
+        self.assertIn("strictly in English", en_vlm)
+        self.assertIn("verbatim", en_vlm.lower())
+        self.assertNotIn("Analisis frame video", en_vlm)
+
+        id_omni = vmi.build_visual_prompt("id", analysis_focus="intonasi", omni=True)
+        self.assertIn("Bahasa Indonesia", id_omni)
+        self.assertIn("audio_cues", id_omni)
+        self.assertIn("verbatim", id_omni.lower())
+
+        ar_vlm = vmi.build_visual_prompt("ar", omni=False)
+        self.assertIn("Arabic", ar_vlm)
+        self.assertIn("verbatim", ar_vlm.lower())
+
+        # Verify VisualBackend.build_subprocess_config passes visual_prompt for both hybrid and omni
+        hybrid_cfg = vmi.get_visual_backend("hybrid").build_subprocess_config(
+            keyframes=[],
+            output_dir=self.tmp_path,
+            cache_dir=self.tmp_path,
+            params=vmi.normalize_recipe_params({"language": "en", "visual_mode": "hybrid"}),
+            completed_filenames=[],
+        )
+        omni_cfg = vmi.get_visual_backend("omni").build_subprocess_config(
+            keyframes=[],
+            output_dir=self.tmp_path,
+            cache_dir=self.tmp_path,
+            params=vmi.normalize_recipe_params({"language": "en", "visual_mode": "omni"}),
+            completed_filenames=[],
+        )
+        self.assertIn("strictly in English", hybrid_cfg["visual_prompt"])
+        self.assertIn("strictly in English", omni_cfg["visual_prompt"])
+        self.assertIn("audio_cues", omni_cfg["visual_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

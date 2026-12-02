@@ -62,6 +62,46 @@ export interface McpToolResult {
 
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
 
+/**
+ * First-party recipes that pull public Hugging Face models and benefit from
+ * authenticated HF Hub rate limits when env.HF_TOKEN is configured.
+ * NON-NEGOTIABLE: `custom_script` MUST NEVER be in this allowlist (opt-in only via `needs_hf_token: true`).
+ */
+export const OPPORTUNISTIC_HF_TOKEN_RECIPES: ReadonlySet<string> = new Set([
+  "audio_lecture_pipeline",
+  "video_multimodal_intel",
+  "ocr_pdf_to_drive",
+  "lab_morphology_semantics",
+  "lab_acoustic_phonetics",
+  "lab_arudh_stylometry",
+  "finetune_model",
+  "bootstrap_hub",
+]);
+
+export function shouldInjectHfTokenForJob(
+  job: Pick<JobRow, "recipe" | "needs_hf_token">
+): boolean {
+  if (job.needs_hf_token === 1) return true;
+  if (job.recipe === "custom_script") return false;
+  return OPPORTUNISTIC_HF_TOKEN_RECIPES.has(job.recipe);
+}
+
+export function redactSensitiveTokens(text: string, secrets: ReadonlyArray<string | undefined>): string {
+  let out = text;
+  const exact = Array.from(
+    new Set(secrets.filter((s): s is string => typeof s === "string" && s.length >= 6))
+  ).sort((a, b) => b.length - a.length);
+  for (const s of exact) {
+    out = out.split(s).join("[REDACTED]");
+  }
+  out = out.replace(/\bhf_[A-Za-z0-9]{10,}\b/g, "[REDACTED_HF_TOKEN]");
+  out = out.replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED_OAUTH_TOKEN]");
+  out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/g, "[REDACTED_GH_TOKEN]");
+  out = out.replace(/(authorization\s*[:=]\s*bearer\s+)[^\s"',;\\}\])]+/gi, "$1[REDACTED]");
+  out = out.replace(/(x-job-secret\s*[:=]\s*)[^\s"',;\\}\])]+/gi, "$1[REDACTED]");
+  return out;
+}
+
 export class OrchestratorCore {
   private readonly drive: DriveClient;
   private readonly colab: ColabClient;
@@ -537,8 +577,9 @@ export class OrchestratorCore {
     const body: Record<string, string> = {
       drive_access_token: tok.accessToken,
     };
-    if (job.needs_hf_token === 1 && this.env.HF_TOKEN) {
-      body.hf_token = this.env.HF_TOKEN;
+    const hfToken = this.env.HF_TOKEN?.trim();
+    if (hfToken && shouldInjectHfTokenForJob(job)) {
+      body.hf_token = hfToken;
     }
     if (job.needs_shamela_creds === 1 && this.env.SHAMELA_MCP_URL) {
       body.shamela_mcp_url = this.env.SHAMELA_MCP_URL;
@@ -671,7 +712,15 @@ export class OrchestratorCore {
     const code =
       "import os\np='/tmp/job.log'\nprint(''.join(open(p,errors='ignore').readlines()[-40:]) if os.path.exists(p) else '(no log yet)')";
     const res = await this.colab.executeCode(tok.accessToken, job.runtime_name, code, timeoutMs);
-    return res.ok ? res.output : null;
+    if (!res.ok || res.output === null) return null;
+    return redactSensitiveTokens(res.output, [
+      this.env.HF_TOKEN,
+      this.env.SHAMELA_MCP_TOKEN,
+      this.env.GITHUB_TOKEN,
+      this.env.ADMIN_SECRET,
+      this.env.TELEGRAM_BOT_TOKEN,
+      tok.accessToken,
+    ]);
   }
 
   // =========================================================================

@@ -86,6 +86,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       tashkeel: "boolean (default false, CATT/CAMeLBERT-Tashkeel for Arabic slides_ocr/hybrid)",
       analysis_focus: "string (optional VLM focus prompt, e.g. nahwu tables, maps, charts, visual pacing)",
       export_anki: "boolean (default false)",
+      cache_upload_large: "boolean (default false; allow synchronous upload of >2.5 GB model caches on GPU jobs instead of recommending CPU bootstrap_hub)",
       needs_hf_token: "boolean (default false)",
     },
     outputs: [

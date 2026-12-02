@@ -368,6 +368,32 @@ class TestColabRunner(unittest.TestCase):
         self.assertEqual(len(ve_files), 1)
         self.assertTrue(any(u["name"] == "visual_events.json" for u in second))
 
+    def test_upload_cache_bundle_atomic_emits_periodic_heartbeat(self):
+        import time
+
+        dio = self._make_drive("job_hb_cache")
+        src_dir = Path(self.tmp.name) / "hb_cache_src"
+        src_dir.mkdir()
+        (src_dir / "weights.bin").write_bytes(b"x" * 2048)
+
+        orig_compress = dio._compress_dir
+
+        def slow_compress(s_dir, arch_path, proc_ref=None):
+            time.sleep(0.18)
+            orig_compress(s_dir, arch_path, proc_ref=proc_ref)
+
+        dio._compress_dir = slow_compress  # type: ignore[method-assign]
+        beats = []
+        new_id = dio.upload_cache_bundle_atomic(
+            "small_bundle",
+            src_dir,
+            on_heartbeat=lambda msg: beats.append(msg),
+            heartbeat_interval_sec=0.05,
+        )
+        self.assertTrue(new_id.startswith("drv_"))
+        self.assertGreaterEqual(len(beats), 1)
+        self.assertTrue(any("small_bundle" in b for b in beats))
+
 
 if __name__ == "__main__":
     unittest.main()
