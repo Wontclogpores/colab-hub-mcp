@@ -1840,20 +1840,30 @@ import torch
 from faster_whisper import WhisperModel
 
 has_cuda = torch.cuda.is_available()
-emit({"progress_pct": 18, "message": f"Fase 1: Memuat Faster-Whisper large-v3-turbo (cuda={has_cuda})..."})
-model = WhisperModel(
-    "large-v3-turbo",
-    device="cuda" if has_cuda else "cpu",
-    compute_type="float16" if has_cuda else "int8",
-)
 lang_arg = None if language == "auto" else language
 audio_input = load_wav_16k_float32(src_wav)
-segs, info = model.transcribe(audio_input, language=lang_arg, vad_filter=True)
-items = []
-for idx, s in enumerate(segs, start=1):
-    items.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()})
-    if idx % 25 == 0:
-        emit({"progress_pct": 25, "message": f"Fase 1: Mentranskrip segmen #{idx} ({int(s.end)}s)..."})
+
+
+def _transcribe_with(device_name: str, ctype: str):
+    emit({"progress_pct": 18, "message": f"Fase 1: Memuat Faster-Whisper large-v3-turbo (device={device_name}, {ctype})..."})
+    mdl = WhisperModel("large-v3-turbo", device=device_name, compute_type=ctype)
+    segs_iter, _info = mdl.transcribe(audio_input, language=lang_arg, vad_filter=True)
+    out = []
+    for idx, s in enumerate(segs_iter, start=1):
+        out.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()})
+        if idx % 25 == 0:
+            emit({"progress_pct": 25, "message": f"Fase 1: Mentranskrip segmen #{idx} ({int(s.end)}s)..."})
+    return out
+
+
+try:
+    items = _transcribe_with("cuda" if has_cuda else "cpu", "float16" if has_cuda else "int8")
+except RuntimeError as exc:
+    if has_cuda and ("libcublas" in str(exc).lower() or "libcudnn" in str(exc).lower() or "cuda" in str(exc).lower()):
+        emit({"progress_pct": 19, "message": f"Fase 1: Fallback ASR ke CPU int8 karena CUDA lib ({str(exc)[:120]})...", "level": "warn"})
+        items = _transcribe_with("cpu", "int8")
+    else:
+        raise
 
 if diarize and hf_token:
     emit({"progress_pct": 31, "message": "Fase 1: Menjalankan Pyannote speaker diarization..."})
@@ -2009,6 +2019,31 @@ def _restore_partial_visual_events_from_drive(ctx: Any, visual_events_path: Path
     return False
 
 
+def _build_cuda_ld_library_path(venv_python: Path, base_env: Dict[str, str]) -> str:
+    """Discover pip-installed nvidia/*/lib directories inside the venv and system packages for CTranslate2/CUDA."""
+    lib_dirs: List[str] = []
+    search_roots = [
+        venv_python.parent.parent / "lib",
+        Path("/usr/local/lib"),
+    ]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for nv_lib in root.glob("python*/site-packages/nvidia/*/lib"):
+            if nv_lib.is_dir():
+                lib_dirs.append(str(nv_lib))
+        for nv_lib in root.glob("python*/dist-packages/nvidia/*/lib"):
+            if nv_lib.is_dir():
+                lib_dirs.append(str(nv_lib))
+    existing = base_env.get("LD_LIBRARY_PATH", "")
+    if existing:
+        lib_dirs.append(existing)
+    # Preserve order while deduplicating
+    seen: set[str] = set()
+    uniq = [d for d in lib_dirs if d and not (d in seen or seen.add(d))]
+    return os.pathsep.join(uniq)
+
+
 def _sync_bundle_with_local_check(
     ctx: Any,
     bundle_name: str,
@@ -2078,7 +2113,7 @@ def run(ctx: Any) -> None:
         audio_hf_dir = ctx.cache_dir / "hf_audio"
         cache_status["audio_whisper"] = _sync_bundle_with_local_check(ctx, "audio_whisper", audio_hf_dir)
 
-        audio_pkgs = ["faster-whisper"]
+        audio_pkgs = ["faster-whisper", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
         if params["denoise"]:
             audio_pkgs.append("demucs")
         if params["diarize"]:
@@ -2160,6 +2195,9 @@ def run(ctx: Any) -> None:
                 )
                 audio_env = dict(os.environ)
                 audio_env["HF_HOME"] = str(audio_hf_dir)
+                ld_path = _build_cuda_ld_library_path(py_audio, audio_env)
+                if ld_path:
+                    audio_env["LD_LIBRARY_PATH"] = ld_path
                 run_subprocess_with_heartbeat(
                     [str(py_audio), "-c", _AUDIO_SUBPROCESS_SCRIPT, str(audio_cfg)],
                     report_progress=ctx.report_progress,
@@ -2273,6 +2311,9 @@ def run(ctx: Any) -> None:
             vis_cfg_path.write_text(json.dumps(vis_cfg, ensure_ascii=False), encoding="utf-8")
             vis_env = dict(os.environ)
             vis_env["HF_HOME"] = str(vision_hf_dir)
+            vis_ld = _build_cuda_ld_library_path(py_vision, vis_env)
+            if vis_ld:
+                vis_env["LD_LIBRARY_PATH"] = vis_ld
             if ctx.tokens.get("hf_token"):
                 vis_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
             run_subprocess_with_heartbeat(
