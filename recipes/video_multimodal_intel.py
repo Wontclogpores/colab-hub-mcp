@@ -1973,6 +1973,15 @@ BUNDLE_REPO_PREFIXES: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def _fast_link_or_copy(src: str, dst: str) -> str:
+    """Hardlink when on the same filesystem (0.01s for 6GB safetensors), falling back to copy2."""
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
 def stage_bundle_cache_dir(bundle_name: str, hf_root: Path, staging_root: Path) -> Optional[Path]:
     """Filter HF_HOME/hub to only repos belonging to bundle_name so multi-bundle backends never duplicate weights."""
     hub_dir = hf_root / "hub"
@@ -1993,9 +2002,9 @@ def stage_bundle_cache_dir(bundle_name: str, hf_root: Path, staging_root: Path) 
     for src in matched:
         dst = dst_hub / src.name
         if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=_fast_link_or_copy)
         else:
-            shutil.copy2(src, dst)
+            _fast_link_or_copy(str(src), str(dst))
     return staging_root / bundle_name
 
 

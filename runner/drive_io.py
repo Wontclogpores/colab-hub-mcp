@@ -399,8 +399,14 @@ class DriveIO:
                 ["tar", "-I", "zstd -T0 -3", "-cf", str(archive_path), "-C", str(src_dir), "."],
                 check=True,
             )
+        elif os.name == "posix" and (shutil.which("pigz") or shutil.which("gzip")) and shutil.which("tar"):
+            comp = "pigz -1" if shutil.which("pigz") else "gzip -1"
+            subprocess.run(
+                ["tar", "-I", comp, "-cf", str(archive_path), "-C", str(src_dir), "."],
+                check=True,
+            )
         else:
-            with tarfile.open(archive_path, "w:gz") as tf:
+            with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
                 for item in src_dir.iterdir():
                     tf.add(item, arcname=item.name)
 
