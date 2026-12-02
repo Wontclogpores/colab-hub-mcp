@@ -39,6 +39,7 @@ def build_video_format_selector(
         selector = (
             f"bestvideo[vcodec^=avc1][height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={h}]+bestaudio/"
             f"best[height<={h}][ext=mp4]/best[height<={h}]/best"
         )
         return selector, True
@@ -131,6 +132,50 @@ def _probe_yt_metadata(
     return None
 
 
+def _format_ytdlp_error(url: str, returncode: int, stderr: str, stdout: str) -> str:
+    """Extract readable yt-dlp error details and add actionable hints for Colab datacenter IP blocks."""
+    raw = ((stderr or "") + "\n" + (stdout or "")).strip()
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    err_lines = [ln for ln in lines if "ERROR:" in ln]
+    snippet = " | ".join(err_lines[-3:]) if err_lines else " | ".join(lines[-5:])
+    snippet = snippet[:600] if snippet else f"exit code {returncode}"
+
+    low = raw.lower()
+    hint = ""
+    if (
+        "sign in to confirm you're not a bot" in low
+        or "sign in to confirm you’re not a bot" in low
+        or "confirm you're not a bot" in low
+        or "http error 403" in low
+        or "use --cookies" in low
+    ):
+        hint = (
+            " | Saran: IP datacenter Colab sering dibatasi YouTube. "
+            "Ekspor cookies.txt dari browser Anda ke Drive:/Colab-Hub/inbox/cookies.txt lalu kirim ulang dengan "
+            "cookies_drive_id='inbox/cookies.txt' (atau unggah file .mp4 langsung ke inbox/ lalu jalankan video_multimodal_intel)."
+        )
+    elif "requested format is not available" in low:
+        hint = (
+            " | Saran: Format video tidak tersedia untuk filter saat ini; coba ulang dengan quality='bestvideo+bestaudio/best' "
+            "atau prefer_h264=false."
+        )
+    return f"yt-dlp gagal mengunduh {url} (exit {returncode}): {snippet}{hint}"
+
+
+def _resolve_cookies_file(ctx: Any, cookies_id: str) -> Optional[Path]:
+    """Resolve cookies_drive_id whether given as a raw Drive file ID or a relative path like 'inbox/cookies.txt'."""
+    raw = str(cookies_id).strip()
+    if not raw:
+        return None
+    known_areas = ("inbox/", "outputs/", "cache/", "corpora/", "models/", "custom_modules/")
+    if raw.lstrip("/").startswith(known_areas) and hasattr(ctx.drive_io, "resolve_and_download_input"):
+        dl = ctx.drive_io.resolve_and_download_input(raw, ctx.input_dir / "_cookies")
+        return dl[0] if dl else None
+    cookies_file = ctx.input_dir / "cookies.txt"
+    ctx.drive_io.download_file(raw, cookies_file)
+    return cookies_file
+
+
 def run(ctx: Any) -> None:
     urls: List[str] = list(ctx.params.get("urls") or [])
     if not urls:
@@ -145,12 +190,22 @@ def run(ctx: Any) -> None:
     extract_metadata = bool(ctx.params.get("extract_metadata", True))
 
     ctx.report_progress(10, "Menyiapkan environment yt-dlp...")
-    py_bin = ensure_recipe_venv("download_to_drive", packages=["yt-dlp"], system_site_packages=True)
+    try:
+        py_bin = ensure_recipe_venv(
+            "download_to_drive",
+            packages=["yt-dlp[default]"],
+            system_site_packages=True,
+        )
+    except Exception:
+        py_bin = ensure_recipe_venv(
+            "download_to_drive",
+            packages=["yt-dlp"],
+            system_site_packages=True,
+        )
 
-    cookies_file: Path | None = None
+    cookies_file: Optional[Path] = None
     if cookies_id:
-        cookies_file = ctx.input_dir / "cookies.txt"
-        ctx.drive_io.download_file(str(cookies_id), cookies_file)
+        cookies_file = _resolve_cookies_file(ctx, str(cookies_id))
 
     completed_urls = set(ctx.checkpoint.get("completed_urls") or [])
     results: List[Dict[str, Any]] = []
@@ -164,10 +219,15 @@ def run(ctx: Any) -> None:
             f"Mengunduh ({idx + 1}/{len(urls)}): {url[:80]}",
         )
         if mode == "direct" and shutil.which("aria2c"):
-            subprocess.run(
+            res = subprocess.run(
                 ["aria2c", "-x", "8", "-s", "8", "-d", str(ctx.output_dir), url],
-                check=True,
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            if res.returncode != 0:
+                detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-500:]
+                raise RuntimeError(f"aria2c gagal mengunduh {url} (exit {res.returncode}): {detail}")
         else:
             if extract_metadata:
                 meta = _probe_yt_metadata(py_bin, url, cookies_file)
@@ -196,7 +256,11 @@ def run(ctx: Any) -> None:
             if cookies_file and cookies_file.exists():
                 cmd.extend(["--cookies", str(cookies_file)])
             cmd.append(url)
-            subprocess.run(cmd, check=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    _format_ytdlp_error(url, res.returncode, res.stderr or "", res.stdout or "")
+                )
 
         completed_urls.add(url)
         results.append({"url": url, "mode": mode, "status": "downloaded"})

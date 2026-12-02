@@ -994,6 +994,46 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertIn("strictly in English", omni_cfg["visual_prompt"])
         self.assertIn("audio_cues", omni_cfg["visual_prompt"])
 
+    def test_download_to_drive_surfaces_ytdlp_stderr_and_resolves_relative_cookies_path(self):
+        ctx, _, _ = make_ctx(
+            self.tmp_path / "dl_err",
+            params={
+                "urls": ["https://www.youtube.com/watch?v=7AFxtH5-SUM"],
+                "mode": "video",
+                "cookies_drive_id": "inbox/cookies.txt",
+                "extract_metadata": False,
+            },
+        )
+        resolved_calls = []
+
+        def fake_resolve(drive_input, dst_dir):
+            resolved_calls.append(drive_input)
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            p = dst_dir / "cookies.txt"
+            p.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            return [p]
+
+        ctx.drive_io.resolve_and_download_input = fake_resolve
+
+        def fake_fail_run(cmd, **kwargs):
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="ERROR: [youtube] 7AFxtH5-SUM: Sign in to confirm you're not a bot. Use --cookies",
+            )
+
+        with (
+            mock.patch.object(download_to_drive, "ensure_recipe_venv", return_value=Path("/fake/py")),
+            mock.patch.object(download_to_drive.subprocess, "run", side_effect=fake_fail_run),
+        ):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                download_to_drive.run(ctx)
+
+        self.assertEqual(resolved_calls, ["inbox/cookies.txt"])
+        msg = str(err_ctx.exception)
+        self.assertIn("Sign in to confirm you're not a bot", msg)
+        self.assertIn("cookies_drive_id", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
