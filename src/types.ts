@@ -32,6 +32,7 @@ export type TgActionType =
   | "quick_run_config"
   | "quick_run_confirm"
   | "stop_all_confirm"
+  | "compute_pref_set"
   | "oauth_state";
 
 export interface Env {

@@ -107,7 +107,7 @@ Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 63 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 68 test Vitest + dry-run)
 npm ci
 npm run check
 

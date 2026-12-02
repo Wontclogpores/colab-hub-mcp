@@ -6,9 +6,15 @@ import type {
   SqlStorageLike,
   TxRunner,
 } from "../types";
+import { profileToPool } from "../types";
 import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
+import {
+  extractJobFallbackPolicy,
+  getComputePrefs,
+  getNextFallbackProfile,
+} from "./compute_prefs";
 import { appendJobLog, pruneStorage } from "./schema";
 import { runTelegramAndRemindersStep } from "./notifications";
 import { getPipelineStages, resolveStageDriveInput } from "./pipeline";
@@ -164,6 +170,7 @@ export class OrchestratorCore {
         isError: false,
         data: {
           available_profiles: specs.available_profiles,
+          compute_prefs: getComputePrefs(this.sql),
           stale: specs.stale,
           oauth_connected: tok.ok,
           oauth_note: tok.ok ? undefined : tok.message,
@@ -400,9 +407,11 @@ export class OrchestratorCore {
     args: Record<string, unknown>,
     now: number
   ): Promise<McpToolResult> {
+    const prefs = getComputePrefs(this.sql);
     const validated = validateAndNormalizeSubmission(args, {
       defaultMaxRuntimeMinutes: Number(this.env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
       hasHfToken: Boolean(this.env.HF_TOKEN),
+      defaultGpuPref: prefs.default_gpu,
     });
 
     if (!validated.ok) {
@@ -1031,15 +1040,49 @@ export class OrchestratorCore {
       return;
     }
 
-    // Resolve Colab runtime spec
+    // Resolve Colab runtime spec (with optional automatic step-down fallback)
+    const fallbackPolicy = extractJobFallbackPolicy(
+      job.params_json,
+      getComputePrefs(this.sql).fallback_policy
+    );
     const specRes = await this.colab.resolveRuntimeSpec(job.gpu_profile, tok.accessToken, this.sql, now);
     if (!specRes.ok) {
+      const nextProfile = getNextFallbackProfile(
+        job.gpu_profile,
+        job.recipe,
+        fallbackPolicy,
+        specRes.available_profiles
+      );
+      if (nextProfile) {
+        const msg = `⚠️ ${job.gpu_profile.toUpperCase()} tidak tersedia → fallback otomatis ke ${nextProfile.toUpperCase()}...`;
+        this.sql.exec(
+          `UPDATE jobs
+           SET gpu_profile = ?, pool = ?, request_id = ?, provision_attempts = 0,
+               next_provision_at = ?, progress_msg = ?, tg_notify_pending = 1
+           WHERE id = ? AND status = 'queued'`,
+          nextProfile,
+          profileToPool(nextProfile),
+          crypto.randomUUID(),
+          now,
+          msg,
+          job.id
+        );
+        appendJobLog(
+          this.sql,
+          job.id,
+          "warn",
+          `Fallback otomatis: ${job.gpu_profile} tidak tersedia -> ${nextProfile} (policy=${fallbackPolicy})`,
+          now
+        );
+        return;
+      }
       this.sql.exec(
         `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ?`,
         now,
         specRes.message,
         job.id
       );
+      appendJobLog(this.sql, job.id, "error", specRes.message.slice(0, 400), now);
       cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
       return;
     }
@@ -1073,11 +1116,13 @@ export class OrchestratorCore {
         );
         return;
       }
+      const fallbackProfile = getNextFallbackProfile(job.gpu_profile, job.recipe, fallbackPolicy);
+      const maxRetriesOnCurrent = fallbackProfile ? 2 : 3;
       if (created.authExpired) {
         this.sql.exec(`UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`, now);
         this.sql.exec(`UPDATE jobs SET status = 'awaiting_auth', tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`, job.id);
         await this.maybeSendReauthAlert("OAuth kedaluwarsa saat create_runtime");
-      } else if (created.retryable && nextAttempt < 3) {
+      } else if (created.retryable && nextAttempt < maxRetriesOnCurrent) {
         this.sql.exec(
           `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
           now + provisionBackoffMs(nextAttempt),
@@ -1088,7 +1133,28 @@ export class OrchestratorCore {
           this.sql,
           job.id,
           "warn",
-          `Provision attempt ${nextAttempt}/3 gagal sementara: ${created.message.slice(0, 300)}`,
+          `Provision attempt ${nextAttempt}/${maxRetriesOnCurrent} gagal sementara: ${created.message.slice(0, 300)}`,
+          now
+        );
+      } else if (fallbackProfile) {
+        const msg = `⚠️ ${job.gpu_profile.toUpperCase()} sibuk → fallback otomatis ke ${fallbackProfile.toUpperCase()}...`;
+        this.sql.exec(
+          `UPDATE jobs
+           SET status = 'queued', gpu_profile = ?, pool = ?, request_id = ?,
+               provision_attempts = 0, next_provision_at = ?, progress_msg = ?, tg_notify_pending = 1
+           WHERE id = ? AND status = 'starting'`,
+          fallbackProfile,
+          profileToPool(fallbackProfile),
+          crypto.randomUUID(),
+          now + 2_000,
+          msg,
+          job.id
+        );
+        appendJobLog(
+          this.sql,
+          job.id,
+          "warn",
+          `Fallback otomatis setelah ${job.gpu_profile} sibuk (${created.message.slice(0, 160)}) -> ${fallbackProfile} (policy=${fallbackPolicy})`,
           now
         );
       } else {

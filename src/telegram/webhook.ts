@@ -9,6 +9,16 @@ import type {
 import { isValidGpuProfile } from "../types";
 import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { getAuthRow, getPoolOccupancy } from "../do/scheduler";
+import {
+  formatDefaultGpuLabel,
+  formatFallbackPolicyLabel,
+  getComputePrefs,
+  isValidDefaultGpuPref,
+  isValidFallbackPolicy,
+  setComputePrefs,
+  type DefaultGpuPref,
+  type FallbackPolicy,
+} from "../do/compute_prefs";
 import { getCuUsageSummary, setCuBaseline } from "../do/cu_ledger";
 import {
   cancelJobState,
@@ -101,11 +111,13 @@ async function renderMainMenu(
     .exec<{ c: number }>(`SELECT COUNT(*) as c FROM jobs WHERE status IN ('queued', 'awaiting_auth')`)
     .one().c;
   const authTxt = formatOAuthStatus(deps.sql, nowMs);
+  const prefs = getComputePrefs(deps.sql);
 
   const text =
     `🎛️ <b>Colab-Hub Control Center</b>\n` +
     `• Pool: <b>GPU ${occ.gpu}/${env.MAX_CONCURRENT_GPU}</b> | <b>CPU ${occ.cpu}/${env.MAX_CONCURRENT_CPU}</b>\n` +
     `• Antrian/Tertunda: <b>${queued}</b>\n` +
+    `• Hardware: <b>${escapeHtml(formatDefaultGpuLabel(prefs.default_gpu))}</b> | Fallback: <b>${escapeHtml(formatFallbackPolicyLabel(prefs.fallback_policy))}</b>\n` +
     `• Google OAuth: ${authTxt}`;
 
   const keyboard: InlineButton[][] = [
@@ -117,7 +129,10 @@ async function renderMainMenu(
       makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
       makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
     ],
-    [makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs)],
+    [
+      makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs),
+      makeNavBtn(deps.sql, "🎛️ GPU & Fallback", "gpu", nowMs),
+    ],
     [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
   ];
 
@@ -243,10 +258,12 @@ async function renderInboxList(
     text += `\n<i>Inbox kosong. Upload PDF/audio/dataset ke folder Colab-Hub/inbox di Google Drive.</i>`;
   } else {
     text += `\nPilih file untuk dijalankan cepat:`;
+    const prefs = getComputePrefs(deps.sql);
     for (const f of files.slice(0, 10)) {
       const isFolder = f.mimeType === "application/vnd.google-apps.folder";
       const prefix = isFolder ? "📁 " : "📄 ";
       const inferred = inferRecipeFromFilename(f.name, f.mimeType);
+      const initialGpu = prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile;
       const tok = createTgAction(deps.sql, {
         action_type: "quick_run_preview",
         payload: {
@@ -254,7 +271,7 @@ async function renderInboxList(
           name: f.name,
           mime_type: f.mimeType,
           recipe: inferred.recipe,
-          gpu_profile: inferred.gpu_profile,
+          gpu_profile: initialGpu,
         },
         one_time: false,
         ttl_ms: 900_000,
@@ -487,6 +504,71 @@ async function renderCuDashboard(
   );
 }
 
+async function renderComputePrefs(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number,
+  banner?: string
+): Promise<void> {
+  const prefs = getComputePrefs(deps.sql);
+  const makePrefBtn = (
+    label: string,
+    active: boolean,
+    patch: { default_gpu?: DefaultGpuPref; fallback_policy?: FallbackPolicy }
+  ): InlineButton => {
+    const tok = createTgAction(deps.sql, {
+      action_type: "compute_pref_set",
+      payload: patch,
+      one_time: false,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    return { text: truncateLabel(active ? `✓ ${label}` : label, 30), callback_data: `a:${tok}` };
+  };
+
+  const lines: string[] = [];
+  if (banner) {
+    lines.push(banner, "");
+  }
+  lines.push(`🎛️ <b>Pengaturan GPU/CPU &amp; Fallback Otomatis</b>`);
+  lines.push(`• Default Hardware: <b>${escapeHtml(formatDefaultGpuLabel(prefs.default_gpu))}</b>`);
+  lines.push(`• Mode Fallback: <b>${escapeHtml(formatFallbackPolicyLabel(prefs.fallback_policy))}</b>`);
+  lines.push(
+    "",
+    `<b>Prioritas:</b> Prompt eksplisit di Gemini <b>&gt;</b> Setting Telegram ini <b>&gt;</b> Default Recipe.`,
+    `<b>Keamanan CU:</b> Fallback <b>hanya turun tingkat</b> (A100 → L4 → T4), tidak pernah auto-upgrade ke GPU lebih mahal.`,
+    "",
+    `<i>Tip cepat: bisa juga ketik <code>/gpu t4</code>, <code>/gpu l4</code>, <code>/gpu auto</code>, atau <code>/gpu strict</code>.</i>`
+  );
+
+  const keyboard: InlineButton[][] = [
+    [
+      makePrefBtn("🤖 Auto", prefs.default_gpu === "auto", { default_gpu: "auto" }),
+      makePrefBtn("CPU", prefs.default_gpu === "cpu", { default_gpu: "cpu" }),
+      makePrefBtn("CPU-HR", prefs.default_gpu === "cpu_highram", { default_gpu: "cpu_highram" }),
+    ],
+    [
+      makePrefBtn("T4", prefs.default_gpu === "t4", { default_gpu: "t4" }),
+      makePrefBtn("L4", prefs.default_gpu === "l4", { default_gpu: "l4" }),
+      makePrefBtn("A100", prefs.default_gpu === "a100", { default_gpu: "a100" }),
+    ],
+    [
+      makePrefBtn("⬇️ Smart GPU", prefs.fallback_policy === "smart_gpu", {
+        fallback_policy: "smart_gpu",
+      }),
+      makePrefBtn("🔄 + CPU", prefs.fallback_policy === "step_down_cpu", {
+        fallback_policy: "step_down_cpu",
+      }),
+      makePrefBtn("🔒 Strict", prefs.fallback_policy === "strict", {
+        fallback_policy: "strict",
+      }),
+    ],
+    [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
+  ];
+
+  await deps.tg.upsertMenuMessage(lines.join("\n"), keyboard, { forceNew, nowMs });
+}
+
 async function renderStopAllConfirm(
   deps: TelegramWebhookDeps,
   forceNew: boolean,
@@ -553,6 +635,45 @@ export async function handleTelegramWebhook(
         await renderMainMenu(env, deps, true, nowMs);
       } else if (cmd === "/status") {
         await renderActiveJobs(deps, true, nowMs);
+      } else if (cmd === "/gpu") {
+        const arg1 = (parts[1] ?? "").toLowerCase();
+        const arg2 = (parts[2] ?? "").toLowerCase();
+        if (!arg1) {
+          await renderComputePrefs(deps, true, nowMs);
+        } else if (arg1 === "fallback" && isValidFallbackPolicy(arg2)) {
+          const saved = setComputePrefs(deps.sql, { fallback_policy: arg2 }, nowMs);
+          await renderComputePrefs(
+            deps,
+            true,
+            nowMs,
+            `✅ <b>Mode fallback diubah ke:</b> ${escapeHtml(formatFallbackPolicyLabel(saved.fallback_policy))}`
+          );
+        } else if (isValidFallbackPolicy(arg1)) {
+          const saved = setComputePrefs(deps.sql, { fallback_policy: arg1 }, nowMs);
+          await renderComputePrefs(
+            deps,
+            true,
+            nowMs,
+            `✅ <b>Mode fallback diubah ke:</b> ${escapeHtml(formatFallbackPolicyLabel(saved.fallback_policy))}`
+          );
+        } else {
+          const normGpu = arg1 === "cpu-hr" || arg1 === "cpuhr" ? "cpu_highram" : arg1;
+          if (isValidDefaultGpuPref(normGpu)) {
+            const saved = setComputePrefs(deps.sql, { default_gpu: normGpu }, nowMs);
+            await renderComputePrefs(
+              deps,
+              true,
+              nowMs,
+              `✅ <b>Default hardware diubah ke:</b> ${escapeHtml(formatDefaultGpuLabel(saved.default_gpu))}`
+            );
+          } else {
+            await deps.tg.sendReply(
+              `⚠️ <b>Argumen /gpu tidak dikenal.</b>\nPilihan hardware: <code>auto</code>, <code>cpu</code>, <code>cpu_highram</code>, <code>t4</code>, <code>l4</code>, <code>a100</code>\nPilihan fallback: <code>smart_gpu</code>, <code>step_down_cpu</code>, <code>strict</code>\nContoh: <code>/gpu t4</code> atau <code>/gpu strict</code>`,
+              undefined,
+              { nowMs }
+            );
+          }
+        }
       } else if (cmd === "/cu") {
         await renderCuDashboard(deps, true, nowMs);
       } else if (cmd === "/setcu") {
@@ -704,9 +825,24 @@ export async function handleTelegramWebhook(
         else if (view === "inbox") await renderInboxList(deps, false, nowMs);
         else if (view === "history") await renderHistory(deps, false, nowMs);
         else if (view === "cu") await renderCuDashboard(deps, false, nowMs);
+        else if (view === "gpu") await renderComputePrefs(deps, false, nowMs);
         else if (view === "auth") await renderAuthStatus(env, deps, false, nowMs);
         else if (view === "stopall") await renderStopAllConfirm(deps, false, nowMs);
         else await renderMainMenu(env, deps, false, nowMs);
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "compute_pref_set") {
+        const patch: Partial<{ default_gpu: DefaultGpuPref; fallback_policy: FallbackPolicy }> = {};
+        if (isValidDefaultGpuPref(payload.default_gpu)) {
+          patch.default_gpu = payload.default_gpu;
+        }
+        if (isValidFallbackPolicy(payload.fallback_policy)) {
+          patch.fallback_policy = payload.fallback_policy;
+        }
+        setComputePrefs(deps.sql, patch, nowMs);
+        await deps.tg.answerCallbackQuery(cq.id, "Pengaturan GPU/Fallback disimpan.");
+        await renderComputePrefs(deps, false, nowMs);
         return new Response("OK", { status: 200 });
       }
 

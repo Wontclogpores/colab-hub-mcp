@@ -45,8 +45,9 @@ Ketik salah satu slash command berikut di chat bot Telegram Anda:
 
 | Perintah | Fungsi |
 | :--- | :--- |
-| `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, umur OAuth Google hari ke-X/7, tombol **Saldo & Riwayat CU**, dan navigasi). |
+| `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, preferensi hardware/fallback, umur OAuth Google hari ke-X/7, dan navigasi). |
 | `/status` | Daftar semua job aktif & antrian dengan tombol cepat `[📜 Log]` dan `[🛑 Stop]`. |
+| `/gpu` | Membuka panel **Pengaturan GPU/CPU & Fallback Otomatis** (atau ketik cepat mis. `/gpu t4`, `/gpu l4`, `/gpu auto`, `/gpu strict`). |
 | `/cu` | Melihat tier langganan Colab (`get_subscription`), estimasi sisa saldo Compute Units (CU), rekap 7/30 hari, & riwayat pemakaian CU per job terakhir. |
 | `/setcu <angka>` | Mengkalibrasi saldo CU awal sesuai halaman *Resources* Google Colab Anda (mis. `/setcu 95.5`) agar estimasi sisa saldo selalu sinkron. |
 | `/inbox` | **Inbox Quick Run:** menampilkan 10 item terbaru di `Drive:/Colab-Hub/inbox/`. |

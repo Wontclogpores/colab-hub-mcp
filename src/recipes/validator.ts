@@ -1,5 +1,7 @@
 import type { GpuProfile } from "../types";
 import { isValidGpuProfile } from "../types";
+import type { DefaultGpuPref } from "../do/compute_prefs";
+import { isValidFallbackPolicy } from "../do/compute_prefs";
 import { getRecipe } from "./registry";
 
 export const MAX_CUSTOM_CODE_BYTES = 65_536;
@@ -52,7 +54,11 @@ export type SubmissionValidationResult =
  */
 export function validateAndNormalizeSubmission(
   args: Record<string, unknown>,
-  opts: { defaultMaxRuntimeMinutes: number; hasHfToken: boolean }
+  opts: {
+    defaultMaxRuntimeMinutes: number;
+    hasHfToken: boolean;
+    defaultGpuPref?: DefaultGpuPref;
+  }
 ): SubmissionValidationResult {
   const confirmHighCost = args.confirm_high_cost === true;
   const defaultMin = opts.defaultMaxRuntimeMinutes;
@@ -68,6 +74,7 @@ export function validateAndNormalizeSubmission(
           name: jobName,
           recipe: args.recipe,
           gpu_profile: args.gpu_profile,
+          fallback_policy: args.fallback_policy,
           params: args.recipe_params ?? args.params,
           custom_code: args.custom_code,
           needs_hf_token: args.needs_hf_token,
@@ -106,7 +113,15 @@ export function validateAndNormalizeSubmission(
       };
     }
 
-    const rawGpu = typeof s.gpu_profile === "string" ? s.gpu_profile : def.default_gpu_profile;
+    const explicitGpu =
+      typeof s.gpu_profile === "string" && s.gpu_profile.trim()
+        ? s.gpu_profile.trim().toLowerCase()
+        : null;
+    const rawGpu =
+      explicitGpu ??
+      (opts.defaultGpuPref && opts.defaultGpuPref !== "auto"
+        ? opts.defaultGpuPref
+        : def.default_gpu_profile);
     if (!isValidGpuProfile(rawGpu)) {
       return {
         ok: false,
@@ -115,10 +130,23 @@ export function validateAndNormalizeSubmission(
       };
     }
 
-    const params =
+    const rawFallback = s.fallback_policy ?? args.fallback_policy;
+    if (rawFallback !== undefined && rawFallback !== null && !isValidFallbackPolicy(rawFallback)) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: fallback_policy '${String(rawFallback)}' tidak valid. Pilihan: smart_gpu, step_down_cpu, strict.`,
+      };
+    }
+
+    const baseParams =
       s.params && typeof s.params === "object" && !Array.isArray(s.params)
         ? (s.params as Record<string, unknown>)
         : {};
+    const params: Record<string, unknown> =
+      rawFallback !== undefined && rawFallback !== null
+        ? { ...baseParams, _fallback_policy: rawFallback }
+        : baseParams;
     const customCode =
       typeof s.custom_code === "string"
         ? s.custom_code

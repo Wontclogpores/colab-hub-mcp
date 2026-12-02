@@ -647,4 +647,123 @@ describe("Interactive Telegram Control Center", () => {
     // Clipped from calibration timestamp (BASE_NOW+100_000): ~0.93 CU (T4) + ~1.07 CU (L4) = -2.00 CU => ~93.50 CU
     expect(String(cuCmdMsg.body.text)).toContain("93.50 CU");
   });
+
+  it("registers /gpu, handles /gpu panel & inline buttons, and updates default GPU & fallback policy", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+
+    await tg.setupBotWebhookAndCommands("https://hub.workers.dev");
+    const setCmdCall = calls.find((c) => c.method === "setMyCommands");
+    const cmdNames = ((setCmdCall?.body.commands as Array<{ command: string }>) ?? []).map(
+      (c) => c.command
+    );
+    expect(cmdNames).toContain("gpu");
+
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      nowMs: BASE_NOW + 50,
+    };
+
+    // Open /menu -> tap GPU & Fallback button
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/menu" } }),
+      }),
+      env,
+      deps
+    );
+    const menuMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const gpuMenuBtn = (menuMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("GPU & Fallback"));
+    expect(gpuMenuBtn?.callback_data).toBeDefined();
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_gpu_open",
+            data: gpuMenuBtn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      deps
+    );
+    const gpuPanel = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    const panelBtns = (gpuPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    const l4Btn = panelBtns.find((b) => b.text === "L4");
+    const strictBtn = panelBtns.find((b) => b.text.includes("Strict"));
+    expect(l4Btn?.callback_data).toBeDefined();
+    expect(strictBtn?.callback_data).toBeDefined();
+
+    // Tap L4 and Strict
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_set_l4",
+            data: l4Btn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      deps
+    );
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_set_strict",
+            data: strictBtn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      deps
+    );
+    const updatedPanel = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    expect(String(updatedPanel.body.text)).toContain("Default Hardware: <b>L4</b>");
+    expect(String(updatedPanel.body.text)).toContain("Strict (Tanpa Fallback)");
+
+    // Quick text command: /gpu cpu-hr and /gpu step_down_cpu
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 2, chat: { id: 998877 }, text: "/gpu cpu-hr" } }),
+      }),
+      env,
+      deps
+    );
+    expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain("CPU-HR");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 3, chat: { id: 998877 }, text: "/gpu invalid_xyz" } }),
+      }),
+      env,
+      deps
+    );
+    expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain(
+      "Argumen /gpu tidak dikenal"
+    );
+  });
 });

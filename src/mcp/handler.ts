@@ -53,7 +53,7 @@ export const MCP_TOOLS = [
   {
     name: "submit_colab_job",
     description:
-      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. Requires confirm_high_cost: true for a100 or >120 min.",
+      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. If the user explicitly names a GPU/CPU (cpu, cpu_highram, t4, l4, a100), pass gpu_profile; otherwise omit gpu_profile so their Telegram /gpu default or recipe default applies. Optional fallback_policy controls automatic step-down (smart_gpu, step_down_cpu, strict). Requires confirm_high_cost: true for a100 or >120 min.",
     inputSchema: {
       type: "object",
       required: ["name"],
@@ -61,6 +61,7 @@ export const MCP_TOOLS = [
         name: { type: "string" },
         recipe: { type: "string" },
         gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+        fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
         recipe_params: { type: "object" },
         custom_code: { type: "string" },
         needs_hf_token: { type: "boolean" },
@@ -73,11 +74,12 @@ export const MCP_TOOLS = [
           maxItems: 5,
           items: {
             type: "object",
-            required: ["name", "recipe", "gpu_profile"],
+            required: ["name", "recipe"],
             properties: {
               name: { type: "string" },
               recipe: { type: "string" },
               gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+              fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
               params: { type: "object" },
               custom_code: { type: "string" },
               needs_hf_token: { type: "boolean" },

@@ -481,6 +481,7 @@ export class TelegramClient {
       commands: [
         { command: "menu", description: "Buka Colab-Hub Control Center" },
         { command: "status", description: "Status job aktif & antrian" },
+        { command: "gpu", description: "Pilih default GPU/CPU & mode fallback otomatis" },
         { command: "cu", description: "Cek estimasi saldo & riwayat Compute Units" },
         { command: "setcu", description: "Kalibrasi saldo CU awal (mis. /setcu 95.5)" },
         { command: "inbox", description: "Quick Run file dari Drive:/Colab-Hub/inbox" },
