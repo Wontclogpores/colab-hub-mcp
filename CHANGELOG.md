@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to **Colab-Hub MCP** (`Wontclogpores/colab-hub-mcp`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+---
+
+## [1.1.0] — 2026-12-02 (Hardening Batch A & B + Logic Stress Suite)
+
+### Added
+- **Cross-VM Checkpoint Resume (`recipes/video_multimodal_intel.py` — Task A1):**
+  - Added `_persist_checkpoint_file` / `_restore_checkpoint_file` helpers using deduplicated Drive `job_output` uploads for Phase 1 (`segments.json`, `transcript.md`, `transcript.srt`, optional `lecture_deck.apkg`), Phase 2 (`keyframes_index.json`), and Phase 3 (`visual_events.json`).
+  - Phase 2 resume fast-extracts only missing local keyframe JPEGs via `extract_single_frame` so both partial Phase 3 and Phase 4 (`preview_chart.png`, `SUMMARY_FOR_GEMINI.md`) remain intact across fresh VMs.
+  - Phase 3 evaluates `pending_kfs` **before** syncing multi-GB caches or building `/tmp/venv_vision` / `/tmp/venv_omni`, skipping GPU setup completely when all keyframes are already checkpointed.
+- **Shared CUDA Runtime Helpers (`runner/uv_env.py` — Tasks A2 & A3):**
+  - Promoted `build_cuda_ld_library_path(venv_python, base_env)` and `is_cuda_shared_lib_error(exc)` into `runner/uv_env.py` as a single source of truth across all recipes.
+- **Watchdog-Safe Cache Upload Heartbeat & GPU Size-Cap (`runner/drive_io.py`, `recipes/video_multimodal_intel.py`, `src/recipes/registry.ts`, `src/recipes/validator.ts` — Task A4):**
+  - Added optional `on_heartbeat` (`<= 45s`) and chunk progress reporting with immediate `JobRevokedError` termination in `DriveIO.upload_cache_bundle_atomic`.
+  - Added `MAX_GPU_AUTO_CACHE_UPLOAD_BYTES = 2_500_000_000` (~2.5 GB, with hardlink/symlink inode deduplication) and `cache_upload_large` boolean override; oversized GPU cache uploads are skipped (`miss_skipped_large_on_gpu`) with a `bootstrap_hub` CPU (`0.08 CU/jam`) warmup recommendation in `SUMMARY_FOR_GEMINI.md`.
+- **VLM/Omni Output Language Consistency & Deictic Cooldown (`recipes/video_multimodal_intel.py` — Task A5):**
+  - Added `build_visual_prompt(language, analysis_focus, omni)` wired through `VisualBackend.build_subprocess_config` so `scene_summary` and `audio_cues` strictly follow `language` (`en`, `id`, `ar`, `auto`) while keeping `visible_text` verbatim in its original script.
+  - Added `cooldown_sec: float = 6.0` to `extract_deictic_triggers` to prevent repeated lecture cues from exhausting `max_keyframes` early.
+- **Opportunistic `HF_TOKEN` Allowlist & Secret Redaction (`src/do/orchestrator.ts`, `runner/colab_runner.py`, `SECURITY.md` — Task B1):**
+  - Added `OPPORTUNISTIC_HF_TOKEN_RECIPES` (strictly 8 first-party HF recipes: `audio_lecture_pipeline`, `video_multimodal_intel`, `ocr_pdf_to_drive`, `lab_morphology_semantics`, `lab_acoustic_phonetics`, `lab_arudh_stylometry`, `finetune_model`, `bootstrap_hub`) while **strictly excluding `custom_script`** (explicit `needs_hf_token: true` opt-in only).
+  - Added `redact_secrets` in `runner/colab_runner.py` and `redactSensitiveTokens` in `src/do/orchestrator.ts` (including JSON-escaped newline safety) so `hf_token`, `job_secret`, OAuth `ya29.*`, `ghp_*`, `Bearer`, and `X-Job-Secret` values never leak to SQLite logs, `live_tail`, or Telegram.
+- **Extracted Multimodal Worker Modules (`runner/workers/` & `src/colab/bootstrap.ts` — Task B2):**
+  - Extracted inline `<string>` subprocess scripts from `video_multimodal_intel.py` into lintable modules: `runner/workers/video_audio_worker.py`, `runner/workers/video_vision_worker.py`, and `runner/workers/video_omni_worker.py`, downloaded conditionally by `bootstrap.ts` only for `video_multimodal_intel`.
+- **Total Logic Stress Test Suite (`tests/python/test_stress_batch_ab.py`, `tests/orchestrator_mcp.test.ts`, `tests/colab_bootstrap.test.ts`):**
+  - Expanded test coverage to **159 automated tests** (74 Vitest + 85 Python `unittest`), including full `py_compile` audit, 14-recipe token broker allowlist matrix, JSON-escaped log redaction, hardlink inode deduplication, mid-upload revocation, 500-segment deictic cooldown stress, and real subprocess worker tests.
+
+### Fixed
+- **Sibling Recipe Python 3.13 / Surya Drift (`recipes/audio_lecture_pipeline.py`, `recipes/ocr_pdf_to_drive.py`, `recipes/bootstrap_hub.py` — Tasks A2 & A4):**
+  - `audio_lecture_pipeline.py`: bundled `nvidia-cublas-cu12` / `nvidia-cudnn-cu12`, injected `LD_LIBRARY_PATH` & `HF_TOKEN`, added `ffmpeg` 16kHz mono WAV pre-conversion + `wave`/`numpy` decoding (bypassing PyAV 16+), fixed `language="auto"`, and narrowed CUDA fallback to shared-lib errors only.
+  - `ocr_pdf_to_drive.py`: replaced broken `surya.scripts.ocr_text --langs` CLI with the `FoundationPredictor` + `inspect.signature` Python API adaptor, `pypdfium2` PDF page rendering, Markdown + JSON output generation, and `MODEL_CACHE_DIR` / `LD_LIBRARY_PATH` wiring.
+  - `bootstrap_hub.py`: updated `WARM_CACHE_SPECS["surya"]` (`kind: "surya_datalab"`) to warm `surya-ocr>=0.14.0,<0.18.0` Datalab S3 checkpoints directly into `MODEL_CACHE_DIR` (`surya_models/`), aligned with `video_multimodal_intel.py` and `ocr_pdf_to_drive.py`.
+- **Narrowed CUDA → CPU `int8` Fallback (Task A3):** Removed overly broad `"cuda"` substring check so `CUDA out of memory`, `OOM`, and `device-side assert` fail fast instead of silently burning GPU Compute Units on CPU fallback.
+
+---
+
+## [1.0.2] — 2026-12-02 (Video Multimodal Intel, Colab Py3.13 & Fast Cache Compression)
+
+### Added
+- **`video_multimodal_intel` Recipe (`d983789`, `95fe03b`):** Isolated multi-venv multimodal video pipeline (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) supporting `slides_ocr`, `scene_vlm`, `hybrid`, and `omni` (`Qwen2.5-Omni-7B` on L4/A100), 3-layer VFR-safe smart keyframe sampling, temporal alignment, and UTF-8/Arabic-safe 58 KB summary capping.
+- **`download_to_drive` Enhancements (`95fe03b`):** Default 720p H.264/MP4 selector (`max_height`, `prefer_h264`) and `yt_metadata.json` extraction (chapters, heatmap, subtitles).
+- **Telegram `/gpu` Selector & Safe Step-Down Fallback (`2bbefe6`):** Added `/gpu` hardware preference, `fallback_policy` (`smart_gpu`, `step_down_cpu`, `strict`), and CUDA/high-VRAM step-down guards (`compute_prefs.ts`, `validator.ts`).
+- **Fast Cache Compression & Hardlink Staging (`d983789`):** Enabled `pigz -1` / `gzip -1` fallback compression in `runner/drive_io.py` and `os.link` hardlink staging in `video_multimodal_intel.py`.
+
+### Fixed
+- **Colab Python 3.13 Compatibility (`0f1b811`, `9e2384c`, `921eae8`, `282b7cf`):** Pinned `surya-ocr>=0.14.0,<0.18.0` for local PyTorch inference, allowed PyAV 15+/16+ wheels, captured `uv pip` stderr, added stdlib `wave + numpy` WAV decoding, and bundled `nvidia-cublas-cu12` / `nvidia-cudnn-cu12`.
+
+---
+
+## [1.0.0] — 2026-12-01 (Wave 1 & Wave 2 Initial Production Release)
+
+### Added
+- **Control Plane (`src/`):** Cloudflare Workers Free Plan + SQLite Durable Object (`JobOrchestratorDO`), 8 anti-timeout Streamable HTTP MCP tools, Telegram Interactive Control Center with live job cards, `/cu` + `/setcu` CU ledger, and Day-6 / mid-job HTTP `503` Google OAuth rescue.
+- **All 13 Wave 1 + Wave 2 Recipes (`recipes/`, `runner/`):** `bootstrap_hub`, `shamela_bulk_export`, `download_to_drive`, `ocr_pdf_to_drive`, `audio_lecture_pipeline`, `custom_script`, `data_crunch`, `publish_document`, `lab_morphology_semantics`, `lab_acoustic_phonetics`, `lab_arudh_stylometry`, `media_restore_upscale`, and `finetune_model`.
+- **Contract & Security Tests (`tests/`):** Cross-layer TS ↔ Python recipe schema parity tests, Shamela MCP contract tests, anti-zombie teardown race tests, and `SECURITY.md` threat model.

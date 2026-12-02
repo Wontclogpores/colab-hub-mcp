@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `T4` / `L4` / `A100`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~215 KiB raw / ~51 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (145 automated tests: 73 Vitest + 72 Python `unittest` including TS ↔ Python schema & golden external MCP contract tests, plus live Colab Pro pipeline verification including `data_crunch` producing `output.parquet`, `report.pdf`, and Telegram `preview_chart.png`).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~218 KiB raw / ~52 KiB gzip, ~3–6 ms startup) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**159 automated tests:** 74 Vitest + 85 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
 
 ---
 
@@ -71,7 +71,7 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 | **Anti-Zombie GPU Teardown & Pool Caps** | Strict FIFO pool limits (`1 GPU` + `2 CPU`) count active + `pending_delete` runtimes and block downstream pipeline stages (`PARENT_STAGE_READY_SQL`) until parent `delete_runtime` finishes cleanly. Guards against post-`await` cancel races (`starting` vs `cancelling`), enforces 3m startup & 10m heartbeat watchdogs + hard kill switch, and logs provision retries into `job_logs`. | [src/do/scheduler.ts](src/do/scheduler.ts), [src/do/pipeline.ts](src/do/pipeline.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
 | **Cost, Calibration & Contract Guards** | High-cost requests (`a100` or `max_runtime_minutes > 120`) require `confirm_high_cost: true`, plus Telegram `/gpu` default hardware & safe step-down fallback (`smart_gpu`, `step_down_cpu`, `strict` — never auto-upgrades), `/cu` + `/setcu <balance>` CU ledger calibration, and cross-layer/external MCP contract tests in CI. | [src/recipes/validator.ts](src/recipes/validator.ts), [src/do/compute_prefs.ts](src/do/compute_prefs.ts), [src/do/cu_ledger.ts](src/do/cu_ledger.ts), [tests/contract_recipes.test.ts](tests/contract_recipes.test.ts) |
 | **Mid-Job OAuth Rescue (7-Day Gmail Cycle)** | Personal `@gmail.com` Testing-mode OAuth tokens expire every 7 days. Colab-Hub sends a proactive Day-6 Telegram reminder even when idle, pauses queued jobs in `awaiting_auth`, and returns HTTP `503 google_reauth_required` (vs `401` revocation) so long-running Colab VMs pause up to 15 min for 1-click re-auth instead of losing work. | [src/auth/google.ts](src/auth/google.ts), [runner/drive_io.py](runner/drive_io.py) |
-| **Zero Secret Leaks Inside Ephemeral VMs** | Per-job `job_secret` is hashed (SHA-256) in SQLite; `colab_runner.py` immediately `unlink()`s `/tmp/job_config.json`; `custom_script.py` scrubs Worker/runner secrets from subprocess `env`; double-tap Telegram actions consume atomic one-time tokens inside `transactionSync()`. | [runner/colab_runner.py](runner/colab_runner.py), [recipes/custom_script.py](recipes/custom_script.py), [SECURITY.md](SECURITY.md) |
+| **Zero Secret Leaks & Opportunistic HF Allowlist** | Per-job `job_secret` is hashed (SHA-256) in SQLite; `colab_runner.py` immediately `unlink()`s `/tmp/job_config.json` and scrubs `hf_token`, `job_secret`, OAuth `ya29.*`, `Bearer`, and `X-Job-Secret` headers from every webhook & `live_tail`; token broker injects `HF_TOKEN` opportunistically only for an explicit 8-recipe first-party HF allowlist (**strictly excluding `custom_script`**); `custom_script.py` strips Worker/runner secrets; double-tap Telegram actions consume atomic one-time tokens inside `transactionSync()`. | [src/do/orchestrator.ts](src/do/orchestrator.ts), [runner/colab_runner.py](runner/colab_runner.py), [recipes/custom_script.py](recipes/custom_script.py), [SECURITY.md](SECURITY.md) |
 | **Battle-Tested Production Edge Fixes** | Live deployment surfaced and permanently fixed: `workerd` `globalThis.fetch` binding (`Illegal invocation`), RFC 6265bis `Path=/` requirement on `__Host-oauth_state` cookies, live `colaboratory.googleapis.com/mcp` nested `runtime.runtimeSpec` & `execute_code.runtime` schemas, `BOOTSTRAP_OK` stdout verification, and custom `ColabHubRunner/1.0` `User-Agent` for Cloudflare `*.workers.dev` edge filtering. | [src/auth/google.ts](src/auth/google.ts), [src/colab/client.ts](src/colab/client.ts), [runner/colab_runner.py](runner/colab_runner.py) |
 
 ---
@@ -95,7 +95,7 @@ All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Zone 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Isolated multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) multimodal video analysis: `Faster-Whisper large-v3-turbo` ASR + 3-layer VFR-safe smart keyframe sampler (scene + heartbeat + AR/ID/EN deictic triggers) + pluggable backend (`slides_ocr` Surya + optional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B on L4/A100) + temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). Blocks unsafe CPU/T4 step-down per visual mode. |
+| **Zone 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Isolated multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) with extracted `runner/workers/video_{audio,vision,omni}_worker.py`: `Faster-Whisper large-v3-turbo` ASR + 3-layer VFR-safe smart keyframe sampler (scene + heartbeat + 6s-cooldown AR/ID/EN deictic triggers) + pluggable backend (`slides_ocr` Surya `>=0.14,<0.18` + optional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B on L4/A100) with language-locked VLM/Omni prompts, true cross-VM checkpoint resume, 2.5 GB GPU auto-cache upload guard (`cache_upload_large` override), and temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). |
 | | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
@@ -134,7 +134,8 @@ sequenceDiagram
 
 | Document | Contents |
 | :--- | :--- |
-| **[SECURITY.md](SECURITY.md)** | Threat model, secret isolation controls, CSRF/auth invariants, payload caps, and vulnerability reporting. |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history, Batch A & B hardening changes, and Py3.13 / multimodal fixes. |
+| **[SECURITY.md](SECURITY.md)** | Threat model, secret isolation controls, opportunistic `HF_TOKEN` allowlist, log redaction, CSRF/auth invariants, and vulnerability reporting. |
 | **[docs/SETUP.md](docs/SETUP.md)** *(ID)* | End-to-end deployment guide (GitHub, Google Cloud OAuth + Colab/Drive APIs, BotFather, `wrangler secret put`, `wrangler deploy`, 1-click Telegram setup, Gemini Chat URL). |
 | **[docs/USAGE.md](docs/USAGE.md)** *(ID)* | Daily workflows, Gemini Chat prompts by Zone, CPU→GPU multi-stage pipelines, Telegram `/menu` & `/inbox` Quick Run, checkpoint resume, and 7-day OAuth cycle. |
 | **[docs/MCP_API.md](docs/MCP_API.md)** *(ID)* | Complete reference for all 8 anti-timeout MCP tools, Streamable HTTP JSON-RPC 2.0 compliance, and Worker HTTP/webhook routes. |
@@ -151,11 +152,11 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 73 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 74 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 
-# 2. Run the Python runner, all 14 recipe tests, and Shamela MCP contract tests (72 tests)
+# 2. Run the Python runner, all 14 recipe tests, Shamela MCP contracts, and Batch A/B stress suite (85 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

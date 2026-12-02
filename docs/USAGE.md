@@ -19,8 +19,9 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
   *(Untuk analisis serentak video + isyarat akustik/intonasi/musik/pacing dengan Qwen2.5-Omni-7B, gunakan `visual_mode: 'omni'` di GPU `l4` atau `a100`.)*
 - **Pipeline 2 Tahap Hemat Compute Units (CPU → GPU):**
   > "Jalankan pipeline 2 tahap: Tahap 1 pakai CPU untuk `download_to_drive` link YouTube kajian ini (`mode: 'video'`, `max_height: 720`, `extract_metadata: true`), lalu Tahap 2 otomatis pakai GPU `l4` untuk `video_multimodal_intel` (`visual_mode: 'hybrid'`) dari hasil Tahap 1 (`$PREV_OUTPUT`)."
-- **Pre-warm Cache `.tar.zst` Model Visi/VLM/Omni (Opsional Hari-0):**
-  > "Jalankan `bootstrap_hub` di CPU dengan `warm_caches: ['surya', 'qwen25_vl_4bit', 'qwen25_omni_7b']` agar bobot OCR, Qwen2.5-VL 4-bit, dan Qwen2.5-Omni-7B tersimpan atomik di `Drive:/Colab-Hub/cache/`."
+- **Pre-warm Cache `.tar.zst` Model Visi/VLM/Omni (Hemat CU di Profil CPU `0.08 CU/jam`):**
+  > "Jalankan `bootstrap_hub` di CPU dengan `warm_caches: ['surya', 'qwen25_vl_4bit', 'qwen25_omni_7b']` agar bobot Surya (`MODEL_CACHE_DIR`), Qwen2.5-VL 4-bit, dan Qwen2.5-Omni-7B tersimpan atomik di `Drive:/Colab-Hub/cache/`."
+  *(Catatan: Pada job GPU `video_multimodal_intel`, auto-upload cache >2,5 GB otomatis dilewati agar tidak membuang CU — kecuali Anda menyetel `cache_upload_large: true` — dan akan mencetak rekomendasi warmup `bootstrap_hub` di `SUMMARY_FOR_GEMINI.md`. Resume checkpoint lintas-VM juga langsung melompati Fase 1/2/3 yang sudah selesai tanpa membangun ulang venv atau mengunduh ulang cache.)*
 
 ### Zona 2 — OCR Kitab Arab & Manuskrip
 - **OCR kitab cetak multi-kolom / RTL (Surya / Marker):**

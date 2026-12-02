@@ -30,7 +30,7 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~42 KiB gzip)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~52 KiB gzip)"]
         Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
         DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (145 test: 73 Vitest + 72 Python `unittest`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**159 test:** 74 Vitest + 85 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -78,7 +78,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
-| **Zona 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Analisis video multimodal terisolasi multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`): `Faster-Whisper large-v3-turbo` + sampler keyframe 3-lapis VFR-safe (scene + heartbeat + deictic trigger AR/ID/EN) + pluggable backend (`slides_ocr` Surya + opsional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B di L4/A100) + temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). Memblokir step-down CPU/T4 yang tidak aman per mode visual. |
+| **Zona 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Analisis video multimodal terisolasi multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) dengan modul worker terekstrak (`runner/workers/video_{audio,vision,omni}_worker.py`): `Faster-Whisper large-v3-turbo` + sampler keyframe 3-lapis VFR-safe (scene + heartbeat + deictic trigger AR/ID/EN ber-cooldown 6s) + pluggable backend (`slides_ocr` Surya `>=0.14,<0.18` + opsional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B di L4/A100) dengan konsistensi bahasa output VLM/Omni, resume checkpoint lintas-VM, guard auto-upload cache GPU 2.5 GB (`cache_upload_large`), dan temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). |
 | | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
@@ -94,11 +94,12 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | Dokumen | Isi |
 | :--- | :--- |
 | **[README.md](README.md)** | Ringkasan flagship berbahasa Inggris untuk audiens global. |
-| **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, batas payload, dan pelaporan kerentanan. |
+| **[CHANGELOG.md](CHANGELOG.md)** | Riwayat rilis, hardening Batch A & B, serta perbaikan Py3.13 / multimodal. |
+| **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, allowlist oportunistik `HF_TOKEN`, redaksi log, batas payload, dan pelaporan kerentanan. |
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
 | **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 8 MCP tool, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
-| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 13 recipe (Wave 1 + Wave 2), `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
+| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 14 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |
 | **[Wave 2 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave2.md)** | Rencana implementasi TDD bertahap Wave 2 (`2A → 2B → 2C`). |
@@ -108,11 +109,11 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 73 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 74 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (72 test: runner + reporting + 14 recipe + kontrak Shamela MCP)
+# 2. Jalankan pengujian Python (85 test: runner + reporting + 14 recipe + kontrak Shamela MCP + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

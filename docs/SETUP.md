@@ -94,7 +94,7 @@ npx wrangler secret put TELEGRAM_CHAT_ID
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 
 # === OPSIONAL (sesuai kebutuhan) ===
-npx wrangler secret put HF_TOKEN           # Wajib jika memakai pyannote speaker diarization / model gated HF
+npx wrangler secret put HF_TOKEN           # Wajib utk model gated (pyannote diarize / needs_hf_token: true); otomatis mempercepat unduhan HF Hub utk allowlist 8 resep first-party (tidak pernah disuntikkan ke custom_script tanpa opt-in)
 npx wrangler secret put SHAMELA_MCP_URL    # URL endpoint resmi Shamela MCP
 npx wrangler secret put SHAMELA_MCP_TOKEN  # Jika server Shamela membutuhkan Bearer token
 npx wrangler secret put GITHUB_TOKEN       # Wajib HANYA jika repositori GitHub ini Private

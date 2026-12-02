@@ -21,7 +21,7 @@
 ## 2. Daftar Lengkap 8 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`)*
-Mengembalikan katalog 13 recipe (6 aktif Wave 1 + 7 roadmap Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan.
+Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan.
 - **Parameter:**
   - `zone?: "media" | "docs" | "turats" | "ai"`
   - `recipe?: string`
@@ -43,11 +43,12 @@ Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = fals
 Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
-  - `recipe: string` — salah satu recipe Wave 1 (`bootstrap_hub`, `shamela_bulk_export`, `download_to_drive`, `ocr_pdf_to_drive`, `audio_lecture_pipeline`, `custom_script`)
+  - `recipe: string` — salah satu dari 14 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
   - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "l4" | "a100"`
-  - `recipe_params?: object`
+  - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/CPU atau `scene_vlm`/`hybrid` ke CPU)
+  - `recipe_params?: object` (mis. `cache_upload_large: true` pada `video_multimodal_intel` untuk override batas auto-upload cache 2,5 GB di GPU)
   - `custom_code?: string` — wajib jika `recipe = "custom_script"` (maks **64 KB**)
-  - `needs_hf_token?: boolean` — otomatis `true` jika `audio_lecture_pipeline` dengan `diarize: true` (fail-fast jika secret `HF_TOKEN` belum disetel)
+  - `needs_hf_token?: boolean` — otomatis `true` untuk model gated (`diarize: true` di `audio_lecture_pipeline`/`video_multimodal_intel`, fail-fast bila `HF_TOKEN` kosong); untuk resep first-party HF non-gated, token broker menginjeksi `HF_TOKEN` secara oportunistik bila tersedia (**tidak pernah** untuk `custom_script` tanpa opt-in eksplisit)
   - `drive_input?: string` — Drive ID, URL `drive.google.com`, atau path relatif (`"inbox/file.pdf"`)
   - `output_subpath?: string` — subfolder kustom di bawah `Colab-Hub/outputs/` (mendukung nested path seperti `"turats/run1"`)
   - `max_runtime_minutes?: number` — dibatasi `5..360`, default `90`
@@ -67,7 +68,7 @@ Mengambil log tersimpan di DO SQLite (maks 100 entri terakhir per job).
 - **Parameter:**
   - `job_id: string` *(wajib)*
   - `limit?: number` (default `30`, maks `100`)
-  - `live_tail?: boolean` — jika `true` dan job sedang `running`, mengambil 40 baris terakhir `/tmp/job.log` lewat `execute_code` dengan hard timeout `AbortController` 5 detik (fallback bersih ke log SQLite jika sibuk).
+  - `live_tail?: boolean` — jika `true` dan job sedang `running`, mengambil 40 baris terakhir `/tmp/job.log` lewat `execute_code` dengan hard timeout `AbortController` 5 detik dan redaksi secret otomatis (`redactSensitiveTokens`), dengan fallback bersih ke log SQLite jika sibuk.
 
 ### 7. `read_job_summary` *(Latensi: `~400 ms`)*
 Membaca `SUMMARY_FOR_GEMINI.md` langsung via `jobs.summary_file_id` menggunakan Drive API `Range: bytes=0-65535` (maks 64 KB). Jika job gagal tanpa file ringkasan, otomatis mengembalikan `error_msg` + 20 baris log terakhir dari SQLite.
@@ -95,4 +96,4 @@ Kontrol terpadu untuk pembatalan dan pelanjutan dari checkpoint:
 | `GET /auth/google/callback` | Cookie + atomic DB CSRF `state` | Menukar `code`, memvalidasi `refresh_token` + kedua scope (`colaboratory`, `drive`), mempromosikan job `awaiting_auth` → `queued`. |
 | `POST /api/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `TELEGRAM_CHAT_ID` | Interactive Telegram Control Center (selalu membalas `200 OK` pasca-auth). |
 | `POST /api/jobs/:id/webhook` | `X-Job-Secret` (SHA-256) | Menerima event `started`, `progress`, `heartbeat`, `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
-| `POST /api/jobs/:id/tokens` | `X-Job-Secret` (SHA-256) | Broker token ephemeral Drive (+ opsional `hf_token` / `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |
+| `POST /api/jobs/:id/tokens` | `X-Job-Secret` (SHA-256) | Broker token ephemeral Drive (+ `hf_token` strict/oportunistik khusus allowlist 8 resep first-party HF, **bukan** `custom_script` kecuali opt-in, serta opsional `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |
