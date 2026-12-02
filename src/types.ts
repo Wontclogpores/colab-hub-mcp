@@ -1,4 +1,5 @@
-export type GpuProfile = "cpu" | "cpu_highram" | "t4" | "l4" | "a100";
+export const GPU_PROFILES = ["cpu", "cpu_highram", "t4", "l4", "a100"] as const;
+export type GpuProfile = (typeof GPU_PROFILES)[number];
 export type PoolType = "cpu" | "gpu";
 
 export type JobStatus =
@@ -181,13 +182,7 @@ export function profileToPool(profile: GpuProfile): PoolType {
 }
 
 export function isValidGpuProfile(value: string): value is GpuProfile {
-  return (
-    value === "cpu" ||
-    value === "cpu_highram" ||
-    value === "t4" ||
-    value === "l4" ||
-    value === "a100"
-  );
+  return (GPU_PROFILES as readonly string[]).includes(value);
 }
 
 export const TERMINAL_STATUSES: ReadonlySet<JobStatus> = new Set([

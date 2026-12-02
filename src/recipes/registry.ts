@@ -47,7 +47,6 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "Faster-Whisper large-v3-turbo transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
     params_schema: {
-      source_url: "string (optional if drive_input provided)",
       language: "string (default 'ar')",
       denoise: "boolean (default false)",
       diarize: "boolean (default false, requires HF_TOKEN)",
@@ -162,10 +161,11 @@ export const RECIPES: readonly RecipeDefinition[] = [
     params_schema: {
       source: "'shamela_mcp' | 'openiti' | 'drive_dump' (default 'shamela_mcp')",
       book_ids: "string[] (optional)",
-      query: "string (optional)",
       max_pages: "number (default 300)",
+      max_pages_per_book: "number (optional, default max_pages / book_ids.length)",
+      start_page: "number (default 1)",
       formats: "('jsonl' | 'parquet' | 'markdown' | 'obsidian' | 'epub')[] (default ['jsonl', 'markdown'])",
-      embed_bge_m3: "boolean (default false, recommends t4)",
+      preserve_citations: "boolean (default true)",
     },
     outputs: [
       "corpus.jsonl / .parquet",
@@ -303,6 +303,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       max_seq_len: "number (default 2048)",
       eval_split: "number (default 0.05)",
       overwrite: "boolean (default false, fail fast if models/<model_name>/ non-empty)",
+      allow_cpu_smoke: "boolean (default false, bypasses CUDA check for CI/smoke tests)",
       needs_hf_token: "boolean (default false, set true for gated HF models)",
     },
     outputs: ["adapter in Drive:/Colab-Hub/models/<model_name>/", "training_metrics.json", "preview_chart.png (loss curve)", "SUMMARY_FOR_GEMINI.md"],

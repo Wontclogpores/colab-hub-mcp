@@ -19,7 +19,7 @@ RECIPE_META = {
     "name": "lab_arudh_stylometry",
     "zone": "turats",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "cpu",
 }
 
 MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")

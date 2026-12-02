@@ -12,7 +12,7 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id",
 };
 
-const MCP_TOOLS = [
+export const MCP_TOOLS = [
   {
     name: "list_capabilities",
     description:

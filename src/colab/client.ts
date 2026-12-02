@@ -465,4 +465,26 @@ export class ColabClient {
       .filter(Boolean);
     return { ok: true, runtimes: names };
   }
+
+  async getSubscription(
+    accessToken: string
+  ): Promise<{ ok: true; tier: string; raw: unknown } | { ok: false; authExpired?: boolean; message: string }> {
+    const res = await this.callTool(accessToken, "get_subscription", {}, 5_000);
+    if (!res.ok) {
+      return { ok: false, authExpired: res.code === "auth_expired", message: res.message };
+    }
+    const obj = (res.data && typeof res.data === "object" ? res.data : {}) as Record<string, unknown>;
+    const rawTier = String(
+      obj.subscriptionTier ??
+        obj.subscription_tier ??
+        obj.tier ??
+        (typeof res.data === "string" ? res.data : "")
+    ).toUpperCase();
+    let tier = "Unknown";
+    if (rawTier.includes("PRO_PLUS")) tier = "Colab Pro+";
+    else if (rawTier.includes("PRO")) tier = "Colab Pro";
+    else if (rawTier.includes("FREE")) tier = "Colab Free";
+    else if (rawTier) tier = rawTier;
+    return { ok: true, tier, raw: res.data };
+  }
 }

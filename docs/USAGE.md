@@ -45,8 +45,10 @@ Ketik salah satu slash command berikut di chat bot Telegram Anda:
 
 | Perintah | Fungsi |
 | :--- | :--- |
-| `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, umur OAuth Google hari ke-X/7, dan tombol navigasi). |
+| `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, umur OAuth Google hari ke-X/7, tombol **Saldo & Riwayat CU**, dan navigasi). |
 | `/status` | Daftar semua job aktif & antrian dengan tombol cepat `[📜 Log]` dan `[🛑 Stop]`. |
+| `/cu` | Melihat tier langganan Colab (`get_subscription`), estimasi sisa saldo Compute Units (CU), rekap 7/30 hari, & riwayat pemakaian CU per job terakhir. |
+| `/setcu <angka>` | Mengkalibrasi saldo CU awal sesuai halaman *Resources* Google Colab Anda (mis. `/setcu 95.5`) agar estimasi sisa saldo selalu sinkron. |
 | `/inbox` | **Inbox Quick Run:** menampilkan 10 item terbaru di `Drive:/Colab-Hub/inbox/`. |
 | `/stopall` | **Darurat:** membuka layar konfirmasi 1-tap untuk mematikan semua GPU aktif, antrian, dan job `awaiting_auth`. |
 | `/auth` | Cek umur token Google (siklus 7 hari) dan dapatkan tombol **Re-Auth 1-Klik**. |
@@ -58,10 +60,10 @@ Setiap job memiliki **kartu pesan tersendiri** (terpisah dari pesan `/menu`, seh
   - `[📜 Live Log]` — kirim balasan baru berisi 40 baris terakhir `/tmp/job.log` dari Colab (batas 4 detik, fallback otomatis ke SQLite log).
   - `[🛑 Stop Job]` — batalkan job secara asinkron dan langsung jadwalkan `delete_runtime`.
 - **Saat Selesai (`completed`):**
-  - Kartu menampilkan durasi total, daftar file output + ukuran, tombol `[📂 Buka Drive]`, dan `[📄 Lihat Ringkasan]` (mengirim balasan baru ≤ 3.500 karakter tanpa menghapus kartu).
+  - Kartu menampilkan durasi total, estimasi pemakaian (`~X.XX CU`), daftar file output + ukuran, tombol `[📂 Buka Drive]`, dan `[📄 Lihat Ringkasan]` (mengirim balasan baru ≤ 3.500 karakter tanpa menghapus kartu).
   - Jika job menghasilkan `preview_chart.png` (≤ 1,5 MB), bot otomatis mengirim gambar grafik lewat `sendPhoto` langsung ke chat Anda.
 - **Saat Gagal / Timeout / Dibatalkan:**
-  - Muncul tombol `[🔁 Resume Checkpoint]` untuk melanjutkan dari item terakhir di `_checkpoint.json` pada folder Drive yang sama, plus `[📜 Lihat Log Error]`.
+  - Kartu menampilkan durasi + estimasi pemakaian (`~X.XX CU`), tombol `[🔁 Resume Checkpoint]` untuk melanjutkan dari item terakhir di `_checkpoint.json` pada folder Drive yang sama, plus `[📜 Lihat Log Error]`.
 
 ### Inbox Quick Run (Tanpa Membuka Gemini)
 1. Upload PDF atau MP3 ke `Drive:/Colab-Hub/inbox/` dari HP/laptop.

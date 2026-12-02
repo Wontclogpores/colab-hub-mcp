@@ -1,0 +1,294 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { createMockSqlStorage, type MockDoSqlite } from "./helpers/sqlite_do";
+import { initSchema } from "../src/do/schema";
+import { computeNextAlarmAt, pickNextEligibleJob } from "../src/do/scheduler";
+import { applyColabWebhook, enqueueSubmission, resumeJobState } from "../src/do/state";
+import {
+  cascadeBlockedByFailure,
+  getPipelineStages,
+  resolveStageDriveInput,
+  unblockDownstreamStages,
+} from "../src/do/pipeline";
+import {
+  computeStageNeedsHfToken,
+  MAX_CUSTOM_CODE_BYTES,
+  MAX_PARAMS_JSON_BYTES,
+  validateAndNormalizeSubmission,
+} from "../src/recipes/validator";
+import { OrchestratorCore } from "../src/do/orchestrator";
+import type { Env, JobLogRow, JobRow } from "../src/types";
+
+const BASE_NOW = 1_700_000_000_000;
+const CAPS = { gpu: 1, cpu: 2 };
+
+function seedValidOAuth(store: MockDoSqlite) {
+  store.sql.exec(
+    `INSERT OR REPLACE INTO oauth_tokens
+     (provider, access_token, refresh_token, expires_at, refresh_token_issued_at, auth_state, reauth_warned_at, reauth_alerted_at, scopes, updated_at)
+     VALUES ('google', 'at_valid', 'rt_valid', ?, ?, 'valid', NULL, NULL, 'colaboratory drive', ?)`,
+    BASE_NOW + 3_600_000,
+    BASE_NOW,
+    BASE_NOW
+  );
+}
+
+function makeEnv(): Env {
+  return {
+    ORCHESTRATOR: {} as DurableObjectNamespace,
+    MCP_PATH_SECRET: "mcp_sec",
+    ADMIN_SECRET: "admin_sec",
+    GOOGLE_CLIENT_ID: "gid",
+    GOOGLE_CLIENT_SECRET: "gsec",
+    TELEGRAM_BOT_TOKEN: "tg_tok",
+    TELEGRAM_CHAT_ID: "12345",
+    TELEGRAM_WEBHOOK_SECRET: "tg_wh",
+    HF_TOKEN: "hf_tok",
+    SHAMELA_MCP_URL: "https://mcp.shamela.ws/mcp",
+    RECIPE_REPO_RAW_URL: "https://raw.githubusercontent.com/o/r/main",
+    MAX_CONCURRENT_GPU: "1",
+    MAX_CONCURRENT_CPU: "2",
+    DEFAULT_MAX_RUNTIME_MINUTES: "90",
+    CACHE_HF_TO_DRIVE: "true",
+  };
+}
+
+describe("Recipe Validator & Pipeline Module", () => {
+  let store: MockDoSqlite;
+
+  beforeEach(() => {
+    store = createMockSqlStorage();
+    initSchema(store.sql);
+  });
+
+  it("validates recipes, sizes, HF_TOKEN, GPU profiles, and high-cost confirmation", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    const unknown = validateAndNormalizeSubmission({ recipe: "does_not_exist" }, opts);
+    expect(unknown.ok).toBe(false);
+    expect(unknown.ok === false && unknown.isError).toBe(true);
+
+    const tooMany = validateAndNormalizeSubmission(
+      { stages: Array.from({ length: 6 }, () => ({ recipe: "data_crunch" })) },
+      opts
+    );
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.ok === false && tooMany.isError).toBe(true);
+
+    const badGpu = validateAndNormalizeSubmission(
+      { recipe: "data_crunch", gpu_profile: "h100" },
+      opts
+    );
+    expect(badGpu.ok).toBe(false);
+
+    const emptyCustom = validateAndNormalizeSubmission(
+      { recipe: "custom_script", custom_code: "   " },
+      opts
+    );
+    expect(emptyCustom.ok).toBe(false);
+
+    const bigCustom = validateAndNormalizeSubmission(
+      { recipe: "custom_script", custom_code: "x".repeat(MAX_CUSTOM_CODE_BYTES + 1) },
+      opts
+    );
+    expect(bigCustom.ok).toBe(false);
+
+    const bigParams = validateAndNormalizeSubmission(
+      { recipe: "data_crunch", params: { blob: "a".repeat(MAX_PARAMS_JSON_BYTES + 10) } },
+      opts
+    );
+    expect(bigParams.ok).toBe(false);
+
+    const missingHf = validateAndNormalizeSubmission(
+      { recipe: "audio_lecture_pipeline", params: { diarize: true } },
+      opts
+    );
+    expect(missingHf.ok).toBe(false);
+    expect(computeStageNeedsHfToken({ recipe: "audio_lecture_pipeline", params: { diarize: true } })).toBe(true);
+
+    const highCostPrompt = validateAndNormalizeSubmission(
+      { recipe: "finetune_model", gpu_profile: "a100", max_runtime_minutes: 180 },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: true }
+    );
+    expect(highCostPrompt.ok).toBe(false);
+    expect(highCostPrompt.ok === false && highCostPrompt.isError).toBe(false);
+
+    const confirmed = validateAndNormalizeSubmission(
+      {
+        name: "Fine Tune",
+        recipe: "finetune_model",
+        gpu_profile: "a100",
+        max_runtime_minutes: 180,
+        confirm_high_cost: true,
+      },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: true }
+    );
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) {
+      expect(confirmed.stages[0]!.gpu_profile).toBe("a100");
+      expect(confirmed.stages[0]!.max_runtime_minutes).toBe(180);
+    }
+  });
+
+  it("blocks cross-pool Stage 1 until Stage 0 completes AND finishes runtime teardown (regression for job_vsCv5RN8 -> job_uxIqFd5p)", () => {
+    seedValidOAuth(store);
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      {
+        name: "Shamela then Morphology",
+        stages: [
+          {
+            name: "Extract Shamela",
+            recipe: "shamela_bulk_export",
+            gpu_profile: "cpu",
+            params: { source: "shamela_mcp", book_ids: ["23018"] },
+          },
+          {
+            name: "Morphology T4",
+            recipe: "lab_morphology_semantics",
+            gpu_profile: "t4",
+            params: {},
+          },
+        ],
+      },
+      BASE_NOW
+    );
+
+    const [stage0, stage1] = sub.jobs;
+    expect(stage0!.pool).toBe("cpu");
+    expect(stage1!.pool).toBe("gpu");
+
+    // Stage 0 completes on Colab -> runtime enters 2s pending_delete grace
+    store.sql.exec(
+      `UPDATE jobs
+       SET status = 'running', runtime_name = 'runtimes/r-cpu-0', runtime_cleanup_state = 'active',
+           drive_output_folder_id = 'fld_out_0'
+       WHERE id = ?`,
+      stage0!.id
+    );
+    applyColabWebhook(
+      store.sql,
+      store.tx,
+      stage0!.id,
+      { event: "completed", summary_file_id: "sum_0" },
+      BASE_NOW + 10_000
+    );
+
+    // Isolate teardown scheduling check (TG card delivery already triggered)
+    store.sql.exec(`UPDATE jobs SET tg_notify_pending = 0`);
+
+    // During teardown window, even though GPU pool occupancy is 0, Stage 1 MUST WAIT!
+    expect(pickNextEligibleJob(store.sql, BASE_NOW + 11_000, CAPS)).toBeNull();
+    // Alarm is scheduled for Stage 0's pending_delete cleanup at +12_000, not immediate GPU provision
+    expect(computeNextAlarmAt(store.sql, BASE_NOW + 10_500, CAPS)).toBe(BASE_NOW + 12_000);
+
+    // Once delete_runtime marks Stage 0 'deleted', Stage 1 immediately becomes eligible
+    store.sql.exec(
+      `UPDATE jobs SET runtime_cleanup_state = 'deleted' WHERE id = ?`,
+      stage0!.id
+    );
+    const eligible = pickNextEligibleJob(store.sql, BASE_NOW + 13_000, CAPS);
+    expect(eligible?.id).toBe(stage1!.id);
+
+    // resolveStageDriveInput expands $PREV_OUTPUT to parent's Drive output folder ID
+    const resolved = resolveStageDriveInput(store.sql, eligible!);
+    expect(resolved).toBe("fld_out_0");
+    expect(getPipelineStages(store.sql, sub.pipeline_id!).map((r) => r.id)).toEqual([
+      stage0!.id,
+      stage1!.id,
+    ]);
+  });
+
+  it("supports cascadeBlockedByFailure and unblockDownstreamStages helpers", () => {
+    seedValidOAuth(store);
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      {
+        name: "Relay",
+        stages: [
+          { name: "S0", recipe: "data_crunch", gpu_profile: "cpu", params: {} },
+          { name: "S1", recipe: "publish_document", gpu_profile: "cpu", params: {} },
+        ],
+      },
+      BASE_NOW
+    );
+    const [s0, s1] = sub.jobs;
+    expect(cascadeBlockedByFailure(store.sql, sub.pipeline_id, 0)).toBe(1);
+    expect(store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", s1!.id).one().status).toBe(
+      "blocked_by_failure"
+    );
+    expect(unblockDownstreamStages(store.sql, sub.pipeline_id, 0)).toBe(1);
+    expect(store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", s1!.id).one().status).toBe("queued");
+    expect(s0!.stage_index).toBe(0);
+  });
+
+  it("persists createRuntime retry & failure reasons into job_logs across resume", async () => {
+    seedValidOAuth(store);
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "LogTest", recipe: "lab_morphology_semantics", gpu_profile: "t4", params: {} },
+      BASE_NOW
+    );
+    const job = sub.jobs[0]!;
+
+    let currentNow = BASE_NOW + 1000;
+    const core = new OrchestratorCore(
+      makeEnv(),
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.example.workers.dev",
+      async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("googleapis.com/drive/v3/files")) {
+          // ensureDriveFolders or create folder
+          if (url.includes("q=")) {
+            return Response.json({ files: [{ id: "fld_any", webViewLink: "https://drive/fld_any" }] });
+          }
+          return Response.json({ id: "fld_out", webViewLink: "https://drive/fld_out" });
+        }
+        if (url.includes("colaboratory.googleapis.com/mcp")) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: "1",
+              error: { code: -32000, message: "RESOURCE_EXHAUSTED: T4 quota temporarily busy" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return Response.json({ ok: true });
+      },
+      () => currentNow
+    );
+
+    await core.runAlarmTick();
+    const afterAttempt1 = store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", job.id).one();
+    expect(afterAttempt1.status).toBe("queued");
+
+    const logs = store.sql
+      .exec<JobLogRow>("SELECT * FROM job_logs WHERE job_id = ? ORDER BY ts ASC", job.id)
+      .toArray();
+    expect(logs.some((l) => l.level === "warn" && l.message.includes("RESOURCE_EXHAUSTED"))).toBe(true);
+
+    // Exhaust retries (provision_attempts=2 -> attempt 3 fails permanently) and then resume
+    store.sql.exec(
+      `UPDATE jobs SET provision_attempts = 2, next_provision_at = ? WHERE id = ?`,
+      BASE_NOW + 20_000,
+      job.id
+    );
+    currentNow = BASE_NOW + 25_000;
+    await core.runAlarmTick();
+    const failedJob = store.sql.exec<JobRow>("SELECT * FROM jobs WHERE id = ?", job.id).one();
+    expect(failedJob.status).toBe("failed");
+
+    const res = resumeJobState(store.sql, store.tx, job.id, BASE_NOW + 30_000);
+    expect(res.ok).toBe(true);
+    const allLogs = store.sql
+      .exec<JobLogRow>("SELECT * FROM job_logs WHERE job_id = ? ORDER BY ts ASC", job.id)
+      .toArray();
+    expect(allLogs.some((l) => l.level === "error" && l.message.includes("Provision gagal permanen"))).toBe(true);
+  });
+});

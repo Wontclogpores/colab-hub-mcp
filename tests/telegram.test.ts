@@ -513,4 +513,138 @@ describe("Interactive Telegram Control Center", () => {
     expect(String(previewCall?.body.text)).toContain("shamela_bulk_export");
     expect(String(previewCall?.body.text)).toContain("GPU: <b>CPU</b>");
   });
+
+  it("renders CU estimates on terminal job cards, registers /cu + /setcu, and serves CU dashboard + calibration", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+
+    // 1. Setup commands registers /cu and /setcu
+    const setupRes = await tg.setupBotWebhookAndCommands("https://hub.workers.dev");
+    expect(setupRes.ok).toBe(true);
+    const setCmdCall = calls.find((c) => c.method === "setMyCommands");
+    const cmdNames = ((setCmdCall?.body.commands as Array<{ command: string }>) ?? []).map(
+      (c) => c.command
+    );
+    expect(cmdNames).toContain("cu");
+    expect(cmdNames).toContain("setcu");
+
+    // 2. Terminal job cards show ~X.XX CU estimate when started & finished exist
+    const completedJob = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "OCR Kitab", recipe: "ocr_pdf_to_drive", gpu_profile: "t4", params: {} },
+      BASE_NOW
+    ).jobs[0]!;
+    store.sql.exec(
+      `UPDATE jobs SET status = 'completed', started_at = ?, finished_at = ? WHERE id = ?`,
+      BASE_NOW + 1000,
+      BASE_NOW + 1_801_000,
+      completedJob.id
+    );
+    const doneRow = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, completedJob.id).one();
+    await tg.upsertJobCard(doneRow, BASE_NOW + 2_000_000);
+    expect(String(calls.at(-1)?.body.text)).toContain("~0.98 CU");
+
+    const failedJob = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "Fail L4", recipe: "media_restore_upscale", gpu_profile: "l4", params: {} },
+      BASE_NOW + 10
+    ).jobs[0]!;
+    store.sql.exec(
+      `UPDATE jobs SET status = 'failed', error_msg = 'OOM', started_at = ?, finished_at = ? WHERE id = ?`,
+      BASE_NOW + 1000,
+      BASE_NOW + 901_000,
+      failedJob.id
+    );
+    const failRow = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, failedJob.id).one();
+    await tg.upsertJobCard(failRow, BASE_NOW + 2_000_000);
+    expect(String(calls.at(-1)?.body.text)).toContain("~1.21 CU");
+
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      getColabSubscription: async () => ({ ok: true, tier: "Colab Pro" }),
+      nowMs: BASE_NOW + 2_000_000,
+    };
+
+    // 3. Main menu shows Saldo & Riwayat CU button and callback navigates to CU dashboard
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/menu" } }),
+      }),
+      env,
+      deps
+    );
+    const menuMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const cuBtn = (menuMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Saldo & Riwayat CU"));
+    expect(cuBtn?.callback_data).toBeDefined();
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_cu",
+            data: cuBtn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      deps
+    );
+    const cuNavMsg = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    expect(String(cuNavMsg.body.text)).toContain("Colab Pro");
+    expect(String(cuNavMsg.body.text)).toContain("Belum dikalibrasi");
+    expect(String(cuNavMsg.body.text)).toContain("OCR Kitab");
+
+    // 4. /setcu abc returns validation hint
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 2, chat: { id: 998877 }, text: "/setcu abc" } }),
+      }),
+      env,
+      deps
+    );
+    const errMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    expect(String(errMsg.body.text)).toContain("Format kalibrasi tidak valid");
+
+    // 5. /setcu 95,5 calibrates baseline and shows remaining CU on /cu
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 3, chat: { id: 998877 }, text: "/setcu 95,5" } }),
+      }),
+      env,
+      { ...deps, nowMs: BASE_NOW + 100_000 }
+    );
+    const setOkMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    expect(String(setOkMsg.body.text)).toContain("95.50 CU");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 4, chat: { id: 998877 }, text: "/cu" } }),
+      }),
+      env,
+      deps
+    );
+    const cuCmdMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    expect(String(cuCmdMsg.body.text)).toContain("Estimasi Sisa Saldo");
+    // Clipped from calibration timestamp (BASE_NOW+100_000): ~0.93 CU (T4) + ~1.07 CU (L4) = -2.00 CU => ~93.50 CU
+    expect(String(cuCmdMsg.body.text)).toContain("93.50 CU");
+  });
 });

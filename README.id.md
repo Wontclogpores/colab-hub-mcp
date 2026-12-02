@@ -107,11 +107,11 @@ Seluruh **13 recipe** (6 Wave 1 + 7 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 50 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 63 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (51 test: runner + reporting + 13 recipe Wave 1 & Wave 2)
+# 2. Jalankan pengujian Python (55 test: runner + reporting + 13 recipe + kontrak Shamela MCP)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

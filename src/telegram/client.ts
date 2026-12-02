@@ -1,4 +1,5 @@
 import type { Env, JobRow, ResultFileMeta, SqlStorageLike } from "../types";
+import { estimateJobCu } from "../do/cu_ledger";
 import { createTgAction } from "../do/state";
 
 export interface InlineButton {
@@ -35,7 +36,7 @@ function capText(input: string, maxLen = 4000): string {
   return chars.slice(0, Math.max(1, maxLen - 20)).join("") + "\n… (terpotong)";
 }
 
-function formatDuration(startedAt: number | null, endMs: number): string {
+export function formatDuration(startedAt: number | null, endMs: number): string {
   if (!startedAt) return "-";
   const sec = Math.max(0, Math.floor((endMs - startedAt) / 1000));
   const m = Math.floor(sec / 60);
@@ -283,10 +284,15 @@ export class TelegramClient {
         .map((f) => `  • ${escapeHtml(f.name)} (${formatBytes(f.size_bytes)})`)
         .join("\n");
 
+      const cuBadge =
+        job.started_at !== null && job.finished_at !== null
+          ? ` | 💳 <code>~${estimateJobCu(job, nowMs).toFixed(2)} CU</code>`
+          : "";
+
       const text =
         `✅ <b>Selesai — ${safeName}</b>\n` +
         `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code>\n` +
-        `• GPU: <b>${gpuUpper}</b> | Durasi: ${dur}\n` +
+        `• GPU: <b>${gpuUpper}</b> | Durasi: ${dur}${cuBadge}\n` +
         (files.length > 0 ? `• Output (${files.length} file):\n${fileLines}` : `• Status: ${safeProgress}`);
 
       const row1: InlineButton[] = [];
@@ -308,10 +314,14 @@ export class TelegramClient {
             ? "Timeout"
             : "Gagal";
       const err = escapeHtml((job.error_msg ?? job.progress_msg ?? "-").slice(0, 400));
+      const cuBadge =
+        job.started_at !== null && job.finished_at !== null
+          ? ` | 💳 <code>~${estimateJobCu(job, nowMs).toFixed(2)} CU</code>`
+          : "";
       const text =
         `${icon} <b>${label} — ${safeName}</b>\n` +
         `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code> | GPU: <b>${gpuUpper}</b>\n` +
-        `• Durasi: ${dur}\n` +
+        `• Durasi: ${dur}${cuBadge}\n` +
         `• Keterangan: ${err}`;
 
       const row1: InlineButton[] = [
@@ -471,6 +481,8 @@ export class TelegramClient {
       commands: [
         { command: "menu", description: "Buka Colab-Hub Control Center" },
         { command: "status", description: "Status job aktif & antrian" },
+        { command: "cu", description: "Cek estimasi saldo & riwayat Compute Units" },
+        { command: "setcu", description: "Kalibrasi saldo CU awal (mis. /setcu 95.5)" },
         { command: "inbox", description: "Quick Run file dari Drive:/Colab-Hub/inbox" },
         { command: "stopall", description: "Darurat: matikan semua GPU & antrian" },
         { command: "auth", description: "Cek status OAuth Google & link Re-Auth 1-klik" },

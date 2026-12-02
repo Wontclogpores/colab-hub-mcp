@@ -1,0 +1,81 @@
+{
+  "tool": "shamela_open",
+  "valid_request": {
+    "jsonrpc": "2.0",
+    "id": "shamela-1",
+    "method": "tools/call",
+    "params": {
+      "name": "shamela_open",
+      "arguments": {
+        "book_id": 23018,
+        "page_id": 1
+      }
+    }
+  },
+  "valid_response_page_1": {
+    "jsonrpc": "2.0",
+    "id": "shamela-1",
+    "result": {
+      "isError": false,
+      "structuredContent": {
+        "text": "هذا باب علم ما الكلم من العربية فالكلم اسم وفعل وحرف جاء لمعنى ليس باسم ولا فعل",
+        "citation": {
+          "markdown": "[الكتاب لسيبويه (١/ ٣)](https://shamela.ws/book/23018/1)"
+        },
+        "navigation": {
+          "next_page_id": 2
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "هذا باب علم ما الكلم من العربية فالكلم اسم وفعل وحرف جاء لمعنى ليس باسم ولا فعل"
+        }
+      ]
+    }
+  },
+  "valid_response_page_2": {
+    "jsonrpc": "2.0",
+    "id": "shamela-2",
+    "result": {
+      "isError": false,
+      "structuredContent": {
+        "text": "فالاسم رجل وفرس وحائط وأما الفعل فأمثلة أخذت من لفظ أحداث الأسماء",
+        "citation": {
+          "markdown": "[الكتاب لسيبويه (١/ ٤)](https://shamela.ws/book/23018/2)"
+        },
+        "navigation": {
+          "next_page_id": null
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "فالاسم رجل وفرس وحائط وأما الفعل فأمثلة أخذت من لفظ أحداث الأسماء"
+        }
+      ]
+    }
+  },
+  "invalid_arguments_error_response": {
+    "jsonrpc": "2.0",
+    "id": "shamela-bad",
+    "result": {
+      "isError": true,
+      "structuredContent": {
+        "ok": false,
+        "error": "invalid_arguments",
+        "details": [
+          { "path": ["book_id"], "message": "Input should be a valid integer" },
+          { "path": ["page_id"], "message": "Field required" },
+          { "path": ["page"], "message": "Extra inputs are not permitted" }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"ok\":false,\"error\":\"invalid_arguments\",\"details\":[{\"path\":[\"book_id\"],\"message\":\"Input should be a valid integer\"},{\"path\":[\"page_id\"],\"message\":\"Field required\"},{\"path\":[\"page\"],\"message\":\"Extra inputs are not permitted\"}]}"
+        }
+      ]
+    }
+  }
+}

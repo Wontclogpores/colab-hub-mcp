@@ -1,5 +1,4 @@
 import type {
-  GpuProfile,
   JobRow,
   ResultFileMeta,
   SqlStorageLike,
@@ -9,21 +8,13 @@ import type {
 } from "../types";
 import { isTerminalStatus, profileToPool } from "../types";
 import { randomBase62 } from "../utils/crypto";
+import { computeStageNeedsHfToken, type StageSubmitInput } from "../recipes/validator";
+import { cascadeBlockedByFailure, unblockDownstreamStages } from "./pipeline";
 import { appendJobLog } from "./schema";
 import { isGoogleAuthValid } from "./scheduler";
 
-export interface StageSubmitInput {
-  name: string;
-  recipe: string;
-  gpu_profile: GpuProfile;
-  params?: Record<string, unknown>;
-  custom_code?: string;
-  needs_hf_token?: boolean;
-  needs_shamela_creds?: boolean;
-  drive_input?: string | null;
-  output_subpath?: string;
-  max_runtime_minutes?: number;
-}
+export { cascadeBlockedByFailure };
+export type { StageSubmitInput };
 
 export interface SubmissionInput extends Partial<StageSubmitInput> {
   name: string;
@@ -110,12 +101,13 @@ export function enqueueSubmission(
       if (s.recipe === "custom_script" && typeof s.custom_code === "string") {
         mergedParams.custom_code = s.custom_code;
       }
-      const needsHf =
-        s.needs_hf_token === true ||
-        mergedParams.needs_hf_token === true ||
-        (s.recipe === "audio_lecture_pipeline" && mergedParams.diarize === true)
-          ? 1
-          : 0;
+      const needsHf = computeStageNeedsHfToken({
+        recipe: s.recipe,
+        needs_hf_token: s.needs_hf_token === true,
+        params: mergedParams,
+      })
+        ? 1
+        : 0;
       const needsShamela =
         s.needs_shamela_creds === true ||
         (s.recipe === "shamela_bulk_export" &&
@@ -181,26 +173,6 @@ export function enqueueSubmission(
       auth_warning: !authValid,
     };
   });
-}
-
-export function cascadeBlockedByFailure(
-  sql: SqlStorageLike,
-  pipelineId: string | null,
-  stageIndex: number
-): number {
-  if (!pipelineId) return 0;
-  const res = sql.exec(
-    `UPDATE jobs
-     SET status = 'blocked_by_failure',
-         progress_msg = 'Tertahan karena tahap sebelumnya gagal/dibatalkan',
-         tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE tg_notify_pending END
-     WHERE pipeline_id = ?
-       AND stage_index > ?
-       AND status IN ('queued', 'awaiting_auth')`,
-    pipelineId,
-    stageIndex
-  );
-  return res.rowsWritten;
 }
 
 export interface CancelResult {
@@ -445,21 +417,7 @@ export function resumeJobState(
       jobId
     );
 
-    let unblocked = 0;
-    if (job.pipeline_id) {
-      const res = sql.exec(
-        `UPDATE jobs
-         SET status = 'queued',
-             progress_msg = 'Menunggu tahap sebelumnya selesai',
-             tg_notify_pending = CASE WHEN telegram_message_id IS NOT NULL THEN 1 ELSE tg_notify_pending END
-         WHERE pipeline_id = ?
-           AND stage_index > ?
-           AND status = 'blocked_by_failure'`,
-        job.pipeline_id,
-        job.stage_index
-      );
-      unblocked = res.rowsWritten;
-    }
+    const unblocked = unblockDownstreamStages(sql, job.pipeline_id, job.stage_index);
 
     appendJobLog(sql, jobId, "info", "Job di-resume dari checkpoint Drive", nowMs);
     const updated = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();

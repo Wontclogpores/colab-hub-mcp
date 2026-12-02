@@ -38,6 +38,9 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: npm run check
 
+      - name: Verify TS <-> Python & External MCP Contract Tests
+        run: npx vitest run tests/contract_recipes.test.ts tests/contract_external_mcp.test.ts
+
   python:
     name: Python Runner & Recipes (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -56,3 +59,6 @@ jobs:
 
       - name: Run Python unit tests
         run: python -m unittest discover -s tests/python -v
+
+      - name: Verify Shamela MCP External Contract Tests
+        run: python -m unittest tests/python/test_contract_shamela_mcp.py -v

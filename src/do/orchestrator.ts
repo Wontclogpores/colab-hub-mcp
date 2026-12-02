@@ -6,17 +6,17 @@ import type {
   SqlStorageLike,
   TxRunner,
 } from "../types";
-import { isValidGpuProfile } from "../types";
 import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
-import { getRecipe, listCapabilities } from "../recipes/registry";
+import { listCapabilities } from "../recipes/registry";
+import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
 import { appendJobLog, pruneStorage } from "./schema";
+import { runTelegramAndRemindersStep } from "./notifications";
+import { getPipelineStages, resolveStageDriveInput } from "./pipeline";
 import {
   cleanupBackoffMs,
   computeNextAlarmAt,
-  DAY_6_MS,
   getAuthRow,
   getPoolOccupancy,
-  getTgRateLimitedUntil,
   HEARTBEAT_WATCHDOG_MS,
   pickNextEligibleJob,
   provisionBackoffMs,
@@ -31,14 +31,13 @@ import {
   enqueueSubmission,
   resumeJobState,
   type ColabWebhookPayload,
-  type StageSubmitInput,
 } from "./state";
 import {
   getValidGoogleAccessToken,
   handleGoogleOAuthCallback,
   startGoogleOAuth,
 } from "../auth/google";
-import { DriveClient, extractDriveIdFromUrl } from "../drive/client";
+import { DriveClient } from "../drive/client";
 import { ColabClient } from "../colab/client";
 import { buildBootstrapPython } from "../colab/bootstrap";
 import { escapeHtml, TelegramClient } from "../telegram/client";
@@ -54,14 +53,7 @@ export interface McpToolResult {
   data: unknown;
 }
 
-const MAX_CUSTOM_CODE_BYTES = 65_536;
-const MAX_PARAMS_JSON_BYTES = 81_920;
-const MAX_PIPELINE_STAGES = 5;
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
-
-function byteLen(s: string): number {
-  return new TextEncoder().encode(s).byteLength;
-}
 
 export class OrchestratorCore {
   private readonly drive: DriveClient;
@@ -219,9 +211,7 @@ export class OrchestratorCore {
         return { isError: false, data: this.sanitizeJobForMcp(job) };
       }
       if (pipelineId) {
-        const stages = this.sql
-          .exec<JobRow>(`SELECT * FROM jobs WHERE pipeline_id = ? ORDER BY stage_index ASC`, pipelineId)
-          .toArray();
+        const stages = getPipelineStages(this.sql, pipelineId);
         if (stages.length === 0) {
           return { isError: true, data: { error: `Pipeline ${pipelineId} tidak ditemukan.` } };
         }
@@ -410,146 +400,20 @@ export class OrchestratorCore {
     args: Record<string, unknown>,
     now: number
   ): Promise<McpToolResult> {
-    const confirmHighCost = args.confirm_high_cost === true;
-    const defaultMin = Number(this.env.DEFAULT_MAX_RUNTIME_MINUTES) || 90;
-    const rawStages = Array.isArray(args.stages) ? (args.stages as Array<Record<string, unknown>>) : null;
+    const validated = validateAndNormalizeSubmission(args, {
+      defaultMaxRuntimeMinutes: Number(this.env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
+      hasHfToken: Boolean(this.env.HF_TOKEN),
+    });
 
-    const normalizedStages: StageSubmitInput[] = [];
-    const jobName = typeof args.name === "string" && args.name.trim() ? args.name.trim() : "Colab Job";
-
-    const inputsToValidate: Array<Record<string, unknown>> = rawStages
-      ? rawStages
-      : [
-          {
-            name: jobName,
-            recipe: args.recipe,
-            gpu_profile: args.gpu_profile,
-            params: args.recipe_params ?? args.params,
-            custom_code: args.custom_code,
-            needs_hf_token: args.needs_hf_token,
-            drive_input: args.drive_input,
-            output_subpath: args.output_subpath,
-            max_runtime_minutes: args.max_runtime_minutes,
-          },
-        ];
-
-    if (inputsToValidate.length === 0 || inputsToValidate.length > MAX_PIPELINE_STAGES) {
-      return {
-        isError: true,
-        data: { error: `Jumlah stage harus antara 1 sampai ${MAX_PIPELINE_STAGES}.` },
-      };
-    }
-
-    const highCostReasons: string[] = [];
-
-    for (let i = 0; i < inputsToValidate.length; i++) {
-      const s = inputsToValidate[i]!;
-      const recipeName = typeof s.recipe === "string" ? s.recipe : "";
-      const def = getRecipe(recipeName);
-      if (!def) {
-        return {
-          isError: true,
-          data: { error: `Stage ${i}: recipe '${recipeName}' tidak dikenal. Panggil list_capabilities untuk daftar recipe.` },
-        };
+    if (!validated.ok) {
+      if (validated.isError) {
+        return { isError: true, data: { error: validated.error } };
       }
-      if (!def.runnable) {
-        return {
-          isError: true,
-          data: {
-            error: `Stage ${i}: recipe '${recipeName}' dijadwalkan di Wave 2 (belum aktif di Wave 1). Gunakan 'custom_script' jika perlu menjalankannya sekarang.`,
-          },
-        };
-      }
-
-      const rawGpu = typeof s.gpu_profile === "string" ? s.gpu_profile : def.default_gpu_profile;
-      if (!isValidGpuProfile(rawGpu)) {
-        return {
-          isError: true,
-          data: { error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: cpu, cpu_highram, t4, l4, a100.` },
-        };
-      }
-
-      const params =
-        s.params && typeof s.params === "object" && !Array.isArray(s.params)
-          ? (s.params as Record<string, unknown>)
-          : {};
-      const customCode =
-        typeof s.custom_code === "string"
-          ? s.custom_code
-          : typeof params.custom_code === "string"
-            ? params.custom_code
-            : undefined;
-
-      if (recipeName === "custom_script") {
-        if (!customCode || !customCode.trim()) {
-          return { isError: true, data: { error: `Stage ${i}: custom_script memerlukan parameter custom_code.` } };
-        }
-        if (byteLen(customCode) > MAX_CUSTOM_CODE_BYTES) {
-          return {
-            isError: true,
-            data: { error: `Stage ${i}: ukuran custom_code melebihi batas 64 KB (${byteLen(customCode)} B).` },
-          };
-        }
-      }
-
-      const serializedParams = JSON.stringify(
-        customCode !== undefined ? { ...params, custom_code: customCode } : params
-      );
-      if (byteLen(serializedParams) > MAX_PARAMS_JSON_BYTES) {
-        return {
-          isError: true,
-          data: { error: `Stage ${i}: ukuran params_json melebihi batas 80 KB.` },
-        };
-      }
-
-      const needsHf =
-        s.needs_hf_token === true ||
-        params.needs_hf_token === true ||
-        (recipeName === "audio_lecture_pipeline" && params.diarize === true);
-      if (needsHf && !this.env.HF_TOKEN) {
-        return {
-          isError: true,
-          data: {
-            error: `Stage ${i}: memerlukan HF_TOKEN (mis. pyannote diarization), namun secret HF_TOKEN belum disetel di Cloudflare Worker.`,
-          },
-        };
-      }
-
-      const maxMin =
-        typeof s.max_runtime_minutes === "number" ? s.max_runtime_minutes : defaultMin;
-      if (rawGpu === "a100") {
-        highCostReasons.push(`Stage ${i} menggunakan GPU A100`);
-      }
-      if (maxMin > 120) {
-        highCostReasons.push(`Stage ${i} berdurasi maks ${maxMin} menit (> 120m)`);
-      }
-
-      normalizedStages.push({
-        name: typeof s.name === "string" && s.name.trim() ? s.name.trim() : `${jobName} #${i + 1}`,
-        recipe: recipeName,
-        gpu_profile: rawGpu,
-        params,
-        custom_code: customCode,
-        needs_hf_token: needsHf,
-        drive_input:
-          typeof s.drive_input === "string"
-            ? s.drive_input
-            : s.drive_input === null
-              ? null
-              : undefined,
-        output_subpath: typeof s.output_subpath === "string" ? s.output_subpath : undefined,
-        max_runtime_minutes: maxMin,
-      });
-    }
-
-    if (highCostReasons.length > 0 && !confirmHighCost) {
       return {
         isError: false,
         data: {
           requires_confirmation: true,
-          message:
-            `Job ini berbiaya Compute Units tinggi (${highCostReasons.join("; ")}). ` +
-            `Konfirmasikan terlebih dahulu dengan pengguna, lalu panggil ulang submit_colab_job dengan confirm_high_cost: true.`,
+          message: validated.message,
         },
       };
     }
@@ -558,9 +422,9 @@ export class OrchestratorCore {
       this.sql,
       this.tx,
       {
-        name: jobName,
-        stages: normalizedStages,
-        default_max_runtime_minutes: defaultMin,
+        name: validated.jobName,
+        stages: validated.stages,
+        default_max_runtime_minutes: validated.defaultMaxRuntimeMinutes,
       },
       now
     );
@@ -776,6 +640,16 @@ export class OrchestratorCore {
         return this.drive.readDriveFileRange(tok.accessToken, summaryFileId, 8192, 4000);
       },
       fetchLiveLogTail: async (job: JobRow) => this.fetchLiveLogTail(job, 4000),
+      getColabSubscription: async () => {
+        try {
+          const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+          if (!tok.ok) return { ok: false };
+          const sub = await this.colab.getSubscription(tok.accessToken);
+          return sub.ok ? { ok: true, tier: sub.tier } : { ok: false };
+        } catch {
+          return { ok: false };
+        }
+      },
       nowMs: now,
     });
   }
@@ -1124,20 +998,7 @@ export class OrchestratorCore {
     }
 
     // Resolve $PREV_OUTPUT or drive.google.com URL before provisioning
-    let resolvedInput = job.drive_input;
-    if (resolvedInput === "$PREV_OUTPUT" && job.depends_on_job_id) {
-      const parent = this.sql
-        .exec<JobRow>(`SELECT * FROM jobs WHERE id = ? LIMIT 1`, job.depends_on_job_id)
-        .toArray()[0];
-      resolvedInput = parent?.drive_output_folder_id ?? null;
-      this.sql.exec(`UPDATE jobs SET drive_input = ? WHERE id = ?`, resolvedInput, job.id);
-    } else if (resolvedInput) {
-      const extracted = extractDriveIdFromUrl(resolvedInput);
-      if (extracted) {
-        resolvedInput = extracted;
-        this.sql.exec(`UPDATE jobs SET drive_input = ? WHERE id = ?`, resolvedInput, job.id);
-      }
-    }
+    const resolvedInput = resolveStageDriveInput(this.sql, job);
 
     // Ensure Drive folders + create job output folder if NULL (reused on checkpoint resume!)
     let folders;
@@ -1223,12 +1084,26 @@ export class OrchestratorCore {
           `Colab sibuk (${created.message.slice(0, 100)}), mencoba ulang...`,
           job.id
         );
+        appendJobLog(
+          this.sql,
+          job.id,
+          "warn",
+          `Provision attempt ${nextAttempt}/3 gagal sementara: ${created.message.slice(0, 300)}`,
+          now
+        );
       } else {
         const failedUpd = this.sql.exec(
           `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
           now,
           created.message.slice(0, 500),
           job.id
+        );
+        appendJobLog(
+          this.sql,
+          job.id,
+          "error",
+          `Provision gagal permanen (${job.gpu_profile}): ${created.message.slice(0, 400)}`,
+          now
         );
         if (failedUpd.rowsWritten > 0) {
           cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
@@ -1356,140 +1231,16 @@ export class OrchestratorCore {
   }
 
   private async alarmStepTelegramAndReminders(now: number): Promise<void> {
-    const rateUntil = getTgRateLimitedUntil(this.sql);
-    if (now < rateUntil) return;
-
-    // 1. Up to 2 pending Telegram job card notifications
-    const pendingCards = this.sql
-      .exec<JobRow>(
-        `SELECT * FROM jobs
-         WHERE tg_notify_pending = 1
-           AND (next_tg_notify_at IS NULL OR next_tg_notify_at <= ?)
-         ORDER BY created_at ASC LIMIT 2`,
-        now
-      )
-      .toArray();
-
-    for (const job of pendingCards) {
-      const res = await this.tg.upsertJobCard(job, now);
-      if (!res.ok) {
-        const nextAtt = job.tg_notify_attempts + 1;
-        if (nextAtt >= 5 || res.permanentBadRequest) {
-          this.sql.exec(
-            `UPDATE jobs SET tg_notify_pending = 0, tg_notify_attempts = ?, next_tg_notify_at = NULL WHERE id = ?`,
-            nextAtt,
-            job.id
-          );
-        } else {
-          const delay = res.retryAfterSec ? res.retryAfterSec * 1000 : tgBackoffMs(nextAtt);
-          this.sql.exec(
-            `UPDATE jobs SET tg_notify_attempts = ?, next_tg_notify_at = ? WHERE id = ?`,
-            nextAtt,
-            now + delay,
-            job.id
-          );
-        }
-      }
-    }
-
-    // 2. Up to 1 pending preview_chart.png sendPhoto (<= 1.5 MB)
-    const pendingPhoto = this.sql
-      .exec<JobRow>(
-        `SELECT * FROM jobs
-         WHERE tg_photo_pending = 1
-           AND preview_chart_file_id IS NOT NULL
-           AND (next_tg_photo_at IS NULL OR next_tg_photo_at <= ?)
-         ORDER BY finished_at ASC LIMIT 1`,
-        now
-      )
-      .toArray()[0];
-
-    if (pendingPhoto && pendingPhoto.preview_chart_file_id) {
-      const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
-      if (!tok.ok) {
-        if (tok.reason === "transient") {
-          this.sql.exec(
-            `UPDATE jobs SET next_tg_photo_at = ? WHERE id = ?`,
-            now + 30_000,
-            pendingPhoto.id
-          );
-        }
-      } else {
-        const img = await this.drive.fetchDriveFileBytes(
-          tok.accessToken,
-          pendingPhoto.preview_chart_file_id,
-          1_500_000
-        );
-        if (!img.ok) {
-          if (img.reason === "too_large" || img.reason === "not_found") {
-            this.sql.exec(
-              `UPDATE jobs SET tg_photo_pending = 0, next_tg_photo_at = NULL WHERE id = ?`,
-              pendingPhoto.id
-            );
-          } else {
-            const nextAtt = pendingPhoto.tg_photo_attempts + 1;
-            this.sql.exec(
-              `UPDATE jobs SET tg_photo_pending = ?, tg_photo_attempts = ?, next_tg_photo_at = ? WHERE id = ?`,
-              nextAtt >= 3 ? 0 : 1,
-              nextAtt,
-              nextAtt >= 3 ? null : now + tgBackoffMs(nextAtt),
-              pendingPhoto.id
-            );
-          }
-        } else {
-          const caption = `📊 <b>Preview Grafik — ${escapeHtml(pendingPhoto.name.slice(0, 200))}</b>\n<code>${pendingPhoto.id}</code>`;
-          const sent = await this.tg.sendPhotoFromBytes(img.bytes, img.name, caption, now);
-          if (sent.ok || pendingPhoto.tg_photo_attempts + 1 >= 3 || sent.permanentBadRequest) {
-            this.sql.exec(
-              `UPDATE jobs SET tg_photo_pending = 0, next_tg_photo_at = NULL WHERE id = ?`,
-              pendingPhoto.id
-            );
-          } else {
-            const nextAtt = pendingPhoto.tg_photo_attempts + 1;
-            this.sql.exec(
-              `UPDATE jobs SET tg_photo_attempts = ?, next_tg_photo_at = ? WHERE id = ?`,
-              nextAtt,
-              now + tgBackoffMs(nextAtt),
-              pendingPhoto.id
-            );
-          }
-        }
-      }
-    }
-
-    // 3. Proactive Day-6 OAuth reminder (idle-safe, with 60s failure backoff to prevent 250ms spin)
-    const auth = getAuthRow(this.sql);
-    const day6RetryRow = this.sql
-      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'day6_retry_after' LIMIT 1`)
-      .toArray()[0];
-    const day6RetryAfter = day6RetryRow ? Number(day6RetryRow.value) : 0;
-    if (
-      auth &&
-      auth.auth_state === "valid" &&
-      auth.reauth_warned_at === null &&
-      now - auth.refresh_token_issued_at >= DAY_6_MS &&
-      now >= (Number.isFinite(day6RetryAfter) ? day6RetryAfter : 0)
-    ) {
-      const link = await signReauthUrl(this.getBaseUrl(), this.env.ADMIN_SECRET, 3600, now);
-      const sent = await this.tg.sendReply(
-        `⏰ <b>Pengingat Re-Auth Google (Hari ke-6/7)</b>\nToken Google OAuth personal Anda akan kedaluwarsa dalam ~24 jam. Klik tombol di bawah untuk perpanjang 1-klik agar job berikutnya berjalan mulus:`,
-        [[{ text: "🔗 Perpanjang OAuth Google (1-Klik)", url: link }]],
-        { nowMs: now }
-      );
-      if (sent.ok) {
-        this.sql.exec(
-          `UPDATE oauth_tokens SET reauth_warned_at = ? WHERE provider = 'google'`,
-          now
-        );
-        this.sql.exec(`DELETE FROM tg_state WHERE key = 'day6_retry_after'`);
-      } else {
-        const delayMs = sent.retryAfterSec ? sent.retryAfterSec * 1000 : 60_000;
-        this.sql.exec(
-          `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('day6_retry_after', ?, ?)`,
-          String(now + Math.max(60_000, delayMs)),
-          now
-        );
-      }
-    }
+    await runTelegramAndRemindersStep(
+      {
+        env: this.env,
+        sql: this.sql,
+        drive: this.drive,
+        tg: this.tg,
+        fetchImpl: this.fetchImpl,
+        baseUrl: this.getBaseUrl(),
+      },
+      now
+    );
   }
 }

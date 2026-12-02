@@ -1,0 +1,214 @@
+import type { GpuProfile } from "../types";
+import { isValidGpuProfile } from "../types";
+import { getRecipe } from "./registry";
+
+export const MAX_CUSTOM_CODE_BYTES = 65_536;
+export const MAX_PARAMS_JSON_BYTES = 81_920;
+export const MAX_PIPELINE_STAGES = 5;
+export const HIGH_COST_RUNTIME_MINUTES = 120;
+
+export interface StageSubmitInput {
+  name: string;
+  recipe: string;
+  gpu_profile: GpuProfile;
+  params?: Record<string, unknown>;
+  custom_code?: string;
+  needs_hf_token?: boolean;
+  needs_shamela_creds?: boolean;
+  drive_input?: string | null;
+  output_subpath?: string;
+  max_runtime_minutes?: number;
+}
+
+export function byteLen(s: string): number {
+  return new TextEncoder().encode(s).byteLength;
+}
+
+/**
+ * Evaluates whether a stage requires HuggingFace token injection.
+ * Shared across MCP submission validation and DO queue persistence so the rule
+ * stays consistent whether submitted via MCP or internal callers.
+ */
+export function computeStageNeedsHfToken(input: {
+  recipe: string;
+  needs_hf_token?: boolean;
+  params?: Record<string, unknown>;
+}): boolean {
+  return (
+    input.needs_hf_token === true ||
+    input.params?.needs_hf_token === true ||
+    (input.recipe === "audio_lecture_pipeline" && input.params?.diarize === true)
+  );
+}
+
+export type SubmissionValidationResult =
+  | { ok: true; jobName: string; defaultMaxRuntimeMinutes: number; stages: StageSubmitInput[] }
+  | { ok: false; isError: false; requiresConfirmation: true; message: string }
+  | { ok: false; isError: true; error: string };
+
+/**
+ * Validates and normalizes `submit_colab_job` arguments against recipe registry,
+ * GPU profiles, payload byte limits, HF_TOKEN presence, and high-cost CU guard.
+ */
+export function validateAndNormalizeSubmission(
+  args: Record<string, unknown>,
+  opts: { defaultMaxRuntimeMinutes: number; hasHfToken: boolean }
+): SubmissionValidationResult {
+  const confirmHighCost = args.confirm_high_cost === true;
+  const defaultMin = opts.defaultMaxRuntimeMinutes;
+  const rawStages = Array.isArray(args.stages) ? (args.stages as Array<Record<string, unknown>>) : null;
+
+  const normalizedStages: StageSubmitInput[] = [];
+  const jobName = typeof args.name === "string" && args.name.trim() ? args.name.trim() : "Colab Job";
+
+  const inputsToValidate: Array<Record<string, unknown>> = rawStages
+    ? rawStages
+    : [
+        {
+          name: jobName,
+          recipe: args.recipe,
+          gpu_profile: args.gpu_profile,
+          params: args.recipe_params ?? args.params,
+          custom_code: args.custom_code,
+          needs_hf_token: args.needs_hf_token,
+          drive_input: args.drive_input,
+          output_subpath: args.output_subpath,
+          max_runtime_minutes: args.max_runtime_minutes,
+        },
+      ];
+
+  if (inputsToValidate.length === 0 || inputsToValidate.length > MAX_PIPELINE_STAGES) {
+    return {
+      ok: false,
+      isError: true,
+      error: `Jumlah stage harus antara 1 sampai ${MAX_PIPELINE_STAGES}.`,
+    };
+  }
+
+  const highCostReasons: string[] = [];
+
+  for (let i = 0; i < inputsToValidate.length; i++) {
+    const s = inputsToValidate[i]!;
+    const recipeName = typeof s.recipe === "string" ? s.recipe : "";
+    const def = getRecipe(recipeName);
+    if (!def) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: recipe '${recipeName}' tidak dikenal. Panggil list_capabilities untuk daftar recipe.`,
+      };
+    }
+    if (!def.runnable) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: recipe '${recipeName}' dijadwalkan di Wave 2 (belum aktif di Wave 1). Gunakan 'custom_script' jika perlu menjalankannya sekarang.`,
+      };
+    }
+
+    const rawGpu = typeof s.gpu_profile === "string" ? s.gpu_profile : def.default_gpu_profile;
+    if (!isValidGpuProfile(rawGpu)) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: cpu, cpu_highram, t4, l4, a100.`,
+      };
+    }
+
+    const params =
+      s.params && typeof s.params === "object" && !Array.isArray(s.params)
+        ? (s.params as Record<string, unknown>)
+        : {};
+    const customCode =
+      typeof s.custom_code === "string"
+        ? s.custom_code
+        : typeof params.custom_code === "string"
+          ? params.custom_code
+          : undefined;
+
+    if (recipeName === "custom_script") {
+      if (!customCode || !customCode.trim()) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: custom_script memerlukan parameter custom_code.`,
+        };
+      }
+      if (byteLen(customCode) > MAX_CUSTOM_CODE_BYTES) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: ukuran custom_code melebihi batas 64 KB (${byteLen(customCode)} B).`,
+        };
+      }
+    }
+
+    const serializedParams = JSON.stringify(
+      customCode !== undefined ? { ...params, custom_code: customCode } : params
+    );
+    if (byteLen(serializedParams) > MAX_PARAMS_JSON_BYTES) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: ukuran params_json melebihi batas 80 KB.`,
+      };
+    }
+
+    const needsHf = computeStageNeedsHfToken({
+      recipe: recipeName,
+      needs_hf_token: s.needs_hf_token === true,
+      params,
+    });
+    if (needsHf && !opts.hasHfToken) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: memerlukan HF_TOKEN (mis. pyannote diarization), namun secret HF_TOKEN belum disetel di Cloudflare Worker.`,
+      };
+    }
+
+    const maxMin =
+      typeof s.max_runtime_minutes === "number" ? s.max_runtime_minutes : defaultMin;
+    if (rawGpu === "a100") {
+      highCostReasons.push(`Stage ${i} menggunakan GPU A100`);
+    }
+    if (maxMin > HIGH_COST_RUNTIME_MINUTES) {
+      highCostReasons.push(`Stage ${i} berdurasi maks ${maxMin} menit (> ${HIGH_COST_RUNTIME_MINUTES}m)`);
+    }
+
+    normalizedStages.push({
+      name: typeof s.name === "string" && s.name.trim() ? s.name.trim() : `${jobName} #${i + 1}`,
+      recipe: recipeName,
+      gpu_profile: rawGpu,
+      params,
+      custom_code: customCode,
+      needs_hf_token: needsHf,
+      drive_input:
+        typeof s.drive_input === "string"
+          ? s.drive_input
+          : s.drive_input === null
+            ? null
+            : undefined,
+      output_subpath: typeof s.output_subpath === "string" ? s.output_subpath : undefined,
+      max_runtime_minutes: maxMin,
+    });
+  }
+
+  if (highCostReasons.length > 0 && !confirmHighCost) {
+    return {
+      ok: false,
+      isError: false,
+      requiresConfirmation: true,
+      message:
+        `Job ini berbiaya Compute Units tinggi (${highCostReasons.join("; ")}). ` +
+        `Konfirmasikan terlebih dahulu dengan pengguna, lalu panggil ulang submit_colab_job dengan confirm_high_cost: true.`,
+    };
+  }
+
+  return {
+    ok: true,
+    jobName,
+    defaultMaxRuntimeMinutes: defaultMin,
+    stages: normalizedStages,
+  };
+}

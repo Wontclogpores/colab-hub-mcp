@@ -1,4 +1,5 @@
 import type { JobRow, OAuthTokenRow, SqlStorageLike } from "../types";
+import { PARENT_STAGE_READY_SQL } from "./pipeline";
 
 export const CLEANUP_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
 export const START_WATCHDOG_MS = 90_000;
@@ -76,13 +77,7 @@ export function pickNextEligibleJob(
        WHERE j.status = 'queued'
          AND j.pool IN (${placeholders})
          AND (j.next_provision_at IS NULL OR j.next_provision_at <= ?)
-         AND (
-           j.depends_on_job_id IS NULL
-           OR EXISTS (
-             SELECT 1 FROM jobs p
-             WHERE p.id = j.depends_on_job_id AND p.status = 'completed'
-           )
-         )
+         AND ${PARENT_STAGE_READY_SQL}
        ORDER BY j.created_at ASC
        LIMIT 1`,
       ...freePools,
@@ -169,13 +164,7 @@ export function computeNextAlarmAt(
           `SELECT MIN(COALESCE(j.next_provision_at, ?)) as t FROM jobs j
            WHERE j.status = 'queued'
              AND j.pool IN (${placeholders})
-             AND (
-               j.depends_on_job_id IS NULL
-               OR EXISTS (
-                 SELECT 1 FROM jobs p
-                 WHERE p.id = j.depends_on_job_id AND p.status = 'completed'
-               )
-             )`,
+             AND ${PARENT_STAGE_READY_SQL}`,
           nowMs + 250,
           ...freePools
         )

@@ -9,6 +9,7 @@ import type {
 import { isValidGpuProfile } from "../types";
 import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { getAuthRow, getPoolOccupancy } from "../do/scheduler";
+import { getCuUsageSummary, setCuBaseline } from "../do/cu_ledger";
 import {
   cancelJobState,
   consumeOneTimeAction,
@@ -22,6 +23,7 @@ import { getRecipe, inferRecipeFromFilename, RECIPES } from "../recipes/registry
 import type { DriveFileItem } from "../drive/client";
 import {
   escapeHtml,
+  formatDuration,
   truncateLabel,
   type InlineButton,
   type TelegramClient,
@@ -36,6 +38,7 @@ export interface TelegramWebhookDeps {
   listInboxFiles?: () => Promise<DriveFileItem[]>;
   readSummaryText?: (summaryFileId: string) => Promise<string>;
   fetchLiveLogTail?: (job: JobRow) => Promise<string | null>;
+  getColabSubscription?: () => Promise<{ ok: boolean; tier?: string }>;
   nowMs?: number;
 }
 
@@ -114,6 +117,7 @@ async function renderMainMenu(
       makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
       makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
     ],
+    [makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs)],
     [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
   ];
 
@@ -399,6 +403,90 @@ async function renderAuthStatus(
   );
 }
 
+async function renderCuDashboard(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number,
+  banner?: string
+): Promise<void> {
+  let tierText = "Belum terbaca (OAuth belum aktif / MCP offline)";
+  if (deps.getColabSubscription) {
+    try {
+      const sub = await deps.getColabSubscription();
+      if (sub.ok && sub.tier) {
+        tierText = sub.tier;
+      }
+    } catch {
+      // keep fallback text cleanly
+    }
+  }
+
+  const summary = getCuUsageSummary(deps.sql, nowMs);
+  const lines: string[] = [];
+  if (banner) {
+    lines.push(banner, "");
+  }
+  lines.push(`💳 <b>Saldo &amp; Riwayat Compute Units (CU)</b>`);
+  lines.push(`• Paket Colab: <b>${escapeHtml(tierText)}</b>`);
+
+  if (summary.baseline) {
+    const calDate = new Date(summary.baseline.updated_at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    lines.push(
+      `• Kalibrasi Awal: <b>${summary.baseline.balance_cu.toFixed(2)} CU</b> <i>(${calDate})</i>`
+    );
+    lines.push(`• Pemakaian Pasca-Kalibrasi: <code>-${summary.used_since_baseline_cu.toFixed(2)} CU</code>`);
+    lines.push(
+      `• Estimasi Sisa Saldo: <b>~${(summary.estimated_remaining_cu ?? 0).toFixed(2)} CU</b>`
+    );
+  } else {
+    lines.push(
+      `• Estimasi Sisa Saldo: <i>Belum dikalibrasi.</i> Kirim <code>/setcu &lt;angka&gt;</code> (mis. <code>/setcu 95.5</code> sesuai Colab → Resources).`
+    );
+  }
+
+  lines.push(
+    `• Pemakaian 7 Hari: <code>~${summary.used_7d_cu.toFixed(2)} CU</code> | 30 Hari: <code>~${summary.used_30d_cu.toFixed(2)} CU</code>`
+  );
+
+  const recent = summary.recent_entries.slice(0, 8);
+  if (recent.length === 0) {
+    lines.push("", `<i>Belum ada riwayat eksekusi job tercatat.</i>`);
+  } else {
+    lines.push("", `<b>Riwayat Pemakaian Terakhir (${recent.length}):</b>`);
+    const iconMap: Record<string, string> = {
+      completed: "✅",
+      running: "⚙️",
+      starting: "🚀",
+      failed: "❌",
+      timed_out: "⏱️",
+      cancelled: "🛑",
+    };
+    for (const e of recent) {
+      const icon = iconMap[e.status] ?? "•";
+      const dur = formatDuration(e.started_at, e.finished_at ?? nowMs);
+      lines.push(
+        `• ${icon} <b>${escapeHtml(truncateLabel(e.name, 34))}</b> [${gpuButtonLabel(e.gpu_profile)} • ${dur}] → <code>~${e.estimated_cu.toFixed(2)} CU</code>`
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    `<i>ℹ️ Colab MCP tidak menyediakan API angka saldo CU exact; estimasi dihitung dari durasi eksekusi × tarif profil GPU.</i>`
+  );
+
+  await deps.tg.upsertMenuMessage(
+    lines.join("\n"),
+    [
+      [
+        makeNavBtn(deps.sql, "🔄 Refresh", "cu", nowMs),
+        makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs),
+      ],
+    ],
+    { forceNew, nowMs }
+  );
+}
+
 async function renderStopAllConfirm(
   deps: TelegramWebhookDeps,
   forceNew: boolean,
@@ -459,11 +547,32 @@ export async function handleTelegramWebhook(
 
   try {
     if (update.message?.text) {
-      const cmd = update.message.text.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+      const parts = update.message.text.trim().split(/\s+/);
+      const cmd = (parts[0] ?? "").toLowerCase().split("@")[0] ?? "";
       if (cmd === "/menu" || cmd === "/start") {
         await renderMainMenu(env, deps, true, nowMs);
       } else if (cmd === "/status") {
         await renderActiveJobs(deps, true, nowMs);
+      } else if (cmd === "/cu") {
+        await renderCuDashboard(deps, true, nowMs);
+      } else if (cmd === "/setcu") {
+        const rawArg = (parts[1] ?? "").replace(",", ".");
+        const parsed = rawArg ? Number(rawArg) : Number.NaN;
+        if (!rawArg || !Number.isFinite(parsed) || parsed < 0 || parsed > 10_000) {
+          await deps.tg.sendReply(
+            `⚠️ <b>Format kalibrasi tidak valid.</b>\nGunakan <code>/setcu &lt;angka&gt;</code> (0–10000).\nContoh: <code>/setcu 95.5</code>`,
+            undefined,
+            { nowMs }
+          );
+        } else {
+          const saved = setCuBaseline(deps.sql, parsed, nowMs);
+          await renderCuDashboard(
+            deps,
+            true,
+            nowMs,
+            `✅ <b>Kalibrasi saldo disimpan:</b> <code>${saved.balance_cu.toFixed(2)} CU</code>`
+          );
+        }
       } else if (cmd === "/inbox") {
         await renderInboxList(deps, true, nowMs);
       } else if (cmd === "/stopall") {
@@ -587,10 +696,14 @@ export async function handleTelegramWebhook(
 
       if (peek.action_type === "menu_nav") {
         const view = String(payload.view ?? "main");
-        await deps.tg.answerCallbackQuery(cq.id, view === "inbox" ? "⏳ Memuat Inbox..." : undefined);
+        await deps.tg.answerCallbackQuery(
+          cq.id,
+          view === "inbox" ? "⏳ Memuat Inbox..." : view === "cu" ? "⏳ Memuat Saldo CU..." : undefined
+        );
         if (view === "active") await renderActiveJobs(deps, false, nowMs);
         else if (view === "inbox") await renderInboxList(deps, false, nowMs);
         else if (view === "history") await renderHistory(deps, false, nowMs);
+        else if (view === "cu") await renderCuDashboard(deps, false, nowMs);
         else if (view === "auth") await renderAuthStatus(env, deps, false, nowMs);
         else if (view === "stopall") await renderStopAllConfirm(deps, false, nowMs);
         else await renderMainMenu(env, deps, false, nowMs);
