@@ -348,6 +348,15 @@ class DriveIO:
     def resolve_and_download_input(self, drive_input: str, input_dir: Path) -> List[Path]:
         input_dir.mkdir(parents=True, exist_ok=True)
         raw = drive_input.strip()
+        m_folder = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
+        m_file = re.search(r"/file/d/([A-Za-z0-9_-]+)", raw)
+        m_id = re.search(r"[?&]id=([A-Za-z0-9_-]+)", raw)
+        if m_folder:
+            raw = m_folder.group(1)
+        elif m_file:
+            raw = m_file.group(1)
+        elif m_id and "drive.google.com" in raw:
+            raw = m_id.group(1)
         target_meta: Optional[Dict[str, Any]] = None
 
         # Relative path like inbox/foo.pdf or corpora/openiti/bar.txt
@@ -479,14 +488,12 @@ class DriveIO:
         queue: List[Tuple[str, Path]] = [(str(target_meta["id"]), dest_dir)]
         visited_folders: set[str] = set()
 
-        while queue and len(downloaded) < max_files:
+        while queue:
             fid, cur_dir = queue.pop(0)
             if fid in visited_folders:
                 continue
             visited_folders.add(fid)
             for child in self._list_all_children(fid):
-                if len(downloaded) >= max_files:
-                    break
                 cmime = str(child.get("mimeType", ""))
                 cname = _safe_vault_entry_name(str(child.get("name", "")), str(child["id"]))
                 if cmime == "application/vnd.google-apps.folder":
@@ -494,6 +501,11 @@ class DriveIO:
                 elif cmime.startswith("application/vnd.google-apps."):
                     continue
                 else:
+                    if len(downloaded) >= max_files:
+                        raise RuntimeError(
+                            f"Folder Drive '{folder_ref}' melebihi batas max_files={max_files}; "
+                            "dibatalkan agar vault lama tidak terpotong diam-diam."
+                        )
                     downloaded.append(self.download_file(str(child["id"]), cur_dir / cname))
         return downloaded
 

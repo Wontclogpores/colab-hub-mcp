@@ -639,5 +639,166 @@ class TestObsidianVaultBuilderRecipe(unittest.TestCase):
             obsidian_vault_builder.run(ctx)
 
 
+class TestReviewFixPass(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_f2_hf_token_cache_sync_and_venv_embedder(self):
+        import os
+        import numpy as np
+        from unittest.mock import patch
+        import obsidian_vault_builder
+
+        helper = TestObsidianVaultBuilderRecipe()
+        helper.tmp_path = self.tmp_path
+        ctx, _, _ = helper._make_ctx({"vault_name": "V_HF", "mode": "new", "export_zip": False})
+        ctx.tokens = {"hf_token": "hf_test_token_123456"}
+        ctx.cache_hf_to_drive = True
+        (ctx.input_dir / "b.md").write_text("# Book\n\n## Ch1\nHello world.\n", encoding="utf-8")
+
+        def fake_embed(texts):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+        with patch("obsidian_vault_builder._build_embed_fn", return_value=fake_embed):
+            obsidian_vault_builder.run(ctx)
+
+        self.assertEqual(os.environ.get("HF_TOKEN"), "hf_test_token_123456")
+        ctx.drive_io.sync_cache_bundle.assert_called_once()
+
+    def test_f3_second_update_preserves_personal_canvas(self):
+        from obsidian_ingest import BookDocument, SectionRecord
+        from obsidian_render import load_existing_vault_for_update, render_vault
+        from obsidian_semantics import ThemeCluster
+
+        personal = self.tmp_path / "Personal"
+        personal.mkdir()
+        (personal / "00_Peta_Visual.canvas").write_text('{"nodes":[{"id":"mine"}],"edges":[]}', encoding="utf-8")
+        (personal / "00_Peta_Utama.md").write_text("# Personal Home", encoding="utf-8")
+
+        s1 = SectionRecord("b1::0001", "b1", "Book 1", "", "markdown", 1, "Bab 1", ["[ج 1 / ص 10]"], "Teks [ج 1 / ص 10]", "sha1")
+        b1 = BookDocument("b1", "Book 1", "", "markdown", [s1])
+        run1_dir = self.tmp_path / "Run1"
+        render_vault(run1_dir, "V", [b1], [ThemeCluster(1, "Bab 1", "Tema_01_Bab_1", ["b1::0001"])], {"b1::0001": []}, {"b1::0001": "b1_01_Bab_1"}, existing_vault_dir=personal)
+
+        # Second update on Run1 snapshot must STILL preserve personal 00_Peta_Visual.canvas!
+        existing_books, _, has_manifest = load_existing_vault_for_update(run1_dir)
+        self.assertTrue(has_manifest)
+        run2_dir = self.tmp_path / "Run2"
+        stats2 = render_vault(run2_dir, "V", existing_books, [ThemeCluster(1, "Bab 1", "Tema_01_Bab_1", ["b1::0001"])], {"b1::0001": []}, {"b1::0001": "b1_01_Bab_1"}, existing_vault_dir=run1_dir)
+        self.assertEqual(stats2["canvas_name"], "00_Peta_Visual_ColabHub.canvas")
+        self.assertEqual((run2_dir / "00_Peta_Visual.canvas").read_text(encoding="utf-8"), '{"nodes":[{"id":"mine"}],"edges":[]}')
+
+    def test_f4_arabic_slug_and_note_stem_stay_under_255_utf8_bytes(self):
+        from obsidian_ingest import BookDocument, SectionRecord, sanitize_obsidian_slug
+        import obsidian_vault_builder
+
+        long_ar_book = "كتاب_الفقه_الإسلامي_المقارن_" * 10
+        long_ar_sec = "باب_بيان_الأحكام_الشرعية_والقياس_" * 10
+        slug = sanitize_obsidian_slug(long_ar_book)
+        self.assertLessEqual(len(slug.encode("utf-8")), 90)
+        sec = SectionRecord("u1", slug, long_ar_book, "", "shamela", 1, long_ar_sec, [], "text", "sha")
+        stems = obsidian_vault_builder._assign_note_stems([BookDocument(slug, long_ar_book, "", "shamela", [sec])])
+        self.assertLessEqual(len((stems["u1"] + ".md").encode("utf-8")), 240)
+
+    def test_f5_summary_uses_safe_utf8_truncation(self):
+        from reporting import truncate_utf8_bytes
+        import obsidian_vault_builder
+
+        # Confirm module imports/uses truncate_utf8_bytes cleanly on Arabic text
+        self.assertTrue(hasattr(obsidian_vault_builder, "truncate_utf8_bytes"))
+        sample = ("ك" * 40000)
+        truncated = truncate_utf8_bytes(sample, 65_536)
+        self.assertLessEqual(len(truncated.encode("utf-8")), 65_536)
+
+    def test_f6_update_roundtrip_does_not_duplicate_navigasi_or_drop_citations_or_grow_backslashes(self):
+        from obsidian_ingest import BookDocument, SectionRecord
+        from obsidian_render import load_existing_vault_for_update, render_vault
+        from obsidian_semantics import ThemeCluster
+
+        s1 = SectionRecord("b1::0001", "b1", 'Kitab "A" \\ 1', "Author", "shamela", 1, "Bab 1", ["[ج 1 / ص 10]"], "Isi asli [ج 1 / ص 10].", "sha1")
+        b1 = BookDocument("b1", 'Kitab "A" \\ 1', "Author", "shamela", [s1])
+        run1 = self.tmp_path / "R1"
+        render_vault(run1, "V", [b1], [ThemeCluster(1, "Bab 1", "Tema_01_Bab_1", ["b1::0001"])], {"b1::0001": []}, {"b1::0001": "b1_01_Bab_1"})
+
+        loaded_books, _, _ = load_existing_vault_for_update(run1)
+        loaded_sec = loaded_books[0].sections[0]
+        self.assertNotIn("> Navigasi:", loaded_sec.text)
+        self.assertIn("[ج 1 / ص 10]", loaded_sec.citations)
+        self.assertEqual(loaded_books[0].book_title, 'Kitab "A" \\ 1')
+
+    def test_f7_shamela_jsonl_and_md_in_same_dir_not_duplicated(self):
+        from obsidian_ingest import ingest_sources
+
+        d = self.tmp_path / "shamela_out"
+        d.mkdir()
+        (d / "corpus.jsonl").write_text(
+            json.dumps({"book_id": "101", "title": "الرسالة", "author": "الشافعي", "juz": 1, "page": 1, "text": "نص الرسالة"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (d / "book_101.md").write_text('---\nbook_id: "101"\ntitle: "الرسالة"\n---\n\n# الرسالة\nنص الرسالة\n', encoding="utf-8")
+        books = ingest_sources([d])
+        self.assertEqual(len(books), 1)
+
+    def test_f8_resolve_and_download_input_accepts_drive_urls(self):
+        dio = _make_mock_drive_io()
+        dio.get_file_meta = MagicMock(return_value={"id": "file_xyz", "name": "doc.md", "mimeType": "text/markdown"})
+        dio.download_file = MagicMock(side_effect=lambda fid, dst: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_text("ok"), dst)[2])
+        out = dio.resolve_and_download_input("https://drive.google.com/file/d/file_xyz/view?usp=sharing", self.tmp_path / "dl")
+        self.assertEqual(len(out), 1)
+        dio.get_file_meta.assert_called_with("file_xyz")
+
+    def test_f9_embeddings_cache_invalidates_on_model_mismatch(self):
+        import numpy as np
+        from obsidian_ingest import SectionRecord
+        from obsidian_semantics import compute_or_load_embeddings
+
+        s1 = SectionRecord("a::1", "a", "A", "", "md", 1, "T", [], "hello", "sha_a")
+        cache = self.tmp_path / "emb.npz"
+        compute_or_load_embeddings([s1], model_name="model_v1", cache_npz_path=cache, embed_fn=lambda ts: np.ones((len(ts), 4), dtype=np.float32))
+        calls = []
+        emb2 = compute_or_load_embeddings(
+            [s1],
+            model_name="model_v2",
+            cache_npz_path=cache,
+            embed_fn=lambda ts: (calls.append(ts), np.ones((len(ts), 8), dtype=np.float32))[1],
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(emb2.shape, (1, 8))
+
+    def test_f10_download_folder_recursive_raises_on_max_files_exceeded(self):
+        dio = _make_mock_drive_io()
+        dio.get_file_meta = MagicMock(return_value={"id": "fld_big", "name": "Big", "mimeType": "application/vnd.google-apps.folder"})
+        dio._list_all_children = MagicMock(
+            return_value=[
+                {"id": f"f{i}", "name": f"note_{i}.md", "mimeType": "text/markdown"} for i in range(5)
+            ]
+        )
+        dio.download_file = MagicMock(side_effect=lambda fid, dst: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_text("x"), dst)[2])
+        with self.assertRaises(RuntimeError):
+            dio.download_folder_recursive("fld_big", self.tmp_path / "big_dl", max_files=2)
+
+    def test_f11_wikilink_alias_sanitized_and_ocr_page_marker_split(self):
+        from obsidian_ingest import BookDocument, SectionRecord, ingest_sources
+        from obsidian_render import render_vault
+        from obsidian_semantics import ThemeCluster
+
+        d = self.tmp_path / "ocr_pages"
+        d.mkdir()
+        (d / "scan.md").write_text("## Page 1\nHalaman satu.\n\n## Page 2\nHalaman dua.\n", encoding="utf-8")
+        books = ingest_sources([d], split_strategy="pages")
+        self.assertEqual(len(books[0].sections), 2)
+
+        s1 = SectionRecord("b::1", "b", "Book | [Special]", "", "md", 1, "Sec | [1]", [], "Body", "sha")
+        out = self.tmp_path / "alias_vault"
+        render_vault(out, "V", [BookDocument("b", "Book | [Special]", "", "md", [s1])], [ThemeCluster(1, "Theme | [A]", "Tema_01_A", ["b::1"])], {"b::1": []}, {"b::1": "b_01_Sec"})
+        home = (out / "00_Peta_Utama.md").read_text(encoding="utf-8")
+        self.assertNotIn("|Book | [Special]]]", home)
+        self.assertNotIn("|Theme | [A]]]", home)
+
+
 if __name__ == "__main__":
     unittest.main()

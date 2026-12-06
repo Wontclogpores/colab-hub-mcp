@@ -14,6 +14,7 @@ from obsidian_ingest import BookDocument, SectionRecord, sanitize_obsidian_slug
 from obsidian_semantics import RelatedLink, ThemeCluster
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?", re.DOTALL)
+_CITATION_RE = re.compile(r"\[ج\s*\d+\s*/\s*ص\s*\d+\]")
 _RELATED_FOOTER_MARKER = "\n---\n## Bagian Terkait di Buku Lain\n"
 
 _GRAPH_PALETTE = [
@@ -48,13 +49,32 @@ def _parse_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     m = _FRONTMATTER_RE.match(raw)
     if not m:
         return {}, raw
+    fm_block = m.group(1)
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        loaded = yaml.safe_load(fm_block)
+        if isinstance(loaded, dict):
+            return {str(k): str(v) for k, v in loaded.items() if v is not None}, raw[m.end() :]
+    except Exception:
+        pass
     meta: Dict[str, str] = {}
-    for line in m.group(1).splitlines():
+    for line in fm_block.splitlines():
         if ":" not in line:
             continue
         k, v = line.split(":", 1)
-        meta[k.strip()] = v.strip().strip('"').strip("'")
+        val = v.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            val = val[1:-1]
+        meta[k.strip()] = val
     return meta, raw[m.end() :]
+
+
+def _sanitize_alias(raw: str) -> str:
+    """Strip characters that break Obsidian [[stem|alias]] wikilink syntax."""
+    return str(raw or "").replace("|", " - ").replace("[", "(").replace("]", ")").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _is_colab_hub_markdown(path: Path) -> bool:
@@ -97,10 +117,15 @@ def load_existing_vault_for_update(
                 if _RELATED_FOOTER_MARKER in body:
                     body = body.split(_RELATED_FOOTER_MARKER, 1)[0]
                 body = body.strip()
-                # Remove leading "# <section_title>\n\n" header we wrote during render
+                # Remove leading "# <section_title>" and generated "> Navigasi:" header lines
                 lines = body.splitlines()
                 if lines and lines[0].startswith("# "):
-                    body = "\n".join(lines[1:]).strip()
+                    lines = lines[1:]
+                while lines and not lines[0].strip():
+                    lines = lines[1:]
+                if lines and lines[0].startswith("> Navigasi:"):
+                    lines = lines[1:]
+                body = "\n".join(lines).strip()
                 book_slug = meta.get("book_slug") or book_dir.name
                 book_title = meta.get("book_title") or book_slug
                 author = meta.get("author") or ""
@@ -132,7 +157,7 @@ def load_existing_vault_for_update(
                         source_type=source_type,
                         section_index=sec_idx,
                         section_title=sec_title,
-                        citations=[],
+                        citations=list(dict.fromkeys(_CITATION_RE.findall(body))),
                         text=body,
                         content_sha256=sha,
                     )
@@ -166,7 +191,7 @@ def _copy_user_owned_files(existing_vault_dir: Path, vault_dir: Path) -> None:
 
 
 def _yaml_escape(val: str) -> str:
-    return str(val or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    return str(val or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
 def _build_canvas_json(
@@ -282,18 +307,28 @@ def render_vault(
     """Render a complete, map-driven Obsidian Vault snapshot (and optional .zip archive)."""
     vault_dir.mkdir(parents=True, exist_ok=True)
     has_existing_manifest = False
+    prev_manifest: Dict[str, Any] = {}
 
     if existing_vault_dir is not None:
-        has_existing_manifest = (existing_vault_dir / ".colab_hub" / "manifest.json").exists()
+        manifest_file = existing_vault_dir / ".colab_hub" / "manifest.json"
+        if manifest_file.exists():
+            has_existing_manifest = True
+            try:
+                prev_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except Exception:
+                prev_manifest = {}
         _copy_user_owned_files(existing_vault_dir, vault_dir)
 
-    # Collision check for top-level maps when adopting a pre-existing personal vault
+    # Collision check for top-level maps when adopting a pre-existing personal vault (persisted across repeated updates)
     home_map_name = "00_Peta_Utama.md"
     if (vault_dir / home_map_name).exists() and not _is_colab_hub_markdown(vault_dir / home_map_name):
         home_map_name = "00_Peta_Utama_ColabHub.md"
 
     canvas_name = "00_Peta_Visual.canvas"
-    if (vault_dir / canvas_name).exists() and not has_existing_manifest:
+    prev_canvas_name = str(prev_manifest.get("canvas_name") or "")
+    if (vault_dir / canvas_name).exists() and (
+        not has_existing_manifest or prev_canvas_name == "00_Peta_Visual_ColabHub.canvas"
+    ):
         canvas_name = "00_Peta_Visual_ColabHub.canvas"
 
     sections_by_uid: Dict[str, SectionRecord] = {}
@@ -340,9 +375,12 @@ def render_vault(
                 f"tags: [{', '.join(tags)}]\n"
                 "---\n\n"
             )
-            nav_parts = [f"[[{Path(home_map_name).stem}|Peta Utama]]", f"[[{book_map_stem}|{book.book_title}]]"]
+            nav_parts = [
+                f"[[{Path(home_map_name).stem}|Peta Utama]]",
+                f"[[{book_map_stem}|{_sanitize_alias(book.book_title)}]]",
+            ]
             if t_cluster:
-                nav_parts.append(f"[[{t_cluster.slug}|{t_cluster.label}]]")
+                nav_parts.append(f"[[{t_cluster.slug}|{_sanitize_alias(t_cluster.label)}]]")
 
             lines = [
                 fm + f"# {sec.section_title}",
@@ -359,7 +397,7 @@ def render_vault(
                 for lk in links:
                     pct = int(round(lk.similarity * 100))
                     lines.append(
-                        f"- [[{lk.target_note_stem}|{lk.target_title}]] — *{lk.target_book_slug}* ({pct}%)"
+                        f"- [[{lk.target_note_stem}|{_sanitize_alias(lk.target_title)}]] — *{lk.target_book_slug}* ({pct}%)"
                     )
 
             (book_dir / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -384,11 +422,11 @@ def render_vault(
         if book_themes_seen:
             bmap_lines.append("## Tema Utama di Buku Ini")
             for tc in book_themes_seen:
-                bmap_lines.append(f"- [[{tc.slug}|{tc.label}]]")
+                bmap_lines.append(f"- [[{tc.slug}|{_sanitize_alias(tc.label)}]]")
             bmap_lines.append("")
         bmap_lines.append("## Daftar Bagian")
         for sec in book.sections:
-            bmap_lines.append(f"{sec.section_index}. [[{note_stems[sec.section_uid]}|{sec.section_title}]]")
+            bmap_lines.append(f"{sec.section_index}. [[{note_stems[sec.section_uid]}|{_sanitize_alias(sec.section_title)}]]")
         (book_dir / f"{book_map_stem}.md").write_text("\n".join(bmap_lines) + "\n", encoding="utf-8")
 
     # 2. Write 02_Peta_Tema/ hubs
@@ -415,9 +453,9 @@ def render_vault(
                 by_book.setdefault(sec.book_slug, []).append(sec)
         for bslug, bsecs in by_book.items():
             btitle = bsecs[0].book_title
-            t_lines.append(f"## [[_Peta_{bslug}|{btitle}]]")
+            t_lines.append(f"## [[_Peta_{bslug}|{_sanitize_alias(btitle)}]]")
             for sec in bsecs:
-                t_lines.append(f"- [[{note_stems[sec.section_uid]}|{sec.section_title}]]")
+                t_lines.append(f"- [[{note_stems[sec.section_uid]}|{_sanitize_alias(sec.section_title)}]]")
             t_lines.append("")
         (tema_dir / f"{t.slug}.md").write_text("\n".join(t_lines), encoding="utf-8")
 
@@ -453,12 +491,12 @@ def render_vault(
     ]
     for book in books:
         home_lines.append(
-            f"- [[_Peta_{book.book_slug}|{book.book_title}]] ({len(book.sections)} bagian · {book.source_type})"
+            f"- [[_Peta_{book.book_slug}|{_sanitize_alias(book.book_title)}]] ({len(book.sections)} bagian · {book.source_type})"
         )
     home_lines.append("")
     home_lines.append("## Peta Tema Lintas Buku")
     for t in themes:
-        home_lines.append(f"- [[{t.slug}|{t.label}]] ({len(t.member_uids)} bagian)")
+        home_lines.append(f"- [[{t.slug}|{_sanitize_alias(t.label)}]] ({len(t.member_uids)} bagian)")
     (vault_dir / home_map_name).write_text("\n".join(home_lines) + "\n", encoding="utf-8")
 
     # 5. Write Obsidian Canvas v1.0

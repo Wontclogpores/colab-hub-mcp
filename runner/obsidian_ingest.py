@@ -22,7 +22,10 @@ IGNORED_FILENAMES = frozenset(
 _ILLEGAL_SLUG_RE = re.compile(r'[/\\:*?"<>|^#\[\]\x00-\x1f]')
 _WHITESPACE_RE = re.compile(r"\s+")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-_PAGE_MARKER_RE = re.compile(r"^(?:##\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]|---\s*Page\s+\d+\s*---)\s*$", re.IGNORECASE)
+_PAGE_MARKER_RE = re.compile(
+    r"^(?:##\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]|##\s*Page\s+\d+|---\s*Page\s+\d+\s*---)\s*$",
+    re.IGNORECASE,
+)
 _CITATION_RE = re.compile(r"\[ج\s*\d+\s*/\s*ص\s*\d+\]")
 _OPENITI_MILESTONE_RE = re.compile(r"^###\s+\|+\s*(.+?)\s*$")
 _OPENITI_PAGE_RE = re.compile(r"PageV(\d+)P(\d+)")
@@ -53,12 +56,16 @@ class BookDocument:
 
 
 def sanitize_obsidian_slug(raw: str, fallback: str = "item", max_len: int = 80) -> str:
-    """Sanitize a string into an OS-safe and Obsidian-wikilink-safe slug, preserving Arabic & Latin."""
+    """Sanitize a string into an OS-safe and Obsidian-wikilink-safe slug bounded by UTF-8 byte length."""
     cleaned = _ILLEGAL_SLUG_RE.sub(" ", str(raw or ""))
     cleaned = _WHITESPACE_RE.sub("_", cleaned).strip("._- ")
     if not cleaned:
         return fallback
-    return cleaned[:max_len].rstrip("._- ") or fallback
+    # Bound by UTF-8 bytes so multi-byte Arabic names never exceed Linux ext4 NAME_MAX (255 bytes)
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > max_len:
+        cleaned = encoded[:max_len].decode("utf-8", errors="ignore")
+    return cleaned.rstrip("._- ") or fallback
 
 
 def _sha256_text(text: str) -> str:
@@ -393,17 +400,43 @@ def ingest_sources(
         if not src_dir.exists():
             continue
         files = sorted(p for p in src_dir.rglob("*") if p.is_file())
+        jsonl_files = [
+            f
+            for f in files
+            if f.suffix.lower() == ".jsonl"
+            and f.name not in IGNORED_FILENAMES
+            and not any(part.startswith(".") for part in f.relative_to(src_dir).parts)
+        ]
+        ingested_shamela_book_ids: set[str] = set()
+        for jf in jsonl_files:
+            # Track Shamela book_ids from JSONL so sibling book_<id>.md exports in the same dir aren't ingested twice
+            for line in jf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if rec.get("book_id") is not None:
+                        ingested_shamela_book_ids.add(str(rec["book_id"]))
+                except json.JSONDecodeError:
+                    continue
+            books.extend(_ingest_shamela_jsonl(jf, split_strategy, max_section_chars, used_slugs))
+
         for f in files:
             if f.name in IGNORED_FILENAMES or any(part.startswith(".") for part in f.relative_to(src_dir).parts):
                 continue
             ext = f.suffix.lower()
             if ext == ".jsonl":
-                books.extend(_ingest_shamela_jsonl(f, split_strategy, max_section_chars, used_slugs))
+                continue
             elif _is_openiti_file(f):
                 doc = _ingest_openiti(f, max_section_chars, used_slugs)
                 if doc:
                     books.append(doc)
             elif ext in (".md", ".markdown"):
+                if ingested_shamela_book_ids:
+                    head_meta, _ = _parse_simple_frontmatter(f.read_text(encoding="utf-8", errors="ignore")[:1024])
+                    if head_meta.get("book_id") and str(head_meta["book_id"]) in ingested_shamela_book_ids:
+                        continue
                 doc = _ingest_markdown(f, split_strategy, max_section_chars, used_slugs)
                 if doc:
                     books.append(doc)

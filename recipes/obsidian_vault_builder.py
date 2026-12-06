@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import struct
+import subprocess
 import tempfile
 import zlib
 from pathlib import Path
@@ -20,6 +23,8 @@ from obsidian_semantics import (
     cluster_sections_into_themes,
     compute_or_load_embeddings,
 )
+from reporting import truncate_utf8_bytes
+from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
     "name": "obsidian_vault_builder",
@@ -31,20 +36,71 @@ RECIPE_META = {
 MAX_SUMMARY_BYTES = 65_536
 
 
+_EMBED_SUBPROCESS_SCRIPT = r"""
+import json, sys
+import numpy as np
+import torch
+from sentence_transformers import SentenceTransformer
+
+model_name, texts_path, out_npy = sys.argv[1], sys.argv[2], sys.argv[3]
+texts = json.loads(open(texts_path, "r", encoding="utf-8").read())
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = SentenceTransformer(model_name, device=device)
+if device == "cuda":
+    try:
+        model.half()
+    except Exception:
+        pass
+for bs in (32, 16, 8, 4, 1):
+    try:
+        vecs = model.encode(texts, batch_size=bs, normalize_embeddings=True, show_progress_bar=False, convert_to_numpy=True)
+        np.save(out_npy, np.asarray(vecs, dtype=np.float32))
+        sys.exit(0)
+    except RuntimeError as exc:
+        if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+            torch.cuda.empty_cache()
+            continue
+        raise
+sys.exit(1)
+"""
+
+
 def _build_embed_fn(model_name: str) -> Optional[Callable[[List[str]], np.ndarray]]:
-    """Return None to use obsidian_semantics default SentenceTransformer loader (patchable in tests)."""
-    _ = model_name
-    return None
+    """Provision isolated uv venv with pinned constraints and return a subprocess embedder callable."""
+    constraints = Path("/tmp/colab_hub/recipes/constraints/obsidian_vault_builder.txt")
+    py_bin = ensure_recipe_venv(
+        "obsidian_vault_builder",
+        packages=["sentence-transformers", "scikit-learn", "numpy", "matplotlib", "PyYAML"],
+        constraints_path=constraints if constraints.exists() else None,
+        system_site_packages=True,
+    )
+
+    def _embed_in_venv(texts: List[str]) -> np.ndarray:
+        with tempfile.TemporaryDirectory(prefix="obsidian_emb_") as td:
+            tdir = Path(td)
+            worker = tdir / "embed_worker.py"
+            texts_json = tdir / "texts.json"
+            out_npy = tdir / "vecs.npy"
+            worker.write_text(_EMBED_SUBPROCESS_SCRIPT, encoding="utf-8")
+            texts_json.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
+            subprocess.run([str(py_bin), str(worker), model_name, str(texts_json), str(out_npy)], check=True)
+            return np.load(out_npy).astype(np.float32)
+
+    return _embed_in_venv
 
 
 def _assign_note_stems(books: List[BookDocument]) -> Dict[str, str]:
-    """Assign unique, Obsidian-safe note filenames (stems) for every section across all books."""
+    """Assign unique, Obsidian-safe note filenames (stems) bounded <= 200 UTF-8 bytes for ext4 NAME_MAX safety."""
     stems: Dict[str, str] = {}
     used: set[str] = set()
     for book in books:
         for sec in book.sections:
-            title_slug = sanitize_obsidian_slug(sec.section_title, fallback=f"bagian_{sec.section_index}", max_len=45)
+            title_slug = sanitize_obsidian_slug(sec.section_title, fallback=f"bagian_{sec.section_index}", max_len=80)
             base = f"{book.book_slug}_{sec.section_index:02d}_{title_slug}"
+            if len(base.encode("utf-8")) > 190:
+                short_hash = hashlib.sha256(base.encode("utf-8")).hexdigest()[:8]
+                trimmed = base.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip("._- ")
+                base = f"{trimmed}_{short_hash}"
             cand = base
             n = 2
             while cand in used:
@@ -121,6 +177,16 @@ def run(ctx: Any) -> None:
 
     if mode not in ("new", "update"):
         raise ValueError(f"Mode tidak valid: '{mode}'. Gunakan 'new' atau 'update'.")
+
+    if ctx.tokens.get("hf_token"):
+        os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+
+    if getattr(ctx, "cache_hf_to_drive", False) and ctx.drive_io:
+        hf_cache_dir = ctx.cache_dir / "hf"
+        hf_cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = str(hf_cache_dir)
+        os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_cache_dir)
+        ctx.drive_io.sync_cache_bundle("obsidian_bge_m3_hf", hf_cache_dir)
 
     work_tmp = Path(tempfile.mkdtemp(prefix="colab_hub_obsidian_"))
     try:
@@ -253,8 +319,8 @@ def run(ctx: Any) -> None:
         for t in themes[:20]:
             summary_lines.append(f"- **{t.label}** (`{t.slug}.md` · {len(t.member_uids)} bagian)")
 
-        summary_bytes = ("\n".join(summary_lines) + "\n").encode("utf-8")[:MAX_SUMMARY_BYTES]
-        (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_bytes(summary_bytes)
+        summary_text = truncate_utf8_bytes("\n".join(summary_lines) + "\n", MAX_SUMMARY_BYTES)
+        (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_text(summary_text, encoding="utf-8")
 
         ctx.save_checkpoint(
             {

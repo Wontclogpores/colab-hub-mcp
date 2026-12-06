@@ -44,14 +44,28 @@ def _default_embed_texts(texts: List[str], model_name: str) -> np.ndarray:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = SentenceTransformer(model_name, device=device)
-    vecs = model.encode(
-        texts,
-        batch_size=32,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-    )
-    return np.asarray(vecs, dtype=np.float32)
+    if device == "cuda":
+        try:
+            model.half()
+        except Exception:
+            pass
+
+    for bs in (32, 16, 8, 4, 1):
+        try:
+            vecs = model.encode(
+                texts,
+                batch_size=bs,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            return np.asarray(vecs, dtype=np.float32)
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                torch.cuda.empty_cache()
+                continue
+            raise
+    raise RuntimeError("Embedding gagal setelah OOM backoff.")
 
 
 def _prepare_embed_input(sec: SectionRecord) -> str:
@@ -74,10 +88,12 @@ def compute_or_load_embeddings(
     if cache_npz_path and cache_npz_path.exists():
         try:
             data = np.load(cache_npz_path, allow_pickle=False)
-            keys = data["keys"]
-            vecs = data["vectors"]
-            for k, v in zip(keys, vecs):
-                cached[str(k)] = np.asarray(v, dtype=np.float32)
+            cached_model = str(data["model_name"].item()) if "model_name" in data.files else ""
+            if cached_model == model_name:
+                keys = data["keys"]
+                vecs = data["vectors"]
+                for k, v in zip(keys, vecs):
+                    cached[str(k)] = np.asarray(v, dtype=np.float32)
         except Exception:
             cached = {}
 
@@ -100,7 +116,12 @@ def compute_or_load_embeddings(
         cache_npz_path.parent.mkdir(parents=True, exist_ok=True)
         unique_keys = list(cached.keys())
         unique_vecs = np.stack([cached[k] for k in unique_keys], axis=0).astype(np.float32)
-        np.savez_compressed(cache_npz_path, keys=np.array(unique_keys, dtype=object).astype("U64"), vectors=unique_vecs)
+        np.savez_compressed(
+            cache_npz_path,
+            model_name=np.array(model_name, dtype=str),
+            keys=np.array(unique_keys, dtype=str),
+            vectors=unique_vecs,
+        )
 
     return ordered
 
