@@ -207,5 +207,135 @@ class TestObsidianIngest(unittest.TestCase):
             self.assertLessEqual(len(sec.text), 1300)
 
 
+class TestObsidianSemantics(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _sec(self, uid: str, book: str, idx: int, title: str, text: str, sha: str):
+        from obsidian_ingest import SectionRecord
+
+        return SectionRecord(
+            section_uid=uid,
+            book_slug=book,
+            book_title=book,
+            author="",
+            source_type="markdown",
+            section_index=idx,
+            section_title=title,
+            citations=[],
+            text=text,
+            content_sha256=sha,
+        )
+
+    def test_compute_or_load_embeddings_reuses_cached_sha256(self):
+        import numpy as np
+        from obsidian_semantics import compute_or_load_embeddings
+
+        calls: List[List[str]] = []
+
+        def fake_embed(texts: List[str]):
+            calls.append(list(texts))
+            arr = np.zeros((len(texts), 4), dtype=np.float32)
+            for i, t in enumerate(texts):
+                arr[i, len(t) % 4] = 1.0
+            return arr
+
+        cache_path = self.tmp_path / "embeddings.npz"
+        s1 = self._sec("a::1", "book_a", 1, "T1", "alpha", "sha_1")
+        s2 = self._sec("a::2", "book_a", 2, "T2", "beta_text", "sha_2")
+        emb1 = compute_or_load_embeddings([s1, s2], cache_npz_path=cache_path, embed_fn=fake_embed)
+        self.assertEqual(emb1.shape, (2, 4))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 2)
+
+        s3 = self._sec("b::1", "book_b", 1, "T3", "gamma_new", "sha_3")
+        emb2 = compute_or_load_embeddings([s1, s2, s3], cache_npz_path=cache_path, embed_fn=fake_embed)
+        self.assertEqual(emb2.shape, (3, 4))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[1]), 1)
+
+    def test_build_cross_book_links_prefers_other_books_and_respects_threshold(self):
+        import numpy as np
+        from obsidian_semantics import build_cross_book_links
+
+        sections = [
+            self._sec("a::1", "book_a", 1, "A1", "fiqh", "h1"),
+            self._sec("a::2", "book_a", 2, "A2", "fiqh2", "h2"),
+            self._sec("b::1", "book_b", 1, "B1", "fiqh_match", "h3"),
+            self._sec("b::2", "book_b", 2, "B2", "unrelated", "h4"),
+        ]
+        emb = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.99, 0.14, 0.0],
+                [0.95, 0.31, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+        emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+        stems = {s.section_uid: f"note_{s.book_slug}_{s.section_index}" for s in sections}
+        links = build_cross_book_links(sections, emb, stems, top_k=5, min_similarity=0.55)
+
+        a1_targets = [lk.target_uid for lk in links["a::1"]]
+        self.assertEqual(a1_targets, ["b::1"])
+        self.assertNotIn("a::2", a1_targets)
+        self.assertNotIn("b::2", a1_targets)
+
+    def test_build_cross_book_links_single_book_falls_back_to_non_adjacent(self):
+        import numpy as np
+        from obsidian_semantics import build_cross_book_links
+
+        sections = [
+            self._sec(f"a::{i}", "book_a", i, f"Bab {i}", f"text {i}", f"h{i}") for i in range(1, 6)
+        ]
+        emb = np.array(
+            [
+                [1.0, 0.0],
+                [1.0, 0.0],  # adjacent to 0 -> must be skipped
+                [0.0, 1.0],
+                [0.95, 0.31],  # non-adjacent & high sim -> must match
+                [0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+        emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+        stems = {s.section_uid: f"bab_{s.section_index}" for s in sections}
+        links = build_cross_book_links(sections, emb, stems, top_k=3, min_similarity=0.55)
+        self.assertEqual([lk.target_uid for lk in links["a::1"]], ["a::4"])
+
+    def test_cluster_sections_into_themes_produces_clean_labels_for_arabic_and_latin(self):
+        import numpy as np
+        from obsidian_semantics import cluster_sections_into_themes
+
+        sections = [
+            self._sec("a::1", "book_a", 1, "أصول الفقه والقياس", "أصول الفقه والقياس الشرعي", "h1"),
+            self._sec("b::1", "book_b", 1, "باب القياس والأصول", "بيان القياس في أصول الفقه", "h2"),
+            self._sec("a::2", "book_a", 2, "Sejarah Peradaban Islam", "Sejarah peradaban dan ilmu pengetahuan", "h3"),
+            self._sec("b::2", "book_b", 2, "Ilmu Sejarah Klasik", "Perkembangan sejarah peradaban klasik", "h4"),
+        ]
+        emb = np.array(
+            [
+                [1.0, 0.0],
+                [0.98, 0.2],
+                [0.0, 1.0],
+                [0.15, 0.99],
+            ],
+            dtype=np.float32,
+        )
+        emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+        themes = cluster_sections_into_themes(sections, emb, num_themes=2)
+        self.assertEqual(len(themes), 2)
+        all_members = {uid for t in themes for uid in t.member_uids}
+        self.assertEqual(all_members, {"a::1", "b::1", "a::2", "b::2"})
+        for t in themes:
+            self.assertTrue(bool(t.label.strip()))
+            self.assertTrue(bool(t.slug.strip()))
+
+
 if __name__ == "__main__":
     unittest.main()
