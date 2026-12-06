@@ -504,4 +504,73 @@ describe("Recipe Validator & Pipeline Module", () => {
     expect(eligible?.id).toBe(stage1!.id);
     expect(resolveStageDriveInput(store.sql, eligible!)).toBe("fld_dl_out");
   });
+
+  it("validates obsidian_vault_builder new and update modes and parameter bounds", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    const missingName = validateAndNormalizeSubmission(
+      { name: "Build Vault", recipe: "obsidian_vault_builder", recipe_params: { mode: "new" } },
+      opts
+    );
+    expect(missingName.ok).toBe(false);
+
+    const missingExisting = validateAndNormalizeSubmission(
+      { name: "Update Vault", recipe: "obsidian_vault_builder", recipe_params: { mode: "update" } },
+      opts
+    );
+    expect(missingExisting.ok).toBe(false);
+
+    const badTopK = validateAndNormalizeSubmission(
+      {
+        name: "Bad TopK",
+        recipe: "obsidian_vault_builder",
+        recipe_params: { vault_name: "Kitab", mode: "new", top_k_links: 99 },
+      },
+      opts
+    );
+    expect(badTopK.ok).toBe(false);
+
+    const badSim = validateAndNormalizeSubmission(
+      {
+        name: "Bad Sim",
+        recipe: "obsidian_vault_builder",
+        recipe_params: { vault_name: "Kitab", mode: "new", min_similarity: 1.5 },
+      },
+      opts
+    );
+    expect(badSim.ok).toBe(false);
+
+    const validNew = validateAndNormalizeSubmission(
+      {
+        name: "Build Vault",
+        recipe: "obsidian_vault_builder",
+        drive_input: "outputs/ocr_run",
+        recipe_params: {
+          vault_name: "Kitab_Fiqh",
+          mode: "new",
+          additional_drive_inputs: ["outputs/shamela_run"],
+          top_k_links: 5,
+          min_similarity: 0.55,
+          export_zip: true,
+          rtl: true,
+        },
+      },
+      opts
+    );
+    expect(validNew.ok).toBe(true);
+
+    const validUpdate = validateAndNormalizeSubmission(
+      {
+        name: "Update Vault",
+        recipe: "obsidian_vault_builder",
+        drive_input: "outputs/new_book",
+        recipe_params: {
+          mode: "update",
+          existing_vault_drive_id: "fld_existing_vault_123",
+        },
+      },
+      opts
+    );
+    expect(validUpdate.ok).toBe(true);
+  });
 });

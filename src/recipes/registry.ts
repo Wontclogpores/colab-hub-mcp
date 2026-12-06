@@ -185,6 +185,35 @@ export const RECIPES: readonly RecipeDefinition[] = [
     },
     outputs: ["output.parquet", "profile.json", "report.pdf", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
   },
+  {
+    name: "obsidian_vault_builder",
+    zone: "docs",
+    zone_label: "Documents, OCR, Publishing & Big Data",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
+    description:
+      "Combine 1..N OCR PDF, Shamela, OpenITI, or Markdown sources into one map-driven Obsidian Vault with GPU semantic cross-book links (bge-m3), topic hubs, JSON Canvas, RTL config, and safe new/update snapshots.",
+    params_schema: {
+      vault_name: "string (required for mode='new'; optional for mode='update')",
+      mode: "'new' | 'update' (default 'new')",
+      existing_vault_drive_id: "string (required when mode='update'; Drive folder ID, URL, or relative path)",
+      additional_drive_inputs: "string[] (optional extra Drive IDs/URLs/paths to merge alongside drive_input, max 20)",
+      split_strategy: "'headings' | 'pages' | 'auto' (default 'auto')",
+      max_section_chars: "number (500..50000, default 8000)",
+      num_themes: "number | 'auto' (default 'auto')",
+      top_k_links: "number (1..15, default 5)",
+      min_similarity: "number (0.0..1.0, default 0.55)",
+      embedding_model: "string (default 'BAAI/bge-m3')",
+      export_zip: "boolean (default true)",
+      rtl: "boolean (default true)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: ["<vault_name>/", "optional <vault_name>.zip", "preview_chart.png", "SUMMARY_FOR_GEMINI.md"],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 3: Arabic & Turats Research
   {

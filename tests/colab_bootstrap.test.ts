@@ -394,5 +394,15 @@ describe("Base64 detached bootstrap generator", () => {
       { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
     );
     expect(pyOther).not.toContain("runner/workers/video_");
+
+    // obsidian_vault_builder must download its runner helper modules
+    const pyObs = buildBootstrapPython(
+      { ...baseCfg, recipe: "obsidian_vault_builder", params: { vault_name: "V" } },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyObs).toContain("_dl('runner/obsidian_ingest.py', '/tmp/colab_hub/runner/obsidian_ingest.py')");
+    expect(pyObs).toContain("_dl('runner/obsidian_semantics.py', '/tmp/colab_hub/runner/obsidian_semantics.py')");
+    expect(pyObs).toContain("_dl('runner/obsidian_render.py', '/tmp/colab_hub/runner/obsidian_render.py')");
+    expect(pyOther).not.toContain("runner/obsidian_");
   });
 });

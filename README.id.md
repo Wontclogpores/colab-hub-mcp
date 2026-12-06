@@ -74,7 +74,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (8 Recipe)
+### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (9 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -82,6 +82,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
+| | `obsidian_vault_builder` | `t4` / `l4` | Gabung banyak sumber (OCR PDF, Shamela, OpenITI, Markdown) jadi 1 Vault Obsidian siap pakai dengan peta makna GPU (`BAAI/bge-m3`), tautan lintas-buku `[[wikilink]]`, `02_Peta_Tema/`, JSON Canvas (`00_Peta_Visual.canvas`), pengaturan Arab RTL `.obsidian/`, arsip `.zip`, dan mode `update` snapshot aman tanpa menyentuh catatan pribadi. |
 | **Zona 3: 3 Meja Lab Arab** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
 | | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik dengan sanitizer OCR/Markdown, Poetry Gate (`input_mode`), kalibrasi `confidence`, & PDF Arab HarfBuzz (`fpdf2`) + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani* (termasuk profil univariat & *rolling Delta* otomatis untuk dokumen tunggal). |
@@ -99,7 +100,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
 | **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 10 MCP tool, profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
-| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 14 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
+| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 15 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |
 | **[Wave 2 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave2.md)** | Rencana implementasi TDD bertahap Wave 2 (`2A → 2B → 2C`). |
@@ -109,11 +110,11 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 103 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 105 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (109 test: runner + reporting + 14 recipe + kontrak Shamela MCP + stress test Batch A/B)
+# 2. Jalankan pengujian Python (132 test: runner + reporting + 15 recipe + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

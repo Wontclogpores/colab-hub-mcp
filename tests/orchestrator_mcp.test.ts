@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createMockSqlStorage, type MockDoSqlite } from "./helpers/sqlite_do";
 import { initSchema } from "../src/do/schema";
-import { OrchestratorCore } from "../src/do/orchestrator";
+import { OrchestratorCore, shouldInjectHfTokenForJob } from "../src/do/orchestrator";
 import { handleMcpRequest } from "../src/mcp/handler";
 import type { Env, JobRow, OAuthTokenRow } from "../src/types";
 
@@ -652,5 +652,10 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     expect(pagedData.total_jobs).toBe(2);
     expect(pagedData.recent_jobs).toHaveLength(1);
     expect(pagedData.recent_jobs[0]!.job_id).not.toBe(okJobId);
+  });
+
+  it("includes obsidian_vault_builder in opportunistic HF_TOKEN allowlist", () => {
+    expect(shouldInjectHfTokenForJob({ recipe: "obsidian_vault_builder", needs_hf_token: 0 })).toBe(true);
+    expect(shouldInjectHfTokenForJob({ recipe: "custom_script", needs_hf_token: 0 })).toBe(false);
   });
 });

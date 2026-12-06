@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.3.0] — 2026-12-06 (Obsidian Vault Builder — Multi-Source Semantic Knowledge Vaults)
+
+### Added
+- **New Recipe #15: `obsidian_vault_builder` (`src/recipes/registry.ts`, `src/recipes/validator.ts`, `src/do/orchestrator.ts`, `src/colab/bootstrap.ts`, `recipes/obsidian_vault_builder.py`, `runner/obsidian_{ingest,semantics,render}.py`):**
+  - Combines 1 to N heterogeneous sources (`drive_input` / `$PREV_OUTPUT` + `additional_drive_inputs`: OCR PDF Markdown, Shamela `corpus.jsonl`, OpenITI `-ara1`/`mARkdown`, plain `.txt`) into a single map-driven Obsidian Vault.
+  - Runs local GPU semantic mapping (`BAAI/bge-m3` in isolated `uv` venv with FP16 + OOM backoff, opportunistic `HF_TOKEN`, Drive HF cache sync, and SHA-256 incremental `.npz` embedding reuse keyed by `model_name`) — 100% faithful verbatim source text with zero external paid LLM APIs.
+  - Generates `00_Peta_Utama.md`, interactive JSON Canvas v1.0 (`00_Peta_Visual.canvas`), per-book TOCs & chapters (`01_Buku/` with `[ج/ص]` citations & cross-book `[[wikilinks]]`), semantic topic hubs (`02_Peta_Tema/`), protected personal notes zone (`03_Catatan_Saya/`), `.obsidian/` Graph View colors + Arabic RTL CSS snippet, and optional `<vault_name>.zip`.
+  - Supports both `mode: "new"` and non-destructive `mode: "update"` (downloads existing vault read-only via paginated `DriveIO.download_folder_recursive`, writes a fresh Drive output snapshot, safely adopts pre-existing personal vaults with `_ColabHub` collision avoidance, and preserves all user notes and custom canvases across repeated updates).
+- **DriveIO Enhancements (`runner/drive_io.py`):**
+  - Added `download_folder_recursive()` with `nextPageToken` pagination, arbitrary depth, `.obsidian`/`.colab_hub` preservation, and fail-fast `max_files` overflow protection.
+  - Added Google Drive URL ID extraction (`/folders/<id>`, `/file/d/<id>`, `?id=<id>`) to `resolve_and_download_input()`.
+- **Tests (`tests/python/test_obsidian_vault_builder.py`, `tests/validator_pipeline.test.ts`, `tests/orchestrator_mcp.test.ts`, `tests/colab_bootstrap.test.ts`):**
+  - Expanded automated test suite to **237 tests** (105 Vitest + 132 Python `unittest`).
+
+---
+
 ## [1.2.5] — 2026-12-06 (Workers CPU, DO SQLite & Edge Routing Optimizations)
 
 ### Optimized (Zero UX Change)

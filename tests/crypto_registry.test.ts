@@ -40,10 +40,11 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 14 recipes across 4 zones with all 14/14 recipes runnable", () => {
+  it("lists all 15 recipes across 4 zones with all 15/15 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(14);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(14);
+    expect(all.recipes).toHaveLength(15);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(15);
+    expect(getRecipe("obsidian_vault_builder")?.runnable).toBe(true);
     expect(getRecipe("data_crunch")?.runnable).toBe(true);
     expect(getRecipe("publish_document")?.runnable).toBe(true);
     expect(getRecipe("lab_morphology_semantics")?.runnable).toBe(true);

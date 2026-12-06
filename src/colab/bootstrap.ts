@@ -129,6 +129,11 @@ export function buildBootstrapPython(
   lines.push("_dl('recipes/constraints/ocr.txt', '/tmp/colab_hub/recipes/constraints/ocr.txt', optional=True)");
   lines.push("_dl('recipes/constraints/audio.txt', '/tmp/colab_hub/recipes/constraints/audio.txt', optional=True)");
   lines.push(`_dl('recipes/constraints/${safeRecipe}.txt', '/tmp/colab_hub/recipes/constraints/${safeRecipe}.txt', optional=True)`);
+  if (safeRecipe === "obsidian_vault_builder") {
+    lines.push("_dl('runner/obsidian_ingest.py', '/tmp/colab_hub/runner/obsidian_ingest.py')");
+    lines.push("_dl('runner/obsidian_semantics.py', '/tmp/colab_hub/runner/obsidian_semantics.py')");
+    lines.push("_dl('runner/obsidian_render.py', '/tmp/colab_hub/runner/obsidian_render.py')");
+  }
   if (safeRecipe === "video_multimodal_intel") {
     lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
     lines.push("_dl('runner/workers/video_audio_worker.py', '/tmp/colab_hub/runner/workers/video_audio_worker.py')");
