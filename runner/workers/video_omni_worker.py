@@ -25,8 +25,11 @@ def load_wav_16k_float32(wav_path: Path) -> Any:
         return None
     with wave.open(str(wav_path), "rb") as wf:
         if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-            raw = wf.readframes(wf.getnframes())
-            if not raw:
+            n_frames = wf.getnframes()
+            if n_frames < 160:
+                return None
+            raw = wf.readframes(n_frames)
+            if len(raw) < 320:
                 return None
             import numpy as np
 
