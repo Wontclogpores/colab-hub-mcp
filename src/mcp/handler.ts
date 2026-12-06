@@ -186,12 +186,20 @@ export const MCP_TOOLS = [
   {
     name: "lock_runtime",
     description:
-      "Acquires and locks a Colab GPU runtime (t4, t4_highmem, l4, l4_highmem, g4, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
+      "Acquires and locks a Colab GPU runtime (any, t4, t4_highmem, l4, l4_highmem, g4, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Supports Auto-Hunter polling (hunt_minutes, default 60m) and 'any' mode to grab the first available GPU (l4 -> l4_highmem -> t4_highmem -> t4). Single-profile requests never silently downgrade.",
     inputSchema: {
       type: "object",
       required: ["gpu_profile"],
       properties: {
-        gpu_profile: { type: "string", enum: [...LOCKABLE_GPU_PROFILES] },
+        gpu_profile: { type: "string", enum: ["any", ...LOCKABLE_GPU_PROFILES] },
+        hunt_minutes: {
+          type: "number",
+          minimum: 0,
+          maximum: 180,
+          default: 60,
+          description:
+            "How many minutes to keep polling in background Auto-Hunter mode if Colab slots are full (0 = quick try without long hunting).",
+        },
       },
     },
   },

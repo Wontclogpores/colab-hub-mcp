@@ -1,4 +1,12 @@
-import type { ActiveRuntimeRow, Env, JobRow, OAuthTokenRow, SqlStorageLike } from "../types";
+import type {
+  ActiveRuntimeRow,
+  Env,
+  GpuProfile,
+  GpuProfileHealthMap,
+  JobRow,
+  OAuthTokenRow,
+  SqlStorageLike,
+} from "../types";
 import { extractJobFallbackPolicy, getComputePrefs } from "./compute_prefs";
 import { PARENT_STAGE_READY_SQL } from "./pipeline";
 import {
@@ -18,8 +26,11 @@ export const HEARTBEAT_WATCHDOG_MS = 600_000;
 export const DAY_6_MS = 6 * 86_400_000;
 export const PROVISION_COOLDOWN_UNTIL_KEY = "provision_cooldown_until";
 export const PROVISION_COOLDOWN_STREAK_KEY = "provision_cooldown_streak";
-export const PROVISION_COOLDOWN_STEPS_MS = [30_000, 60_000, 120_000] as const;
+export const GPU_PROFILE_HEALTH_KEY = "gpu_profile_health";
+export const PROVISION_COOLDOWN_STEPS_MS = [15_000, 30_000, 60_000] as const;
+export const PROFILE_COOLDOWN_STEPS_MS = [30_000, 60_000, 120_000] as const;
 const PROVISION_COOLDOWN_STREAK_RESET_MS = 300_000;
+const PROFILE_HEALTH_DECAY_MS = 900_000; // 15 minutes
 
 export function cleanupBackoffMs(attempts: number): number {
   const idx = Math.max(0, Math.min(attempts - 1, CLEANUP_BACKOFF_MS.length - 1));
@@ -88,6 +99,124 @@ export function clearProvisionCooldown(sql: SqlStorageLike): void {
     PROVISION_COOLDOWN_UNTIL_KEY,
     PROVISION_COOLDOWN_STREAK_KEY
   );
+}
+
+export function getGpuProfileHealth(sql: SqlStorageLike, nowMs = Date.now()): GpuProfileHealthMap {
+  const row = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      GPU_PROFILE_HEALTH_KEY
+    )
+    .toArray()[0];
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value) as GpuProfileHealthMap;
+    const cleaned: GpuProfileHealthMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== "object") continue;
+      // Decay old fail streaks after 15 minutes of no failures
+      const decayedStreak =
+        nowMs - (v.last_fail_at ?? 0) > PROFILE_HEALTH_DECAY_MS ? 0 : (v.fail_streak ?? 0);
+      cleaned[k as GpuProfile] = {
+        cooldown_until: Number.isFinite(v.cooldown_until) ? v.cooldown_until : 0,
+        fail_streak: decayedStreak,
+        last_fail_at: Number.isFinite(v.last_fail_at) ? v.last_fail_at : 0,
+        last_ok_at: Number.isFinite(v.last_ok_at) ? v.last_ok_at : 0,
+      };
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function saveGpuProfileHealth(
+  sql: SqlStorageLike,
+  map: GpuProfileHealthMap,
+  nowMs: number
+): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    GPU_PROFILE_HEALTH_KEY,
+    JSON.stringify(map),
+    nowMs
+  );
+}
+
+export function getProfileCooldownUntil(
+  sql: SqlStorageLike,
+  profile: GpuProfile,
+  nowMs = Date.now()
+): number {
+  const health = getGpuProfileHealth(sql, nowMs);
+  const until = health[profile]?.cooldown_until ?? 0;
+  return Number.isFinite(until) ? until : 0;
+}
+
+export function getEffectiveProvisionCooldownUntil(
+  sql: SqlStorageLike,
+  profile: GpuProfile,
+  nowMs = Date.now()
+): number {
+  return Math.max(getProvisionCooldownUntil(sql), getProfileCooldownUntil(sql, profile, nowMs));
+}
+
+export function recordProfileProvisionFailure(
+  sql: SqlStorageLike,
+  profile: GpuProfile,
+  nowMs: number,
+  delayMsOverride?: number
+): { until: number; delayMs: number; streak: number } {
+  const health = getGpuProfileHealth(sql, nowMs);
+  const prev = health[profile];
+  const prevStreak =
+    prev && nowMs - Math.max(prev.cooldown_until, prev.last_fail_at) <= PROVISION_COOLDOWN_STREAK_RESET_MS
+      ? prev.fail_streak
+      : 0;
+  const streak = prevStreak + 1;
+  const delayMs =
+    typeof delayMsOverride === "number" && delayMsOverride >= 0
+      ? delayMsOverride
+      : PROFILE_COOLDOWN_STEPS_MS[Math.min(streak - 1, PROFILE_COOLDOWN_STEPS_MS.length - 1)]!;
+  const until = nowMs + delayMs;
+  health[profile] = {
+    cooldown_until: until,
+    fail_streak: streak,
+    last_fail_at: nowMs,
+    last_ok_at: prev?.last_ok_at ?? 0,
+  };
+  saveGpuProfileHealth(sql, health, nowMs);
+  return { until, delayMs, streak };
+}
+
+export function recordProfileProvisionSuccess(
+  sql: SqlStorageLike,
+  profile: GpuProfile,
+  nowMs: number
+): void {
+  const health = getGpuProfileHealth(sql, nowMs);
+  health[profile] = {
+    cooldown_until: 0,
+    fail_streak: 0,
+    last_fail_at: health[profile]?.last_fail_at ?? 0,
+    last_ok_at: nowMs,
+  };
+  saveGpuProfileHealth(sql, health, nowMs);
+}
+
+export function clearAllProfileCooldowns(sql: SqlStorageLike, nowMs = Date.now()): void {
+  const health = getGpuProfileHealth(sql, nowMs);
+  let changed = false;
+  for (const entry of Object.values(health)) {
+    if (entry && (entry.cooldown_until > 0 || entry.fail_streak > 0)) {
+      entry.cooldown_until = 0;
+      entry.fail_streak = 0;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveGpuProfileHealth(sql, health, nowMs);
+  }
 }
 
 export function getAuthRow(sql: SqlStorageLike): OAuthTokenRow | null {
@@ -167,11 +296,16 @@ function isJobProvisionEligible(
   occ: { gpu: number; cpu: number },
   caps: { gpu: number; cpu: number },
   globalFallbackPolicy: ReturnType<typeof getComputePrefs>["fallback_policy"],
-  cooldownUntil = getProvisionCooldownUntil(sql)
+  globalCooldownUntil = getProvisionCooldownUntil(sql),
+  profileHealth = getGpuProfileHealth(sql, nowMs)
 ): boolean {
   const policy = extractJobFallbackPolicy(job.params_json, globalFallbackPolicy);
   if (pickReusableRuntime(sql, job, policy, nowMs)) return true;
-  if (nowMs < cooldownUntil) return false;
+  const effectiveCooldown = Math.max(
+    globalCooldownUntil,
+    profileHealth[job.gpu_profile]?.cooldown_until ?? 0
+  );
+  if (nowMs < effectiveCooldown) return false;
   if (occ[job.pool] < caps[job.pool]) return true;
   if (findEvictableUnlockedIdleRuntime(sql, job.pool)) return true;
   return false;
@@ -185,7 +319,8 @@ export function pickNextEligibleJob(
   if (!isGoogleAuthValid(sql)) return null;
   const occ = getPoolOccupancy(sql);
   const globalPolicy = getComputePrefs(sql).fallback_policy;
-  const cooldownUntil = getProvisionCooldownUntil(sql);
+  const globalCooldownUntil = getProvisionCooldownUntil(sql);
+  const profileHealth = getGpuProfileHealth(sql, nowMs);
 
   const candidates = sql
     .exec<JobRow>(
@@ -200,7 +335,18 @@ export function pickNextEligibleJob(
     .toArray();
 
   for (const j of candidates) {
-    if (isJobProvisionEligible(sql, j, nowMs, occ, caps, globalPolicy, cooldownUntil)) {
+    if (
+      isJobProvisionEligible(
+        sql,
+        j,
+        nowMs,
+        occ,
+        caps,
+        globalPolicy,
+        globalCooldownUntil,
+        profileHealth
+      )
+    ) {
       return j;
     }
   }
@@ -329,6 +475,7 @@ export function computeNextAlarmAt(
   if (authValid) {
     const occ = getPoolOccupancy(sql);
     const globalPolicy = getComputePrefs(sql).fallback_policy;
+    const profileHealth = getGpuProfileHealth(sql, nowMs);
     const queuedReady = sql
       .exec<JobRow>(
         `SELECT j.* FROM jobs j
@@ -343,7 +490,8 @@ export function computeNextAlarmAt(
       if (pickReusableRuntime(sql, j, policy, nowMs)) {
         push(Math.max(nowMs + 250, j.next_provision_at ?? nowMs + 250));
       } else if (occ[j.pool] < caps[j.pool] || findEvictableUnlockedIdleRuntime(sql, j.pool)) {
-        push(Math.max(nowMs + 250, j.next_provision_at ?? nowMs + 250, cooldownUntil));
+        const effCd = Math.max(cooldownUntil, profileHealth[j.gpu_profile]?.cooldown_until ?? 0);
+        push(Math.max(nowMs + 250, j.next_provision_at ?? nowMs + 250, effCd));
       }
     }
   }

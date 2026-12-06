@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.4] — 2026-12-06 (GPU Priority Acquisition, Auto-Hunter & Retention Optimizations)
+
+### Added & Optimized
+- **GPU Auto-Hunter / Sniper Mode (`src/do/runtime_pool.ts`, `src/do/orchestrator.ts`, `src/mcp/handler.ts`, `src/telegram/webhook.ts`):**
+  - Extended `lock_runtime` MCP tool and `/kunci_gpu` Telegram panel with `gpu_profile: "any"` (**🎯 Buru GPU Apa Saja**) and configurable `hunt_minutes` (`0–180`, default `60`). DO alarms now poll politely across eligible GPU candidates (`l4 → l4_highmem → t4_highmem → t4`) using adaptive health ordering and fresh `requestId`s instead of giving up after 2 attempts.
+- **Per-Profile Cooldown & Adaptive Health Memory (`src/do/scheduler.ts`, `src/do/compute_prefs.ts`):**
+  - Replaced blanket global cooldowns on `412`/capacity failures with per-profile cooldowns (`gpu_profile_health` in `tg_state`), keeping global short cooldown (`15s → 30s → 60s`) strictly for account-level HTTP `429 rate_limited`. Failures on `l4`/`a100` no longer block immediate provisioning on `t4` or `t4_highmem`.
+  - Expanded `STEP_DOWN_CHAINS` (`a100` → `l4_highmem`/`t4_highmem`, `l4` → `t4_highmem`) to tap separate Colab high-RAM machine pools without ever auto-upgrading tiers.
+- **Anti-Self-Sabotage GPU Reuse (`src/do/runtime_pool.ts`):**
+  - Updated `isRuntimeCompatibleForJob()` so unlocked idle GPUs are reused under `smart_gpu` whenever VRAM requirements are met (`!isHighVramOnlyJob`), preventing eviction of a live GPU just to gamble on creating a new runtime.
+- **Active Kernel Keep-Alive Ping (`src/do/orchestrator.ts`):**
+  - Added lightweight 10-minute `execute_code("pass")` keep-alive pings for `locked = 1` GPUs in `alarmStepWatchdogs()` to reduce unilateral Colab idle disconnects and immediately detect preempted kernels.
+- **0s Smart Adoption, 412 Job Fallback & 1-Click Unowned Rescue (`src/colab/client.ts`, `src/do/orchestrator.ts`, `src/telegram/webhook.ts`):**
+  - Added `listRuntimesDetailed()` + `inferProfileFromSpec()` and `invalidateRuntimeSpecsCache()` on capacity/412 failures.
+  - Matching unowned live Colab GPUs are adopted directly into `active_runtimes` in 0 seconds; non-matching unowned runtimes trigger a 1-click Telegram button (`cleanup_unowned_and_retry`) that deletes them, resets cooldowns, and immediately retries.
+  - Job provisioning (`alarmStepProvisionOne`) now falls back to the next eligible GPU profile after repeated `412`/`429` under `smart_gpu`.
+- **Tests (`tests/gpu_acquisition.test.ts`):**
+  - Added 7 unit & integration tests covering all GPU acquisition and retention flows (103 Vitest + 109 Python `unittest` = 212 automated tests).
+
+---
+
 ## [1.2.3] — 2026-12-06 (Zero-SDK Sentry Envelope Reporter & Worker CPU Optimization)
 
 ### Changed & Optimized

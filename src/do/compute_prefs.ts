@@ -1,5 +1,16 @@
-import type { GpuProfile, RuntimeRetentionMode, SqlStorageLike } from "../types";
-import { formatGpuProfileLabel, isHighVramProfile, isValidGpuProfile } from "../types";
+import type {
+  GpuProfile,
+  GpuProfileHealthMap,
+  LockableGpuProfile,
+  RuntimeRetentionMode,
+  SqlStorageLike,
+} from "../types";
+import {
+  formatGpuProfileLabel,
+  isHighVramProfile,
+  isValidGpuProfile,
+  LOCKABLE_GPU_PROFILES,
+} from "../types";
 import { getRecipe } from "../recipes/registry";
 
 export const COMPUTE_PREFS_KEY = "compute_prefs";
@@ -98,15 +109,69 @@ export function getFallbackExhaustedHint(
  */
 const STEP_DOWN_CHAINS: Record<GpuProfile, readonly GpuProfile[]> = {
   a100_highmem: ["a100", "l4_highmem", "l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
-  a100: ["l4", "t4", "cpu_highram", "cpu"],
+  a100: ["l4", "l4_highmem", "t4", "t4_highmem", "cpu_highram", "cpu"],
   g4: ["l4_highmem", "l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   l4_highmem: ["l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
-  l4: ["t4", "cpu_highram", "cpu"],
+  l4: ["t4", "t4_highmem", "cpu_highram", "cpu"],
   t4_highmem: ["t4", "cpu_highram", "cpu"],
   t4: ["cpu_highram", "cpu"],
   cpu_highram: ["cpu"],
   cpu: [],
 };
+
+/**
+ * Default priority order when hunting for "any" available GPU (avoids expensive A100/G4 unless explicitly requested).
+ */
+export const DEFAULT_ANY_GPU_HUNT_ORDER: readonly LockableGpuProfile[] = [
+  "l4",
+  "l4_highmem",
+  "t4_highmem",
+  "t4",
+];
+
+/**
+ * Orders candidate GPU profiles for Auto-Hunter mode using availability + health score.
+ * Profiles not currently in cooldown are always tried before cooled-down profiles.
+ */
+export function buildGpuHuntCandidates(
+  preferred: LockableGpuProfile | "any",
+  availableProfiles?: readonly GpuProfile[],
+  health: GpuProfileHealthMap = {},
+  nowMs = Date.now()
+): LockableGpuProfile[] {
+  const lockableSet = new Set<string>(LOCKABLE_GPU_PROFILES);
+  const base: LockableGpuProfile[] =
+    preferred === "any"
+      ? [...DEFAULT_ANY_GPU_HUNT_ORDER]
+      : [
+          preferred,
+          ...(STEP_DOWN_CHAINS[preferred] ?? []).filter((p): p is LockableGpuProfile =>
+            lockableSet.has(p)
+          ),
+        ];
+
+  const deduped = Array.from(new Set(base));
+  const filtered =
+    availableProfiles && availableProfiles.length > 0
+      ? deduped.filter((p) => availableProfiles.includes(p))
+      : deduped;
+  const candidates = filtered.length > 0 ? filtered : deduped;
+
+  // Sort: ready (not in cooldown) first; among ready, prefer lower fail_streak and preserve priority order.
+  const indexMap = new Map<LockableGpuProfile, number>(candidates.map((p, i) => [p, i]));
+  return [...candidates].sort((a, b) => {
+    const ha = health[a];
+    const hb = health[b];
+    const aCd = ha && ha.cooldown_until > nowMs ? ha.cooldown_until : 0;
+    const bCd = hb && hb.cooldown_until > nowMs ? hb.cooldown_until : 0;
+    if ((aCd === 0) !== (bCd === 0)) return aCd === 0 ? -1 : 1;
+    if (aCd > 0 && bCd > 0 && aCd !== bCd) return aCd - bCd;
+    const aStreak = ha?.fail_streak ?? 0;
+    const bStreak = hb?.fail_streak ?? 0;
+    if (aStreak !== bStreak) return aStreak - bStreak;
+    return (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0);
+  });
+}
 
 export function isValidFallbackPolicy(value: unknown): value is FallbackPolicy {
   return typeof value === "string" && (FALLBACK_POLICIES as readonly string[]).includes(value);
@@ -223,7 +288,8 @@ export function getNextFallbackProfile(
   recipe: string,
   policy: FallbackPolicy,
   availableProfiles?: readonly GpuProfile[],
-  params?: Record<string, unknown>
+  params?: Record<string, unknown>,
+  excludeProfiles?: ReadonlySet<GpuProfile>
 ): GpuProfile | null {
   if (policy === "strict") return null;
 
@@ -234,6 +300,7 @@ export function getNextFallbackProfile(
     (policy === "step_down_cpu" || (policy === "smart_gpu" && isCpuFriendlyRecipe(recipe)));
 
   const allowed = chain.filter((candidate) => {
+    if (excludeProfiles?.has(candidate)) return false;
     if (highVramOnly && !isHighVramProfile(candidate)) return false;
     return !isCpuProfile(candidate) ? true : allowCpu;
   });

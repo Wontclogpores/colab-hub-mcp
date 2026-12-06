@@ -1,10 +1,12 @@
 import type {
   ActiveRuntimeRow,
+  ColabRuntimeInfo,
   Env,
   GpuProfile,
   JobLogRow,
   JobRow,
   JobStatus,
+  LockableGpuProfile,
   SqlStorageLike,
   TxRunner,
 } from "../types";
@@ -18,6 +20,8 @@ import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../util
 import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
 import {
+  buildGpuHuntCandidates,
+  DEFAULT_ANY_GPU_HUNT_ORDER,
   extractJobFallbackPolicy,
   extractJobRetentionMode,
   getComputePrefs,
@@ -30,6 +34,7 @@ import { reportWorkerError, reportWorkerEvent } from "../utils/sentry";
 import { runTelegramAndRemindersStep } from "./notifications";
 import { getPipelineStages, resolveStageDriveInput } from "./pipeline";
 import {
+  adoptExistingRuntime,
   clearGpuLockRequest,
   closeRuntimeSession,
   findEvictableUnlockedIdleRuntime,
@@ -39,6 +44,7 @@ import {
   getLiveGpuRuntime,
   getLockCheckinGraceMs,
   getLockCheckinIntervalMs,
+  huntBackoffMs,
   IDLE_VERIFY_INTERVAL_MS,
   isLockableGpuProfile,
   listActiveRuntimes,
@@ -54,12 +60,16 @@ import {
   clearProvisionCooldown,
   computeNextAlarmAt,
   getAuthRow,
+  getEffectiveProvisionCooldownUntil,
+  getGpuProfileHealth,
   getPoolOccupancy,
   getProvisionCooldownUntil,
   HEARTBEAT_WATCHDOG_MS,
   isGoogleAuthValid,
   pickNextEligibleJob,
   provisionBackoffMs,
+  recordProfileProvisionFailure,
+  recordProfileProvisionSuccess,
   setProvisionCooldown,
   START_WATCHDOG_MS,
   STARTUP_GRACE_MS,
@@ -567,11 +577,12 @@ export class OrchestratorCore {
 
     if (name === "lock_runtime") {
       const rawGpu = typeof args.gpu_profile === "string" ? args.gpu_profile.trim().toLowerCase() : "";
-      if (!isLockableGpuProfile(rawGpu)) {
+      const anyGpu = rawGpu === "any";
+      if (!anyGpu && !isLockableGpuProfile(rawGpu)) {
         return {
           isError: true,
           data: {
-            error: `gpu_profile harus salah satu dari: ${LOCKABLE_GPU_PROFILES.join(", ")}.`,
+            error: `gpu_profile harus "any" atau salah satu dari: ${LOCKABLE_GPU_PROFILES.join(", ")}.`,
           },
         };
       }
@@ -583,8 +594,17 @@ export class OrchestratorCore {
           },
         };
       }
-      const outcome = requestGpuLockState(this.sql, this.tx, rawGpu, now);
-      const gpuLabel = formatGpuProfileLabel(rawGpu);
+      const targetProfile: LockableGpuProfile = anyGpu
+        ? DEFAULT_ANY_GPU_HUNT_ORDER[0]!
+        : (rawGpu as LockableGpuProfile);
+      const huntMinutes =
+        typeof args.hunt_minutes === "number" ? args.hunt_minutes : undefined;
+      const outcome = requestGpuLockState(this.sql, this.tx, targetProfile, now, {
+        any_gpu: anyGpu,
+        hunt_minutes: huntMinutes,
+        ...(anyGpu ? { candidate_profiles: [...DEFAULT_ANY_GPU_HUNT_ORDER] } : {}),
+      });
+      const gpuLabel = anyGpu ? "GPU Apa Saja (Auto-Hunt)" : formatGpuProfileLabel(targetProfile);
       if (outcome.kind === "conflict") {
         const activeLabel = formatGpuProfileLabel(outcome.activeRuntime.gpu_profile);
         return {
@@ -605,7 +625,7 @@ export class OrchestratorCore {
             status: "locked",
             runtime_name: outcome.runtime.runtime_name,
             gpu_profile: outcome.runtime.gpu_profile,
-            message: `GPU ${gpuLabel} yang sudah menyala berhasil dikunci.`,
+            message: `GPU ${formatGpuProfileLabel(outcome.runtime.gpu_profile)} yang sudah menyala berhasil dikunci.`,
           },
         };
       }
@@ -613,8 +633,11 @@ export class OrchestratorCore {
         isError: false,
         data: {
           status: "acquiring",
-          gpu_profile: rawGpu,
-          message: `Sedang mencarikan dan menyalakan GPU ${gpuLabel} untuk dikunci.`,
+          gpu_profile: anyGpu ? "any" : targetProfile,
+          hunt_until: outcome.hunt_until,
+          message: anyGpu
+            ? `Sedang berburu GPU apa saja yang tersedia (${DEFAULT_ANY_GPU_HUNT_ORDER.join(" → ")}) untuk dikunci.`
+            : `Sedang mencarikan dan menyalakan GPU ${gpuLabel} untuk dikunci.`,
         },
       };
     }
@@ -937,6 +960,18 @@ export class OrchestratorCore {
           return [...GPU_PROFILES];
         }
       },
+      deleteColabRuntimes: async (names: string[]) => {
+        const deleted: string[] = [];
+        const failed: string[] = [];
+        const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+        if (!tok.ok) return { deleted, failed: names };
+        for (const rtName of names) {
+          const r = await this.colab.deleteRuntime(tok.accessToken, rtName);
+          if (r === "deleted") deleted.push(rtName);
+          else failed.push(rtName);
+        }
+        return { deleted, failed };
+      },
       nowMs: now,
     });
   }
@@ -1196,9 +1231,9 @@ export class OrchestratorCore {
     }
   }
 
-  private async alertUnownedRuntimes(accessToken: string, now: number, context: string): Promise<void> {
-    const listed = await this.colab.listRuntimes(accessToken);
-    if (!listed.ok || listed.runtimes.length === 0) return;
+  private async findUnownedColabRuntimes(accessToken: string): Promise<ColabRuntimeInfo[]> {
+    const listed = await this.colab.listRuntimesDetailed(accessToken);
+    if (!listed.ok || listed.details.length === 0) return [];
     const trackedLegacy = this.sql
       .exec<{ runtime_name: string }>(
         `SELECT runtime_name FROM jobs
@@ -1215,13 +1250,42 @@ export class OrchestratorCore {
       .toArray()
       .map((r) => r.runtime_name);
     const tracked = new Set([...trackedLegacy, ...trackedPool]);
-    const unowned = listed.runtimes.filter((r) => !tracked.has(r));
+    return listed.details.filter((d) => !tracked.has(d.name));
+  }
+
+  private async sendUnownedCleanupPrompt(
+    unowned: ColabRuntimeInfo[],
+    context: string,
+    now: number
+  ): Promise<void> {
+    if (unowned.length === 0) return;
+    const names = unowned.map((u) => u.name);
+    const tok = createTgAction(this.sql, {
+      action_type: "cleanup_unowned_and_retry",
+      payload: { runtime_names: names },
+      one_time: true,
+      ttl_ms: 3_600_000,
+      nowMs: now,
+    });
+    const listText = unowned
+      .map(
+        (u) =>
+          `• <code>${escapeHtml(u.name)}</code>${u.gpu_profile ? ` (${formatGpuProfileLabel(u.gpu_profile)})` : ""}`
+      )
+      .join("\n");
+    await this.tg.sendReply(
+      `⚠️ <b>Terdeteksi Runtime Colab Nyasar (${escapeHtml(context)})</b>\n` +
+        `Runtime di luar Colab-Hub ini kemungkinan menyumbat kuota GPU akun Anda:\n${listText}\n` +
+        `Tekan tombol di bawah untuk menghapusnya dan langsung coba lagi:`,
+      [[{ text: "🗑️ Hapus Runtime Nyasar & Coba Lagi", callback_data: `a:${tok}` }]],
+      { nowMs: now }
+    );
+  }
+
+  private async alertUnownedRuntimes(accessToken: string, now: number, context: string): Promise<void> {
+    const unowned = await this.findUnownedColabRuntimes(accessToken);
     if (unowned.length > 0) {
-      await this.tg.sendReply(
-        `⚠️ <b>Info Runtime Colab (${escapeHtml(context)})</b>\nTerdeteksi runtime aktif yang tidak tercatat di Colab-Hub (bisa jadi notebook browser manual Anda atau sisa crash):\n${unowned.map((r) => `• <code>${escapeHtml(r)}</code>`).join("\n")}`,
-        undefined,
-        { nowMs: now }
-      );
+      await this.sendUnownedCleanupPrompt(unowned, context, now);
     }
   }
 
@@ -1444,7 +1508,21 @@ export class OrchestratorCore {
         if (listed.ok) {
           const allIdle = listActiveRuntimes(this.sql, ["idle"]);
           for (const rt of allIdle) {
-            if (listed.runtimes.includes(rt.runtime_name)) {
+            let alive = listed.runtimes.includes(rt.runtime_name);
+            // Active Kernel Keep-Alive Ping for locked GPU runtimes to prevent Colab idle preemption
+            if (alive && rt.locked === 1 && rt.pool === "gpu" && probes < 3) {
+              probes++;
+              const ping = await this.colab.executeCode(
+                tok.accessToken,
+                rt.runtime_name,
+                "pass",
+                5_000
+              );
+              if (!ping.ok && ping.notFound) {
+                alive = false;
+              }
+            }
+            if (alive) {
               this.sql.exec(
                 `UPDATE active_runtimes SET last_verified_at = ? WHERE runtime_name = ?`,
                 now,
@@ -1631,17 +1709,17 @@ export class OrchestratorCore {
     const req = getGpuLockRequest(this.sql);
     if (!req || now < req.next_try_at || now < getProvisionCooldownUntil(this.sql)) return;
 
-    const reqLabel = formatGpuProfileLabel(req.profile);
+    const reqLabel = req.any_gpu ? "GPU Apa Saja" : formatGpuProfileLabel(req.profile);
     const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
     if (!tok.ok) {
       clearGpuLockRequest(this.sql);
       if (tok.reason === "invalid_grant" || tok.reason === "not_connected") {
         await this.maybeSendReauthAlert(
-          `OAuth diperlukan untuk menyalakan & mengunci GPU ${reqLabel}`
+          `OAuth diperlukan untuk menyalakan & mengunci ${reqLabel}`
         );
       } else {
         await this.tg.sendReply(
-          `⚠️ Gagal menyalakan GPU ${reqLabel} karena koneksi Google sementara bermasalah. Silakan coba /kunci_gpu lagi.`,
+          `⚠️ Gagal menyalakan ${reqLabel} karena koneksi Google sementara bermasalah. Silakan coba /kunci_gpu lagi.`,
           undefined,
           { nowMs: now }
         );
@@ -1652,7 +1730,7 @@ export class OrchestratorCore {
     const existing = getLiveGpuRuntime(this.sql);
     if (existing) {
       clearGpuLockRequest(this.sql);
-      if (existing.gpu_profile === req.profile) {
+      if (req.any_gpu || existing.gpu_profile === req.profile) {
         this.sql.exec(
           `UPDATE active_runtimes
            SET locked = 1, retention_mode = 'persistent', last_active_at = ?,
@@ -1667,7 +1745,7 @@ export class OrchestratorCore {
           existing.runtime_name
         );
         await this.tg.sendReply(
-          `🔒 <b>GPU ${reqLabel} Terkunci untuk Anda!</b>`,
+          `🔒 <b>GPU ${formatGpuProfileLabel(existing.gpu_profile)} Terkunci untuk Anda!</b>`,
           undefined,
           { nowMs: now }
         );
@@ -1681,18 +1759,84 @@ export class OrchestratorCore {
       return;
     }
 
-    // Strict check: never silently downgrade user's chosen GPU profile!
-    const specRes = await this.colab.resolveRuntimeSpec(req.profile, tok.accessToken, this.sql, now);
+    const specsInfo = await this.colab.listRuntimeSpecs(tok.accessToken, this.sql, { nowMs: now });
+    const health = getGpuProfileHealth(this.sql, now);
+    const candidates: LockableGpuProfile[] = req.any_gpu
+      ? buildGpuHuntCandidates("any", specsInfo.available_profiles, health, now)
+      : [req.profile];
+
+    // Pick first candidate not currently in per-profile cooldown
+    const readyCandidate = candidates.find(
+      (c) => getEffectiveProvisionCooldownUntil(this.sql, c, now) <= now
+    );
+    const hasHuntTime = typeof req.hunt_until === "number" && now < req.hunt_until;
+    if (!readyCandidate) {
+      if (hasHuntTime) {
+        const earliestCd = Math.min(
+          ...candidates.map((c) => getEffectiveProvisionCooldownUntil(this.sql, c, now))
+        );
+        setGpuLockRequest(
+          this.sql,
+          { ...req, next_try_at: Math.min(req.hunt_until!, Math.max(now + 10_000, earliestCd)) },
+          now
+        );
+        return;
+      }
+    }
+
+    const targetProfile: LockableGpuProfile = readyCandidate ?? req.profile;
+    const targetLabel = formatGpuProfileLabel(targetProfile);
+
+    // Strict check for single-profile lock: never silently downgrade user's chosen GPU profile!
+    const specRes = await this.colab.resolveRuntimeSpec(targetProfile, tok.accessToken, this.sql, now);
     if (!specRes.ok) {
       clearGpuLockRequest(this.sql);
-      const altBtns = this.buildAlternativeGpuButtons(specRes.available_profiles, req.profile, now);
+      const altBtns = this.buildAlternativeGpuButtons(specRes.available_profiles, targetProfile, now);
       await this.tg.sendReply(
-        `⚠️ <b>GPU ${reqLabel} sedang tidak tersedia di akun Colab Anda.</b>\n` +
+        `⚠️ <b>GPU ${targetLabel} sedang tidak tersedia di akun Colab Anda.</b>\n` +
           `Saya tidak menggantinya diam-diam. Silakan pilih jenis GPU lain yang tersedia di bawah ini:`,
         altBtns,
         { nowMs: now }
       );
       return;
+    }
+
+    // Smart Adoption: if an unowned live GPU matching our candidate list already exists on Colab, adopt it in 0s!
+    if (req.any_gpu || req.attempts > 0) {
+      const unownedBefore = await this.findUnownedColabRuntimes(tok.accessToken).catch(() => []);
+      const adoptable = unownedBefore.find(
+        (u) =>
+          u.gpu_profile &&
+          isLockableGpuProfile(u.gpu_profile) &&
+          candidates.includes(u.gpu_profile)
+      );
+      if (adoptable && adoptable.gpu_profile && isLockableGpuProfile(adoptable.gpu_profile)) {
+        const adoptedProfile = adoptable.gpu_profile;
+        adoptExistingRuntime(this.sql, this.tx, {
+          runtime_name: adoptable.name,
+          gpu_profile: adoptedProfile,
+          locked: 1,
+          nowMs: now,
+        });
+        clearGpuLockRequest(this.sql);
+        clearProvisionCooldown(this.sql);
+        recordProfileProvisionSuccess(this.sql, adoptedProfile, now);
+        const adoptedLabel = formatGpuProfileLabel(adoptedProfile);
+        const releaseTok = createTgAction(this.sql, {
+          action_type: "release_runtime_confirm",
+          payload: { runtime_name: adoptable.name },
+          one_time: true,
+          ttl_ms: 86_400_000,
+          nowMs: now,
+        });
+        await this.tg.sendReply(
+          `⚡ <b>GPU ${adoptedLabel} Berhasil Diadopsi &amp; Dikunci (0 detik)!</b>\n` +
+            `• Menemukan runtime aktif <code>${escapeHtml(adoptable.name)}</code> di akun Colab Anda dan langsung mengamankannya untuk Colab-Hub.`,
+          [[{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${releaseTok}` }]],
+          { nowMs: now }
+        );
+        return;
+      }
     }
 
     const created = await this.colab.createRuntime(tok.accessToken, specRes.spec, req.request_id);
@@ -1706,20 +1850,142 @@ export class OrchestratorCore {
         await this.maybeSendReauthAlert("OAuth kedaluwarsa saat menyalakan GPU terkunci");
         return;
       }
-      if (created.errorKind === "precondition" || created.errorKind === "rate_limited") {
-        const cd = setProvisionCooldown(this.sql, now);
-        if (req.attempts < 2) {
-          setGpuLockRequest(
-            this.sql,
-            { ...req, attempts: req.attempts + 1, next_try_at: cd.until },
-            now
+
+      if (
+        created.errorKind === "precondition" ||
+        created.errorKind === "capacity" ||
+        created.errorKind === "rate_limited"
+      ) {
+        this.colab.invalidateRuntimeSpecsCache(this.sql);
+      }
+
+      const nextAttempts = req.attempts + 1;
+      const nextRequestId =
+        created.errorKind === "deadline" ? req.request_id : crypto.randomUUID();
+      let unownedAlertedAt = req.unowned_alerted_at;
+
+      if (created.errorKind === "rate_limited") {
+        setProvisionCooldown(this.sql, now);
+        recordProfileProvisionFailure(this.sql, targetProfile, now);
+      } else if (created.errorKind === "precondition" || created.errorKind === "capacity" || created.retryable) {
+        recordProfileProvisionFailure(this.sql, targetProfile, now);
+      }
+
+      // On HTTP 412, inspect unowned runtimes: adopt if matching, else offer 1-click cleanup once
+      if (created.errorKind === "precondition") {
+        const unowned = await this.findUnownedColabRuntimes(tok.accessToken).catch(() => []);
+        const adoptable = unowned.find(
+          (u) =>
+            u.gpu_profile &&
+            isLockableGpuProfile(u.gpu_profile) &&
+            candidates.includes(u.gpu_profile)
+        );
+        if (adoptable && adoptable.gpu_profile && isLockableGpuProfile(adoptable.gpu_profile)) {
+          const adoptedProfile = adoptable.gpu_profile;
+          adoptExistingRuntime(this.sql, this.tx, {
+            runtime_name: adoptable.name,
+            gpu_profile: adoptedProfile,
+            locked: 1,
+            nowMs: now,
+          });
+          clearGpuLockRequest(this.sql);
+          clearProvisionCooldown(this.sql);
+          recordProfileProvisionSuccess(this.sql, adoptedProfile, now);
+          const adoptedLabel = formatGpuProfileLabel(adoptedProfile);
+          const releaseTok = createTgAction(this.sql, {
+            action_type: "release_runtime_confirm",
+            payload: { runtime_name: adoptable.name },
+            one_time: true,
+            ttl_ms: 86_400_000,
+            nowMs: now,
+          });
+          await this.tg.sendReply(
+            `⚡ <b>GPU ${adoptedLabel} Berhasil Diadopsi &amp; Dikunci (0 detik)!</b>\n` +
+              `• Runtime aktif <code>${escapeHtml(adoptable.name)}</code> sudah menyala di akun Anda dan langsung diamankan.`,
+            [[{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${releaseTok}` }]],
+            { nowMs: now }
           );
           return;
         }
+        if (unowned.length > 0 && !unownedAlertedAt) {
+          unownedAlertedAt = now;
+          await this.sendUnownedCleanupPrompt(unowned, `412 saat mengunci ${targetLabel}`, now);
+        }
+      }
+
+      // If another candidate in any_gpu hunt is immediately ready, switch in 1s!
+      const nextReadyCandidate =
+        created.errorKind !== "rate_limited"
+          ? candidates.find(
+              (c) => c !== targetProfile && getEffectiveProvisionCooldownUntil(this.sql, c, now) <= now
+            )
+          : undefined;
+      if (nextReadyCandidate) {
+        setGpuLockRequest(
+          this.sql,
+          {
+            ...req,
+            profile: nextReadyCandidate,
+            request_id: nextRequestId,
+            attempts: nextAttempts,
+            next_try_at: now + 1_000,
+            ...(unownedAlertedAt ? { unowned_alerted_at: unownedAlertedAt } : {}),
+          },
+          now
+        );
+        return;
+      }
+
+      // Auto-Hunter mode: keep polling politely until hunt_until
+      if (hasHuntTime) {
+        const earliestCd = Math.min(
+          ...candidates.map((c) => getEffectiveProvisionCooldownUntil(this.sql, c, now))
+        );
+        const backoff = huntBackoffMs(nextAttempts);
+        const nextTryAt = Math.min(req.hunt_until!, Math.max(now + backoff, earliestCd));
+        setGpuLockRequest(
+          this.sql,
+          {
+            ...req,
+            profile: targetProfile,
+            request_id: nextRequestId,
+            attempts: nextAttempts,
+            next_try_at: nextTryAt,
+            ...(unownedAlertedAt ? { unowned_alerted_at: unownedAlertedAt } : {}),
+          },
+          now
+        );
+        return;
+      }
+
+      // Non-hunt fallback (hunt_minutes === 0 or legacy request): max 2 retries
+      if (
+        (created.errorKind === "precondition" || created.errorKind === "rate_limited") &&
+        req.attempts < 2
+      ) {
+        const cdUntil = getEffectiveProvisionCooldownUntil(this.sql, targetProfile, now);
+        setGpuLockRequest(
+          this.sql,
+          {
+            ...req,
+            request_id: nextRequestId,
+            attempts: nextAttempts,
+            next_try_at: Math.max(now + 15_000, cdUntil),
+            ...(unownedAlertedAt ? { unowned_alerted_at: unownedAlertedAt } : {}),
+          },
+          now
+        );
+        return;
       } else if (created.retryable && req.attempts < 1) {
         setGpuLockRequest(
           this.sql,
-          { ...req, attempts: req.attempts + 1, next_try_at: now + 10_000 },
+          {
+            ...req,
+            request_id: nextRequestId,
+            attempts: nextAttempts,
+            next_try_at: now + 10_000,
+            ...(unownedAlertedAt ? { unowned_alerted_at: unownedAlertedAt } : {}),
+          },
           now
         );
         return;
@@ -1727,17 +1993,17 @@ export class OrchestratorCore {
 
       clearGpuLockRequest(this.sql);
       const specs = await this.colab.listRuntimeSpecs(tok.accessToken, this.sql, { nowMs: now });
-      const altBtns = this.buildAlternativeGpuButtons(specs.available_profiles, req.profile, now);
+      const altBtns = this.buildAlternativeGpuButtons(specs.available_profiles, targetProfile, now);
       const retryTok = createTgAction(this.sql, {
         action_type: "lock_gpu_select",
-        payload: { gpu_profile: req.profile },
+        payload: { gpu_profile: req.any_gpu ? "any" : targetProfile },
         one_time: true,
         ttl_ms: 86_400_000,
         nowMs: now,
       });
       await this.tg.sendReply(
-        `⚠️ <b>Belum berhasil menyalakan GPU ${reqLabel} sekarang.</b>\n` +
-          `Slot dari Google Colab sedang penuh atau sibuk. Anda bisa coba lagi atau pilih jenis GPU lain:`,
+        `⚠️ <b>Perburuan ${reqLabel} berakhir tanpa slot tersedia (${nextAttempts} percobaan).</b>\n` +
+          `Slot dari Google Colab sedang penuh atau sibuk. Anda bisa mulai berburu lagi atau pilih jenis GPU lain:`,
         [[{ text: `🔄 Coba ${reqLabel} Lagi`, callback_data: `a:${retryTok}` }], ...altBtns],
         { nowMs: now }
       );
@@ -1745,6 +2011,7 @@ export class OrchestratorCore {
     }
 
     clearProvisionCooldown(this.sql);
+    recordProfileProvisionSuccess(this.sql, targetProfile, now);
 
     // Check if user cancelled the lock while createRuntime was in-flight
     const stillPending = getGpuLockRequest(this.sql);
@@ -1756,7 +2023,7 @@ export class OrchestratorCore {
     this.tx(() => {
       registerActiveRuntime(this.sql, {
         runtime_name: created.runtimeName,
-        gpu_profile: req.profile,
+        gpu_profile: targetProfile,
         pool: "gpu",
         state: "idle",
         current_job_id: null,
@@ -1767,7 +2034,7 @@ export class OrchestratorCore {
       clearGpuLockRequest(this.sql);
     });
 
-    const intervalMin = Math.round(getLockCheckinIntervalMs(req.profile, this.env) / 60_000);
+    const intervalMin = Math.round(getLockCheckinIntervalMs(targetProfile, this.env) / 60_000);
     const releaseTok = createTgAction(this.sql, {
       action_type: "release_runtime_confirm",
       payload: { runtime_name: created.runtimeName },
@@ -1776,7 +2043,7 @@ export class OrchestratorCore {
       nowMs: now,
     });
     await this.tg.sendReply(
-      `🔒 <b>GPU ${reqLabel} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
+      `🔒 <b>GPU ${targetLabel} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
         `• Semua pekerjaan Anda berikutnya akan langsung berjalan tanpa menunggu lama.\n` +
         `• GPU tidak akan mati otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
         `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?" sebagai pengaman kuota.`,
@@ -1839,7 +2106,7 @@ export class OrchestratorCore {
     // If no reusable runtime is available and pool is at cap because of an unlocked idle runtime,
     // evict that incompatible unlocked idle runtime first so the next tick provisions cleanly.
     if (!reusable) {
-      if (now < getProvisionCooldownUntil(this.sql)) return;
+      if (now < getEffectiveProvisionCooldownUntil(this.sql, job.gpu_profile, now)) return;
       const occ = getPoolOccupancy(this.sql);
       if (occ[job.pool] >= this.getCaps()[job.pool]) {
         const evictable = findEvictableUnlockedIdleRuntime(this.sql, job.pool);
@@ -2133,9 +2400,24 @@ export class OrchestratorCore {
     const created = await this.colab.createRuntime(tok.accessToken, specRes.spec, job.request_id);
     if (!created.ok) {
       if (created.message.includes("412") || created.message.toUpperCase().includes("PRECONDITION")) {
-        const listed = await this.colab.listRuntimes(tok.accessToken).catch(() => null);
-        const snap = listed && listed.ok ? listed.runtimes.join(", ") || "(empty)" : "unavailable";
+        const unowned = await this.findUnownedColabRuntimes(tok.accessToken).catch(() => []);
+        const snap = unowned.map((u) => u.name).join(", ") || "(none unowned)";
         appendJobLog(this.sql, job.id, "warn", `Snapshot list_runtimes saat 412: ${snap}`, now);
+        if (unowned.length > 0 && nextAttempt === 1) {
+          await this.sendUnownedCleanupPrompt(
+            unowned,
+            `412 pada job ${job.name}`,
+            now
+          );
+        }
+      }
+
+      if (
+        created.errorKind === "precondition" ||
+        created.errorKind === "capacity" ||
+        created.errorKind === "rate_limited"
+      ) {
+        this.colab.invalidateRuntimeSpecsCache(this.sql);
       }
 
       // CRITICAL RACE CHECK: re-read status before writing retry/failed state so a concurrent cancel is NEVER resurrected!
@@ -2150,26 +2432,50 @@ export class OrchestratorCore {
         );
         return;
       }
-      const fallbackProfile = getNextFallbackProfile(
-        job.gpu_profile,
-        job.recipe,
-        fallbackPolicy,
-        undefined,
-        parsedParams
+
+      const health = getGpuProfileHealth(this.sql, now);
+      const cooledDown = new Set<GpuProfile>(
+        (Object.entries(health) as Array<[GpuProfile, { cooldown_until: number } | undefined]>)
+          .filter(([, h]) => h && h.cooldown_until > now)
+          .map(([p]) => p)
       );
+      const fallbackProfile =
+        getNextFallbackProfile(
+          job.gpu_profile,
+          job.recipe,
+          fallbackPolicy,
+          undefined,
+          parsedParams,
+          cooledDown
+        ) ??
+        getNextFallbackProfile(
+          job.gpu_profile,
+          job.recipe,
+          fallbackPolicy,
+          undefined,
+          parsedParams
+        );
+
       const isAccountThrottle =
         created.errorKind === "precondition" || created.errorKind === "rate_limited";
-      const maxRetriesOnCurrent = isAccountThrottle ? 4 : fallbackProfile ? 2 : 3;
+      const maxRetriesOnCurrent = isAccountThrottle ? (fallbackProfile ? 2 : 4) : fallbackProfile ? 2 : 3;
+      const freshRequestId =
+        created.errorKind === "deadline" ? job.request_id : crypto.randomUUID();
       if (created.authExpired) {
         this.sql.exec(`UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`, now);
         this.sql.exec(`UPDATE jobs SET status = 'awaiting_auth', tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`, job.id);
         await this.maybeSendReauthAlert("OAuth kedaluwarsa saat create_runtime");
       } else if (isAccountThrottle) {
-        const cd = setProvisionCooldown(this.sql, now);
+        const cd =
+          created.errorKind === "rate_limited"
+            ? (recordProfileProvisionFailure(this.sql, job.gpu_profile, now),
+              setProvisionCooldown(this.sql, now))
+            : recordProfileProvisionFailure(this.sql, job.gpu_profile, now);
         if (nextAttempt < maxRetriesOnCurrent) {
           const delaySec = Math.round(cd.delayMs / 1000);
           this.sql.exec(
-            `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
+            `UPDATE jobs SET status = 'queued', request_id = ?, next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
+            freshRequestId,
             cd.until,
             `Colab 412/429 cooldown ${delaySec}d, mencoba ulang ${formatGpuProfileLabel(job.gpu_profile)}...`,
             job.id
@@ -2178,7 +2484,28 @@ export class OrchestratorCore {
             this.sql,
             job.id,
             "warn",
-            `Global provision cooldown ${delaySec}s (streak=${cd.streak}, attempt ${nextAttempt}/${maxRetriesOnCurrent}) pada ${job.gpu_profile}: ${created.message.slice(0, 300)}`,
+            `Per-profile/account cooldown ${delaySec}s (streak=${cd.streak}, attempt ${nextAttempt}/${maxRetriesOnCurrent}) pada ${job.gpu_profile}: ${created.message.slice(0, 300)}`,
+            now
+          );
+        } else if (fallbackProfile) {
+          const msg = `⚠️ ${formatGpuProfileLabel(job.gpu_profile)} kena 412/429 → fallback otomatis ke ${formatGpuProfileLabel(fallbackProfile)}...`;
+          this.sql.exec(
+            `UPDATE jobs
+             SET status = 'queued', gpu_profile = ?, pool = ?, request_id = ?,
+                 provision_attempts = 0, next_provision_at = ?, progress_msg = ?, tg_notify_pending = 1
+             WHERE id = ? AND status = 'starting'`,
+            fallbackProfile,
+            profileToPool(fallbackProfile),
+            crypto.randomUUID(),
+            now + 1_000,
+            msg,
+            job.id
+          );
+          appendJobLog(
+            this.sql,
+            job.id,
+            "warn",
+            `Fallback otomatis setelah 412/429 pada ${job.gpu_profile} -> ${fallbackProfile} (policy=${fallbackPolicy})`,
             now
           );
         } else {
@@ -2201,9 +2528,12 @@ export class OrchestratorCore {
           }
         }
       } else if (created.retryable && nextAttempt < maxRetriesOnCurrent) {
+        const backoff = provisionBackoffMs(nextAttempt);
+        recordProfileProvisionFailure(this.sql, job.gpu_profile, now, backoff);
         this.sql.exec(
-          `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
-          now + provisionBackoffMs(nextAttempt),
+          `UPDATE jobs SET status = 'queued', request_id = ?, next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
+          freshRequestId,
+          now + backoff,
           `Colab sibuk (${created.message.slice(0, 100)}), mencoba ulang...`,
           job.id
         );
@@ -2260,6 +2590,7 @@ export class OrchestratorCore {
 
     const runtimeName = created.runtimeName;
     clearProvisionCooldown(this.sql);
+    recordProfileProvisionSuccess(this.sql, job.gpu_profile, now);
 
     // CRITICAL RACE CHECK: synchronously re-read status right after createRuntime resolves!
     const afterCreate = this.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();

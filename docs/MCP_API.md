@@ -92,9 +92,10 @@ Membuka kunci dan mematikan runtime Colab aktif/idle pada pool persisten untuk m
   - `force?: boolean` (default `false`; jika `true`, membatalkan job yang sedang berjalan sebelum mematikan runtime)
 
 ### 10. `lock_runtime` *(Latensi: `<100 ms`)*
-Menyalakan dan mengunci satu runtime GPU Colab (`t4`, `t4_highmem`, `l4`, `l4_highmem`, `g4`, `a100`, atau `a100_highmem`) untuk pemakaian ulang langsung tanpa auto-teardown setelah job selesai. Bersifat ketat (*strict*): tidak pernah diam-diam menurunkan profil GPU.
+Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`, `l4_highmem`, `g4`, `a100`, atau `a100_highmem`) untuk pemakaian ulang langsung tanpa auto-teardown setelah job selesai. Mendukung mode **Auto-Hunter** di background (polling berkala dengan backoff sopan 45d–3m, adopsi 0 detik untuk runtime GPU unowned yang cocok, dan active kernel keep-alive ping tiap 10 menit). Permintaan profil tunggal tetap bersifat ketat (*strict*): tidak pernah diam-diam menurunkan profil GPU.
 - **Parameter:**
-  - `gpu_profile: "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"` *(wajib)*
+  - `gpu_profile: "any" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"` *(wajib)* — pilih `"any"` untuk langsung memburu GPU pertama yang tersedia (`l4` → `l4_highmem` → `t4_highmem` → `t4`) dengan pengurutan kesehatan profil adaptif.
+  - `hunt_minutes?: number` *(opsional, `0–180`, default `60`)* — batas waktu mode Auto-Hunter di background (isi `0` untuk percobaan cepat tanpa perburuan panjang).
 
 ---
 

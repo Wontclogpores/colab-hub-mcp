@@ -54,7 +54,7 @@ Ketik salah satu slash command berikut di chat bot Telegram Anda:
 | `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, preferensi hardware/fallback, umur OAuth Google hari ke-X/7, dan navigasi). |
 | `/status` | Daftar semua job aktif & antrian dengan tombol cepat `[📜 Log]` dan `[🛑 Stop]`. |
 | `/gpu` | Membuka panel **Pengaturan GPU/CPU & Fallback Otomatis** (disaring otomatis sesuai GPU yang tersedia di akun Colab Anda; atau ketik cepat mis. `/gpu t4`, `/gpu t4-hm`, `/gpu g4`, `/gpu a100-hm`, `/gpu auto`, `/gpu strict`). |
-| `/kunci_gpu` | Membuka panel **Kunci GPU Khusus** sesuai GPU yang *eligible* di akun Colab Anda (`T4`, `T4-HM`, `L4`, `G4`, `A100`, `A100-HM`, dst.) atau ketik cepat mis. `/kunci_gpu g4` / `/kunci_gpu t4-hm`. |
+| `/kunci_gpu` | Membuka panel **Kunci GPU Khusus & Auto-Hunter** dengan tombol utama **🎯 Buru GPU Apa Saja (Cepat)** (`l4 → l4_highmem → t4_highmem → t4`) serta pilihan GPU *eligible* spesifik (`T4`, `T4-HM`, `L4`, `G4`, `A100`, `A100-HM`, dst.). Auto-Hunter berburu otomatis hingga 60 menit di background, mendukung adopsi 0 detik jika sudah ada runtime aktif, keep-alive ping kernel tiap 10 menit, dan tombol 1-klik hapus runtime nyasar jika kena `412`. |
 | `/lepas_gpu` | Melepas kunci & mematikan GPU yang menyala (`/gpu_off` untuk mematikan GPU/CPU yang menganggur; tambahkan `force` bila ingin menghentikan job aktif). |
 | `/cu` | Melihat tier langganan Colab (`get_subscription`), estimasi sisa saldo Compute Units (CU), rekap 7/30 hari, & riwayat pemakaian CU per job terakhir. |
 | `/setcu <angka>` | Mengkalibrasi saldo CU awal sesuai halaman *Resources* Google Colab Anda (mis. `/setcu 95.5`) agar estimasi sisa saldo selalu sinkron. |

@@ -1,5 +1,6 @@
 import {
   GPU_PROFILES,
+  type ColabRuntimeInfo,
   type GpuProfile,
   type LockableGpuProfile,
   type RuntimeSpecsCacheRow,
@@ -124,6 +125,21 @@ function matchProfileSpec(
     }
   }
   return fallbackMatch;
+}
+
+export function inferProfileFromSpec(spec: Record<string, unknown>): GpuProfile | undefined {
+  const s = unwrapSpecKey(spec);
+  const str = JSON.stringify(s).toUpperCase();
+  const isHighMem =
+    str.includes("HIGHMEM") || str.includes("HIGH_RAM") || str.includes("HIGHRAM");
+  if (str.includes("A100")) return isHighMem ? "a100_highmem" : "a100";
+  if (str.includes('"G4"') || str.includes("NVIDIA_G4")) return "g4";
+  if (str.includes('"L4"') || str.includes("NVIDIA_L4")) return isHighMem ? "l4_highmem" : "l4";
+  if (str.includes('"T4"') || str.includes("TESLA_T4")) return isHighMem ? "t4_highmem" : "t4";
+  if (str.includes("VARIANT_CPU") || str.includes('"NONE"')) {
+    return isHighMem ? "cpu_highram" : "cpu";
+  }
+  return undefined;
 }
 
 export class ColabClient {
@@ -421,6 +437,10 @@ export class ColabClient {
     };
   }
 
+  invalidateRuntimeSpecsCache(sql: SqlStorageLike): void {
+    sql.exec(`UPDATE runtime_specs_cache SET fetched_at = 0 WHERE id = 'default'`);
+  }
+
   async resolveRuntimeSpec(
     profile: GpuProfile,
     accessToken: string | null,
@@ -551,16 +571,45 @@ export class ColabClient {
   async listRuntimes(
     accessToken: string
   ): Promise<{ ok: true; runtimes: string[] } | { ok: false; authExpired?: boolean; message: string }> {
+    const res = await this.listRuntimesDetailed(accessToken);
+    if (!res.ok) return res;
+    return { ok: true, runtimes: res.runtimes };
+  }
+
+  async listRuntimesDetailed(
+    accessToken: string
+  ): Promise<
+    | { ok: true; runtimes: string[]; details: ColabRuntimeInfo[] }
+    | { ok: false; authExpired?: boolean; message: string }
+  > {
     const res = await this.callTool(accessToken, "list_runtimes", {}, 10_000);
     if (!res.ok) {
       return { ok: false, authExpired: res.code === "auth_expired", message: res.message };
     }
-    const raw = res.data as { runtimes?: Array<{ name?: string } | string> } | Array<{ name?: string } | string>;
+    type RawRuntimeItem =
+      | string
+      | {
+          name?: string;
+          runtimeSpec?: Record<string, unknown>;
+          runtime_spec?: Record<string, unknown>;
+          spec?: Record<string, unknown>;
+        };
+    const raw = res.data as { runtimes?: RawRuntimeItem[] } | RawRuntimeItem[];
     const list = Array.isArray(raw) ? raw : Array.isArray(raw?.runtimes) ? raw.runtimes : [];
-    const names = list
-      .map((item) => (typeof item === "string" ? item : item?.name ?? ""))
-      .filter(Boolean);
-    return { ok: true, runtimes: names };
+    const details: ColabRuntimeInfo[] = [];
+    for (const item of list) {
+      if (typeof item === "string") {
+        if (item) details.push({ name: item });
+        continue;
+      }
+      const name = item?.name ?? "";
+      if (!name) continue;
+      const specObj = item.runtimeSpec ?? item.runtime_spec ?? item.spec;
+      const gpu_profile =
+        specObj && typeof specObj === "object" ? inferProfileFromSpec(specObj) : undefined;
+      details.push({ name, gpu_profile, raw: item });
+    }
+    return { ok: true, runtimes: details.map((d) => d.name), details };
   }
 
   async getSubscription(

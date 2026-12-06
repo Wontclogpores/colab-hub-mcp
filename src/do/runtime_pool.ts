@@ -118,6 +118,22 @@ export function getLockCheckinGraceMs(env?: Partial<Env>): number {
 // PENDING GPU LOCK REQUEST (tg_state)
 // =========================================================================
 
+export const DEFAULT_HUNT_MINUTES = 60;
+export const MAX_HUNT_MINUTES = 180;
+export const HUNT_BACKOFF_STEPS_MS = [45_000, 90_000, 180_000] as const;
+
+export function huntBackoffMs(attempts: number): number {
+  const idx = Math.max(0, Math.min(attempts - 1, HUNT_BACKOFF_STEPS_MS.length - 1));
+  return HUNT_BACKOFF_STEPS_MS[idx]!;
+}
+
+export function clampHuntMinutes(raw?: unknown): number {
+  if (raw === undefined || raw === null) return DEFAULT_HUNT_MINUTES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_HUNT_MINUTES;
+  return Math.min(MAX_HUNT_MINUTES, Math.round(n));
+}
+
 export function getGpuLockRequest(sql: SqlStorageLike): GpuLockRequest | null {
   const row = sql
     .exec<{ value: string }>(
@@ -327,12 +343,11 @@ export function isRuntimeCompatibleForJob(
     return hasWaitingDownstreamGpuStage(sql, job);
   }
 
-  // 4. Unlocked GPU: reuse higher-tier GPU unless strict policy forbids profile mismatch
+  // 4. Unlocked GPU: anti-self-sabotage reuse — reuse any live GPU that meets VRAM requirements
+  //    (already checked above via isHighVramOnlyJob) unless strict policy forbids profile mismatch.
+  //    Prevents evicting a live T4 just to gamble on creating an L4 that may fail with 412/capacity.
   if (rt.locked === 0 && rt.pool === "gpu" && job.pool === "gpu") {
-    return (
-      fallbackPolicy !== "strict" &&
-      GPU_TIER_RANK[rt.gpu_profile] > GPU_TIER_RANK[job.gpu_profile]
-    );
+    return fallbackPolicy !== "strict";
   }
 
   return false;
@@ -513,21 +528,32 @@ export function releaseRuntimeForJob(
 // LOCK / CHECK-IN / MANUAL RELEASE STATE MUTATIONS
 // =========================================================================
 
+export interface RequestGpuLockOptions {
+  any_gpu?: boolean;
+  hunt_minutes?: number;
+  candidate_profiles?: LockableGpuProfile[];
+}
+
 export type RequestGpuLockOutcome =
   | { kind: "locked_existing"; runtime: ActiveRuntimeRow }
   | { kind: "conflict"; activeRuntime: ActiveRuntimeRow }
-  | { kind: "acquiring"; profile: LockableGpuProfile };
+  | { kind: "acquiring"; profile: LockableGpuProfile; any_gpu: boolean; hunt_until: number };
 
 export function requestGpuLockState(
   sql: SqlStorageLike,
   tx: TxRunner,
   profile: LockableGpuProfile,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts: RequestGpuLockOptions = {}
 ): RequestGpuLockOutcome {
+  const anyGpu = opts.any_gpu === true;
+  const huntMin = clampHuntMinutes(opts.hunt_minutes);
+  const huntUntil = huntMin > 0 ? nowMs + huntMin * 60_000 : nowMs;
+
   return tx(() => {
     const existing = getLiveGpuRuntime(sql);
     if (existing) {
-      if (existing.gpu_profile === profile) {
+      if (anyGpu || existing.gpu_profile === profile) {
         sql.exec(
           `UPDATE active_runtimes
            SET locked = 1, retention_mode = 'persistent', last_active_at = ?,
@@ -551,13 +577,43 @@ export function requestGpuLockState(
 
     const req: GpuLockRequest = {
       profile,
+      ...(anyGpu ? { any_gpu: true } : {}),
+      ...(opts.candidate_profiles && opts.candidate_profiles.length > 0
+        ? { candidate_profiles: opts.candidate_profiles }
+        : {}),
       request_id: crypto.randomUUID(),
       requested_at: nowMs,
+      hunt_until: huntUntil,
       attempts: 0,
       next_try_at: nowMs,
     };
     setGpuLockRequest(sql, req, nowMs);
-    return { kind: "acquiring", profile };
+    return { kind: "acquiring", profile, any_gpu: anyGpu, hunt_until: huntUntil };
+  });
+}
+
+export function adoptExistingRuntime(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  opts: {
+    runtime_name: string;
+    gpu_profile: LockableGpuProfile;
+    locked: 0 | 1;
+    nowMs: number;
+  }
+): ActiveRuntimeRow {
+  return tx(() => {
+    registerActiveRuntime(sql, {
+      runtime_name: opts.runtime_name,
+      gpu_profile: opts.gpu_profile,
+      pool: "gpu",
+      retention_mode: "persistent",
+      locked: opts.locked,
+      state: "idle",
+      current_job_id: null,
+      nowMs: opts.nowMs,
+    });
+    return getActiveRuntimeByName(sql, opts.runtime_name)!;
   });
 }
 

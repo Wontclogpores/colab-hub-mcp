@@ -66,7 +66,8 @@ export type TgActionType =
   | "oauth_state"
   | "release_runtime_confirm"
   | "lock_gpu_select"
-  | "lock_checkin_keep";
+  | "lock_checkin_keep"
+  | "cleanup_unowned_and_retry";
 
 export interface Env {
   ORCHESTRATOR: DurableObjectNamespace;
@@ -245,11 +246,30 @@ export interface RuntimeSessionRow {
 
 export interface GpuLockRequest {
   profile: LockableGpuProfile;
+  candidate_profiles?: LockableGpuProfile[];
+  any_gpu?: boolean;
   request_id: string;
   requested_at: number;
+  hunt_until?: number;
+  unowned_alerted_at?: number;
   attempts: number;
   next_try_at: number;
 }
+
+export interface ColabRuntimeInfo {
+  name: string;
+  gpu_profile?: GpuProfile;
+  raw?: unknown;
+}
+
+export interface GpuProfileHealthEntry {
+  cooldown_until: number;
+  fail_streak: number;
+  last_fail_at: number;
+  last_ok_at: number;
+}
+
+export type GpuProfileHealthMap = Partial<Record<GpuProfile, GpuProfileHealthEntry>>;
 
 export interface ResultFileMeta {
   name: string;

@@ -30,7 +30,7 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~73 KiB gzip)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~78 KiB gzip)"]
         Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
         DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**202 test:** 93 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**212 test:** 103 Vitest + 109 Python `unittest` termasuk GPU Auto-Hunter & per-profile cooldown, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`. Dilengkapi **GPU Auto-Hunter (`/kunci_gpu` → 🎯 Buru GPU Apa Saja)**, adopsi 0 detik runtime GPU unowned, *active kernel keep-alive ping* tiap 10 menit, *per-profile cooldown* + *anti-evict reuse*, serta tombol 1-klik hapus runtime nyasar saat HTTP `412`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 

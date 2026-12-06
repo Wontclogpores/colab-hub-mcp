@@ -14,8 +14,15 @@ import {
   isValidGpuProfile,
 } from "../types";
 import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
-import { getAuthRow, getPoolOccupancy, isGoogleAuthValid } from "../do/scheduler";
 import {
+  clearAllProfileCooldowns,
+  clearProvisionCooldown,
+  getAuthRow,
+  getPoolOccupancy,
+  isGoogleAuthValid,
+} from "../do/scheduler";
+import {
+  DEFAULT_ANY_GPU_HUNT_ORDER,
   formatDefaultGpuLabel,
   formatFallbackPolicyLabel,
   formatRetentionModeLabel,
@@ -37,6 +44,7 @@ import {
   listActiveRuntimes,
   releaseRuntimesState,
   requestGpuLockState,
+  setGpuLockRequest,
   unlockAfterCurrentJobState,
   type LockableGpuProfile,
 } from "../do/runtime_pool";
@@ -75,6 +83,7 @@ export interface TelegramWebhookDeps {
   fetchLiveLogTail?: (job: JobRow) => Promise<string | null>;
   getColabSubscription?: () => Promise<{ ok: boolean; tier?: string }>;
   getAvailableProfiles?: () => Promise<GpuProfile[]>;
+  deleteColabRuntimes?: (names: string[]) => Promise<{ deleted: string[]; failed: string[] }>;
   nowMs?: number;
 }
 
@@ -443,9 +452,17 @@ async function renderLockGpuPanel(
     });
     keyboard.push([{ text: `🔌 Matikan ${gpuLbl} Dulu`, callback_data: `a:${relTok}` }]);
   } else if (lockReq) {
+    const huntLabel = lockReq.any_gpu
+      ? `GPU Apa Saja (sedang coba ${gpuButtonLabel(lockReq.profile)})`
+      : gpuButtonLabel(lockReq.profile);
+    const remainMin =
+      typeof lockReq.hunt_until === "number" && lockReq.hunt_until > nowMs
+        ? Math.max(1, Math.round((lockReq.hunt_until - nowMs) / 60_000))
+        : null;
     lines.push(
-      `• ⏳ Sedang mencarikan dan menyalakan GPU <b>${gpuButtonLabel(lockReq.profile)}</b>...`,
-      `• Anda akan langsung mendapat pesan begitu GPU siap dan terkunci.`
+      `• 🎯 <b>Auto-Hunter Aktif:</b> ${huntLabel}`,
+      `• Percobaan ke-${Math.max(1, lockReq.attempts + 1)}${remainMin !== null ? ` · sisa waktu berburu ~${remainMin} menit` : ""}`,
+      `• Anda akan langsung mendapat pesan begitu GPU berhasil dikunci.`
     );
     const cancelTok = createTgAction(deps.sql, {
       action_type: "release_runtime_confirm",
@@ -454,11 +471,13 @@ async function renderLockGpuPanel(
       ttl_ms: 86_400_000,
       nowMs,
     });
-    keyboard.push([{ text: "❌ Batalkan Pencarian", callback_data: `a:${cancelTok}` }]);
+    keyboard.push([{ text: "🛑 Batalkan Perburuan", callback_data: `a:${cancelTok}` }]);
   } else {
     const availSet = await resolveUiProfileSet(deps);
     const availableLockables = LOCK_GPU_ORDER.filter((p) => availSet.has(p));
-    lines.push(`Pilih jenis GPU yang ingin langsung dinyalakan dan ditahan untuk Anda:`);
+    lines.push(
+      `Pilih <b>Buru GPU Apa Saja</b> (paling cepat dapat slot) atau pilih jenis GPU spesifik:`
+    );
     for (const p of availableLockables) {
       lines.push(
         `• <b>${gpuButtonLabel(p)}</b> (~${CU_RATE_PER_HOUR[p].toFixed(2)} CU/jam) — ${LOCK_GPU_HINTS[p]}`
@@ -466,8 +485,16 @@ async function renderLockGpuPanel(
     }
     lines.push(
       "",
-      `<i>Selama terkunci, pekerjaan Anda langsung jalan tanpa menunggu dan GPU tidak akan dimatikan otomatis setelah selesai.</i>`
+      `<i>Auto-Hunter akan terus berburu otomatis di background (hingga 60 menit) sampai slot GPU terbuka lalu menguncinya.</i>`
     );
+    const anyTok = createTgAction(deps.sql, {
+      action_type: "lock_gpu_select",
+      payload: { gpu_profile: "any" },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    keyboard.push([{ text: "🎯 Buru GPU Apa Saja (Cepat)", callback_data: `a:${anyTok}` }]);
     const lockButtons = availableLockables.map((p) => {
       const tok = createTgAction(deps.sql, {
         action_type: "lock_gpu_select",
@@ -489,14 +516,16 @@ async function renderLockGpuPanel(
 
 async function handleLockGpuSelection(
   deps: TelegramWebhookDeps,
-  profile: LockableGpuProfile,
+  selection: LockableGpuProfile | "any",
   forceNew: boolean,
   nowMs: number
 ): Promise<void> {
-  const profileLabel = gpuButtonLabel(profile);
+  const anyGpu = selection === "any";
+  const profile: LockableGpuProfile = anyGpu ? DEFAULT_ANY_GPU_HUNT_ORDER[0]! : selection;
+  const profileLabel = anyGpu ? "GPU Apa Saja (Auto-Hunt)" : gpuButtonLabel(profile);
   if (!isGoogleAuthValid(deps.sql)) {
     const msg =
-      `🔑 <b>Belum bisa mengunci GPU ${profileLabel}</b>\n` +
+      `🔑 <b>Belum bisa mengunci ${profileLabel}</b>\n` +
       `Sambungan akun Google belum aktif atau sudah habis masa berlakunya. Silakan tekan /auth untuk login ulang dulu.`;
     if (forceNew) {
       await deps.tg.sendReply(msg, [[makeNavBtn(deps.sql, "🔑 Buka /auth", "auth", nowMs)]], { nowMs });
@@ -510,7 +539,10 @@ async function handleLockGpuSelection(
     return;
   }
 
-  const outcome = requestGpuLockState(deps.sql, deps.tx, profile, nowMs);
+  const outcome = requestGpuLockState(deps.sql, deps.tx, profile, nowMs, {
+    any_gpu: anyGpu,
+    ...(anyGpu ? { candidate_profiles: [...DEFAULT_ANY_GPU_HUNT_ORDER] } : {}),
+  });
   if (outcome.kind === "conflict") {
     const curLabel = gpuButtonLabel(outcome.activeRuntime.gpu_profile);
     const relTok = createTgAction(deps.sql, {
@@ -535,7 +567,8 @@ async function handleLockGpuSelection(
   await deps.scheduleAlarm();
 
   if (outcome.kind === "locked_existing") {
-    const intervalMin = Math.round(getLockCheckinIntervalMs(profile) / 60_000);
+    const lockedLabel = gpuButtonLabel(outcome.runtime.gpu_profile);
+    const intervalMin = Math.round(getLockCheckinIntervalMs(outcome.runtime.gpu_profile) / 60_000);
     const relTok = createTgAction(deps.sql, {
       action_type: "release_runtime_confirm",
       payload: { runtime_name: outcome.runtime.runtime_name },
@@ -544,7 +577,7 @@ async function handleLockGpuSelection(
       nowMs,
     });
     const text =
-      `🔒 <b>GPU ${profileLabel} Sekarang Terkunci untuk Anda!</b>\n` +
+      `🔒 <b>GPU ${lockedLabel} Sekarang Terkunci untuk Anda!</b>\n` +
       `• GPU ini tidak akan dimatikan otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
       `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?".`;
     const kb: InlineButton[][] = [
@@ -556,10 +589,23 @@ async function handleLockGpuSelection(
     return;
   }
 
-  const text =
-    `⏳ <b>Mencarikan &amp; Menyalakan GPU ${profileLabel}...</b>\n` +
-    `Tunggu sebentar, Anda akan langsung diberi tahu begitu GPU siap dan terkunci.`;
-  const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
+  const cancelTok = createTgAction(deps.sql, {
+    action_type: "release_runtime_confirm",
+    payload: { pool: "gpu" },
+    one_time: true,
+    ttl_ms: 86_400_000,
+    nowMs,
+  });
+  const text = anyGpu
+    ? `🎯 <b>Auto-Hunter Aktif: Berburu GPU Apa Saja...</b>\n` +
+      `• Urutan prioritas: L4 → L4-HM → T4-HM → T4 (maks 60 menit).\n` +
+      `• Anda akan langsung diberi tahu begitu slot terbuka & terkunci.`
+    : `🎯 <b>Auto-Hunter Aktif: Mencari GPU ${profileLabel}...</b>\n` +
+      `• Akan terus mencoba otomatis di background (maks 60 menit) sampai slot tersedia & terkunci.`;
+  const kb: InlineButton[][] = [
+    [{ text: "🛑 Batalkan Perburuan", callback_data: `a:${cancelTok}` }],
+    [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
+  ];
   if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
   else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
 }
@@ -1567,7 +1613,13 @@ export async function handleTelegramWebhook(
           return new Response("OK", { status: 200 });
         }
         const p = JSON.parse(consumed.payload_json) as { gpu_profile?: string };
-        const profile = normalizeGpuArg(p.gpu_profile ?? "");
+        const rawSel = (p.gpu_profile ?? "").trim().toLowerCase();
+        if (rawSel === "any") {
+          await deps.tg.answerCallbackQuery(cq.id, "Memulai Auto-Hunter GPU apa saja...");
+          await handleLockGpuSelection(deps, "any", false, nowMs);
+          return new Response("OK", { status: 200 });
+        }
+        const profile = normalizeGpuArg(rawSel);
         if (!isLockableGpuProfile(profile)) {
           await deps.tg.answerCallbackQuery(cq.id, "Jenis GPU tidak valid.", true);
           return new Response("OK", { status: 200 });
@@ -1577,6 +1629,54 @@ export async function handleTelegramWebhook(
           `Memproses kunci GPU ${gpuButtonLabel(profile)}...`
         );
         await handleLockGpuSelection(deps, profile, false, nowMs);
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "cleanup_unowned_and_retry") {
+        const consumed = consumeOneTimeAction(
+          deps.sql,
+          deps.tx,
+          token,
+          "cleanup_unowned_and_retry",
+          nowMs
+        );
+        if (!consumed) {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+        const p = JSON.parse(consumed.payload_json) as { runtime_names?: string[] };
+        const names = Array.isArray(p.runtime_names) ? p.runtime_names.filter(Boolean) : [];
+        await deps.tg.answerCallbackQuery(cq.id, "Menghapus runtime nyasar & reset antrean...");
+        const delRes = deps.deleteColabRuntimes
+          ? await deps.deleteColabRuntimes(names)
+          : { deleted: [], failed: names };
+        clearProvisionCooldown(deps.sql);
+        clearAllProfileCooldowns(deps.sql, nowMs);
+        const pendingLock = getGpuLockRequest(deps.sql);
+        if (pendingLock) {
+          setGpuLockRequest(
+            deps.sql,
+            {
+              ...pendingLock,
+              next_try_at: nowMs,
+              request_id: crypto.randomUUID(),
+              unowned_alerted_at: undefined,
+            },
+            nowMs
+          );
+        }
+        deps.sql.exec(
+          `UPDATE jobs SET next_provision_at = ? WHERE status = 'queued'`,
+          nowMs
+        );
+        await deps.scheduleAlarm();
+        await deps.tg.sendReply(
+          `🧹 <b>Pembersihan Runtime Nyasar Selesai</b>\n` +
+            `• Terhapus: <b>${delRes.deleted.length}</b>${delRes.failed.length > 0 ? ` · Gagal: <b>${delRes.failed.length}</b>` : ""}\n` +
+            `• Cooldown direset &amp; percobaan GPU langsung dilanjutkan sekarang.`,
+          undefined,
+          { nowMs }
+        );
         return new Response("OK", { status: 200 });
       }
 
