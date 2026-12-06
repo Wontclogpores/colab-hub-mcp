@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.3] — 2026-12-06 (Zero-SDK Sentry Envelope Reporter & Worker CPU Optimization)
+
+### Changed & Optimized
+- **Zero-SDK Lightweight Sentry Envelope Reporter (`src/utils/sentry.ts`, `package.json`, `wrangler.jsonc`):**
+  - Removed `@sentry/cloudflare` (`^11.23.0`) and `nodejs_als` (`AsyncLocalStorage`) compatibility flag, cutting Worker upload bundle size by ~60% from **~810 KiB raw / ~184 KiB gzip** down to **326.47 KiB raw / 73.40 KiB gzip** and eliminating cold-start SDK initialization overhead + `tracesSampleRate` envelopes on lightweight stateless requests.
+  - Replaced SDK calls with a native HTTP Envelope reporter (`parseSentryDsn()`, `buildSentryEnvelope()`, `captureExceptionViaEnvelope()`, `captureMessageViaEnvelope()`, `setDefaultSentryDispatcher()`) that performs **0 outbound fetches** on healthy requests while preserving `/mcp/[REDACTED]` URL scrubbing, sensitive header redaction, release tags (`CF_VERSION_METADATA`), headline extraction, and normalized error fingerprinting.
+- **Direct Error Wrapping on Stateless Worker & Durable Object (`src/index.ts`, `src/do/durable_object.ts`):**
+  - Removed `withSentry` and `instrumentDurableObjectWithSentry` wrappers in favor of lightweight `try / catch` + `ctx.waitUntil(captureExceptionViaEnvelope(...))`, eliminating double-instrumentation and hidden `__SENTRY_TRACE_LINK__alarm` KV writes on every `setAlarm()`.
+- **Alarm Storage Pruning Throttle (`src/do/orchestrator.ts`):**
+  - Throttled `pruneStorage()` inside `OrchestratorCore.runAlarmTick()` via `PRUNE_INTERVAL_MS` (6 hours, cached in-memory and persisted to `tg_state.last_prune_at`) instead of running 5 SQLite `DELETE` queries on every 2-minute alarm tick.
+- **Tests & Documentation (`tests/sentry_config.test.ts`, `README.md`, `README.id.md`, `CHANGELOG.md`):**
+  - Updated Sentry unit tests for the Zero-SDK Envelope Reporter and added `OrchestratorCore` `pruneStorage()` throttling tests across warm ticks and cold wakes (96 Vitest + 109 Python `unittest` = 205 automated tests).
+
+---
+
 ## [1.2.2] — 2026-12-06 (Telegram Inbox Live-GPU Reuse, Short Task Labels & Sentry/OCR Fixes)
 
 ### Added & Changed

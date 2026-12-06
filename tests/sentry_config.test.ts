@@ -1,11 +1,20 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import {
-  buildCloudflareSentryOptions,
+  captureExceptionViaEnvelope,
+  captureMessageViaEnvelope,
   extractEventHeadline,
   normalizeSentryFingerprint,
+  parseSentryDsn,
+  reportWorkerError,
+  reportWorkerEvent,
+  scrubHeaders,
   scrubSentryUrl,
+  setDefaultSentryDispatcher,
 } from "../src/utils/sentry";
 import { buildBootstrapPython } from "../src/colab/bootstrap";
+import { OrchestratorCore, PRUNE_INTERVAL_MS } from "../src/do/orchestrator";
+import { initSchema } from "../src/do/schema";
+import { createMockSqlStorage } from "./helpers/sqlite_do";
 import type { Env } from "../src/types";
 
 function makeMinEnv(overrides: Partial<Env> = {}): Env {
@@ -27,20 +36,45 @@ function makeMinEnv(overrides: Partial<Env> = {}): Env {
   };
 }
 
-describe("Sentry configuration", () => {
-  it("scrubs /mcp/<secret> from URLs", () => {
+describe("Lightweight Sentry Envelope Reporter", () => {
+  afterEach(() => {
+    setDefaultSentryDispatcher(null);
+  });
+
+  it("parses valid Sentry DSNs and rejects empty or malformed values", () => {
+    expect(parseSentryDsn(undefined)).toBeNull();
+    expect(parseSentryDsn("   ")).toBeNull();
+    expect(parseSentryDsn("not-a-url")).toBeNull();
+    expect(parseSentryDsn("https://o1.ingest.sentry.io/123")).toBeNull();
+
+    expect(parseSentryDsn("https://abc123@o4512.ingest.de.sentry.io/451255")).toEqual({
+      dsn: "https://abc123@o4512.ingest.de.sentry.io/451255",
+      envelopeUrl: "https://o4512.ingest.de.sentry.io/api/451255/envelope/",
+      publicKey: "abc123",
+      projectId: "451255",
+    });
+  });
+
+  it("scrubs /mcp/<secret> from URLs and redacts sensitive headers", () => {
     expect(scrubSentryUrl("https://worker.example.com/mcp/super-secret-123?foo=1")).toBe(
       "https://worker.example.com/mcp/[REDACTED]?foo=1"
     );
     expect(scrubSentryUrl("https://worker.example.com/health")).toBe(
       "https://worker.example.com/health"
     );
-  });
 
-  it("disables Cloudflare Sentry cleanly when SENTRY_DSN is not set and sets attachStacktrace=false", () => {
-    const opts = buildCloudflareSentryOptions(makeMinEnv());
-    expect(opts.dsn).toBeUndefined();
-    expect(opts.attachStacktrace).toBe(false);
+    const headers = scrubHeaders({
+      Authorization: "Bearer secret_tok",
+      "X-Job-Secret": "job_sec_123",
+      "X-Telegram-Bot-Api-Secret-Token": "tg_sec",
+      "Content-Type": "application/json",
+    });
+    expect(headers).toEqual({
+      Authorization: "[REDACTED]",
+      "X-Job-Secret": "[REDACTED]",
+      "X-Telegram-Bot-Api-Secret-Token": "[REDACTED]",
+      "Content-Type": "application/json",
+    });
   });
 
   it("extracts concise error headlines and normalizes transient IDs for Sentry grouping", () => {
@@ -64,35 +98,101 @@ describe("Sentry configuration", () => {
     );
   });
 
-  it("redacts sensitive headers and MCP URLs in beforeSend", async () => {
-    const opts = buildCloudflareSentryOptions(
-      makeMinEnv({ SENTRY_DSN: "https://abc@o1.ingest.sentry.io/1" })
-    );
-    expect(opts.dsn).toBe("https://abc@o1.ingest.sentry.io/1");
-    const scrubbed = await opts.beforeSend?.(
-      {
-        type: undefined,
-        request: {
-          url: "https://worker.example.com/mcp/my_secret_path",
-          headers: {
-            authorization: "Bearer secret_tok",
-            "x-job-secret": "job_sec_123",
-            "content-type": "application/json",
-          },
-        },
-        breadcrumbs: [
-          { data: { url: "https://worker.example.com/mcp/another_secret" } },
-        ],
+  it("does zero outbound fetches when SENTRY_DSN is not configured", async () => {
+    const calls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      calls.push(String(input));
+      return new Response("ok", { status: 200 });
+    };
+
+    await captureExceptionViaEnvelope(makeMinEnv(), new Error("boom"), { fetchImpl: mockFetch });
+    await captureMessageViaEnvelope(makeMinEnv(), "msg", "error", { fetchImpl: mockFetch });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sends scrubbed Sentry Envelope for exceptions with release, tags, and redacted request", async () => {
+    const sent: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      sent.push({ url: String(input), init });
+      return new Response("{}", { status: 200 });
+    };
+
+    const env = makeMinEnv({
+      SENTRY_DSN: "https://pub123@o1.ingest.de.sentry.io/999",
+      CF_VERSION_METADATA: { id: "ver-62" },
+    });
+    const req = new Request("https://worker.example.com/mcp/my_secret_path", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer topsecret",
+        "x-job-secret": "job_sec_123",
+        "content-type": "application/json",
       },
-      {}
+    });
+
+    await captureExceptionViaEnvelope(env, new TypeError("bad input"), {
+      request: req,
+      tags: { entrypoint: "stateless" },
+      extra: { job_id: "job_42" },
+      fetchImpl: mockFetch,
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.url).toBe("https://o1.ingest.de.sentry.io/api/999/envelope/");
+    const headers = sent[0]!.init?.headers as Record<string, string>;
+    expect(headers["Content-Type"]).toBe("application/x-sentry-envelope");
+    expect(headers["X-Sentry-Auth"]).toContain("sentry_key=pub123");
+
+    const lines = String(sent[0]!.init?.body).split("\n");
+    expect(lines).toHaveLength(3);
+    const envHeader = JSON.parse(lines[0]!);
+    const itemHeader = JSON.parse(lines[1]!);
+    const payload = JSON.parse(lines[2]!);
+
+    expect(envHeader.dsn).toBe("https://pub123@o1.ingest.de.sentry.io/999");
+    expect(itemHeader).toEqual({ type: "event", content_type: "application/json" });
+    expect(payload.release).toBe("ver-62");
+    expect(payload.tags).toEqual({ component: "cloudflare-worker", entrypoint: "stateless" });
+    expect(payload.exception.values[0]).toEqual({ type: "TypeError", value: "bad input" });
+    expect(payload.request.url).toBe("https://worker.example.com/mcp/[REDACTED]");
+    expect(payload.request.headers.authorization).toBe("[REDACTED]");
+    expect(payload.request.headers["x-job-secret"]).toBe("[REDACTED]");
+    expect(payload.request.headers["content-type"]).toBe("application/json");
+  });
+
+  it("dispatches reportWorkerError and reportWorkerEvent via waitUntil with clean fingerprint", async () => {
+    const sentBodies: string[] = [];
+    const pending: Promise<unknown>[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      sentBodies.push(String(init?.body ?? ""));
+      return new Response("{}", { status: 200 });
+    };
+
+    const env = makeMinEnv({ SENTRY_DSN: "https://pub123@o1.ingest.sentry.io/77" });
+    setDefaultSentryDispatcher({
+      env,
+      waitUntil: (p) => pending.push(p),
+      fetchImpl: mockFetch,
+    });
+
+    reportWorkerError(new Error("drive failed"), { stage: "ensure_drive_folders" });
+    reportWorkerEvent(
+      "Traceback (most recent call last):\nRuntimeError: Gagal job_abc123",
+      "error",
+      { source: "colab-webhook", recipe: "ocr_pdf_to_drive" }
     );
-    expect(scrubbed?.request?.url).toBe("https://worker.example.com/mcp/[REDACTED]");
-    expect(scrubbed?.request?.headers?.authorization).toBe("[REDACTED]");
-    expect(scrubbed?.request?.headers?.["x-job-secret"]).toBe("[REDACTED]");
-    expect(scrubbed?.request?.headers?.["content-type"]).toBe("application/json");
-    expect(scrubbed?.breadcrumbs?.[0]?.data?.url).toBe(
-      "https://worker.example.com/mcp/[REDACTED]"
-    );
+
+    await Promise.all(pending);
+    expect(sentBodies).toHaveLength(2);
+
+    const msgPayload = JSON.parse(sentBodies[1]!.split("\n")[2]!);
+    expect(msgPayload.message).toBe("RuntimeError: Gagal job_abc123");
+    expect(msgPayload.extra.full_message).toContain("Traceback (most recent call last):");
+    expect(msgPayload.fingerprint).toEqual([
+      "colab-webhook",
+      "ocr_pdf_to_drive",
+      "RuntimeError: Gagal <job_id>",
+    ]);
   });
 
   it("emits sentry-sdk install in bootstrap only when sentry_dsn is provided", () => {
@@ -130,5 +230,64 @@ describe("Sentry configuration", () => {
     );
     expect(withSentry).toContain("import sentry_sdk");
     expect(withSentry).toContain("'sentry-sdk'");
+  });
+});
+
+describe("OrchestratorCore pruneStorage throttling", () => {
+  it("runs pruneStorage at most once per 6 hours across warm ticks and cold wakes", async () => {
+    const store = createMockSqlStorage();
+    initSchema(store.sql);
+
+    let now = 1_700_000_000_000;
+    const makeCore = () =>
+      new OrchestratorCore(
+        makeMinEnv(),
+        store.sql,
+        store.tx,
+        { setAlarm: () => {}, deleteAlarm: () => {} },
+        "https://worker.example.com",
+        async () => new Response("{}", { status: 200 }),
+        () => now
+      );
+
+    // Seed expired tg_action before first alarm tick
+    store.sql.exec(
+      `INSERT INTO tg_actions (token, action_type, payload_json, one_time, expires_at, created_at)
+       VALUES ('a1', 'test', '{}', 0, ?, ?)`,
+      now - 1_000,
+      now - 2_000
+    );
+
+    const core1 = makeCore();
+    await core1.runAlarmTick();
+
+    // First tick pruned a1 and persisted last_prune_at
+    expect(store.sql.exec(`SELECT token FROM tg_actions`).toArray()).toHaveLength(0);
+    const saved1 = store.sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'last_prune_at'`)
+      .toArray()[0];
+    expect(Number(saved1?.value)).toBe(now);
+
+    // Insert another expired tg_action 2 minutes later; warm tick should skip pruneStorage
+    now += 120_000;
+    store.sql.exec(
+      `INSERT INTO tg_actions (token, action_type, payload_json, one_time, expires_at, created_at)
+       VALUES ('a2', 'test', '{}', 0, ?, ?)`,
+      now - 1_000,
+      now - 2_000
+    );
+    await core1.runAlarmTick();
+    expect(store.sql.exec(`SELECT token FROM tg_actions`).toArray()).toHaveLength(1);
+
+    // Cold-woken OrchestratorCore within 6h should also skip pruneStorage via tg_state
+    now += 120_000;
+    const core2 = makeCore();
+    await core2.runAlarmTick();
+    expect(store.sql.exec(`SELECT token FROM tg_actions`).toArray()).toHaveLength(1);
+
+    // After 6 hours, pruneStorage runs again and cleans a2
+    now += PRUNE_INTERVAL_MS;
+    await core2.runAlarmTick();
+    expect(store.sql.exec(`SELECT token FROM tg_actions`).toArray()).toHaveLength(0);
   });
 });

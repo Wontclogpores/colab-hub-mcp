@@ -1,12 +1,21 @@
-import { withSentry } from "@sentry/cloudflare";
 import type { Env } from "./types";
 import { handleWorkerFetch } from "./router";
-import { buildCloudflareSentryOptions } from "./utils/sentry";
+import { captureExceptionViaEnvelope } from "./utils/sentry";
 
 export { JobOrchestratorDO } from "./do/durable_object";
 
-export default withSentry(buildCloudflareSentryOptions, {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleWorkerFetch(request, env);
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await handleWorkerFetch(request, env);
+    } catch (err) {
+      ctx.waitUntil(
+        captureExceptionViaEnvelope(env, err, {
+          request,
+          tags: { entrypoint: "stateless" },
+        })
+      );
+      throw err;
+    }
   },
-});
+};

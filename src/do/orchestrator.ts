@@ -96,6 +96,7 @@ export interface McpToolResult {
 }
 
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
+export const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const VALID_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
   "queued",
   "awaiting_auth",
@@ -154,6 +155,7 @@ export class OrchestratorCore {
   private readonly colab: ColabClient;
   private readonly tg: TelegramClient;
   private baseUrl: string;
+  private lastPruneAt: number | null = null;
 
   constructor(
     private readonly env: Env,
@@ -980,14 +982,39 @@ export class OrchestratorCore {
       // STEP 5: Pending Telegram Cards (max 2), Pending Photo (max 1), Day-6 Reminder
       await this.alarmStepTelegramAndReminders(now);
     } finally {
-      // STEP 6: Guaranteed opportunistic prune + deterministic reschedule even on error
+      // STEP 6: Throttled opportunistic prune (max 1x per 6h) + deterministic reschedule even on error
       try {
-        pruneStorage(this.sql, this.nowFn());
+        this.maybePruneStorage(this.nowFn());
       } catch {
         // ignore prune failure
       }
       await this.recomputeNextAlarm();
     }
+  }
+
+  private maybePruneStorage(now: number): void {
+    if (this.lastPruneAt !== null && now - this.lastPruneAt < PRUNE_INTERVAL_MS) {
+      return;
+    }
+    if (this.lastPruneAt === null) {
+      const row = this.sql
+        .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'last_prune_at' LIMIT 1`)
+        .toArray()[0];
+      const persisted = row ? Number(row.value) : Number.NaN;
+      if (Number.isFinite(persisted)) {
+        this.lastPruneAt = persisted;
+        if (now - persisted < PRUNE_INTERVAL_MS) {
+          return;
+        }
+      }
+    }
+    pruneStorage(this.sql, now);
+    this.lastPruneAt = now;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('last_prune_at', ?, ?)`,
+      String(now),
+      now
+    );
   }
 
   private async alarmStepTeardown(now: number): Promise<void> {

@@ -1,16 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
-import { instrumentDurableObjectWithSentry } from "@sentry/cloudflare";
 import type { Env, SqlStorageLike } from "../types";
-import { buildCloudflareSentryOptions } from "../utils/sentry";
+import { captureExceptionViaEnvelope, setDefaultSentryDispatcher } from "../utils/sentry";
 import { initSchema } from "./schema";
 import { OrchestratorCore } from "./orchestrator";
 import type { ColabWebhookPayload } from "./state";
 
-class JobOrchestratorDOBase extends DurableObject<Env> {
+export class JobOrchestratorDO extends DurableObject<Env> {
   private readonly core: OrchestratorCore;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    setDefaultSentryDispatcher({
+      env,
+      waitUntil: (promise) => ctx.waitUntil(promise),
+    });
     const sql = ctx.storage.sql as unknown as SqlStorageLike;
     initSchema(sql);
     this.core = new OrchestratorCore(
@@ -26,10 +29,33 @@ class JobOrchestratorDOBase extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    await this.core.runAlarmTick();
+    try {
+      await this.core.runAlarmTick();
+    } catch (err) {
+      this.ctx.waitUntil(
+        captureExceptionViaEnvelope(this.env, err, {
+          tags: { entrypoint: "durable_object_alarm" },
+        })
+      );
+      throw err;
+    }
   }
 
   override async fetch(request: Request): Promise<Response> {
+    try {
+      return await this.handleFetch(request);
+    } catch (err) {
+      this.ctx.waitUntil(
+        captureExceptionViaEnvelope(this.env, err, {
+          request,
+          tags: { entrypoint: "durable_object_fetch" },
+        })
+      );
+      throw err;
+    }
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     this.core.setBaseUrl(url.origin);
 
@@ -88,8 +114,3 @@ class JobOrchestratorDOBase extends DurableObject<Env> {
     return new Response("Not Found", { status: 404 });
   }
 }
-
-export const JobOrchestratorDO = instrumentDurableObjectWithSentry(
-  buildCloudflareSentryOptions,
-  JobOrchestratorDOBase
-);
