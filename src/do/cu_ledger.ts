@@ -1,4 +1,4 @@
-import type { GpuProfile, JobRow, JobStatus, SqlStorageLike } from "../types";
+import type { GpuProfile, JobRow, JobStatus, RuntimeSessionRow, SqlStorageLike } from "../types";
 
 export const CU_BASELINE_KEY = "cu_balance_baseline";
 
@@ -70,6 +70,19 @@ export function estimateJobCu(
   return estimateWindowCu(job.gpu_profile, job.started_at, job.finished_at, 0, nowMs);
 }
 
+/**
+ * Estimates Compute Units consumed by a pooled runtime session from its
+ * acquisition timestamp until release (or `nowMs` if still active).
+ */
+export function estimateRuntimeCu(
+  gpuProfile: GpuProfile,
+  acquiredAt: number,
+  releasedAt: number | null,
+  nowMs = Date.now()
+): number {
+  return estimateWindowCu(gpuProfile, acquiredAt, releasedAt, 0, nowMs);
+}
+
 export function getCuBaseline(sql: SqlStorageLike): CuBaseline | null {
   const row = sql
     .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = ? LIMIT 1`, CU_BASELINE_KEY)
@@ -113,14 +126,21 @@ export function setCuBaseline(
  */
 export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUsageSummary {
   const baseline = getCuBaseline(sql);
+  const sessions = sql
+    .exec<RuntimeSessionRow>(
+      `SELECT * FROM runtime_sessions ORDER BY acquired_at DESC`
+    )
+    .toArray();
+  const sessionRuntimeNames = new Set(sessions.map((s) => s.runtime_name));
+
   const rows = sql
     .exec<
       Pick<
         JobRow,
-        "id" | "name" | "recipe" | "gpu_profile" | "status" | "started_at" | "finished_at"
+        "id" | "name" | "recipe" | "gpu_profile" | "status" | "runtime_name" | "started_at" | "finished_at"
       >
     >(
-      `SELECT id, name, recipe, gpu_profile, status, started_at, finished_at
+      `SELECT id, name, recipe, gpu_profile, status, runtime_name, started_at, finished_at
        FROM jobs
        WHERE started_at IS NOT NULL
        ORDER BY COALESCE(finished_at, started_at) DESC, created_at DESC`
@@ -135,7 +155,25 @@ export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUs
   let used30d = 0;
   let totalAll = 0;
 
+  for (const s of sessions) {
+    totalAll += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, 0, nowMs);
+    used7d += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, cut7d, nowMs);
+    used30d += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, cut30d, nowMs);
+    if (baseline) {
+      usedSinceBaseline += estimateWindowCu(
+        s.gpu_profile,
+        s.acquired_at,
+        s.released_at,
+        baseline.updated_at,
+        nowMs
+      );
+    }
+  }
+
   for (const r of rows) {
+    if (r.runtime_name && sessionRuntimeNames.has(r.runtime_name)) {
+      continue;
+    }
     const totalJobCu = estimateJobCu(r, nowMs);
     totalAll += totalJobCu;
     used7d += estimateWindowCu(r.gpu_profile, r.started_at, r.finished_at, cut7d, nowMs);

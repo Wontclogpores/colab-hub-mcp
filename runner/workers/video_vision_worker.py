@@ -83,19 +83,24 @@ def main(cfg_path: str) -> None:
             rec_sig = inspect.signature(RecognitionPredictor.__init__)
             if "foundation_predictor" in rec_sig.parameters:
                 from surya.foundation import FoundationPredictor
-
-                rec = RecognitionPredictor(FoundationPredictor())
             else:
-                rec = RecognitionPredictor()
-            return ("v2", DetectionPredictor(), rec)
-        except Exception:
+                FoundationPredictor = None
+            api_version = "v2"
+        except ImportError:
             from surya.model.detection.model import load_model as load_det_model
             from surya.model.detection.model import load_processor as load_det_proc
             from surya.model.recognition.model import load_model as load_rec_model
             from surya.model.recognition.processor import load_processor as load_rec_proc
             from surya.ocr import run_ocr
+            api_version = "v1"
 
-            return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
+        if api_version == "v2":
+            if FoundationPredictor is not None:
+                rec = RecognitionPredictor(FoundationPredictor())
+            else:
+                rec = RecognitionPredictor()
+            return ("v2", DetectionPredictor(), rec)
+        return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
 
     def run_surya_on_image(img_path: Path) -> str:
         img = Image.open(img_path).convert("RGB")

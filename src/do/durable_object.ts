@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
+import { instrumentDurableObjectWithSentry } from "@sentry/cloudflare";
 import type { Env, SqlStorageLike } from "../types";
+import { buildCloudflareSentryOptions } from "../utils/sentry";
 import { initSchema } from "./schema";
 import { OrchestratorCore } from "./orchestrator";
 import type { ColabWebhookPayload } from "./state";
 
-export class JobOrchestratorDO extends DurableObject<Env> {
+class JobOrchestratorDOBase extends DurableObject<Env> {
   private readonly core: OrchestratorCore;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -86,3 +88,8 @@ export class JobOrchestratorDO extends DurableObject<Env> {
     return new Response("Not Found", { status: 404 });
   }
 }
+
+export const JobOrchestratorDO = instrumentDurableObjectWithSentry(
+  buildCloudflareSentryOptions,
+  JobOrchestratorDOBase
+);

@@ -13,7 +13,7 @@ export const PARENT_STAGE_READY_SQL = `(
     SELECT 1 FROM jobs p
     WHERE p.id = j.depends_on_job_id
       AND p.status = 'completed'
-      AND p.runtime_cleanup_state IN ('none', 'deleted')
+      AND p.runtime_cleanup_state IN ('none', 'deleted', 'released_to_pool')
   )
 )`;
 

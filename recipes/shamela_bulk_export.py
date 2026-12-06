@@ -303,12 +303,26 @@ def run(ctx: Any) -> None:
     completed_books = set(ctx.checkpoint.get("completed_books") or [])
 
     ctx.report_progress(10, f"Memulai ekstraksi korpus Turats (source={source})...")
+    had_prior_checkpoint = bool(completed_books)
     if source == "shamela_mcp":
         records = _extract_from_shamela_mcp(ctx, completed_books)
     elif source in ("drive_dump", "openiti"):
+        has_input_files = any(p.is_file() for p in ctx.input_dir.rglob("*"))
+        if not has_input_files:
+            raise FileNotFoundError(
+                f"Tidak ada file korpus ditemukan di input_dir untuk source='{source}'. "
+                "Mode 'openiti'/'drive_dump' membaca file lokal dari drive_input (mis. 'corpora/...') "
+                "dan tidak mengunduh otomatis dari GitHub."
+            )
         records = _extract_from_drive_dump(ctx.input_dir, completed_books)
     else:
         raise ValueError(f"Source tidak didukung: {source}. Gunakan 'shamela_mcp', 'openiti', atau 'drive_dump'.")
+
+    if not records and not had_prior_checkpoint:
+        raise RuntimeError(
+            f"Ekstraksi korpus (source='{source}') menghasilkan 0 record. "
+            "Periksa drive_input, format file, atau book_ids yang diminta."
+        )
 
     # Group by book for markdown/obsidian export
     by_book: Dict[str, List[Dict[str, Any]]] = {}

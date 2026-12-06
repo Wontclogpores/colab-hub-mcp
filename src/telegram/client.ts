@@ -1,5 +1,6 @@
 import type { Env, JobRow, ResultFileMeta, SqlStorageLike } from "../types";
 import { estimateJobCu } from "../do/cu_ledger";
+import { getActiveRuntimeByName } from "../do/runtime_pool";
 import { createTgAction } from "../do/state";
 
 export interface InlineButton {
@@ -289,11 +290,26 @@ export class TelegramClient {
           ? ` | 💳 <code>~${estimateJobCu(job, nowMs).toFixed(2)} CU</code>`
           : "";
 
+      const retainedRt =
+        job.runtime_cleanup_state === "released_to_pool" && job.runtime_name
+          ? getActiveRuntimeByName(this.sql, job.runtime_name)
+          : null;
+      const keepAlive =
+        retainedRt && (retainedRt.state === "idle" || retainedRt.state === "draining")
+          ? retainedRt
+          : null;
+      const keepNote = keepAlive
+        ? keepAlive.locked === 1
+          ? `\n• 🔒 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap terkunci untuk pekerjaan berikutnya`
+          : `\n• 💤 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap menyala (siap pakai) untuk pekerjaan berikutnya`
+        : "";
+
       const text =
         `✅ <b>Selesai — ${safeName}</b>\n` +
         `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code>\n` +
         `• GPU: <b>${gpuUpper}</b> | Durasi: ${dur}${cuBadge}\n` +
-        (files.length > 0 ? `• Output (${files.length} file):\n${fileLines}` : `• Status: ${safeProgress}`);
+        (files.length > 0 ? `• Output (${files.length} file):\n${fileLines}` : `• Status: ${safeProgress}`) +
+        keepNote;
 
       const row1: InlineButton[] = [];
       if (job.drive_output_url) {
@@ -302,7 +318,19 @@ export class TelegramClient {
       if (job.summary_file_id) {
         row1.push(makeJobBtn("📄 Lihat Ringkasan", "summary"));
       }
-      return { text, keyboard: row1.length > 0 ? [row1] : [] };
+      const keyboard: InlineButton[][] = [];
+      if (row1.length > 0) keyboard.push(row1);
+      if (keepAlive) {
+        const relTok = createTgAction(this.sql, {
+          action_type: "release_runtime_confirm",
+          payload: { runtime_name: keepAlive.runtime_name },
+          one_time: true,
+          ttl_ms: 86_400_000,
+          nowMs,
+        });
+        keyboard.push([{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${relTok}` }]);
+      }
+      return { text, keyboard };
     }
 
     if (job.status === "failed" || job.status === "timed_out" || job.status === "cancelled") {
@@ -318,11 +346,26 @@ export class TelegramClient {
         job.started_at !== null && job.finished_at !== null
           ? ` | 💳 <code>~${estimateJobCu(job, nowMs).toFixed(2)} CU</code>`
           : "";
+
+      const retainedRt =
+        job.runtime_cleanup_state === "released_to_pool" && job.runtime_name
+          ? getActiveRuntimeByName(this.sql, job.runtime_name)
+          : null;
+      const keepAlive =
+        retainedRt && (retainedRt.state === "idle" || retainedRt.state === "draining")
+          ? retainedRt
+          : null;
+      const keepNote = keepAlive
+        ? keepAlive.locked === 1
+          ? `\n• 🔒 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap terkunci untuk pekerjaan berikutnya`
+          : `\n• 💤 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap menyala (siap pakai)`
+        : "";
+
       const text =
         `${icon} <b>${label} — ${safeName}</b>\n` +
         `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code> | GPU: <b>${gpuUpper}</b>\n` +
         `• Durasi: ${dur}${cuBadge}\n` +
-        `• Keterangan: ${err}`;
+        `• Keterangan: ${err}${keepNote}`;
 
       const row1: InlineButton[] = [
         makeJobBtn("🔁 Resume Checkpoint", "resume"),
@@ -331,6 +374,16 @@ export class TelegramClient {
       const keyboard: InlineButton[][] = [row1];
       if (job.drive_output_url) {
         keyboard.push([{ text: "📂 Buka Drive", url: job.drive_output_url }]);
+      }
+      if (keepAlive) {
+        const relTok = createTgAction(this.sql, {
+          action_type: "release_runtime_confirm",
+          payload: { runtime_name: keepAlive.runtime_name },
+          one_time: true,
+          ttl_ms: 86_400_000,
+          nowMs,
+        });
+        keyboard.push([{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${relTok}` }]);
       }
       return { text, keyboard };
     }
@@ -480,13 +533,16 @@ export class TelegramClient {
     const cmds = await this.postJson("setMyCommands", {
       commands: [
         { command: "menu", description: "Buka Colab-Hub Control Center" },
-        { command: "status", description: "Status job aktif & antrian" },
-        { command: "gpu", description: "Pilih default GPU/CPU & mode fallback otomatis" },
-        { command: "cu", description: "Cek estimasi saldo & riwayat Compute Units" },
-        { command: "setcu", description: "Kalibrasi saldo CU awal (mis. /setcu 95.5)" },
-        { command: "inbox", description: "Quick Run file dari Drive:/Colab-Hub/inbox" },
+        { command: "kunci_gpu", description: "Carikan & kunci GPU khusus untuk Anda" },
+        { command: "lepas_gpu", description: "Lepas kunci & matikan GPU yang menyala" },
+        { command: "gpu_off", description: "Matikan GPU/CPU yang sedang menganggur" },
+        { command: "status", description: "Status pekerjaan aktif & antrian" },
+        { command: "gpu", description: "Pilih GPU bawaan, fallback & mode tahan GPU" },
+        { command: "cu", description: "Cek estimasi saldo & riwayat kuota Colab" },
+        { command: "setcu", description: "Catat saldo kuota Colab awal (mis. /setcu 95.5)" },
+        { command: "inbox", description: "Jalankan cepat file dari Drive:/Colab-Hub/inbox" },
         { command: "stopall", description: "Darurat: matikan semua GPU & antrian" },
-        { command: "auth", description: "Cek status OAuth Google & link Re-Auth 1-klik" },
+        { command: "auth", description: "Cek koneksi Google & tautan login ulang" },
       ],
     });
     if (!cmds.ok) {

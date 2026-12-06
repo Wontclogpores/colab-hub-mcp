@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +22,153 @@ RECIPE_META = {
 }
 
 DEFAULT_MAX_HEIGHT = 720
+_DENO_INSTALL_DIR = Path("/tmp/colab_hub_tools/deno")
+_DENO_RELEASE_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+
+
+def is_youtube_url(url: str) -> bool:
+    """Return True if the URL targets YouTube or youtu.be."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host in ("youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+        return True
+    return host.endswith(".youtube.com") or "youtube.com/" in url.lower() or "youtu.be/" in url.lower()
+
+
+def ensure_deno_runtime() -> Optional[str]:
+    """Locate an existing deno binary for yt-dlp EJS, or best-effort install it in Colab (/content)."""
+    candidates = [
+        shutil.which("deno"),
+        str(Path.home() / ".deno" / "bin" / "deno"),
+        str(_DENO_INSTALL_DIR / "deno"),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+
+    if os.name != "posix":
+        return None
+    if not (Path("/content").exists() or os.environ.get("COLAB_HUB_AUTO_INSTALL_DENO") == "1"):
+        return None
+
+    try:
+        _DENO_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+        zip_path = _DENO_INSTALL_DIR / "deno.zip"
+        req = urllib.request.Request(_DENO_RELEASE_URL, headers={"User-Agent": "ColabHubRunner/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp, zip_path.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(_DENO_INSTALL_DIR)
+        zip_path.unlink(missing_ok=True)
+        deno_bin = _DENO_INSTALL_DIR / "deno"
+        if deno_bin.is_file():
+            deno_bin.chmod(0o755)
+            return str(deno_bin)
+    except Exception:
+        return None
+    return None
+
+
+def _build_ytdlp_env(deno_path: Optional[str]) -> Dict[str, str]:
+    env = dict(os.environ)
+    if deno_path:
+        deno_dir = str(Path(deno_path).parent)
+        cur_path = env.get("PATH", "")
+        env["PATH"] = f"{deno_dir}{os.pathsep}{cur_path}".strip(os.pathsep)
+    return env
+
+
+def _is_retryable_yt_error(stderr: str, stdout: str) -> bool:
+    low = ((stderr or "") + "\n" + (stdout or "")).lower()
+    markers = (
+        "requested format is not available",
+        "confirm you're not a bot",
+        "confirm you’re not a bot",
+        "cookies are no longer valid",
+        "http error 403",
+        "page needs to be reloaded",
+        "no supported javascript runtime",
+        "sign in to confirm",
+        "nsig extraction failed",
+    )
+    return any(m in low for m in markers)
+
+
+def build_ytdlp_commands(
+    py_bin: Path,
+    url: str,
+    output_dir: Path,
+    mode: str,
+    quality: str,
+    max_height: int,
+    prefer_h264: bool,
+    cookies_file: Optional[Path],
+    deno_path: Optional[str] = None,
+) -> List[Tuple[str, List[str]]]:
+    """Build ordered (strategy_label, cmd) list with YouTube web_embedded HLS fallbacks."""
+    is_yt = is_youtube_url(url)
+    out_tpl = str(output_dir / "%(title).80s [%(id)s].%(ext)s")
+
+    def _base_cmd() -> List[str]:
+        cmd = [str(py_bin), "-m", "yt_dlp", "-o", out_tpl, "--no-playlist"]
+        if is_yt and deno_path:
+            cmd.extend(["--js-runtimes", f"deno:{deno_path}", "--remote-components", "ejs:github"])
+        return cmd
+
+    strategies: List[Tuple[str, List[str]]] = []
+
+    default_cmd = _base_cmd()
+    if mode == "audio":
+        default_cmd.extend(["-x", "--audio-format", "mp3"])
+    else:
+        fmt_selector, merge_mp4 = build_video_format_selector(
+            quality=quality,
+            max_height=max_height,
+            prefer_h264=prefer_h264,
+        )
+        default_cmd.extend(["-f", fmt_selector])
+        if merge_mp4:
+            default_cmd.extend(["--merge-output-format", "mp4"])
+    if cookies_file and cookies_file.exists():
+        default_cmd.extend(["--cookies", str(cookies_file)])
+    default_cmd.append(url)
+    strategies.append(("default", default_cmd))
+
+    if is_yt:
+        h = max(144, min(4320, int(max_height)))
+        relaxed_fmt = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+
+        # Strategy 2: web_embedded HLS without cookies (survives rotated/stale cookies!)
+        emb_cmd = _base_cmd()
+        emb_cmd.extend(["--extractor-args", "youtube:player_client=web_embedded"])
+        if mode == "audio":
+            emb_cmd.extend(["-x", "--audio-format", "mp3"])
+        else:
+            emb_cmd.extend(["-f", relaxed_fmt, "--merge-output-format", "mp4"])
+        emb_cmd.append(url)
+        strategies.append(("web_embedded_hls_nocookies", emb_cmd))
+
+        # Strategy 3: tv + web_embedded with cookies if user supplied cookies.txt
+        if cookies_file and cookies_file.exists():
+            tv_cmd = _base_cmd()
+            tv_cmd.extend(
+                [
+                    "--extractor-args",
+                    "youtube:player_client=tv,web_embedded",
+                    "--cookies",
+                    str(cookies_file),
+                ]
+            )
+            if mode == "audio":
+                tv_cmd.extend(["-x", "--audio-format", "mp3"])
+            else:
+                tv_cmd.extend(["-f", relaxed_fmt, "--merge-output-format", "mp4"])
+            tv_cmd.append(url)
+            strategies.append(("tv_web_embedded_cookies", tv_cmd))
+
+    return strategies
 
 
 def build_video_format_selector(
@@ -104,6 +255,8 @@ def _probe_yt_metadata(
     py_bin: Path,
     url: str,
     cookies_file: Optional[Path],
+    deno_path: Optional[str] = None,
+    yt_env: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
     cmd = [
         str(py_bin),
@@ -113,10 +266,12 @@ def _probe_yt_metadata(
         "--no-playlist",
         "--skip-download",
     ]
+    if is_youtube_url(url) and deno_path:
+        cmd.extend(["--js-runtimes", f"deno:{deno_path}", "--remote-components", "ejs:github"])
     if cookies_file and cookies_file.exists():
         cmd.extend(["--cookies", str(cookies_file)])
     cmd.append(url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, env=yt_env, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not proc.stdout:
         return None
     for line in proc.stdout.splitlines():
@@ -142,7 +297,12 @@ def _format_ytdlp_error(url: str, returncode: int, stderr: str, stdout: str) -> 
 
     low = raw.lower()
     hint = ""
-    if (
+    if "cookies are no longer valid" in low:
+        hint = (
+            " | Saran: Cookie YouTube pada cookies.txt sudah kedaluwarsa/dirotasi. "
+            "Ekspor ulang cookies.txt baru dari sesi browser incognito YouTube lalu unggah ke inbox/cookies.txt."
+        )
+    elif (
         "sign in to confirm you're not a bot" in low
         or "sign in to confirm you’re not a bot" in low
         or "confirm you're not a bot" in low
@@ -153,6 +313,10 @@ def _format_ytdlp_error(url: str, returncode: int, stderr: str, stdout: str) -> 
             " | Saran: IP datacenter Colab sering dibatasi YouTube. "
             "Ekspor cookies.txt dari browser Anda ke Drive:/Colab-Hub/inbox/cookies.txt lalu kirim ulang dengan "
             "cookies_drive_id='inbox/cookies.txt' (atau unggah file .mp4 langsung ke inbox/ lalu jalankan video_multimodal_intel)."
+        )
+    elif "no supported javascript runtime" in low:
+        hint = (
+            " | Saran: yt-dlp membutuhkan JS runtime (Deno) untuk menyelesaikan tantangan EJS YouTube."
         )
     elif "requested format is not available" in low:
         hint = (
@@ -203,6 +367,9 @@ def run(ctx: Any) -> None:
             system_site_packages=True,
         )
 
+    deno_path = ensure_deno_runtime()
+    yt_env = _build_ytdlp_env(deno_path)
+
     cookies_file: Optional[Path] = None
     if cookies_id:
         cookies_file = _resolve_cookies_file(ctx, str(cookies_id))
@@ -218,6 +385,7 @@ def run(ctx: Any) -> None:
             15 + int((idx / max(1, len(urls))) * 70),
             f"Mengunduh ({idx + 1}/{len(urls)}): {url[:80]}",
         )
+        strategy_used = mode
         if mode == "direct" and shutil.which("aria2c"):
             res = subprocess.run(
                 ["aria2c", "-x", "8", "-s", "8", "-d", str(ctx.output_dir), url],
@@ -226,44 +394,57 @@ def run(ctx: Any) -> None:
                 check=False,
             )
             if res.returncode != 0:
-                detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-500:]
+                detail = (
+                    (getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")
+                ).strip()[-500:]
                 raise RuntimeError(f"aria2c gagal mengunduh {url} (exit {res.returncode}): {detail}")
         else:
             if extract_metadata:
-                meta = _probe_yt_metadata(py_bin, url, cookies_file)
+                meta = _probe_yt_metadata(py_bin, url, cookies_file, deno_path=deno_path, yt_env=yt_env)
                 if meta is not None:
                     metadata_entries.append(meta)
 
-            cmd = [
-                str(py_bin),
-                "-m",
-                "yt_dlp",
-                "-o",
-                str(ctx.output_dir / "%(title).80s [%(id)s].%(ext)s"),
-                "--no-playlist",
-            ]
-            if mode == "audio":
-                cmd.extend(["-x", "--audio-format", "mp3"])
-            else:
-                fmt_selector, merge_mp4 = build_video_format_selector(
-                    quality=quality,
-                    max_height=max_height,
-                    prefer_h264=prefer_h264,
+            strategies = build_ytdlp_commands(
+                py_bin=py_bin,
+                url=url,
+                output_dir=ctx.output_dir,
+                mode=mode,
+                quality=quality,
+                max_height=max_height,
+                prefer_h264=prefer_h264,
+                cookies_file=cookies_file,
+                deno_path=deno_path,
+            )
+            last_res = None
+            for s_idx, (label, cmd) in enumerate(strategies):
+                res = subprocess.run(cmd, env=yt_env, capture_output=True, text=True, check=False)
+                last_res = res
+                if res.returncode == 0:
+                    strategy_used = label
+                    break
+                err_s = getattr(res, "stderr", "") or ""
+                out_s = getattr(res, "stdout", "") or ""
+                if s_idx + 1 >= len(strategies) or not _is_retryable_yt_error(err_s, out_s):
+                    break
+                ctx.report_progress(
+                    15 + int((idx / max(1, len(urls))) * 70),
+                    f"Strategi yt-dlp '{label}' gagal; mencoba fallback '{strategies[s_idx + 1][0]}'...",
+                    "warn",
                 )
-                cmd.extend(["-f", fmt_selector])
-                if merge_mp4:
-                    cmd.extend(["--merge-output-format", "mp4"])
-            if cookies_file and cookies_file.exists():
-                cmd.extend(["--cookies", str(cookies_file)])
-            cmd.append(url)
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if res.returncode != 0:
+
+            assert last_res is not None
+            if last_res.returncode != 0:
                 raise RuntimeError(
-                    _format_ytdlp_error(url, res.returncode, res.stderr or "", res.stdout or "")
+                    _format_ytdlp_error(
+                        url,
+                        last_res.returncode,
+                        getattr(last_res, "stderr", "") or "",
+                        getattr(last_res, "stdout", "") or "",
+                    )
                 )
 
         completed_urls.add(url)
-        results.append({"url": url, "mode": mode, "status": "downloaded"})
+        results.append({"url": url, "mode": mode, "strategy": strategy_used, "status": "downloaded"})
         ctx.save_checkpoint({"completed_urls": sorted(completed_urls)})
 
     if extract_metadata and metadata_entries:

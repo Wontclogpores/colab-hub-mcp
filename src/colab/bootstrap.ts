@@ -21,6 +21,7 @@ export interface BootstrapConfig {
   max_runtime_sec: number;
   cache_hf_to_drive: boolean;
   recipe_repo_raw_url: string;
+  sentry_dsn?: string;
 }
 
 function utf8ToBase64(input: string): string {
@@ -44,12 +45,47 @@ export function buildBootstrapPython(
   const baseUrl = opts.recipeRepoRawUrl.replace(/\/+$/, "");
   const cfgB64 = utf8ToBase64(JSON.stringify(config));
   const safeRecipe = config.recipe.replace(/[^a-z0-9_]/gi, "");
+  const safeJobId = config.job_id.replace(/[^a-z0-9_-]/gi, "") || "job";
   const hasGh = Boolean(opts.githubToken && opts.githubToken.trim());
 
   const lines: string[] = [
-    "import base64, os, subprocess, urllib.request",
+    "import base64, os, signal, subprocess, time, urllib.request",
     "os.makedirs('/tmp/colab_hub/runner', exist_ok=True)",
     "os.makedirs('/tmp/colab_hub/recipes/constraints', exist_ok=True)",
+    "os.makedirs('/tmp/colab_hub_logs', exist_ok=True)",
+    "# Single-instance runner guard: gracefully stop any leftover runner on reused VM",
+    "_pid_path = '/tmp/colab_runner.pid'",
+    "if os.path.exists(_pid_path):",
+    "    try:",
+    "        _old_pid = int(open(_pid_path, 'r', encoding='utf-8').read().strip())",
+    "        if _old_pid > 0 and _old_pid != os.getpid():",
+    "            try:",
+    "                if hasattr(os, 'killpg'):",
+    "                    os.killpg(os.getpgid(_old_pid), signal.SIGTERM)",
+    "                else:",
+    "                    os.kill(_old_pid, signal.SIGTERM)",
+    "            except Exception:",
+    "                pass",
+    "            for _ in range(15):",
+    "                try:",
+    "                    os.kill(_old_pid, 0)",
+    "                    time.sleep(0.2)",
+    "                except Exception:",
+    "                    break",
+    "            else:",
+    "                try:",
+    "                    if hasattr(os, 'killpg'):",
+    "                        os.killpg(os.getpgid(_old_pid), signal.SIGKILL)",
+    "                    else:",
+    "                        os.kill(_old_pid, signal.SIGKILL)",
+    "                except Exception:",
+    "                    pass",
+    "    except Exception:",
+    "        pass",
+    "    try:",
+    "        os.unlink(_pid_path)",
+    "    except OSError:",
+    "        pass",
     `_CFG_B64 = "${cfgB64}"`,
     "with open('/tmp/job_config.json', 'wb') as _f:",
     "    _f.write(base64.b64decode(_CFG_B64))",
@@ -112,8 +148,21 @@ export function buildBootstrapPython(
     lines.push("del _gh_tok");
   }
 
+  if (config.sentry_dsn?.trim()) {
+    lines.push("try:");
+    lines.push("    import sentry_sdk");
+    lines.push("except ImportError:");
+    lines.push("    subprocess.run(['python3', '-m', 'pip', 'install', '-q', 'sentry-sdk'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)");
+  }
+
   lines.push("del _CFG_B64");
-  lines.push("_log = open('/tmp/job.log', 'w', encoding='utf-8')");
+  lines.push(`_log_path = '/tmp/colab_hub_logs/${safeJobId}.log'`);
+  lines.push("_log = open(_log_path, 'w', encoding='utf-8')");
+  lines.push("try:");
+  lines.push("    if os.path.lexists('/tmp/job.log'): os.unlink('/tmp/job.log')");
+  lines.push("    os.symlink(_log_path, '/tmp/job.log')");
+  lines.push("except Exception:");
+  lines.push("    pass");
   lines.push("subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, stdout=_log, stderr=subprocess.STDOUT)");
   lines.push("print('BOOTSTRAP_OK')");
 

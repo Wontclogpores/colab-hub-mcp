@@ -56,17 +56,27 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
     const def = getComputePrefs(store.sql);
     expect(def.default_gpu).toBe("auto");
     expect(def.fallback_policy).toBe("smart_gpu");
+    expect(def.retention_mode).toBe("persistent");
 
     const p1 = setComputePrefs(store.sql, { default_gpu: "l4" }, BASE_NOW);
-    expect(p1).toEqual({ default_gpu: "l4", fallback_policy: "smart_gpu", updated_at: BASE_NOW });
+    expect(p1).toEqual({
+      default_gpu: "l4",
+      fallback_policy: "smart_gpu",
+      retention_mode: "persistent",
+      updated_at: BASE_NOW,
+    });
 
     const p2 = setComputePrefs(store.sql, { fallback_policy: "step_down_cpu" }, BASE_NOW + 1000);
     expect(p2).toEqual({
       default_gpu: "l4",
       fallback_policy: "step_down_cpu",
+      retention_mode: "persistent",
       updated_at: BASE_NOW + 1000,
     });
     expect(getComputePrefs(store.sql)).toEqual(p2);
+
+    const p3 = setComputePrefs(store.sql, { retention_mode: "ephemeral" }, BASE_NOW + 2000);
+    expect(p3.retention_mode).toBe("ephemeral");
   });
 
   it("enforces strict step-down chains, never auto-upgrades, and protects CUDA-only recipes", () => {

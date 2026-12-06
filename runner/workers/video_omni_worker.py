@@ -7,12 +7,29 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def emit(obj: Dict[str, Any]) -> None:
     print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def load_wav_16k_float32(wav_path: Path) -> Any:
+    """Decode 16kHz mono PCM16 WAV via stdlib wave + lazy numpy (bypasses qwen-omni-utils audioread/librosa/soundfile bug)."""
+    if not wav_path.exists() or wav_path.stat().st_size <= 44:
+        return None
+    with wave.open(str(wav_path), "rb") as wf:
+        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+            raw = wf.readframes(wf.getnframes())
+            if not raw:
+                return None
+            import numpy as np
+
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            return arr if arr.size >= 160 else None
+    return None
 
 
 def parse_omni_json_response(raw_out: str) -> Dict[str, Any]:
@@ -77,7 +94,7 @@ def main(cfg_path: str) -> None:
             "Gunakan visual_mode='hybrid' atau 'scene_vlm' untuk GPU T4."
         )
 
-    from qwen_omni_utils import process_mm_info
+    from qwen_omni_utils import process_vision_info
     from transformers import BitsAndBytesConfig, Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
 
     model_id = "Qwen/Qwen2.5-Omni-7B"
@@ -111,11 +128,14 @@ def main(cfg_path: str) -> None:
     processor = Qwen2_5OmniProcessor.from_pretrained(model_id)
     ffmpeg_bin = shutil.which("ffmpeg")
 
-    def extract_clip(center_t: float, dst_mp4: Path) -> bool:
+    def extract_clip_frames_and_audio(center_t: float, clip_dir: Path) -> Tuple[List[str], Any]:
+        """Extract synchronized 1fps JPEG frames + 16kHz mono WAV via FFmpeg (zero PyAV/torchvision/audioread dependency)."""
         if not (ffmpeg_bin and video_path and video_path.exists()):
-            return False
+            return [], None
+        clip_dir.mkdir(parents=True, exist_ok=True)
         start_t = max(0.0, center_t - min(4.0, clip_window_sec * 0.35))
-        proc = subprocess.run(
+
+        subprocess.run(
             [
                 ffmpeg_bin,
                 "-hide_banner",
@@ -129,24 +149,46 @@ def main(cfg_path: str) -> None:
                 "-t",
                 f"{clip_window_sec:.2f}",
                 "-vf",
-                "fps=1.5,scale='min(720,iw)':-2",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-c:a",
-                "aac",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                str(dst_mp4),
+                "fps=1.0,scale='min(720,iw)':-2",
+                "-q:v",
+                "3",
+                str(clip_dir / "f_%03d.jpg"),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        return proc.returncode == 0 and dst_mp4.exists() and dst_mp4.stat().st_size > 0
+        frame_paths = sorted(str(p) for p in clip_dir.glob("f_*.jpg") if p.stat().st_size > 0)
+
+        wav_path = clip_dir / "clip_16k.wav"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                f"{start_t:.3f}",
+                "-i",
+                str(video_path),
+                "-t",
+                f"{clip_window_sec:.2f}",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "wav",
+                str(wav_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        audio_np = load_wav_16k_float32(wav_path)
+        return frame_paths, audio_np
 
     def infer_omni(kf: Dict[str, Any], tmp_dir: Path) -> Dict[str, Any]:
         if visual_prompt:
@@ -159,18 +201,27 @@ def main(cfg_path: str) -> None:
                 f"Write scene_summary and audio_cues strictly in language '{language}'. Always keep visible_text verbatim without translating."
                 + focus_clause
             )
-        clip_path = tmp_dir / f"clip_{kf['index']:04d}.mp4"
-        use_video_clip = extract_clip(float(kf.get("timestamp_sec") or 0.0), clip_path)
+        clip_dir = tmp_dir / f"clip_{kf['index']:04d}"
+        frame_paths, audio_np = extract_clip_frames_and_audio(float(kf.get("timestamp_sec") or 0.0), clip_dir)
+        use_video_clip = len(frame_paths) >= 2
+        use_audio = use_video_clip and (audio_np is not None)
 
         if use_video_clip:
-            media_item = {"type": "video", "video": str(clip_path)}
+            media_item: Dict[str, Any] = {"type": "video", "video": frame_paths, "sample_fps": 1.0}
+        elif frame_paths:
+            media_item = {"type": "image", "image": frame_paths[0]}
         else:
             media_item = {"type": "image", "image": str(output_dir / kf["rel_path"])}
 
         conversation = [
             {
                 "role": "system",
-                "content": [{"type": "text", "text": "You are a precise multimodal audio-video analyst."}],
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.",
+                    }
+                ],
             },
             {
                 "role": "user",
@@ -178,7 +229,8 @@ def main(cfg_path: str) -> None:
             },
         ]
         text_in = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
-        audios, images, videos = process_mm_info(conversation, use_audio_in_video=use_video_clip)
+        images, videos = process_vision_info(conversation)
+        audios = [audio_np] if use_audio else None
         inputs = processor(
             text=text_in,
             audio=audios,
@@ -186,22 +238,19 @@ def main(cfg_path: str) -> None:
             videos=videos,
             return_tensors="pt",
             padding=True,
-            use_audio_in_video=use_video_clip,
-        ).to(model.device)
+            use_audio_in_video=use_audio,
+        )
+        inputs = inputs.to(model.device).to(model.dtype)
         with torch.inference_mode():
             gen_out = model.generate(
-                **inputs, use_audio_in_video=use_video_clip, return_audio=False, max_new_tokens=360
+                **inputs, use_audio_in_video=use_audio, return_audio=False, max_new_tokens=360
             )
         seq = gen_out[0] if isinstance(gen_out, tuple) else gen_out
         trimmed = seq[:, inputs.input_ids.shape[1] :]
         raw_out = processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
         parsed = parse_omni_json_response(raw_out)
-        if clip_path.exists():
-            try:
-                clip_path.unlink()
-            except OSError:
-                pass
+        shutil.rmtree(clip_dir, ignore_errors=True)
         return parsed
 
     total_pending = max(1, len(pending))

@@ -248,6 +248,8 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
       "get_job_logs",
       "read_job_summary",
       "control_job",
+      "release_runtime",
+      "lock_runtime",
     ]);
   });
 
@@ -299,11 +301,12 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     seedValidOAuth(store);
     const core = makeCore();
 
-    // 1. Submit -> 0 external calls, job_secret_hash = NULL, alarm scheduled
+    // 1. Submit with explicit ephemeral retention -> 0 external calls, job_secret_hash = NULL, alarm scheduled
     const sub = await core.callMcpTool("submit_colab_job", {
       name: "OCR Book",
       recipe: "ocr_pdf_to_drive",
       gpu_profile: "t4",
+      retention_mode: "ephemeral",
     });
     expect(sub.isError).toBe(false);
     expect(fetchCalls).toHaveLength(0);
@@ -594,5 +597,60 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     expect(tail).not.toContain("admin_secret_abc");
     expect(tail).not.toContain("tg_bot_tok");
     expect(tail).toContain("[REDACTED");
+  });
+
+  it("supports get_job_status pagination/status filtering and defers Drive output folder creation until runtime succeeds", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+    const countDriveFolderPosts = () =>
+      fetchCalls.filter((c) => c.url.includes("googleapis.com/drive/v3/files") && c.method === "POST").length;
+
+    // 1. When create_runtime fails permanently, 0 Drive output folders are created (prevents orphaned empty folders!)
+    const origHandler = mockFetchHandler;
+    mockFetchHandler = async (url, init) => {
+      if (url.includes("colaboratory") && String(init?.body).includes("create_runtime")) {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "FATAL_SPEC_ERROR" } }),
+          { status: 200 }
+        );
+      }
+      return origHandler(url, init);
+    };
+
+    const failSub = await core.callMcpTool("submit_colab_job", {
+      name: "FailCreate",
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "t4",
+    });
+    const failJobId = (failSub.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, failJobId).one().status).toBe("failed");
+    expect(countDriveFolderPosts()).toBe(0);
+
+    // 2. Restore normal create_runtime -> successful job creates Drive folders and appears in paginated/filtered get_job_status
+    mockFetchHandler = origHandler;
+    const okSub = await core.callMcpTool("submit_colab_job", {
+      name: "OkRun",
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "t4",
+    });
+    const okJobId = (okSub.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    expect(countDriveFolderPosts()).toBeGreaterThan(0);
+
+    const failedList = await core.callMcpTool("get_job_status", { status: "failed", limit: 5, offset: 0 });
+    expect(failedList.isError).toBe(false);
+    const failedData = failedList.data as { total_jobs: number; recent_jobs: Array<{ job_id: string }> };
+    expect(failedData.total_jobs).toBe(1);
+    expect(failedData.recent_jobs.map((j) => j.job_id)).toEqual([failJobId]);
+
+    const paged = await core.callMcpTool("get_job_status", { limit: 1, offset: 1 });
+    expect(paged.isError).toBe(false);
+    const pagedData = paged.data as { total_jobs: number; recent_jobs: Array<{ job_id: string }> };
+    expect(pagedData.total_jobs).toBe(2);
+    expect(pagedData.recent_jobs).toHaveLength(1);
+    expect(pagedData.recent_jobs[0]!.job_id).not.toBe(okJobId);
   });
 });

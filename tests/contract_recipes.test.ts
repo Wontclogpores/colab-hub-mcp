@@ -92,7 +92,9 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
       "list_capabilities",
       "list_drive_files",
       "list_gpu_profiles",
+      "lock_runtime",
       "read_job_summary",
+      "release_runtime",
       "submit_colab_job",
     ]);
 

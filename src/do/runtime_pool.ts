@@ -1,0 +1,701 @@
+import type {
+  ActiveRuntimeRow,
+  ActiveRuntimeState,
+  CleanupState,
+  Env,
+  GpuLockRequest,
+  GpuProfile,
+  JobRow,
+  PoolType,
+  RuntimeRetentionMode,
+  SqlStorageLike,
+  TxRunner,
+} from "../types";
+import {
+  isCudaOnlyJob,
+  isHighVramOnlyJob,
+  type FallbackPolicy,
+} from "./compute_prefs";
+import { estimateRuntimeCu } from "./cu_ledger";
+
+export const GPU_LOCK_REQUEST_KEY = "gpu_lock_request";
+export const IDLE_VERIFY_INTERVAL_MS = 10 * 60_000;
+export const DRAIN_GRACE_MS = 5_000;
+
+export const LOCKABLE_GPU_PROFILES = ["t4", "l4", "a100"] as const;
+export type LockableGpuProfile = (typeof LOCKABLE_GPU_PROFILES)[number];
+
+export function isLockableGpuProfile(value: unknown): value is LockableGpuProfile {
+  return (
+    typeof value === "string" &&
+    (LOCKABLE_GPU_PROFILES as readonly string[]).includes(value)
+  );
+}
+
+const DEFAULT_IDLE_WARN_MIN: Record<GpuProfile, number> = {
+  t4: 45,
+  l4: 30,
+  a100: 15,
+  cpu: 15,
+  cpu_highram: 15,
+};
+
+const DEFAULT_IDLE_TTL_MIN: Record<GpuProfile, number> = {
+  t4: 90,
+  l4: 60,
+  a100: 30,
+  cpu: 30,
+  cpu_highram: 30,
+};
+
+const DEFAULT_LOCK_CHECKIN_MIN: Record<GpuProfile, number> = {
+  a100: 30,
+  l4: 60,
+  t4: 60,
+  cpu: 60,
+  cpu_highram: 60,
+};
+
+const GPU_TIER_RANK: Record<GpuProfile, number> = {
+  cpu: 0,
+  cpu_highram: 1,
+  t4: 2,
+  l4: 3,
+  a100: 4,
+};
+
+function parsePositiveMinutes(raw?: string): number | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function getIdleWarnMs(profile: GpuProfile, env?: Partial<Env>): number {
+  const customMin = parsePositiveMinutes(env?.IDLE_GPU_WARN_MINUTES);
+  const mins = customMin ?? DEFAULT_IDLE_WARN_MIN[profile];
+  return Math.round(mins * 60_000);
+}
+
+export function getIdleTtlMs(profile: GpuProfile, env?: Partial<Env>): number {
+  const warnMs = getIdleWarnMs(profile, env);
+  const customMin = parsePositiveMinutes(env?.IDLE_GPU_TTL_MINUTES);
+  const rawTtlMs = Math.round((customMin ?? DEFAULT_IDLE_TTL_MIN[profile]) * 60_000);
+  if (customMin !== null) {
+    return rawTtlMs;
+  }
+  return Math.max(rawTtlMs, warnMs + 60_000);
+}
+
+export function getLockCheckinIntervalMs(profile: GpuProfile, env?: Partial<Env>): number {
+  const customMin = parsePositiveMinutes(env?.LOCK_CHECKIN_INTERVAL_MINUTES);
+  const mins = customMin ?? DEFAULT_LOCK_CHECKIN_MIN[profile];
+  return Math.round(mins * 60_000);
+}
+
+export function getLockCheckinGraceMs(env?: Partial<Env>): number {
+  const customMin = parsePositiveMinutes(env?.LOCK_CHECKIN_GRACE_MINUTES);
+  return Math.round((customMin ?? 15) * 60_000);
+}
+
+// =========================================================================
+// PENDING GPU LOCK REQUEST (tg_state)
+// =========================================================================
+
+export function getGpuLockRequest(sql: SqlStorageLike): GpuLockRequest | null {
+  const row = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      GPU_LOCK_REQUEST_KEY
+    )
+    .toArray()[0];
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<GpuLockRequest>;
+    if (
+      isLockableGpuProfile(parsed.profile) &&
+      typeof parsed.request_id === "string" &&
+      typeof parsed.requested_at === "number" &&
+      typeof parsed.attempts === "number" &&
+      typeof parsed.next_try_at === "number"
+    ) {
+      return parsed as GpuLockRequest;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+export function setGpuLockRequest(
+  sql: SqlStorageLike,
+  req: GpuLockRequest,
+  nowMs = Date.now()
+): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    GPU_LOCK_REQUEST_KEY,
+    JSON.stringify(req),
+    nowMs
+  );
+}
+
+export function clearGpuLockRequest(sql: SqlStorageLike): boolean {
+  const res = sql.exec(`DELETE FROM tg_state WHERE key = ?`, GPU_LOCK_REQUEST_KEY);
+  return res.rowsWritten > 0;
+}
+
+// =========================================================================
+// ACTIVE RUNTIMES & RUNTIME SESSIONS CRUD
+// =========================================================================
+
+export function listActiveRuntimes(
+  sql: SqlStorageLike,
+  states?: readonly ActiveRuntimeState[]
+): ActiveRuntimeRow[] {
+  if (!states || states.length === 0) {
+    return sql
+      .exec<ActiveRuntimeRow>(`SELECT * FROM active_runtimes ORDER BY acquired_at ASC`)
+      .toArray();
+  }
+  const placeholders = states.map(() => "?").join(", ");
+  return sql
+    .exec<ActiveRuntimeRow>(
+      `SELECT * FROM active_runtimes WHERE state IN (${placeholders}) ORDER BY acquired_at ASC`,
+      ...states
+    )
+    .toArray();
+}
+
+export function getActiveRuntimeByName(
+  sql: SqlStorageLike,
+  runtimeName: string
+): ActiveRuntimeRow | null {
+  return (
+    sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes WHERE runtime_name = ? LIMIT 1`,
+        runtimeName
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+export function getLiveGpuRuntime(sql: SqlStorageLike): ActiveRuntimeRow | null {
+  return (
+    sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes
+         WHERE pool = 'gpu' AND state IN ('idle', 'busy', 'draining')
+         ORDER BY locked DESC, acquired_at ASC
+         LIMIT 1`
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+export function registerActiveRuntime(
+  sql: SqlStorageLike,
+  opts: {
+    runtime_name: string;
+    gpu_profile: GpuProfile;
+    pool: PoolType;
+    state: ActiveRuntimeState;
+    current_job_id: string | null;
+    retention_mode: RuntimeRetentionMode;
+    locked: 0 | 1;
+    nowMs: number;
+  }
+): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO active_runtimes (
+      runtime_name, gpu_profile, pool, state, current_job_id, retention_mode,
+      locked, acquired_at, last_active_at, last_verified_at, idle_warned_at,
+      checkin_prompted_at, checkin_deadline_at, drain_until_at, cleanup_attempts, next_cleanup_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL)`,
+    opts.runtime_name,
+    opts.gpu_profile,
+    opts.pool,
+    opts.state,
+    opts.current_job_id,
+    opts.retention_mode,
+    opts.locked,
+    opts.nowMs,
+    opts.nowMs,
+    opts.nowMs
+  );
+
+  sql.exec(
+    `INSERT INTO runtime_sessions (
+      runtime_name, gpu_profile, retention_mode, locked, acquired_at, released_at, release_reason
+    ) VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+    opts.runtime_name,
+    opts.gpu_profile,
+    opts.retention_mode,
+    opts.locked,
+    opts.nowMs
+  );
+}
+
+export function closeRuntimeSession(
+  sql: SqlStorageLike,
+  runtimeName: string,
+  reason: string,
+  nowMs: number
+): void {
+  sql.exec(
+    `UPDATE runtime_sessions
+     SET released_at = COALESCE(released_at, ?),
+         release_reason = COALESCE(release_reason, ?)
+     WHERE runtime_name = ? AND released_at IS NULL`,
+    nowMs,
+    reason,
+    runtimeName
+  );
+}
+
+// =========================================================================
+// REUSE & EVICTION SELECTION
+// =========================================================================
+
+function hasWaitingDownstreamGpuStage(sql: SqlStorageLike, job: JobRow): boolean {
+  if (!job.pipeline_id) return false;
+  const count = sql
+    .exec<{ c: number }>(
+      `SELECT COUNT(*) as c FROM jobs
+       WHERE pipeline_id = ?
+         AND stage_index > ?
+         AND pool = 'gpu'
+         AND status IN ('queued', 'awaiting_auth')`,
+      job.pipeline_id,
+      job.stage_index
+    )
+    .one().c;
+  return count > 0;
+}
+
+export function isRuntimeCompatibleForJob(
+  rt: ActiveRuntimeRow,
+  job: JobRow,
+  fallbackPolicy: FallbackPolicy,
+  sql: SqlStorageLike
+): boolean {
+  let params: Record<string, unknown> = {};
+  try {
+    params = JSON.parse(job.params_json) as Record<string, unknown>;
+  } catch {
+    params = {};
+  }
+
+  if (isHighVramOnlyJob(job.recipe, params)) {
+    if (rt.gpu_profile !== "l4" && rt.gpu_profile !== "a100") return false;
+  }
+  if (isCudaOnlyJob(job.recipe, params)) {
+    if (rt.pool !== "gpu") return false;
+  }
+
+  // 1. Exact profile match
+  if (rt.gpu_profile === job.gpu_profile) {
+    return true;
+  }
+
+  // 2. Locked GPU: user explicitly locked this GPU to handle all incoming jobs immediately
+  if (rt.locked === 1 && rt.pool === "gpu") {
+    if (job.pool === "cpu") return true;
+    if (GPU_TIER_RANK[rt.gpu_profile] >= GPU_TIER_RANK[job.gpu_profile]) return true;
+    return fallbackPolicy !== "strict";
+  }
+
+  // 3. Unlocked GPU: reuse for a CPU stage ONLY when a GPU stage is waiting downstream
+  if (rt.locked === 0 && rt.pool === "gpu" && job.pool === "cpu") {
+    return hasWaitingDownstreamGpuStage(sql, job);
+  }
+
+  // 4. Unlocked GPU: reuse higher-tier GPU unless strict policy forbids profile mismatch
+  if (rt.locked === 0 && rt.pool === "gpu" && job.pool === "gpu") {
+    return (
+      fallbackPolicy !== "strict" &&
+      GPU_TIER_RANK[rt.gpu_profile] > GPU_TIER_RANK[job.gpu_profile]
+    );
+  }
+
+  return false;
+}
+
+export function pickReusableRuntime(
+  sql: SqlStorageLike,
+  job: JobRow,
+  fallbackPolicy: FallbackPolicy,
+  nowMs: number
+): ActiveRuntimeRow | null {
+  const candidates = sql
+    .exec<ActiveRuntimeRow>(
+      `SELECT * FROM active_runtimes
+       WHERE state = 'idle'
+          OR (state = 'draining' AND COALESCE(drain_until_at, 0) <= ?)
+       ORDER BY locked DESC,
+                CASE WHEN gpu_profile = ? THEN 0 ELSE 1 END,
+                last_active_at DESC`,
+      nowMs,
+      job.gpu_profile
+    )
+    .toArray();
+
+  for (const rt of candidates) {
+    if (isRuntimeCompatibleForJob(rt, job, fallbackPolicy, sql)) {
+      return rt;
+    }
+  }
+  return null;
+}
+
+export function findEvictableUnlockedIdleRuntime(
+  sql: SqlStorageLike,
+  pool: PoolType
+): ActiveRuntimeRow | null {
+  return (
+    sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes
+         WHERE pool = ? AND locked = 0 AND state IN ('idle', 'draining')
+         ORDER BY last_active_at ASC
+         LIMIT 1`,
+        pool
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+// =========================================================================
+// CENTRALIZED JOB-TO-RUNTIME RELEASE
+// =========================================================================
+
+export type JobReleaseReason =
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "timed_out"
+  | "bootstrap_failed"
+  | "preempted"
+  | "stop_all";
+
+export function isFatalUnhealthyError(errMsg?: string | null): boolean {
+  if (!errMsg) return false;
+  return /out of memory|cuda error|device-side assert|no space left on device|bus error|segmentation fault/i.test(
+    errMsg
+  );
+}
+
+export function releaseRuntimeForJob(
+  sql: SqlStorageLike,
+  job: Pick<JobRow, "id" | "runtime_name">,
+  reason: JobReleaseReason,
+  nowMs: number,
+  errorMsg?: string | null
+): { cleanupState: CleanupState; nextCleanupAt: number | null } {
+  if (!job.runtime_name) {
+    return { cleanupState: "none", nextCleanupAt: null };
+  }
+
+  const rt = getActiveRuntimeByName(sql, job.runtime_name);
+  if (!rt) {
+    // Legacy job not tracked in active_runtimes
+    if (reason === "preempted") {
+      return { cleanupState: "deleted", nextCleanupAt: null };
+    }
+    const delay = reason === "completed" || reason === "failed" ? 2000 : 0;
+    return { cleanupState: "pending_delete", nextCleanupAt: nowMs + delay };
+  }
+
+  // Ownership guard: if a newer job has already claimed this runtime, ignore stale webhook/watchdog
+  if (rt.current_job_id !== null && rt.current_job_id !== job.id) {
+    return { cleanupState: "released_to_pool", nextCleanupAt: null };
+  }
+
+  if (reason === "preempted") {
+    sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, rt.runtime_name);
+    closeRuntimeSession(sql, rt.runtime_name, "preempted", nowMs);
+    return { cleanupState: "deleted", nextCleanupAt: null };
+  }
+
+  if (reason === "stop_all") {
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'pending_delete', locked = 0, current_job_id = NULL,
+           next_cleanup_at = ?, drain_until_at = NULL
+       WHERE runtime_name = ?`,
+      nowMs,
+      rt.runtime_name
+    );
+    sql.exec(
+      `UPDATE runtime_sessions
+       SET release_reason = COALESCE(release_reason, 'stop_all')
+       WHERE runtime_name = ? AND released_at IS NULL`,
+      rt.runtime_name
+    );
+    return { cleanupState: "pending_delete", nextCleanupAt: nowMs };
+  }
+
+  const shouldDelete =
+    (rt.retention_mode === "ephemeral" && rt.locked === 0) ||
+    (rt.locked === 0 &&
+      (reason === "timed_out" ||
+        reason === "bootstrap_failed" ||
+        (reason === "failed" && isFatalUnhealthyError(errorMsg)))) ||
+    (rt.locked === 1 &&
+      reason === "bootstrap_failed" &&
+      Boolean(errorMsg && errorMsg.includes("execute_code gagal")));
+
+  if (shouldDelete) {
+    const delay = reason === "completed" || reason === "failed" ? 2000 : 0;
+    const nextCleanupAt = nowMs + delay;
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'pending_delete', locked = 0, current_job_id = NULL,
+           next_cleanup_at = ?, drain_until_at = NULL
+       WHERE runtime_name = ?`,
+      nextCleanupAt,
+      rt.runtime_name
+    );
+    sql.exec(
+      `UPDATE runtime_sessions
+       SET release_reason = COALESCE(release_reason, ?)
+       WHERE runtime_name = ? AND released_at IS NULL`,
+      reason,
+      rt.runtime_name
+    );
+    return { cleanupState: "pending_delete", nextCleanupAt };
+  }
+
+  if (reason === "completed") {
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'idle', current_job_id = NULL, last_active_at = ?,
+           idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+           drain_until_at = NULL
+       WHERE runtime_name = ?`,
+      nowMs,
+      rt.runtime_name
+    );
+  } else {
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'draining', current_job_id = NULL, last_active_at = ?,
+           idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+           drain_until_at = ?
+       WHERE runtime_name = ?`,
+      nowMs,
+      nowMs + DRAIN_GRACE_MS,
+      rt.runtime_name
+    );
+  }
+
+  return { cleanupState: "released_to_pool", nextCleanupAt: null };
+}
+
+// =========================================================================
+// LOCK / CHECK-IN / MANUAL RELEASE STATE MUTATIONS
+// =========================================================================
+
+export type RequestGpuLockOutcome =
+  | { kind: "locked_existing"; runtime: ActiveRuntimeRow }
+  | { kind: "conflict"; activeRuntime: ActiveRuntimeRow }
+  | { kind: "acquiring"; profile: LockableGpuProfile };
+
+export function requestGpuLockState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  profile: LockableGpuProfile,
+  nowMs = Date.now()
+): RequestGpuLockOutcome {
+  return tx(() => {
+    const existing = getLiveGpuRuntime(sql);
+    if (existing) {
+      if (existing.gpu_profile === profile) {
+        sql.exec(
+          `UPDATE active_runtimes
+           SET locked = 1, retention_mode = 'persistent', last_active_at = ?,
+               idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL
+           WHERE runtime_name = ?`,
+          nowMs,
+          existing.runtime_name
+        );
+        sql.exec(
+          `UPDATE runtime_sessions
+           SET locked = 1, retention_mode = 'persistent'
+           WHERE runtime_name = ? AND released_at IS NULL`,
+          existing.runtime_name
+        );
+        clearGpuLockRequest(sql);
+        const updated = getActiveRuntimeByName(sql, existing.runtime_name)!;
+        return { kind: "locked_existing", runtime: updated };
+      }
+      return { kind: "conflict", activeRuntime: existing };
+    }
+
+    const req: GpuLockRequest = {
+      profile,
+      request_id: crypto.randomUUID(),
+      requested_at: nowMs,
+      attempts: 0,
+      next_try_at: nowMs,
+    };
+    setGpuLockRequest(sql, req, nowMs);
+    return { kind: "acquiring", profile };
+  });
+}
+
+export function confirmLockedCheckinState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  runtimeName: string,
+  nowMs = Date.now()
+): { ok: boolean; runtime?: ActiveRuntimeRow } {
+  return tx(() => {
+    const upd = sql.exec(
+      `UPDATE active_runtimes
+       SET last_active_at = ?, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+           idle_warned_at = NULL
+       WHERE runtime_name = ? AND state IN ('idle', 'draining') AND locked = 1`,
+      nowMs,
+      runtimeName
+    );
+    if (upd.rowsWritten === 0) return { ok: false };
+    return { ok: true, runtime: getActiveRuntimeByName(sql, runtimeName) ?? undefined };
+  });
+}
+
+export function unlockAfterCurrentJobState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  runtimeName: string
+): { ok: boolean; runtime?: ActiveRuntimeRow } {
+  return tx(() => {
+    const upd = sql.exec(
+      `UPDATE active_runtimes
+       SET locked = 0, retention_mode = 'ephemeral',
+           checkin_prompted_at = NULL, checkin_deadline_at = NULL
+       WHERE runtime_name = ? AND state = 'busy'`,
+      runtimeName
+    );
+    if (upd.rowsWritten === 0) return { ok: false };
+    sql.exec(
+      `UPDATE runtime_sessions
+       SET locked = 0, retention_mode = 'ephemeral'
+       WHERE runtime_name = ? AND released_at IS NULL`,
+      runtimeName
+    );
+    return { ok: true, runtime: getActiveRuntimeByName(sql, runtimeName) ?? undefined };
+  });
+}
+
+export interface ReleasedRuntimeSummary {
+  runtime_name: string;
+  gpu_profile: GpuProfile;
+  pool: PoolType;
+  acquired_at: number;
+  duration_sec: number;
+  estimated_cu: number;
+}
+
+export type ReleaseRuntimesResult =
+  | {
+      ok: false;
+      busyRuntime: ActiveRuntimeRow;
+      cancelledLockProfile: LockableGpuProfile | null;
+    }
+  | {
+      ok: true;
+      released: ReleasedRuntimeSummary[];
+      cancelledLockProfile: LockableGpuProfile | null;
+    };
+
+export function releaseRuntimesState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  opts: {
+    runtime_name?: string;
+    pool?: "gpu" | "cpu" | "all";
+    force?: boolean;
+    reason: string;
+    cancelBusyJob: (jobId: string) => void;
+  },
+  nowMs = Date.now()
+): ReleaseRuntimesResult {
+  return tx(() => {
+    const pool = opts.pool ?? "gpu";
+    let cancelledLockProfile: LockableGpuProfile | null = null;
+    if (!opts.runtime_name && (pool === "gpu" || pool === "all")) {
+      const pending = getGpuLockRequest(sql);
+      if (pending) {
+        cancelledLockProfile = pending.profile;
+        clearGpuLockRequest(sql);
+      }
+    }
+
+    let targets: ActiveRuntimeRow[];
+    if (opts.runtime_name) {
+      targets = sql
+        .exec<ActiveRuntimeRow>(
+          `SELECT * FROM active_runtimes
+           WHERE runtime_name = ? AND state IN ('idle', 'busy', 'draining')`,
+          opts.runtime_name
+        )
+        .toArray();
+    } else if (pool === "all") {
+      targets = sql
+        .exec<ActiveRuntimeRow>(
+          `SELECT * FROM active_runtimes
+           WHERE state IN ('idle', 'busy', 'draining')
+           ORDER BY acquired_at ASC`
+        )
+        .toArray();
+    } else {
+      targets = sql
+        .exec<ActiveRuntimeRow>(
+          `SELECT * FROM active_runtimes
+           WHERE pool = ? AND state IN ('idle', 'busy', 'draining')
+           ORDER BY acquired_at ASC`,
+          pool
+        )
+        .toArray();
+    }
+
+    const busy = targets.find((rt) => rt.state === "busy");
+    if (busy && opts.force !== true) {
+      return { ok: false, busyRuntime: busy, cancelledLockProfile };
+    }
+
+    const released: ReleasedRuntimeSummary[] = [];
+    for (const rt of targets) {
+      if (rt.state === "busy" && rt.current_job_id) {
+        opts.cancelBusyJob(rt.current_job_id);
+      }
+      sql.exec(
+        `UPDATE active_runtimes
+         SET state = 'pending_delete', locked = 0, current_job_id = NULL,
+             next_cleanup_at = ?, drain_until_at = NULL,
+             checkin_prompted_at = NULL, checkin_deadline_at = NULL
+         WHERE runtime_name = ?`,
+        nowMs,
+        rt.runtime_name
+      );
+      sql.exec(
+        `UPDATE runtime_sessions
+         SET release_reason = COALESCE(release_reason, ?)
+         WHERE runtime_name = ? AND released_at IS NULL`,
+        opts.reason,
+        rt.runtime_name
+      );
+      released.push({
+        runtime_name: rt.runtime_name,
+        gpu_profile: rt.gpu_profile,
+        pool: rt.pool,
+        acquired_at: rt.acquired_at,
+        duration_sec: Math.max(0, Math.round((nowMs - rt.acquired_at) / 1000)),
+        estimated_cu: estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, nowMs, nowMs),
+      });
+    }
+
+    return { ok: true, released, cancelledLockProfile };
+  });
+}

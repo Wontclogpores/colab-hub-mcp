@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -53,22 +54,26 @@ def load_surya():
     try:
         from surya.recognition import RecognitionPredictor
         from surya.detection import DetectionPredictor
-
         rec_sig = inspect.signature(RecognitionPredictor.__init__)
         if "foundation_predictor" in rec_sig.parameters:
             from surya.foundation import FoundationPredictor
-
-            rec = RecognitionPredictor(FoundationPredictor())
         else:
-            rec = RecognitionPredictor()
-        return ("v2", DetectionPredictor(), rec)
-    except Exception:
+            FoundationPredictor = None
+        api_version = "v2"
+    except ImportError:
         from surya.ocr import run_ocr
         from surya.model.detection.model import load_model as load_det_model, load_processor as load_det_proc
         from surya.model.recognition.model import load_model as load_rec_model
         from surya.model.recognition.processor import load_processor as load_rec_proc
+        api_version = "v1"
 
-        return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
+    if api_version == "v2":
+        if FoundationPredictor is not None:
+            rec = RecognitionPredictor(FoundationPredictor())
+        else:
+            rec = RecognitionPredictor()
+        return ("v2", DetectionPredictor(), rec)
+    return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
 
 
 def run_surya_pages(ocr_ctx, images, target_langs):
@@ -140,9 +145,9 @@ def run(ctx: Any) -> None:
     if engine == "kraken":
         packages = ["kraken"]
     elif engine == "marker":
-        packages = ["marker-pdf"]
+        packages = ["marker-pdf", "transformers"]
     else:
-        packages = ["surya-ocr", "pillow", "pypdfium2"]
+        packages = ["surya-ocr", "transformers", "pillow", "pypdfium2"]
     py_bin = ensure_recipe_venv(
         f"ocr_{engine}",
         packages=packages,
@@ -158,45 +163,50 @@ def run(ctx: Any) -> None:
     completed_files = set(ctx.checkpoint.get("completed_files") or [])
     processed_names: List[str] = []
 
-    for idx, src in enumerate(inputs):
-        if src.name in completed_files:
-            continue
-        pct = 25 + int((idx / max(1, len(inputs))) * 60)
-        ctx.report_progress(pct, f"Menjalankan OCR ({engine}) pada {src.name} ({idx + 1}/{len(inputs)})...")
+    with tempfile.TemporaryDirectory() as td:
+        worker_py = Path(td) / "run_surya_ocr.py"
+        if engine not in ("marker", "kraken"):
+            worker_py.write_text(_SURYA_OCR_WORKER_SCRIPT, encoding="utf-8")
 
-        out_md = ctx.output_dir / f"{src.stem}.md"
-        if engine == "marker":
-            subprocess.run(
-                [str(py_bin), "-m", "marker.scripts.convert_single", str(src), "--output_dir", str(ctx.output_dir)],
-                env=worker_env,
-                check=True,
-            )
-        elif engine == "kraken":
-            kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
-            subprocess.run(
-                [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"],
-                env=worker_env,
-                check=True,
-            )
-        else:
-            out_json = ctx.output_dir / f"{src.stem}.surya.json"
-            subprocess.run(
-                [
+        for idx, src in enumerate(inputs):
+            if src.name in completed_files:
+                continue
+            pct = 25 + int((idx / max(1, len(inputs))) * 60)
+            ctx.report_progress(pct, f"Menjalankan OCR ({engine}) pada {src.name} ({idx + 1}/{len(inputs)})...")
+
+            out_md = ctx.output_dir / f"{src.stem}.md"
+            if engine == "marker":
+                cmd = [str(py_bin), "-m", "marker.scripts.convert_single", str(src), "--output_dir", str(ctx.output_dir)]
+            elif engine == "kraken":
+                kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
+                cmd = [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"]
+            else:
+                out_json = ctx.output_dir / f"{src.stem}.surya.json"
+                cmd = [
                     str(py_bin),
-                    "-c",
-                    _SURYA_OCR_WORKER_SCRIPT,
+                    str(worker_py),
                     str(src),
                     ",".join(languages),
                     str(out_md),
                     str(out_json),
-                ],
-                env=worker_env,
-                check=True,
-            )
+                ]
 
-        completed_files.add(src.name)
-        processed_names.append(src.name)
-        ctx.save_checkpoint({"completed_files": sorted(completed_files)})
+            res = subprocess.run(
+                cmd,
+                env=worker_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                tail = (
+                    (getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")
+                ).strip()[-3000:]
+                raise RuntimeError(f"OCR ({engine}) gagal (exit {res.returncode}) pada {src.name}:\n{tail}")
+
+            completed_files.add(src.name)
+            processed_names.append(src.name)
+            ctx.save_checkpoint({"completed_files": sorted(completed_files)})
 
     if ctx.cache_hf_to_drive and (ctx.cache_dir / "hf").exists():
         ctx.report_progress(88, "Menyimpan cache OCR atomik ke Google Drive 5 TB...")

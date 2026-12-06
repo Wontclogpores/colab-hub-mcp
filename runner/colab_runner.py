@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +26,7 @@ from reporting import truncate_utf8_bytes
 
 MAX_SUMMARY_BYTES = 65_536
 MAX_PREVIEW_CHART_BYTES = 1_500_000
-HEARTBEAT_INTERVAL_SEC = 180.0
+HEARTBEAT_INTERVAL_SEC = 60.0
 
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")
 _GOOGLE_OAUTH_RE = re.compile(r"\bya29\.[A-Za-z0-9._\-]{10,}\b")
@@ -62,6 +65,48 @@ def _sanitize_webhook_payload(
         if isinstance(val, str):
             sanitized[key] = redact_secrets(val, secrets)
     return sanitized
+
+
+def _init_sentry(
+    dsn: Optional[str],
+    job_id: str,
+    recipe: str,
+    get_secrets: Callable[[], List[Optional[str]]],
+) -> Any:
+    """Initialize Sentry Python SDK if DSN is provided; returns sentry_sdk module or None."""
+    clean_dsn = str(dsn).strip() if dsn else ""
+    if not clean_dsn:
+        return None
+    try:
+        import sentry_sdk  # type: ignore[import-not-found]
+        from sentry_sdk.integrations.logging import LoggingIntegration  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    def _scrub_obj(obj: Any, secrets: List[Optional[str]]) -> Any:
+        if isinstance(obj, str):
+            return redact_secrets(obj, secrets)
+        if isinstance(obj, dict):
+            return {k: _scrub_obj(v, secrets) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_scrub_obj(v, secrets) for v in obj]
+        return obj
+
+    def _before_send(event: Dict[str, Any], _hint: Dict[str, Any]) -> Dict[str, Any]:
+        secrets = get_secrets()
+        return _scrub_obj(event, secrets)
+
+    sentry_sdk.init(
+        dsn=clean_dsn,
+        traces_sample_rate=0.2,
+        ignore_errors=[JobRevokedError],
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        before_send=_before_send,
+    )
+    sentry_sdk.set_tag("component", "colab-runner")
+    sentry_sdk.set_tag("job_id", job_id)
+    sentry_sdk.set_tag("recipe", recipe)
+    return sentry_sdk
 
 
 @dataclass
@@ -129,6 +174,87 @@ def _post_webhook(
         raise RuntimeError(f"Gagal mengirim webhook '{payload.get('event')}' setelah {max_attempts} percobaan: {last_err}") from last_err
 
 
+def _truncate_head_tail(text: str, max_chars: int, head_chars: int = 600) -> str:
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 64:
+        return text[-max_chars:]
+    head = min(head_chars, max_chars // 4)
+    marker = f"\n... [truncated {len(text) - max_chars} chars] ...\n"
+    if head + len(marker) >= max_chars:
+        return text[-max_chars:]
+    tail_len = max_chars - head - len(marker)
+    marker = f"\n... [truncated {len(text) - head - tail_len} chars] ...\n"
+    if head + len(marker) >= max_chars:
+        return text[-max_chars:]
+    tail_len = max_chars - head - len(marker)
+    return f"{text[:head]}{marker}{text[-tail_len:]}"
+
+
+def _format_failure_error(exc: BaseException, tb_text: str, max_chars: int = 6000) -> str:
+    """Format concise, tail-preserving error summary without duplicating tracebacks or dumping -c inline args."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        cmd_raw = exc.cmd
+        if isinstance(cmd_raw, (list, tuple)):
+            compact_tokens = []
+            prev_tok = ""
+            for tok in cmd_raw[:4]:
+                s_tok = str(tok)
+                if prev_tok == "-c" and len(s_tok) > 80:
+                    s_tok = f"<inline -c script ({len(s_tok)} chars)>"
+                elif len(s_tok) > 100:
+                    s_tok = s_tok[:97] + "..."
+                compact_tokens.append(s_tok)
+                prev_tok = str(tok)
+            cmd_head = " ".join(compact_tokens)
+            if len(cmd_raw) > 4:
+                cmd_head += f" ... (+{len(cmd_raw) - 4} args)"
+        else:
+            cmd_head = str(cmd_raw)[:160]
+        parts = [f"CalledProcessError (exit {exc.returncode}): {cmd_head}"]
+        sub_out = (
+            (getattr(exc, "stderr", None) or "")
+            + "\n"
+            + (getattr(exc, "output", None) or getattr(exc, "stdout", None) or "")
+        ).strip()
+        if sub_out:
+            parts.append("Subprocess tail:\n" + sub_out[-2500:])
+        tb_frames = tb_text.strip()
+        marker = "subprocess.CalledProcessError:"
+        if marker in tb_frames:
+            tb_frames = tb_frames.split(marker, 1)[0].strip()
+        if tb_frames:
+            parts.append("Traceback:\n" + tb_frames[-1500:])
+        return _truncate_head_tail("\n\n".join(parts), max_chars, head_chars=500)
+
+    exc_line = f"{type(exc).__name__}: {exc}".strip()
+    tb_clean = tb_text.strip()
+    if tb_clean and exc_line in tb_clean:
+        combined = tb_clean
+    elif tb_clean:
+        combined = f"{exc_line}\n\n{tb_clean}"
+    else:
+        combined = exc_line
+    return _truncate_head_tail(combined, max_chars, head_chars=600)
+
+
+def _read_job_log_tail(work: Path, safe_job_id: str, max_lines: int = 200) -> str:
+    candidates = [
+        work / "colab_hub_logs" / f"{safe_job_id}.log",
+        Path(f"/tmp/colab_hub_logs/{safe_job_id}.log"),
+        work / "job.log",
+        Path("/tmp/job.log"),
+    ]
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.is_file():
+                lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+                return "\n".join(lines[-max_lines:])
+        except OSError:
+            continue
+    return ""
+
+
 def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
     summary_path = output_dir / "SUMMARY_FOR_GEMINI.md"
     if not summary_path.exists():
@@ -161,6 +287,47 @@ def _load_recipe_module(recipe: str, recipes_dir: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _ensure_disk_headroom(work: Path, current_job_dir: Path, cache_dir: Path) -> None:
+    """Opportunistically prune stale per-job dirs or oldest HF hub cache entries when /tmp is low on space."""
+    try:
+        free_bytes = shutil.disk_usage(work).free
+    except OSError:
+        return
+
+    min_free = 5 * 1024**3
+    if free_bytes >= min_free:
+        return
+
+    jobs_root = work / "colab_hub_jobs"
+    if jobs_root.exists():
+        for entry in sorted(jobs_root.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0):
+            if entry != current_job_dir and entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+
+    try:
+        free_bytes = shutil.disk_usage(work).free
+    except OSError:
+        return
+
+    hard_floor = 3 * 1024**3
+    if free_bytes >= hard_floor:
+        return
+
+    hf_hub = cache_dir / "hf" / "hub"
+    if hf_hub.exists():
+        candidates = sorted(
+            (p for p in hf_hub.iterdir() if p.name.startswith("models--") or p.is_dir()),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0,
+        )
+        for entry in candidates:
+            shutil.rmtree(entry, ignore_errors=True)
+            try:
+                if shutil.disk_usage(work).free >= hard_floor:
+                    break
+            except OSError:
+                break
 
 
 def run_job(
@@ -220,10 +387,21 @@ def run_job(
     hb_thread.start()
 
     work = Path(work_root)
-    input_dir = work / "job_input"
-    output_dir = work / "job_output"
+    work.mkdir(parents=True, exist_ok=True)
+    pid_file = work / "colab_runner.pid"
+    try:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+    safe_job_id = re.sub(r"[^A-Za-z0-9_-]", "", job_id) or "job"
+    jobs_root = work / "colab_hub_jobs"
+    job_work_dir = jobs_root / safe_job_id
+    input_dir = job_work_dir / "input"
+    output_dir = job_work_dir / "output"
     cache_dir = work / "lab_cache"
     custom_mod_dir = work / "custom_modules"
+    _ensure_disk_headroom(work, job_work_dir, cache_dir)
     for d in (input_dir, output_dir, cache_dir, custom_mod_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -247,7 +425,20 @@ def run_job(
             *(dio.extra_tokens.values() if isinstance(dio.extra_tokens, dict) else ()),
         ]
 
+    sentry_mod = _init_sentry(cfg.get("sentry_dsn"), job_id, recipe, _active_secrets)
+
     def report_progress(pct: Optional[int], message: str, level: str = "info") -> None:
+        if sentry_mod is not None:
+            try:
+                bc_level = "error" if level == "error" else ("warning" if level == "warn" else "info")
+                sentry_mod.add_breadcrumb(
+                    category="job.progress",
+                    message=redact_secrets(message, _active_secrets()),
+                    level=bc_level,
+                    data={"progress_pct": pct},
+                )
+            except Exception:
+                pass
         _post_webhook(
             worker_base_url,
             job_id,
@@ -272,8 +463,16 @@ def run_job(
                 os.environ["PYTHONPATH"] = (
                     f"{custom_mod_dir}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep)
                 )
-        except Exception:
-            pass
+        except Exception as mod_err:
+            if sentry_mod is not None:
+                try:
+                    sentry_mod.add_breadcrumb(
+                        category="custom_modules",
+                        message=redact_secrets(f"download_custom_modules skipped: {mod_err}", _active_secrets()),
+                        level="warning",
+                    )
+                except Exception:
+                    pass
 
         if drive_input:
             report_progress(5, f"Mengunduh input dari Drive ({drive_input})...")
@@ -330,22 +529,80 @@ def run_job(
     except JobRevokedError:
         return
     except Exception as exc:
+        if sentry_mod is not None:
+            try:
+                sentry_mod.capture_exception(exc)
+            except Exception:
+                pass
+        tb_text = traceback.format_exc()
+        secrets = _active_secrets()
         err_text = redact_secrets(
-            f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1000:]}",
-            _active_secrets(),
+            _format_failure_error(exc, tb_text, max_chars=6000),
+            secrets,
         )
+
+        # Best-effort upload redacted ERROR_LOG.txt (full traceback + /tmp job log tail) before teardown
+        out_folder_id = folder_ids.get("job_output")
+        if out_folder_id:
+            try:
+                log_tail = _read_job_log_tail(work, safe_job_id, max_lines=200)
+                err_log_body = (
+                    f"job_id: {job_id}\n"
+                    f"recipe: {recipe}\n"
+                    f"error: {type(exc).__name__}: {exc}\n\n"
+                    f"=== TRACEBACK ===\n{tb_text.strip()}\n\n"
+                    f"=== JOB LOG TAIL (last 200 lines) ===\n{log_tail or '(unavailable)'}\n"
+                )
+                err_log_path = output_dir / "ERROR_LOG.txt"
+                err_log_path.write_text(redact_secrets(err_log_body, secrets), encoding="utf-8")
+                dio.upload_file_resumable(
+                    err_log_path,
+                    parent_id=out_folder_id,
+                    name="ERROR_LOG.txt",
+                    mime_type="text/plain",
+                )
+            except Exception as err_upload_exc:
+                if sentry_mod is not None:
+                    try:
+                        sentry_mod.add_breadcrumb(
+                            category="error_log_upload",
+                            message=redact_secrets(f"ERROR_LOG.txt upload failed: {err_upload_exc}", secrets),
+                            level="warning",
+                        )
+                    except Exception:
+                        pass
+
         try:
             _post_webhook(
                 worker_base_url,
                 job_id,
                 job_secret,
-                {"event": "failed", "error": err_text[:1500]},
-                secrets_to_redact=_active_secrets(),
+                {"event": "failed", "error": err_text},
+                secrets_to_redact=secrets,
             )
-        except Exception:
-            pass
+        except Exception as wh_err:
+            if sentry_mod is not None:
+                try:
+                    sentry_mod.add_breadcrumb(
+                        category="webhook",
+                        message=redact_secrets(f"failed webhook delivery error: {wh_err}", secrets),
+                        level="warning",
+                    )
+                except Exception:
+                    pass
     finally:
         stop_hb.set()
+        if sentry_mod is not None:
+            try:
+                sentry_mod.flush(timeout=5.0)
+            except Exception:
+                pass
+        shutil.rmtree(job_work_dir, ignore_errors=True)
+        try:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

@@ -394,6 +394,140 @@ class TestColabRunner(unittest.TestCase):
         self.assertGreaterEqual(len(beats), 1)
         self.assertTrue(any("small_bundle" in b for b in beats))
 
+    def test_persistent_vm_isolates_per_job_dirs_and_preserves_shared_caches(self):
+        recipe_dir = Path(self.tmp.name) / "recipes_iso"
+        recipe_dir.mkdir()
+        (recipe_dir / "rec_iso.py").write_text(
+            "from pathlib import Path\n"
+            "def run(ctx):\n"
+            "    marker = ctx.params.get('marker', 'm')\n"
+            "    existing = sorted(p.name for p in ctx.output_dir.iterdir())\n"
+            "    if any(name.startswith('artifact_') for name in existing):\n"
+            "        raise RuntimeError(f'Dirty output_dir leaked from prior job: {existing}')\n"
+            "    (ctx.output_dir / f'artifact_{marker}.txt').write_text(marker, encoding='utf-8')\n"
+            "    hf_file = ctx.cache_dir / 'hf' / 'shared_weight.bin'\n"
+            "    hf_file.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    hf_file.write_text('cached', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        work_root = Path(self.tmp.name) / "shared_vm_tmp"
+        folder_ids = {
+            "root": "f_root",
+            "inbox": "f_inbox",
+            "outputs": "f_out",
+            "cache": "f_cache",
+            "corpora": "f_corp",
+            "models": "f_mod",
+            "custom_modules": "f_cmod",
+            "job_output": "f_job",
+        }
+
+        for idx in (1, 2):
+            cfg_path = Path(self.tmp.name) / f"job_cfg_{idx}.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "job_id": f"job_iso_{idx}",
+                    "job_secret": f"sec_iso_{idx}",
+                    "worker_base_url": self.base_url,
+                    "recipe": "rec_iso",
+                    "params": {"marker": f"j{idx}"},
+                    "drive_input": None,
+                    "drive_folder_ids": folder_ids,
+                    "resume_from_checkpoint": False,
+                    "max_runtime_sec": 300,
+                    "cache_hf_to_drive": False,
+                    "recipe_repo_raw_url": "",
+                }),
+                encoding="utf-8",
+            )
+            colab_runner.run_job(
+                config_path=str(cfg_path),
+                recipes_dir=str(recipe_dir),
+                work_root=str(work_root),
+                drive_api_base=f"{self.base_url}/drive/v3",
+                drive_upload_base=f"{self.base_url}/upload/drive/v3",
+            )
+            self.assertFalse((work_root / "colab_hub_jobs" / f"job_iso_{idx}").exists())
+
+        # Shared cache survives across jobs while pid file is cleaned up
+        self.assertTrue((work_root / "lab_cache" / "hf" / "shared_weight.bin").exists())
+        self.assertFalse((work_root / "colab_runner.pid").exists())
+        # Job 2 completed webhook must NOT contain artifact_j1.txt
+        completed_webhooks = [w for w in self.state.webhooks if w["event"] == "completed"]
+        self.assertEqual(len(completed_webhooks), 2)
+        j2_names = [f["name"] for f in completed_webhooks[1]["result_files"]]
+        self.assertIn("artifact_j2.txt", j2_names)
+        self.assertNotIn("artifact_j1.txt", j2_names)
+
+    def test_runner_uploads_redacted_error_log_and_compacts_called_process_error(self):
+        import subprocess
+
+        recipe_dir = Path(self.tmp.name) / "recipes_err"
+        recipe_dir.mkdir()
+        (recipe_dir / "fail_c_recipe.py").write_text(
+            "import subprocess\n"
+            "def run(ctx):\n"
+            "    huge_script = 'x = 1\\n' * 600\n"
+            "    raise subprocess.CalledProcessError(\n"
+            "        1,\n"
+            "        ['/tmp/venv/bin/python', '-c', huge_script, 'arg1'],\n"
+            "        stderr='Traceback...\\nAttributeError: SuryaDecoderConfig has no pad_token_id with hf_SecretErr99999',\n"
+            "    )\n",
+            encoding="utf-8",
+        )
+        work_root = Path(self.tmp.name) / "work_err"
+        (work_root / "colab_hub_logs").mkdir(parents=True)
+        (work_root / "colab_hub_logs" / "job_err1.log").write_text(
+            "line 1 ok\nline 2 hf_SecretErr99999\nline 3 SuryaDecoderConfig boom\n",
+            encoding="utf-8",
+        )
+        cfg_path = Path(self.tmp.name) / "job_cfg_err1.json"
+        cfg_path.write_text(
+            json.dumps({
+                "job_id": "job_err1",
+                "job_secret": "sec_err_123456",
+                "worker_base_url": self.base_url,
+                "recipe": "fail_c_recipe",
+                "params": {},
+                "drive_input": None,
+                "drive_folder_ids": {
+                    "root": "f_root",
+                    "inbox": "f_inbox",
+                    "outputs": "f_out",
+                    "cache": "f_cache",
+                    "corpora": "f_corp",
+                    "models": "f_mod",
+                    "custom_modules": "f_cmod",
+                    "job_output": "f_job",
+                },
+                "resume_from_checkpoint": False,
+                "max_runtime_sec": 300,
+                "cache_hf_to_drive": False,
+                "recipe_repo_raw_url": "",
+            }),
+            encoding="utf-8",
+        )
+
+        colab_runner.run_job(
+            config_path=str(cfg_path),
+            recipes_dir=str(recipe_dir),
+            work_root=str(work_root),
+            drive_api_base=f"{self.base_url}/drive/v3",
+            drive_upload_base=f"{self.base_url}/upload/drive/v3",
+        )
+
+        failed_wh = next(w for w in self.state.webhooks if w["event"] == "failed")
+        self.assertIn("pad_token_id", failed_wh["error"])
+        self.assertNotIn("x = 1\nx = 1\nx = 1", failed_wh["error"])
+        self.assertNotIn("hf_SecretErr99999", failed_wh["error"])
+
+        err_logs = [f for f in self.state.uploaded_files if f["name"] == "ERROR_LOG.txt"]
+        self.assertEqual(len(err_logs), 1)
+        body = err_logs[0]["bytes"].decode("utf-8")
+        self.assertIn("SuryaDecoderConfig boom", body)
+        self.assertIn("=== TRACEBACK ===", body)
+        self.assertNotIn("hf_SecretErr99999", body)
+
 
 if __name__ == "__main__":
     unittest.main()

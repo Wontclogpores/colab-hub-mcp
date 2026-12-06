@@ -1,11 +1,25 @@
-import type { JobRow, OAuthTokenRow, SqlStorageLike } from "../types";
+import type { ActiveRuntimeRow, Env, JobRow, OAuthTokenRow, SqlStorageLike } from "../types";
+import { extractJobFallbackPolicy, getComputePrefs } from "./compute_prefs";
 import { PARENT_STAGE_READY_SQL } from "./pipeline";
+import {
+  findEvictableUnlockedIdleRuntime,
+  getGpuLockRequest,
+  getIdleTtlMs,
+  getIdleWarnMs,
+  getLockCheckinIntervalMs,
+  IDLE_VERIFY_INTERVAL_MS,
+  pickReusableRuntime,
+} from "./runtime_pool";
 
 export const CLEANUP_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
 export const START_WATCHDOG_MS = 90_000;
 export const STARTUP_GRACE_MS = 180_000;
 export const HEARTBEAT_WATCHDOG_MS = 600_000;
 export const DAY_6_MS = 6 * 86_400_000;
+export const PROVISION_COOLDOWN_UNTIL_KEY = "provision_cooldown_until";
+export const PROVISION_COOLDOWN_STREAK_KEY = "provision_cooldown_streak";
+export const PROVISION_COOLDOWN_STEPS_MS = [30_000, 60_000, 120_000] as const;
+const PROVISION_COOLDOWN_STREAK_RESET_MS = 300_000;
 
 export function cleanupBackoffMs(attempts: number): number {
   const idx = Math.max(0, Math.min(attempts - 1, CLEANUP_BACKOFF_MS.length - 1));
@@ -18,6 +32,62 @@ export function tgBackoffMs(attempts: number): number {
 
 export function provisionBackoffMs(attempts: number): number {
   return 15_000 * Math.max(1, attempts);
+}
+
+export function getProvisionCooldownUntil(sql: SqlStorageLike): number {
+  const row = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      PROVISION_COOLDOWN_UNTIL_KEY
+    )
+    .toArray()[0];
+  const parsed = row ? Number(row.value) : 0;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function setProvisionCooldown(
+  sql: SqlStorageLike,
+  nowMs: number
+): { until: number; delayMs: number; streak: number } {
+  const prevRow = sql
+    .exec<{ value: string; updated_at: number }>(
+      `SELECT value, updated_at FROM tg_state WHERE key = ? LIMIT 1`,
+      PROVISION_COOLDOWN_STREAK_KEY
+    )
+    .toArray()[0];
+  const prevUntil = getProvisionCooldownUntil(sql);
+  const prevStreak = prevRow ? Number(prevRow.value) : 0;
+  const streakBase =
+    Number.isFinite(prevStreak) &&
+    prevStreak > 0 &&
+    nowMs - Math.max(prevUntil, prevRow?.updated_at ?? 0) <= PROVISION_COOLDOWN_STREAK_RESET_MS
+      ? prevStreak
+      : 0;
+  const streak = streakBase + 1;
+  const delayMs =
+    PROVISION_COOLDOWN_STEPS_MS[Math.min(streak - 1, PROVISION_COOLDOWN_STEPS_MS.length - 1)]!;
+  const until = nowMs + delayMs;
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    PROVISION_COOLDOWN_UNTIL_KEY,
+    String(until),
+    nowMs
+  );
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    PROVISION_COOLDOWN_STREAK_KEY,
+    String(streak),
+    nowMs
+  );
+  return { until, delayMs, streak };
+}
+
+export function clearProvisionCooldown(sql: SqlStorageLike): void {
+  sql.exec(
+    `DELETE FROM tg_state WHERE key IN (?, ?)`,
+    PROVISION_COOLDOWN_UNTIL_KEY,
+    PROVISION_COOLDOWN_STREAK_KEY
+  );
 }
 
 export function getAuthRow(sql: SqlStorageLike): OAuthTokenRow | null {
@@ -41,21 +111,70 @@ export function getTgRateLimitedUntil(sql: SqlStorageLike): number {
 }
 
 export function getPoolOccupancy(sql: SqlStorageLike): { gpu: number; cpu: number } {
-  const rows = sql
+  let gpu = 0;
+  let cpu = 0;
+
+  // 1. Pooled active runtimes (idle, busy, draining, pending_delete)
+  const pooledRows = sql
     .exec<{ pool: string; c: number }>(
-      `SELECT pool, COUNT(*) as c FROM jobs
-       WHERE status IN ('starting', 'running', 'cancelling')
-          OR runtime_cleanup_state IN ('active', 'pending_delete')
+      `SELECT pool, COUNT(*) as c FROM active_runtimes
+       WHERE state IN ('idle', 'busy', 'draining', 'pending_delete')
        GROUP BY pool`
     )
     .toArray();
-  let gpu = 0;
-  let cpu = 0;
-  for (const r of rows) {
-    if (r.pool === "gpu") gpu = Number(r.c);
-    if (r.pool === "cpu") cpu = Number(r.c);
+  for (const r of pooledRows) {
+    if (r.pool === "gpu") gpu += Number(r.c);
+    if (r.pool === "cpu") cpu += Number(r.c);
   }
+
+  // 2. Jobs currently in-flight inside create_runtime (runtime_name IS NULL)
+  const inflightRows = sql
+    .exec<{ pool: string; c: number }>(
+      `SELECT pool, COUNT(*) as c FROM jobs
+       WHERE status IN ('starting', 'cancelling')
+         AND runtime_name IS NULL
+       GROUP BY pool`
+    )
+    .toArray();
+  for (const r of inflightRows) {
+    if (r.pool === "gpu") gpu += Number(r.c);
+    if (r.pool === "cpu") cpu += Number(r.c);
+  }
+
+  // 3. Legacy untracked jobs (not yet in active_runtimes)
+  const legacyRows = sql
+    .exec<{ pool: string; c: number }>(
+      `SELECT pool, COUNT(*) as c FROM jobs
+       WHERE runtime_name IS NOT NULL
+         AND (status IN ('starting', 'running', 'cancelling')
+              OR runtime_cleanup_state IN ('active', 'pending_delete'))
+         AND runtime_name NOT IN (SELECT runtime_name FROM active_runtimes)
+       GROUP BY pool`
+    )
+    .toArray();
+  for (const r of legacyRows) {
+    if (r.pool === "gpu") gpu += Number(r.c);
+    if (r.pool === "cpu") cpu += Number(r.c);
+  }
+
   return { gpu, cpu };
+}
+
+function isJobProvisionEligible(
+  sql: SqlStorageLike,
+  job: JobRow,
+  nowMs: number,
+  occ: { gpu: number; cpu: number },
+  caps: { gpu: number; cpu: number },
+  globalFallbackPolicy: ReturnType<typeof getComputePrefs>["fallback_policy"],
+  cooldownUntil = getProvisionCooldownUntil(sql)
+): boolean {
+  const policy = extractJobFallbackPolicy(job.params_json, globalFallbackPolicy);
+  if (pickReusableRuntime(sql, job, policy, nowMs)) return true;
+  if (nowMs < cooldownUntil) return false;
+  if (occ[job.pool] < caps[job.pool]) return true;
+  if (findEvictableUnlockedIdleRuntime(sql, job.pool)) return true;
+  return false;
 }
 
 export function pickNextEligibleJob(
@@ -65,32 +184,34 @@ export function pickNextEligibleJob(
 ): JobRow | null {
   if (!isGoogleAuthValid(sql)) return null;
   const occ = getPoolOccupancy(sql);
-  const freePools: string[] = [];
-  if (occ.gpu < caps.gpu) freePools.push("gpu");
-  if (occ.cpu < caps.cpu) freePools.push("cpu");
-  if (freePools.length === 0) return null;
+  const globalPolicy = getComputePrefs(sql).fallback_policy;
+  const cooldownUntil = getProvisionCooldownUntil(sql);
 
-  const placeholders = freePools.map(() => "?").join(", ");
-  const rows = sql
+  const candidates = sql
     .exec<JobRow>(
       `SELECT j.* FROM jobs j
        WHERE j.status = 'queued'
-         AND j.pool IN (${placeholders})
          AND (j.next_provision_at IS NULL OR j.next_provision_at <= ?)
          AND ${PARENT_STAGE_READY_SQL}
        ORDER BY j.created_at ASC
-       LIMIT 1`,
-      ...freePools,
+       LIMIT 20`,
       nowMs
     )
     .toArray();
-  return rows[0] ?? null;
+
+  for (const j of candidates) {
+    if (isJobProvisionEligible(sql, j, nowMs, occ, caps, globalPolicy, cooldownUntil)) {
+      return j;
+    }
+  }
+  return null;
 }
 
 export function computeNextAlarmAt(
   sql: SqlStorageLike,
   nowMs: number,
-  caps: { gpu: number; cpu: number }
+  caps: { gpu: number; cpu: number },
+  env?: Partial<Env>
 ): number | null {
   const candidates: number[] = [];
   const push = (t: number | null | undefined) => {
@@ -102,21 +223,74 @@ export function computeNextAlarmAt(
   const authRow = getAuthRow(sql);
   const authValid = authRow !== null && authRow.auth_state === "valid";
   const tgRateUntil = getTgRateLimitedUntil(sql);
+  const cooldownUntil = getProvisionCooldownUntil(sql);
 
   // 1. Pending teardown (only when auth_state = 'valid'; paused when expired to prevent spin loops)
   if (authValid) {
-    const cleanup = sql
+    const rtCleanup = sql
+      .exec<{ t: number | null }>(
+        `SELECT MIN(COALESCE(next_cleanup_at, ?)) as t FROM active_runtimes WHERE state = 'pending_delete'`,
+        nowMs + 250
+      )
+      .one().t;
+    if (rtCleanup !== null) {
+      push(Math.max(nowMs + 250, rtCleanup));
+    }
+
+    const legacyCleanup = sql
       .exec<{ t: number | null }>(
         `SELECT MIN(COALESCE(next_cleanup_at, ?)) as t FROM jobs WHERE runtime_cleanup_state = 'pending_delete'`,
         nowMs + 250
       )
       .one().t;
-    if (cleanup !== null) {
-      push(Math.max(nowMs + 250, cleanup));
+    if (legacyCleanup !== null) {
+      push(Math.max(nowMs + 250, legacyCleanup));
     }
   }
 
-  // 2. Stuck starting / cancelling watchdog (ALL starting rows regardless of runtime_name!)
+  // 2. Pending GPU lock acquisition request & active runtime pool timers
+  if (authValid) {
+    const lockReq = getGpuLockRequest(sql);
+    if (lockReq) {
+      push(Math.max(nowMs + 250, lockReq.next_try_at, cooldownUntil));
+    }
+
+    const drainingRows = sql
+      .exec<{ drain_until_at: number | null }>(
+        `SELECT drain_until_at FROM active_runtimes WHERE state = 'draining'`
+      )
+      .toArray();
+    for (const r of drainingRows) {
+      push(Math.max(nowMs + 250, r.drain_until_at ?? nowMs + 250));
+    }
+
+    const idleRows = sql
+      .exec<ActiveRuntimeRow>(`SELECT * FROM active_runtimes WHERE state = 'idle'`)
+      .toArray();
+    for (const r of idleRows) {
+      // Periodic 10-minute liveness check against Colab list_runtimes
+      push(Math.max(nowMs + 250, (r.last_verified_at ?? r.acquired_at) + IDLE_VERIFY_INTERVAL_MS));
+      if (r.locked === 1) {
+        if (r.checkin_deadline_at !== null) {
+          push(Math.max(nowMs + 250, r.checkin_deadline_at));
+        } else {
+          push(
+            Math.max(
+              nowMs + 250,
+              r.last_active_at + getLockCheckinIntervalMs(r.gpu_profile, env)
+            )
+          );
+        }
+      } else {
+        if (r.idle_warned_at === null) {
+          push(Math.max(nowMs + 250, r.last_active_at + getIdleWarnMs(r.gpu_profile, env)));
+        }
+        push(Math.max(nowMs + 250, r.last_active_at + getIdleTtlMs(r.gpu_profile, env)));
+      }
+    }
+  }
+
+  // 3. Stuck starting / cancelling watchdog (ALL starting rows regardless of runtime_name!)
   const startingAt = sql
     .exec<{ t: number | null }>(
       `SELECT MIN(COALESCE(provision_started_at, created_at) + ?) as t
@@ -126,7 +300,7 @@ export function computeNextAlarmAt(
     .one().t;
   push(startingAt);
 
-  // 3. Running watchdogs (hard deadline, 3m startup grace, 10m heartbeat watchdog)
+  // 4. Running watchdogs (hard deadline, 3m startup grace, 10m heartbeat watchdog)
   const runningRows = sql
     .exec<{
       started_at: number | null;
@@ -151,26 +325,25 @@ export function computeNextAlarmAt(
     }
   }
 
-  // 4. Eligible queued provisioning (when auth_state = 'valid' and pool has free slot)
+  // 5. Eligible queued provisioning (when auth_state = 'valid' and a slot/reusable/evictable runtime exists)
   if (authValid) {
     const occ = getPoolOccupancy(sql);
-    const freePools: string[] = [];
-    if (occ.gpu < caps.gpu) freePools.push("gpu");
-    if (occ.cpu < caps.cpu) freePools.push("cpu");
-    if (freePools.length > 0) {
-      const placeholders = freePools.map(() => "?").join(", ");
-      const nextProv = sql
-        .exec<{ t: number | null }>(
-          `SELECT MIN(COALESCE(j.next_provision_at, ?)) as t FROM jobs j
-           WHERE j.status = 'queued'
-             AND j.pool IN (${placeholders})
-             AND ${PARENT_STAGE_READY_SQL}`,
-          nowMs + 250,
-          ...freePools
-        )
-        .one().t;
-      if (nextProv !== null) {
-        push(Math.max(nowMs + 250, nextProv));
+    const globalPolicy = getComputePrefs(sql).fallback_policy;
+    const queuedReady = sql
+      .exec<JobRow>(
+        `SELECT j.* FROM jobs j
+         WHERE j.status = 'queued'
+           AND ${PARENT_STAGE_READY_SQL}
+         ORDER BY j.created_at ASC
+         LIMIT 20`
+      )
+      .toArray();
+    for (const j of queuedReady) {
+      const policy = extractJobFallbackPolicy(j.params_json, globalPolicy);
+      if (pickReusableRuntime(sql, j, policy, nowMs)) {
+        push(Math.max(nowMs + 250, j.next_provision_at ?? nowMs + 250));
+      } else if (occ[j.pool] < caps[j.pool] || findEvictableUnlockedIdleRuntime(sql, j.pool)) {
+        push(Math.max(nowMs + 250, j.next_provision_at ?? nowMs + 250, cooldownUntil));
       }
     }
   }

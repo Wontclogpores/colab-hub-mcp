@@ -81,13 +81,14 @@ def ensure_recipe_venv(
     uv = ensure_uv_installed()
     venv_dir = venv_root / recipe
     python_bin = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    uv_env = {k: v for k, v in os.environ.items() if k != "UV_SYSTEM_PYTHON"}
 
     if not python_bin.exists():
         venv_root.mkdir(parents=True, exist_ok=True)
         cmd = [uv, "venv", str(venv_dir)]
         if system_site_packages:
             cmd.append("--system-site-packages")
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, env=uv_env, check=True)
 
     install_args: List[str] = []
     if constraints_path and constraints_path.exists():
@@ -98,6 +99,7 @@ def ensure_recipe_venv(
     if packages:
         res = subprocess.run(
             [uv, "pip", "install", "--python", str(python_bin), *install_args],
+            env=uv_env,
             capture_output=True,
             text=True,
             check=False,

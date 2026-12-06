@@ -590,6 +590,40 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertEqual([p.name for p in (s_vl / "hub").iterdir()], ["models--unsloth--Qwen2.5-VL-7B-Instruct-bnb-4bit"])
         self.assertEqual([p.name for p in (s_omni / "hub").iterdir()], ["models--Qwen--Qwen2.5-Omni-7B"])
 
+    def test_video_omni_worker_bypasses_audioread_librosa_and_decodes_16k_wav_safely(self):
+        import wave
+
+        sys.path.insert(0, str(REPO_ROOT / "runner" / "workers"))
+        import video_omni_worker  # noqa: E402
+
+        src = (REPO_ROOT / "runner" / "workers" / "video_omni_worker.py").read_text(encoding="utf-8")
+        # Must NOT call process_mm_info (which passes audioread.FFmpegAudioFile into librosa.load -> soundfile TypeError)
+        self.assertNotIn("process_mm_info", src)
+        self.assertIn("process_vision_info", src)
+        self.assertIn("load_wav_16k_float32", src)
+
+        # Empty / missing WAV returns None gracefully (no numpy required for missing/header-only file)
+        self.assertIsNone(video_omni_worker.load_wav_16k_float32(self.tmp_path / "missing.wav"))
+        hdr_only = self.tmp_path / "empty.wav"
+        hdr_only.write_bytes(b"0" * 44)
+        self.assertIsNone(video_omni_worker.load_wav_16k_float32(hdr_only))
+
+        # Valid 16kHz mono PCM16 WAV decodes when numpy is available
+        wav_p = self.tmp_path / "valid_16k.wav"
+        with wave.open(str(wav_p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x10" * 320)
+        try:
+            import numpy as _np  # noqa: F401
+
+            arr = video_omni_worker.load_wav_16k_float32(wav_p)
+            self.assertIsNotNone(arr)
+            self.assertEqual(arr.shape, (320,))
+        except ImportError:
+            pass
+
     def test_silent_video_without_audio_stream_still_completes_visual_and_summary_highlights(self):
         ctx, saved_cp, progress = make_ctx(
             self.tmp_path,

@@ -40,7 +40,7 @@ describe("DO SQLite schema, state machine, and deterministic scheduler", () => {
     initSchema(store.sql);
   });
 
-  it("creates all 8 tables and prunes job_logs to 100 latest entries", () => {
+  it("creates all 10 tables and prunes job_logs to 100 latest entries", () => {
     const tables = store.sql
       .exec<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -48,11 +48,13 @@ describe("DO SQLite schema, state machine, and deterministic scheduler", () => {
       .toArray()
       .map((r) => r.name);
     expect(tables).toEqual([
+      "active_runtimes",
       "drive_folders",
       "job_logs",
       "jobs",
       "oauth_tokens",
       "pipelines",
+      "runtime_sessions",
       "runtime_specs_cache",
       "tg_actions",
       "tg_state",
@@ -355,5 +357,39 @@ describe("DO SQLite schema, state machine, and deterministic scheduler", () => {
     pruneStorage(store.sql, BASE_NOW + 5000);
     const remaining = store.sql.exec<{ c: number }>("SELECT COUNT(*) as c FROM tg_actions").one().c;
     expect(remaining).toBe(0);
+  });
+
+  it("preserves Python traceback tails via head+tail truncation and uses full 8-char job_id in Drive folder names", () => {
+    seedValidOAuth(store);
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      { name: "Tail Test", recipe: "ocr_pdf_to_drive", gpu_profile: "t4", params: {} },
+      BASE_NOW
+    ).jobs[0]!;
+    const shortId = sub.id.replace(/^job_/, "");
+    expect(shortId).toHaveLength(8);
+    expect(sub.drive_output_folder.endsWith(`_${shortId}`)).toBe(true);
+
+    // Long CalledProcessError-style message (> 4500 chars) preserves tail in appendJobLog & applyColabWebhook
+    const hugeCmd = "python -c '" + "A".repeat(5000) + "'";
+    const tailNeedle = "AttributeError: 'SuryaDecoderConfig' object has no attribute 'pad_token_id'";
+    const fullErr = `${hugeCmd}\nTraceback (most recent call last):\n${tailNeedle}`;
+
+    appendJobLog(store.sql, sub.id, "error", fullErr, BASE_NOW + 100);
+    const logged = store.sql
+      .exec<{ message: string }>(`SELECT message FROM job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1`, sub.id)
+      .one().message;
+    expect(logged.length).toBeLessThanOrEqual(4000);
+    expect(logged).toContain(tailNeedle);
+
+    store.sql.exec(
+      `UPDATE jobs SET status = 'running', runtime_name = 'runtimes/r_tail', runtime_cleanup_state = 'active' WHERE id = ?`,
+      sub.id
+    );
+    applyColabWebhook(store.sql, store.tx, sub.id, { event: "failed", error: fullErr }, BASE_NOW + 200);
+    const failedRow = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, sub.id).one();
+    expect(failedRow.error_msg).toContain(tailNeedle);
+    expect(failedRow.progress_msg).toContain("pad_token_id");
   });
 });

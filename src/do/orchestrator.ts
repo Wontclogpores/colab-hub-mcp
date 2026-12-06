@@ -1,8 +1,10 @@
 import type {
+  ActiveRuntimeRow,
   Env,
   GpuProfile,
   JobLogRow,
   JobRow,
+  JobStatus,
   SqlStorageLike,
   TxRunner,
 } from "../types";
@@ -12,21 +14,48 @@ import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
 import {
   extractJobFallbackPolicy,
+  extractJobRetentionMode,
   getComputePrefs,
   getFallbackExhaustedHint,
   getNextFallbackProfile,
 } from "./compute_prefs";
+import { estimateRuntimeCu } from "./cu_ledger";
 import { appendJobLog, pruneStorage } from "./schema";
+import { reportWorkerError, reportWorkerEvent } from "../utils/sentry";
 import { runTelegramAndRemindersStep } from "./notifications";
 import { getPipelineStages, resolveStageDriveInput } from "./pipeline";
 import {
+  clearGpuLockRequest,
+  closeRuntimeSession,
+  findEvictableUnlockedIdleRuntime,
+  getGpuLockRequest,
+  getIdleTtlMs,
+  getIdleWarnMs,
+  getLiveGpuRuntime,
+  getLockCheckinGraceMs,
+  getLockCheckinIntervalMs,
+  IDLE_VERIFY_INTERVAL_MS,
+  isLockableGpuProfile,
+  listActiveRuntimes,
+  pickReusableRuntime,
+  registerActiveRuntime,
+  releaseRuntimesState,
+  releaseRuntimeForJob,
+  requestGpuLockState,
+  setGpuLockRequest,
+} from "./runtime_pool";
+import {
   cleanupBackoffMs,
+  clearProvisionCooldown,
   computeNextAlarmAt,
   getAuthRow,
   getPoolOccupancy,
+  getProvisionCooldownUntil,
   HEARTBEAT_WATCHDOG_MS,
+  isGoogleAuthValid,
   pickNextEligibleJob,
   provisionBackoffMs,
+  setProvisionCooldown,
   START_WATCHDOG_MS,
   STARTUP_GRACE_MS,
   tgBackoffMs,
@@ -35,6 +64,7 @@ import {
   applyColabWebhook,
   cancelJobState,
   cascadeBlockedByFailure,
+  createTgAction,
   enqueueSubmission,
   resumeJobState,
   type ColabWebhookPayload,
@@ -47,7 +77,7 @@ import {
 import { DriveClient } from "../drive/client";
 import { ColabClient } from "../colab/client";
 import { buildBootstrapPython } from "../colab/bootstrap";
-import { escapeHtml, TelegramClient } from "../telegram/client";
+import { escapeHtml, formatDuration, TelegramClient, type InlineButton } from "../telegram/client";
 import { handleTelegramWebhook } from "../telegram/webhook";
 
 export interface AlarmAdapter {
@@ -61,6 +91,18 @@ export interface McpToolResult {
 }
 
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
+const VALID_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
+  "queued",
+  "awaiting_auth",
+  "blocked_by_failure",
+  "starting",
+  "running",
+  "cancelling",
+  "completed",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
 
 /**
  * First-party recipes that pull public Hugging Face models and benefit from
@@ -150,7 +192,7 @@ export class OrchestratorCore {
   }
 
   async recomputeNextAlarm(): Promise<number | null> {
-    const nextAt = computeNextAlarmAt(this.sql, this.nowFn(), this.getCaps());
+    const nextAt = computeNextAlarmAt(this.sql, this.nowFn(), this.getCaps(), this.env);
     if (nextAt === null) {
       await this.alarm.deleteAlarm();
     } else {
@@ -240,6 +282,7 @@ export class OrchestratorCore {
         });
         return { isError: false, data: res };
       } catch (err) {
+        reportWorkerError(err, { tool: "list_drive_files" });
         return { isError: true, data: { error: String(err) } };
       }
     }
@@ -271,14 +314,74 @@ export class OrchestratorCore {
           },
         };
       }
-      const recent = this.sql
-        .exec<JobRow>(`SELECT * FROM jobs ORDER BY created_at DESC LIMIT 10`)
-        .toArray();
+      const rawLimit =
+        typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 10;
+      const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
+      const rawOffset =
+        typeof args.offset === "number" && Number.isFinite(args.offset) ? args.offset : 0;
+      const offset = Math.max(0, Math.floor(rawOffset));
+      const statusFilter =
+        typeof args.status === "string" && args.status.trim()
+          ? args.status.trim().toLowerCase()
+          : undefined;
+      if (statusFilter && !VALID_JOB_STATUSES.has(statusFilter as JobStatus)) {
+        return {
+          isError: true,
+          data: {
+            error: `Status '${statusFilter}' tidak valid. Pilih: ${Array.from(VALID_JOB_STATUSES).join(", ")}.`,
+          },
+        };
+      }
+
+      const totalJobs = statusFilter
+        ? this.sql
+            .exec<{ c: number }>(`SELECT COUNT(*) as c FROM jobs WHERE status = ?`, statusFilter)
+            .one().c
+        : this.sql.exec<{ c: number }>(`SELECT COUNT(*) as c FROM jobs`).one().c;
+
+      const recent = statusFilter
+        ? this.sql
+            .exec<JobRow>(
+              `SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+              statusFilter,
+              limit,
+              offset
+            )
+            .toArray()
+        : this.sql
+            .exec<JobRow>(`SELECT * FROM jobs ORDER BY created_at DESC LIMIT ? OFFSET ?`, limit, offset)
+            .toArray();
+      const activeRuntimes = listActiveRuntimes(this.sql, [
+        "idle",
+        "busy",
+        "draining",
+        "pending_delete",
+      ]).map((rt) => ({
+        runtime_name: rt.runtime_name,
+        gpu_profile: rt.gpu_profile,
+        pool: rt.pool,
+        state: rt.state,
+        locked: rt.locked === 1,
+        retention_mode: rt.retention_mode,
+        current_job_id: rt.current_job_id,
+        uptime_sec: Math.max(0, Math.round((now - rt.acquired_at) / 1000)),
+        idle_sec:
+          rt.state === "idle" || rt.state === "draining"
+            ? Math.max(0, Math.round((now - rt.last_active_at) / 1000))
+            : 0,
+        estimated_cu: estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, now, now),
+      }));
       return {
         isError: false,
         data: {
           pool_occupancy: getPoolOccupancy(this.sql),
           pool_caps: this.getCaps(),
+          active_runtimes: activeRuntimes,
+          pending_gpu_lock: getGpuLockRequest(this.sql),
+          total_jobs: Number(totalJobs),
+          limit,
+          offset,
+          status_filter: statusFilter ?? null,
           recent_jobs: recent.map((j) => this.sanitizeJobForMcp(j)),
         },
       };
@@ -363,6 +466,7 @@ export class OrchestratorCore {
           },
         };
       } catch (err) {
+        reportWorkerError(err, { tool: "get_job_result", job_id: jobId });
         return { isError: true, data: { error: `Gagal membaca summary dari Drive: ${String(err)}` } };
       }
     }
@@ -401,6 +505,106 @@ export class OrchestratorCore {
       return {
         isError: true,
         data: { error: `Action '${action}' tidak valid. Gunakan 'cancel' atau 'resume'.` },
+      };
+    }
+
+    if (name === "release_runtime") {
+      const runtimeName = typeof args.runtime_name === "string" ? args.runtime_name.trim() : undefined;
+      const rawPool = typeof args.pool === "string" ? args.pool.toLowerCase() : "gpu";
+      const pool: "gpu" | "cpu" | "all" =
+        rawPool === "cpu" || rawPool === "all" ? rawPool : "gpu";
+      const force = args.force === true;
+
+      const rel = releaseRuntimesState(
+        this.sql,
+        this.tx,
+        {
+          runtime_name: runtimeName || undefined,
+          pool,
+          force,
+          reason: "manual_release",
+          cancelBusyJob: (jId) => {
+            cancelJobState(this.sql, this.tx, jId, now, { forceDeleteRuntime: true });
+          },
+        },
+        now
+      );
+
+      if (!rel.ok) {
+        return {
+          isError: true,
+          data: {
+            error: `Runtime ${rel.busyRuntime.runtime_name} sedang menjalankan job ${rel.busyRuntime.current_job_id}. Batalkan job dulu atau kirim force: true.`,
+            runtime_name: rel.busyRuntime.runtime_name,
+            current_job_id: rel.busyRuntime.current_job_id,
+          },
+        };
+      }
+
+      await this.recomputeNextAlarm();
+      return {
+        isError: false,
+        data: {
+          released_count: rel.released.length,
+          released: rel.released,
+          cancelled_pending_lock_profile: rel.cancelledLockProfile,
+          message:
+            rel.released.length > 0
+              ? `${rel.released.length} runtime dijadwalkan untuk dimatikan.`
+              : rel.cancelledLockProfile
+                ? `Permintaan kunci GPU ${rel.cancelledLockProfile.toUpperCase()} dibatalkan.`
+                : "Tidak ada runtime aktif yang perlu dimatikan.",
+        },
+      };
+    }
+
+    if (name === "lock_runtime") {
+      const rawGpu = typeof args.gpu_profile === "string" ? args.gpu_profile.trim().toLowerCase() : "";
+      if (!isLockableGpuProfile(rawGpu)) {
+        return {
+          isError: true,
+          data: { error: "gpu_profile harus salah satu dari: t4, l4, a100." },
+        };
+      }
+      if (!isGoogleAuthValid(this.sql)) {
+        return {
+          isError: true,
+          data: {
+            error: "Google OAuth belum terhubung atau kedaluwarsa. Lakukan /auth di Telegram terlebih dahulu.",
+          },
+        };
+      }
+      const outcome = requestGpuLockState(this.sql, this.tx, rawGpu, now);
+      if (outcome.kind === "conflict") {
+        return {
+          isError: true,
+          data: {
+            status: "conflict",
+            active_runtime: outcome.activeRuntime.runtime_name,
+            active_profile: outcome.activeRuntime.gpu_profile,
+            error: `Saat ini sudah ada GPU ${outcome.activeRuntime.gpu_profile.toUpperCase()} aktif (${outcome.activeRuntime.runtime_name}). Matikan dulu lewat release_runtime sebelum mengunci ${rawGpu.toUpperCase()}.`,
+          },
+        };
+      }
+      await this.recomputeNextAlarm();
+      if (outcome.kind === "locked_existing") {
+        return {
+          isError: false,
+          data: {
+            status: "locked",
+            runtime_name: outcome.runtime.runtime_name,
+            gpu_profile: outcome.runtime.gpu_profile,
+            message: `GPU ${rawGpu.toUpperCase()} yang sudah menyala berhasil dikunci.`,
+          },
+        };
+      }
+      return {
+        isError: false,
+        data: {
+          status: "acquiring",
+          gpu_profile: rawGpu,
+          message: `Sedang mencarikan dan menyalakan GPU ${rawGpu.toUpperCase()} untuk dikunci.`,
+        },
       };
     }
 
@@ -534,6 +738,13 @@ export class OrchestratorCore {
     }
 
     const applied = applyColabWebhook(this.sql, this.tx, jobId, payload, this.nowFn());
+    if (payload.event === "failed") {
+      reportWorkerEvent(
+        payload.error ?? "Colab job failed",
+        "error",
+        { job_id: jobId, recipe: job.recipe, source: "colab-webhook" }
+      );
+    }
     await this.recomputeNextAlarm();
     return new Response(JSON.stringify(applied), {
       status: 200,
@@ -709,8 +920,9 @@ export class OrchestratorCore {
     if (!job.runtime_name) return null;
     const tok = await getValidGoogleAccessToken(this.env, this.sql, this.nowFn(), this.fetchImpl);
     if (!tok.ok) return null;
+    const safeJobId = job.id.replace(/[^a-z0-9_-]/gi, "") || "job";
     const code =
-      "import os\np='/tmp/job.log'\nprint(''.join(open(p,errors='ignore').readlines()[-40:]) if os.path.exists(p) else '(no log yet)')";
+      `import os\np='/tmp/colab_hub_logs/${safeJobId}.log'\nif not os.path.exists(p): p='/tmp/job.log'\nprint(''.join(open(p,errors='ignore').readlines()[-40:]) if os.path.exists(p) else '(no log yet)')`;
     const res = await this.colab.executeCode(tok.accessToken, job.runtime_name, code, timeoutMs);
     if (!res.ok || res.output === null) return null;
     return redactSensitiveTokens(res.output, [
@@ -730,19 +942,22 @@ export class OrchestratorCore {
   async runAlarmTick(): Promise<void> {
     const now = this.nowFn();
     try {
-      // STEP 1: Teardown First (max 2 due pending_delete jobs when auth_state = 'valid')
+      // STEP 1: Teardown First (max 2 due pending_delete runtimes/jobs when auth_state = 'valid')
       await this.alarmStepTeardown(now);
 
-      // STEP 2: Watchdogs (max 2 probes: stuck starting/cancelling, hard deadline, 3m grace, 10m HB)
+      // STEP 2: Watchdogs (stuck starting/cancelling, running, draining->idle, liveness, check-ins, idle TTL)
       await this.alarmStepWatchdogs(now);
 
-      // STEP 3: Provision AT MOST 1 eligible queued job
+      // STEP 3: Fulfill pending manual GPU lock request if any
+      await this.alarmStepAcquireLockedRuntime(now);
+
+      // STEP 4: Provision AT MOST 1 eligible queued job (or reuse idle VM)
       await this.alarmStepProvisionOne(now);
 
-      // STEP 4: Pending Telegram Cards (max 2), Pending Photo (max 1), Day-6 Reminder
+      // STEP 5: Pending Telegram Cards (max 2), Pending Photo (max 1), Day-6 Reminder
       await this.alarmStepTelegramAndReminders(now);
     } finally {
-      // STEP 5: Guaranteed opportunistic prune + deterministic reschedule even on error
+      // STEP 6: Guaranteed opportunistic prune + deterministic reschedule even on error
       try {
         pruneStorage(this.sql, this.nowFn());
       } catch {
@@ -756,35 +971,121 @@ export class OrchestratorCore {
     const auth = getAuthRow(this.sql);
     if (!auth || auth.auth_state !== "valid") return;
 
-    const due = this.sql
-      .exec<JobRow>(
-        `SELECT * FROM jobs
-         WHERE runtime_cleanup_state = 'pending_delete'
+    const dueRuntimes = this.sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes
+         WHERE state = 'pending_delete'
            AND (next_cleanup_at IS NULL OR next_cleanup_at <= ?)
          ORDER BY next_cleanup_at ASC LIMIT 2`,
         now
       )
       .toArray();
-    if (due.length === 0) return;
+
+    const remainingBudget = Math.max(0, 2 - dueRuntimes.length);
+    const dueLegacyJobs =
+      remainingBudget > 0
+        ? this.sql
+            .exec<JobRow>(
+              `SELECT * FROM jobs
+               WHERE runtime_cleanup_state = 'pending_delete'
+                 AND (next_cleanup_at IS NULL OR next_cleanup_at <= ?)
+                 AND (runtime_name IS NULL OR runtime_name NOT IN (SELECT runtime_name FROM active_runtimes))
+               ORDER BY next_cleanup_at ASC LIMIT ?`,
+              now,
+              remainingBudget
+            )
+            .toArray()
+        : [];
+
+    if (dueRuntimes.length === 0 && dueLegacyJobs.length === 0) return;
 
     const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
     if (!tok.ok) {
       if (tok.reason === "invalid_grant") {
         // Do NOT increment cleanup_attempts! Pause until re-auth.
-        await this.maybeSendReauthAlert(
-          "OAuth kedaluwarsa saat mematikan runtime Colab",
-          due[0]!.runtime_name ?? undefined
-        );
+        const urgent = dueRuntimes[0]?.runtime_name ?? dueLegacyJobs[0]?.runtime_name ?? undefined;
+        await this.maybeSendReauthAlert("OAuth kedaluwarsa saat mematikan runtime Colab", urgent);
       } else {
         // Transient OAuth error: back off 30s to prevent 250ms alarm spin loop
-        for (const job of due) {
+        for (const rt of dueRuntimes) {
+          this.sql.exec(
+            `UPDATE active_runtimes SET next_cleanup_at = ? WHERE runtime_name = ?`,
+            now + 30_000,
+            rt.runtime_name
+          );
+        }
+        for (const job of dueLegacyJobs) {
           this.sql.exec(`UPDATE jobs SET next_cleanup_at = ? WHERE id = ?`, now + 30_000, job.id);
         }
       }
       return;
     }
 
-    for (const job of due) {
+    for (const rt of dueRuntimes) {
+      const res = await this.colab.deleteRuntime(tok.accessToken, rt.runtime_name);
+      if (res === "deleted") {
+        this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, rt.runtime_name);
+        closeRuntimeSession(this.sql, rt.runtime_name, "teardown", now);
+        this.sql.exec(
+          `UPDATE jobs
+           SET runtime_cleanup_state = 'deleted', next_cleanup_at = NULL
+           WHERE runtime_name = ? AND runtime_cleanup_state = 'pending_delete'`,
+          rt.runtime_name
+        );
+      } else if (res === "auth_expired") {
+        this.sql.exec(
+          `UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`,
+          now
+        );
+        await this.maybeSendReauthAlert("OAuth kedaluwarsa saat delete_runtime", rt.runtime_name);
+        return;
+      } else {
+        const listed = await this.colab.listRuntimes(tok.accessToken);
+        if (listed.ok && !listed.runtimes.includes(rt.runtime_name)) {
+          this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, rt.runtime_name);
+          closeRuntimeSession(this.sql, rt.runtime_name, "already_gone", now);
+          this.sql.exec(
+            `UPDATE jobs
+             SET runtime_cleanup_state = 'deleted', next_cleanup_at = NULL
+             WHERE runtime_name = ? AND runtime_cleanup_state = 'pending_delete'`,
+            rt.runtime_name
+          );
+          continue;
+        }
+        const nextAttempts = rt.cleanup_attempts + 1;
+        if (nextAttempts >= 5) {
+          this.sql.exec(
+            `UPDATE active_runtimes
+             SET state = 'leaked_alerted', cleanup_attempts = ?, next_cleanup_at = NULL
+             WHERE runtime_name = ?`,
+            nextAttempts,
+            rt.runtime_name
+          );
+          this.sql.exec(
+            `UPDATE jobs
+             SET runtime_cleanup_state = 'leaked_alerted', cleanup_attempts = ?, next_cleanup_at = NULL
+             WHERE runtime_name = ? AND runtime_cleanup_state = 'pending_delete'`,
+            nextAttempts,
+            rt.runtime_name
+          );
+          await this.tg.sendReply(
+            `🚨 <b>PERINGATAN: GPU Gagal Dimatikan!</b>\nSudah dicoba 5x namun gagal mematikan ${rt.gpu_profile.toUpperCase()} (<code>${escapeHtml(rt.runtime_name)}</code>).\nHarap matikan manual dari halaman Google Colab agar kuota tidak terus terpotong.`,
+            undefined,
+            { nowMs: now }
+          );
+        } else {
+          const delay = cleanupBackoffMs(nextAttempts);
+          this.sql.exec(
+            `UPDATE active_runtimes SET cleanup_attempts = ?, next_cleanup_at = ? WHERE runtime_name = ?`,
+            nextAttempts,
+            now + delay,
+            rt.runtime_name
+          );
+        }
+      }
+    }
+
+    for (const job of dueLegacyJobs) {
       if (!job.runtime_name) {
         this.sql.exec(
           `UPDATE jobs SET runtime_cleanup_state = 'deleted', next_cleanup_at = NULL WHERE id = ?`,
@@ -848,16 +1149,22 @@ export class OrchestratorCore {
   private async alertUnownedRuntimes(accessToken: string, now: number, context: string): Promise<void> {
     const listed = await this.colab.listRuntimes(accessToken);
     if (!listed.ok || listed.runtimes.length === 0) return;
-    const tracked = new Set(
-      this.sql
-        .exec<{ runtime_name: string }>(
-          `SELECT runtime_name FROM jobs
-           WHERE runtime_name IS NOT NULL
-             AND (status IN ('starting','running','cancelling') OR runtime_cleanup_state IN ('active','pending_delete'))`
-        )
-        .toArray()
-        .map((r) => r.runtime_name)
-    );
+    const trackedLegacy = this.sql
+      .exec<{ runtime_name: string }>(
+        `SELECT runtime_name FROM jobs
+         WHERE runtime_name IS NOT NULL
+           AND (status IN ('starting','running','cancelling') OR runtime_cleanup_state IN ('active','pending_delete'))`
+      )
+      .toArray()
+      .map((r) => r.runtime_name);
+    const trackedPool = this.sql
+      .exec<{ runtime_name: string }>(
+        `SELECT runtime_name FROM active_runtimes
+         WHERE state IN ('idle', 'busy', 'draining', 'pending_delete')`
+      )
+      .toArray()
+      .map((r) => r.runtime_name);
+    const tracked = new Set([...trackedLegacy, ...trackedPool]);
     const unowned = listed.runtimes.filter((r) => !tracked.has(r));
     if (unowned.length > 0) {
       await this.tg.sendReply(
@@ -885,14 +1192,22 @@ export class OrchestratorCore {
 
     for (const j of stuckStarting) {
       if (j.runtime_name !== null) {
+        const rel = releaseRuntimeForJob(
+          this.sql,
+          j,
+          "bootstrap_failed",
+          now,
+          "Bootstrap Colab gagal / DO restart setelah create_runtime"
+        );
         this.sql.exec(
           `UPDATE jobs
            SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
                error_msg = 'Bootstrap Colab gagal / DO restart setelah create_runtime',
-               runtime_cleanup_state = 'pending_delete', next_cleanup_at = ?, tg_notify_pending = 1
+               runtime_cleanup_state = ?, next_cleanup_at = ?, tg_notify_pending = 1
            WHERE id = ?`,
           now,
-          now,
+          rel.cleanupState,
+          rel.nextCleanupAt,
           j.id
         );
         cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
@@ -937,13 +1252,15 @@ export class OrchestratorCore {
 
     for (const j of stuckCancelling) {
       if (j.runtime_name !== null) {
+        const rel = releaseRuntimeForJob(this.sql, j, "cancelled", now);
         this.sql.exec(
           `UPDATE jobs
            SET status = 'cancelled', finished_at = ?, job_secret_hash = NULL,
-               runtime_cleanup_state = 'pending_delete', next_cleanup_at = ?, tg_notify_pending = 1
+               runtime_cleanup_state = ?, next_cleanup_at = ?, tg_notify_pending = 1
            WHERE id = ?`,
           now,
-          now,
+          rel.cleanupState,
+          rel.nextCleanupAt,
           j.id
         );
       } else {
@@ -970,16 +1287,24 @@ export class OrchestratorCore {
     for (const j of running) {
       const started = j.started_at ?? j.created_at;
       if (now >= started + j.max_runtime_sec * 1000) {
+        const rel = releaseRuntimeForJob(
+          this.sql,
+          j,
+          "timed_out",
+          now,
+          "Melewati batas durasi maksimum (max_runtime_sec)"
+        );
         this.sql.exec(
           `UPDATE jobs
            SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
                error_msg = 'Melewati batas durasi maksimum (max_runtime_sec)',
-               runtime_cleanup_state = CASE WHEN runtime_name IS NOT NULL THEN 'pending_delete' ELSE runtime_cleanup_state END,
-               next_cleanup_at = CASE WHEN runtime_name IS NOT NULL THEN ? ELSE next_cleanup_at END,
+               runtime_cleanup_state = ?,
+               next_cleanup_at = ?,
                tg_notify_pending = 1
            WHERE id = ?`,
           now,
-          now,
+          rel.cleanupState,
+          rel.nextCleanupAt,
           j.id
         );
         cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
@@ -997,13 +1322,16 @@ export class OrchestratorCore {
 
       const listed = await this.colab.listRuntimes(tok.accessToken);
       if (listed.ok && j.runtime_name && !listed.runtimes.includes(j.runtime_name)) {
+        const rel = releaseRuntimeForJob(this.sql, j, "preempted", now);
         const upd = this.sql.exec(
           `UPDATE jobs
            SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
                error_msg = 'Colab runtime preempted / terputus',
-               runtime_cleanup_state = 'deleted', next_cleanup_at = NULL, tg_notify_pending = 1
+               runtime_cleanup_state = ?, next_cleanup_at = ?, tg_notify_pending = 1
            WHERE id = ? AND status = 'running'`,
           now,
+          rel.cleanupState,
+          rel.nextCleanupAt,
           j.id
         );
         if (upd.rowsWritten > 0) {
@@ -1017,30 +1345,467 @@ export class OrchestratorCore {
       if (tail) {
         appendJobLog(this.sql, j.id, "warn", `Watchdog tail: ${tail.slice(-600)}`, now);
       }
+      const timeoutErr = startupSilent
+        ? "Runner tidak mengirim heartbeat awal dalam 3 menit (crash/bootstrap gagal)"
+        : "Runner tidak mengirim heartbeat selama >10 menit (hung/OOM)";
+      const rel = releaseRuntimeForJob(this.sql, j, "timed_out", now, timeoutErr);
       const upd = this.sql.exec(
         `UPDATE jobs
          SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
              error_msg = ?,
-             runtime_cleanup_state = CASE WHEN runtime_name IS NOT NULL THEN 'pending_delete' ELSE runtime_cleanup_state END,
-             next_cleanup_at = CASE WHEN runtime_name IS NOT NULL THEN ? ELSE next_cleanup_at END,
+             runtime_cleanup_state = ?,
+             next_cleanup_at = ?,
              tg_notify_pending = 1
          WHERE id = ? AND status = 'running'`,
         now,
-        startupSilent
-          ? "Runner tidak mengirim heartbeat awal dalam 3 menit (crash/bootstrap gagal)"
-          : "Runner tidak mengirim heartbeat selama >10 menit (hung/OOM)",
-        now,
+        timeoutErr,
+        rel.cleanupState,
+        rel.nextCleanupAt,
         j.id
       );
       if (upd.rowsWritten > 0) {
         cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
       }
     }
+
+    // 4. Promote draining pooled runtimes to idle after grace period
+    this.sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'idle', drain_until_at = NULL
+       WHERE state = 'draining' AND COALESCE(drain_until_at, 0) <= ?`,
+      now
+    );
+
+    // 5. Periodic liveness verification for idle runtimes (detect silent Colab preemption)
+    const staleIdle = this.sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes
+         WHERE state = 'idle'
+           AND COALESCE(last_verified_at, acquired_at) + ? <= ?`,
+        IDLE_VERIFY_INTERVAL_MS,
+        now
+      )
+      .toArray();
+    if (staleIdle.length > 0 && probes < 2 && isGoogleAuthValid(this.sql)) {
+      const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+      if (tok.ok) {
+        probes++;
+        const listed = await this.colab.listRuntimes(tok.accessToken);
+        if (listed.ok) {
+          const allIdle = listActiveRuntimes(this.sql, ["idle"]);
+          for (const rt of allIdle) {
+            if (listed.runtimes.includes(rt.runtime_name)) {
+              this.sql.exec(
+                `UPDATE active_runtimes SET last_verified_at = ? WHERE runtime_name = ?`,
+                now,
+                rt.runtime_name
+              );
+            } else {
+              this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, rt.runtime_name);
+              closeRuntimeSession(this.sql, rt.runtime_name, "preempted_while_idle", now);
+              if (rt.locked === 1) {
+                const usedCu = estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, now, now);
+                const retryLockTok = createTgAction(this.sql, {
+                  action_type: "lock_gpu_select",
+                  payload: { gpu_profile: rt.gpu_profile },
+                  one_time: true,
+                  ttl_ms: 86_400_000,
+                  nowMs: now,
+                });
+                await this.tg.sendReply(
+                  `⚠️ <b>GPU ${rt.gpu_profile.toUpperCase()} Terputus oleh Google Colab</b>\n` +
+                    `Google Colab menutup GPU yang sedang dikunci. Hitungan kuota sudah berhenti.\n` +
+                    `• Lama menyala: ${formatDuration(rt.acquired_at, now)} (~${usedCu.toFixed(2)} CU)`,
+                  [[{ text: `🔒 Kunci ${rt.gpu_profile.toUpperCase()} Lagi`, callback_data: `a:${retryLockTok}` }]],
+                  { nowMs: now }
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 6. Locked check-in prompts ("Masih dipakai?") & unlocked Dead-Man's Switch
+    const currentIdle = listActiveRuntimes(this.sql, ["idle"]);
+    for (const rt of currentIdle) {
+      const usedCu = estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, now, now);
+      const durText = formatDuration(rt.acquired_at, now);
+
+      if (rt.locked === 1) {
+        if (rt.checkin_deadline_at !== null && now >= rt.checkin_deadline_at) {
+          this.sql.exec(
+            `UPDATE active_runtimes
+             SET state = 'pending_delete', locked = 0, next_cleanup_at = ?,
+                 checkin_prompted_at = NULL, checkin_deadline_at = NULL
+             WHERE runtime_name = ?`,
+            now,
+            rt.runtime_name
+          );
+          this.sql.exec(
+            `UPDATE runtime_sessions
+             SET release_reason = COALESCE(release_reason, 'locked_checkin_timeout')
+             WHERE runtime_name = ? AND released_at IS NULL`,
+            rt.runtime_name
+          );
+          await this.tg.sendReply(
+            `🔌 <b>GPU ${rt.gpu_profile.toUpperCase()} Dimatikan Otomatis</b>\n` +
+              `Tidak ada jawaban saat GPU menganggur, jadi GPU dimatikan supaya kuota Anda tidak habis sia-sia.\n` +
+              `• Total menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)`,
+            undefined,
+            { nowMs: now }
+          );
+          continue;
+        }
+
+        const intervalMs = getLockCheckinIntervalMs(rt.gpu_profile, this.env);
+        if (rt.checkin_prompted_at === null && now >= rt.last_active_at + intervalMs) {
+          const graceMs = getLockCheckinGraceMs(this.env);
+          const graceMin = Math.max(1, Math.round(graceMs / 60_000));
+          const idleMin = Math.max(1, Math.round((now - rt.last_active_at) / 60_000));
+          this.sql.exec(
+            `UPDATE active_runtimes
+             SET checkin_prompted_at = ?, checkin_deadline_at = ?
+             WHERE runtime_name = ?`,
+            now,
+            now + graceMs,
+            rt.runtime_name
+          );
+          const keepTok = createTgAction(this.sql, {
+            action_type: "lock_checkin_keep",
+            payload: { runtime_name: rt.runtime_name },
+            one_time: true,
+            ttl_ms: graceMs + 300_000,
+            nowMs: now,
+          });
+          const offTok = createTgAction(this.sql, {
+            action_type: "release_runtime_confirm",
+            payload: { runtime_name: rt.runtime_name },
+            one_time: true,
+            ttl_ms: graceMs + 300_000,
+            nowMs: now,
+          });
+          await this.tg.sendReply(
+            `🔔 <b>GPU ${rt.gpu_profile.toUpperCase()} Terkunci — Masih Dipakai?</b>\n` +
+              `GPU sudah menganggur <b>${idleMin} menit</b> (total menyala ${durText}, perkiraan ~${usedCu.toFixed(2)} CU).\n` +
+              `Jika tidak dijawab dalam <b>${graceMin} menit</b>, GPU akan dimatikan otomatis.`,
+            [
+              [
+                { text: "✅ Masih Dipakai", callback_data: `a:${keepTok}` },
+                { text: "🔌 Matikan GPU", callback_data: `a:${offTok}` },
+              ],
+            ],
+            { nowMs: now }
+          );
+        }
+        continue;
+      }
+
+      // Unlocked persistent runtime: Dead-Man's Switch (warn then auto-teardown)
+      const warnMs = getIdleWarnMs(rt.gpu_profile, this.env);
+      const ttlMs = getIdleTtlMs(rt.gpu_profile, this.env);
+      if (now >= rt.last_active_at + ttlMs) {
+        this.sql.exec(
+          `UPDATE active_runtimes
+           SET state = 'pending_delete', next_cleanup_at = ?
+           WHERE runtime_name = ?`,
+          now,
+          rt.runtime_name
+        );
+        this.sql.exec(
+          `UPDATE runtime_sessions
+           SET release_reason = COALESCE(release_reason, 'idle_ttl_timeout')
+           WHERE runtime_name = ? AND released_at IS NULL`,
+          rt.runtime_name
+        );
+        await this.tg.sendReply(
+          `🔌 <b>GPU ${rt.gpu_profile.toUpperCase()} Dimatikan Otomatis</b>\n` +
+            `GPU sudah terlalu lama menganggur tanpa pekerjaan baru.\n` +
+            `• Total menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)`,
+          undefined,
+          { nowMs: now }
+        );
+      } else if (rt.idle_warned_at === null && now >= rt.last_active_at + warnMs) {
+        const remainMin = Math.max(1, Math.round((rt.last_active_at + ttlMs - now) / 60_000));
+        this.sql.exec(
+          `UPDATE active_runtimes SET idle_warned_at = ? WHERE runtime_name = ?`,
+          now,
+          rt.runtime_name
+        );
+        const offTok = createTgAction(this.sql, {
+          action_type: "release_runtime_confirm",
+          payload: { runtime_name: rt.runtime_name },
+          one_time: true,
+          ttl_ms: ttlMs,
+          nowMs: now,
+        });
+        await this.tg.sendReply(
+          `⏳ <b>GPU ${rt.gpu_profile.toUpperCase()} Masih Menyala (Menganggur)</b>\n` +
+            `• Lama menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)\n` +
+            `• Akan dimatikan otomatis dalam ~<b>${remainMin} menit</b> jika tidak ada pekerjaan baru.`,
+          [[{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${offTok}` }]],
+          { nowMs: now }
+        );
+      }
+    }
+  }
+
+  private buildAlternativeGpuButtons(
+    availableProfiles: readonly GpuProfile[],
+    excludeProfile: GpuProfile,
+    nowMs: number
+  ): InlineButton[][] {
+    const gpuAlternatives = availableProfiles.filter(
+      (p) => profileToPool(p) === "gpu" && p !== excludeProfile && isLockableGpuProfile(p)
+    );
+    if (gpuAlternatives.length === 0) return [];
+    return [
+      gpuAlternatives.map((p) => {
+        const tok = createTgAction(this.sql, {
+          action_type: "lock_gpu_select",
+          payload: { gpu_profile: p },
+          one_time: true,
+          ttl_ms: 86_400_000,
+          nowMs,
+        });
+        return { text: `🔒 Kunci ${p.toUpperCase()}`, callback_data: `a:${tok}` };
+      }),
+    ];
+  }
+
+  private async alarmStepAcquireLockedRuntime(now: number): Promise<void> {
+    const req = getGpuLockRequest(this.sql);
+    if (!req || now < req.next_try_at || now < getProvisionCooldownUntil(this.sql)) return;
+
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+    if (!tok.ok) {
+      clearGpuLockRequest(this.sql);
+      if (tok.reason === "invalid_grant" || tok.reason === "not_connected") {
+        await this.maybeSendReauthAlert(
+          `OAuth diperlukan untuk menyalakan & mengunci GPU ${req.profile.toUpperCase()}`
+        );
+      } else {
+        await this.tg.sendReply(
+          `⚠️ Gagal menyalakan GPU ${req.profile.toUpperCase()} karena koneksi Google sementara bermasalah. Silakan coba /kunci_gpu lagi.`,
+          undefined,
+          { nowMs: now }
+        );
+      }
+      return;
+    }
+
+    const existing = getLiveGpuRuntime(this.sql);
+    if (existing) {
+      clearGpuLockRequest(this.sql);
+      if (existing.gpu_profile === req.profile) {
+        this.sql.exec(
+          `UPDATE active_runtimes
+           SET locked = 1, retention_mode = 'persistent', last_active_at = ?,
+               idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL
+           WHERE runtime_name = ?`,
+          now,
+          existing.runtime_name
+        );
+        this.sql.exec(
+          `UPDATE runtime_sessions SET locked = 1, retention_mode = 'persistent'
+           WHERE runtime_name = ? AND released_at IS NULL`,
+          existing.runtime_name
+        );
+        await this.tg.sendReply(
+          `🔒 <b>GPU ${req.profile.toUpperCase()} Terkunci untuk Anda!</b>`,
+          undefined,
+          { nowMs: now }
+        );
+      } else {
+        await this.tg.sendReply(
+          `⚠️ Saat ini sudah ada GPU <b>${existing.gpu_profile.toUpperCase()}</b> yang menyala. Matikan dulu lewat /lepas_gpu sebelum mengunci ${req.profile.toUpperCase()}.`,
+          undefined,
+          { nowMs: now }
+        );
+      }
+      return;
+    }
+
+    // Strict check: never silently downgrade user's chosen GPU profile!
+    const specRes = await this.colab.resolveRuntimeSpec(req.profile, tok.accessToken, this.sql, now);
+    if (!specRes.ok) {
+      clearGpuLockRequest(this.sql);
+      const altBtns = this.buildAlternativeGpuButtons(specRes.available_profiles, req.profile, now);
+      await this.tg.sendReply(
+        `⚠️ <b>GPU ${req.profile.toUpperCase()} sedang tidak tersedia di akun Colab Anda.</b>\n` +
+          `Saya tidak menggantinya diam-diam. Silakan pilih jenis GPU lain yang tersedia di bawah ini:`,
+        altBtns,
+        { nowMs: now }
+      );
+      return;
+    }
+
+    const created = await this.colab.createRuntime(tok.accessToken, specRes.spec, req.request_id);
+    if (!created.ok) {
+      if (created.authExpired) {
+        this.sql.exec(
+          `UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`,
+          now
+        );
+        clearGpuLockRequest(this.sql);
+        await this.maybeSendReauthAlert("OAuth kedaluwarsa saat menyalakan GPU terkunci");
+        return;
+      }
+      if (created.errorKind === "precondition" || created.errorKind === "rate_limited") {
+        const cd = setProvisionCooldown(this.sql, now);
+        if (req.attempts < 2) {
+          setGpuLockRequest(
+            this.sql,
+            { ...req, attempts: req.attempts + 1, next_try_at: cd.until },
+            now
+          );
+          return;
+        }
+      } else if (created.retryable && req.attempts < 1) {
+        setGpuLockRequest(
+          this.sql,
+          { ...req, attempts: req.attempts + 1, next_try_at: now + 10_000 },
+          now
+        );
+        return;
+      }
+
+      clearGpuLockRequest(this.sql);
+      const specs = await this.colab.listRuntimeSpecs(tok.accessToken, this.sql, { nowMs: now });
+      const altBtns = this.buildAlternativeGpuButtons(specs.available_profiles, req.profile, now);
+      const retryTok = createTgAction(this.sql, {
+        action_type: "lock_gpu_select",
+        payload: { gpu_profile: req.profile },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs: now,
+      });
+      await this.tg.sendReply(
+        `⚠️ <b>Belum berhasil menyalakan GPU ${req.profile.toUpperCase()} sekarang.</b>\n` +
+          `Slot dari Google Colab sedang penuh atau sibuk. Anda bisa coba lagi atau pilih jenis GPU lain:`,
+        [[{ text: `🔄 Coba ${req.profile.toUpperCase()} Lagi`, callback_data: `a:${retryTok}` }], ...altBtns],
+        { nowMs: now }
+      );
+      return;
+    }
+
+    clearProvisionCooldown(this.sql);
+
+    // Check if user cancelled the lock while createRuntime was in-flight
+    const stillPending = getGpuLockRequest(this.sql);
+    if (!stillPending || stillPending.request_id !== req.request_id) {
+      await this.colab.deleteRuntime(tok.accessToken, created.runtimeName);
+      return;
+    }
+
+    this.tx(() => {
+      registerActiveRuntime(this.sql, {
+        runtime_name: created.runtimeName,
+        gpu_profile: req.profile,
+        pool: "gpu",
+        state: "idle",
+        current_job_id: null,
+        retention_mode: "persistent",
+        locked: 1,
+        nowMs: now,
+      });
+      clearGpuLockRequest(this.sql);
+    });
+
+    const intervalMin = Math.round(getLockCheckinIntervalMs(req.profile, this.env) / 60_000);
+    const releaseTok = createTgAction(this.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: created.runtimeName },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs: now,
+    });
+    await this.tg.sendReply(
+      `🔒 <b>GPU ${req.profile.toUpperCase()} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
+        `• Semua pekerjaan Anda berikutnya akan langsung berjalan tanpa menunggu lama.\n` +
+        `• GPU tidak akan mati otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
+        `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?" sebagai pengaman kuota.`,
+      [[{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${releaseTok}` }]],
+      { nowMs: now }
+    );
+  }
+
+  private async ensureJobDriveFolders(
+    accessToken: string,
+    job: JobRow,
+    now: number
+  ): Promise<
+    | {
+        ok: true;
+        folders: Awaited<ReturnType<DriveClient["ensureDriveFolders"]>>;
+        outFolderId: string;
+        outFolderUrl: string | null;
+      }
+    | { ok: false; err: unknown }
+  > {
+    try {
+      const folders = await this.drive.ensureDriveFolders(accessToken, now);
+      let outFolderId = job.drive_output_folder_id;
+      let outFolderUrl = job.drive_output_url;
+      if (!outFolderId) {
+        const created = await this.drive.createJobOutputFolder(
+          accessToken,
+          job.drive_output_folder,
+          now
+        );
+        outFolderId = created.id;
+        outFolderUrl = created.url;
+        this.sql.exec(
+          `UPDATE jobs SET drive_output_folder_id = ?, drive_output_url = ? WHERE id = ?`,
+          outFolderId,
+          outFolderUrl,
+          job.id
+        );
+      }
+      return { ok: true, folders, outFolderId, outFolderUrl };
+    } catch (err) {
+      return { ok: false, err };
+    }
   }
 
   private async alarmStepProvisionOne(now: number): Promise<void> {
     const job = pickNextEligibleJob(this.sql, now, this.getCaps());
     if (!job) return;
+
+    const prefs = getComputePrefs(this.sql);
+    const fallbackPolicy = extractJobFallbackPolicy(job.params_json, prefs.fallback_policy);
+    const retentionMode = extractJobRetentionMode(
+      job.params_json,
+      job.gpu_profile,
+      prefs.retention_mode
+    );
+    const reusable = pickReusableRuntime(this.sql, job, fallbackPolicy, now);
+
+    // If no reusable runtime is available and pool is at cap because of an unlocked idle runtime,
+    // evict that incompatible unlocked idle runtime first so the next tick provisions cleanly.
+    if (!reusable) {
+      if (now < getProvisionCooldownUntil(this.sql)) return;
+      const occ = getPoolOccupancy(this.sql);
+      if (occ[job.pool] >= this.getCaps()[job.pool]) {
+        const evictable = findEvictableUnlockedIdleRuntime(this.sql, job.pool);
+        if (evictable) {
+          this.sql.exec(
+            `UPDATE active_runtimes
+             SET state = 'pending_delete', next_cleanup_at = ?, drain_until_at = NULL
+             WHERE runtime_name = ?`,
+            now,
+            evictable.runtime_name
+          );
+          this.sql.exec(
+            `UPDATE runtime_sessions
+             SET release_reason = COALESCE(release_reason, 'evicted_for_queued_job')
+             WHERE runtime_name = ? AND released_at IS NULL`,
+            evictable.runtime_name
+          );
+        }
+        return;
+      }
+    }
 
     const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
     if (!tok.ok) {
@@ -1059,48 +1824,197 @@ export class OrchestratorCore {
     // Resolve $PREV_OUTPUT or drive.google.com URL before provisioning
     const resolvedInput = resolveStageDriveInput(this.sql, job);
 
-    // Ensure Drive folders + create job output folder if NULL (reused on checkpoint resume!)
-    let folders;
-    let outFolderId = job.drive_output_folder_id;
-    let outFolderUrl = job.drive_output_url;
+    let parsedParams: Record<string, unknown> = {};
     try {
-      folders = await this.drive.ensureDriveFolders(tok.accessToken, now);
-      if (!outFolderId) {
-        const created = await this.drive.createJobOutputFolder(
-          tok.accessToken,
-          job.drive_output_folder,
+      parsedParams = JSON.parse(job.params_json) as Record<string, unknown>;
+    } catch {
+      parsedParams = {};
+    }
+
+    const makeBootstrap = (
+      rawJobSecret: string,
+      folders: Awaited<ReturnType<DriveClient["ensureDriveFolders"]>>,
+      outFolderId: string
+    ) =>
+      buildBootstrapPython(
+        {
+          job_id: job.id,
+          job_secret: rawJobSecret,
+          worker_base_url: this.getBaseUrl(),
+          recipe: job.recipe,
+          params: parsedParams,
+          drive_input: resolvedInput,
+          drive_folder_ids: {
+            ...folders,
+            job_output: outFolderId,
+          },
+          resume_from_checkpoint: job.resume_from_checkpoint === 1,
+          max_runtime_sec: job.max_runtime_sec,
+          cache_hf_to_drive: this.env.CACHE_HF_TO_DRIVE !== "false",
+          recipe_repo_raw_url: this.env.RECIPE_REPO_RAW_URL,
+          ...(this.env.SENTRY_COLAB_DSN?.trim()
+            ? { sentry_dsn: this.env.SENTRY_COLAB_DSN.trim() }
+            : {}),
+        },
+        {
+          recipeRepoRawUrl: this.env.RECIPE_REPO_RAW_URL,
+          githubToken: this.env.GITHUB_TOKEN,
+        }
+      );
+
+    // BRANCH A: Fast reuse of an idle/drained runtime from the persistent pool (0 create_runtime calls!)
+    if (reusable) {
+      const driveRes = await this.ensureJobDriveFolders(tok.accessToken, job, now);
+      if (!driveRes.ok) {
+        reportWorkerError(driveRes.err, {
+          job_id: job.id,
+          recipe: job.recipe,
+          stage: "ensure_drive_folders",
+        });
+        this.sql.exec(
+          `UPDATE jobs SET next_provision_at = ?, progress_msg = ? WHERE id = ?`,
+          now + 30_000,
+          `Menunggu Google Drive siap: ${String(driveRes.err).slice(0, 120)}`,
+          job.id
+        );
+        return;
+      }
+
+      const rawJobSecret = randomHex(32);
+      const jobSecretHash = await sha256Hex(rawJobSecret);
+      const nextAttempt = job.provision_attempts + 1;
+
+      const claimed = this.tx(() => {
+        const rtUpd = this.sql.exec(
+          `UPDATE active_runtimes
+           SET state = 'busy', current_job_id = ?, last_active_at = ?,
+               idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+               drain_until_at = NULL
+           WHERE runtime_name = ?
+             AND (state = 'idle' OR (state = 'draining' AND COALESCE(drain_until_at, 0) <= ?))`,
+          job.id,
+          now,
+          reusable.runtime_name,
           now
         );
-        outFolderId = created.id;
-        outFolderUrl = created.url;
+        if (rtUpd.rowsWritten === 0) return false;
+
+        const jobUpd = this.sql.exec(
+          `UPDATE jobs
+           SET status = 'starting', provision_started_at = ?, provision_attempts = ?,
+               next_provision_at = NULL, runtime_name = ?, runtime_cleanup_state = 'active',
+               job_secret_hash = ?, progress_msg = 'Memakai ulang GPU yang sudah siap...'
+           WHERE id = ? AND status = 'queued'`,
+          now,
+          nextAttempt,
+          reusable.runtime_name,
+          jobSecretHash,
+          job.id
+        );
+        if (jobUpd.rowsWritten === 0) {
+          this.sql.exec(
+            `UPDATE active_runtimes
+             SET state = 'idle', current_job_id = NULL
+             WHERE runtime_name = ? AND current_job_id = ?`,
+            reusable.runtime_name,
+            job.id
+          );
+          return false;
+        }
+        return true;
+      });
+      if (!claimed) return;
+
+      const execRes = await this.colab.executeCode(
+        tok.accessToken,
+        reusable.runtime_name,
+        makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
+        20_000
+      );
+
+      if (!execRes.ok && execRes.notFound) {
+        // Preempted while idle: drop stale runtime row and re-queue job for fresh VM creation
+        this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, reusable.runtime_name);
+        closeRuntimeSession(this.sql, reusable.runtime_name, "preempted_on_reuse", now);
         this.sql.exec(
-          `UPDATE jobs SET drive_output_folder_id = ?, drive_output_url = ? WHERE id = ?`,
-          outFolderId,
-          outFolderUrl,
+          `UPDATE jobs
+           SET status = 'queued', runtime_name = NULL, runtime_cleanup_state = 'none',
+               job_secret_hash = NULL, next_provision_at = ?,
+               progress_msg = 'GPU lama terputus, menyiapkan yang baru...'
+           WHERE id = ? AND status = 'starting'`,
+          now + 1000,
+          job.id
+        );
+        appendJobLog(
+          this.sql,
+          job.id,
+          "warn",
+          `Runtime reuse ${reusable.runtime_name} not_found (preempted); antri ulang`,
+          now
+        );
+        return;
+      }
+
+      const bootstrapSucceeded = execRes.ok && execRes.output.includes("BOOTSTRAP_OK");
+      if (!bootstrapSucceeded) {
+        const detail = execRes.ok
+          ? `Bootstrap Python error: ${execRes.output.slice(0, 450)}`
+          : `Bootstrap execute_code gagal: ${execRes.error ?? "unknown"}`;
+        const rel = releaseRuntimeForJob(
+          this.sql,
+          { id: job.id, runtime_name: reusable.runtime_name },
+          "bootstrap_failed",
+          now,
+          detail
+        );
+        const failExec = this.sql.exec(
+          `UPDATE jobs
+           SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
+               error_msg = ?, runtime_cleanup_state = ?, next_cleanup_at = ?,
+               tg_notify_pending = 1
+           WHERE id = ? AND status = 'starting'`,
+          now,
+          detail.slice(0, 500),
+          rel.cleanupState,
+          rel.nextCleanupAt,
+          job.id
+        );
+        if (failExec.rowsWritten > 0) {
+          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+          appendJobLog(this.sql, job.id, "error", detail.slice(0, 1000), now);
+        }
+        return;
+      }
+
+      const startedUpd = this.sql.exec(
+        `UPDATE jobs
+         SET status = 'running', started_at = ?, progress_msg = 'Menjalankan Colab runner...', tg_notify_pending = 0
+         WHERE id = ? AND status = 'starting'`,
+        now,
+        job.id
+      );
+      if (startedUpd.rowsWritten === 0) return;
+      appendJobLog(
+        this.sql,
+        job.id,
+        "info",
+        `Runtime ${reusable.runtime_name} dipakai ulang (${reusable.gpu_profile}), bootstrap terkirim`,
+        now
+      );
+
+      const freshRow = this.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();
+      const tgRes = await this.tg.upsertJobCard(freshRow, now);
+      if (!tgRes.ok) {
+        this.sql.exec(
+          `UPDATE jobs SET tg_notify_pending = 1, tg_notify_attempts = 1, next_tg_notify_at = ? WHERE id = ?`,
+          now + tgBackoffMs(1),
           job.id
         );
       }
-    } catch (err) {
-      this.sql.exec(
-        `UPDATE jobs SET next_provision_at = ?, progress_msg = ? WHERE id = ?`,
-        now + 30_000,
-        `Menunggu Google Drive siap: ${String(err).slice(0, 120)}`,
-        job.id
-      );
       return;
     }
 
-    // Resolve Colab runtime spec (with optional automatic step-down fallback)
-    let jobParamsForFallback: Record<string, unknown> = {};
-    try {
-      jobParamsForFallback = JSON.parse(job.params_json) as Record<string, unknown>;
-    } catch {
-      jobParamsForFallback = {};
-    }
-    const fallbackPolicy = extractJobFallbackPolicy(
-      job.params_json,
-      getComputePrefs(this.sql).fallback_policy
-    );
+    // BRANCH B: Resolve Colab runtime spec & allocate new VM via create_runtime
     const specRes = await this.colab.resolveRuntimeSpec(job.gpu_profile, tok.accessToken, this.sql, now);
     if (!specRes.ok) {
       const nextProfile = getNextFallbackProfile(
@@ -1108,7 +2022,7 @@ export class OrchestratorCore {
         job.recipe,
         fallbackPolicy,
         specRes.available_profiles,
-        jobParamsForFallback
+        parsedParams
       );
       if (nextProfile) {
         const msg = `⚠️ ${job.gpu_profile.toUpperCase()} tidak tersedia → fallback otomatis ke ${nextProfile.toUpperCase()}...`;
@@ -1133,7 +2047,7 @@ export class OrchestratorCore {
         );
         return;
       }
-      const hint = getFallbackExhaustedHint(job.recipe, jobParamsForFallback);
+      const hint = getFallbackExhaustedHint(job.recipe, parsedParams);
       const errMsg = hint ? `${specRes.message} ${hint}` : specRes.message;
       this.sql.exec(
         `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ?`,
@@ -1163,6 +2077,12 @@ export class OrchestratorCore {
 
     const created = await this.colab.createRuntime(tok.accessToken, specRes.spec, job.request_id);
     if (!created.ok) {
+      if (created.message.includes("412") || created.message.toUpperCase().includes("PRECONDITION")) {
+        const listed = await this.colab.listRuntimes(tok.accessToken).catch(() => null);
+        const snap = listed && listed.ok ? listed.runtimes.join(", ") || "(empty)" : "unavailable";
+        appendJobLog(this.sql, job.id, "warn", `Snapshot list_runtimes saat 412: ${snap}`, now);
+      }
+
       // CRITICAL RACE CHECK: re-read status before writing retry/failed state so a concurrent cancel is NEVER resurrected!
       const cur = this.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();
       if (cur.status === "cancelling" || cur.status === "cancelled") {
@@ -1180,13 +2100,51 @@ export class OrchestratorCore {
         job.recipe,
         fallbackPolicy,
         undefined,
-        jobParamsForFallback
+        parsedParams
       );
-      const maxRetriesOnCurrent = fallbackProfile ? 2 : 3;
+      const isAccountThrottle =
+        created.errorKind === "precondition" || created.errorKind === "rate_limited";
+      const maxRetriesOnCurrent = isAccountThrottle ? 4 : fallbackProfile ? 2 : 3;
       if (created.authExpired) {
         this.sql.exec(`UPDATE oauth_tokens SET auth_state = 'expired', updated_at = ? WHERE provider = 'google'`, now);
         this.sql.exec(`UPDATE jobs SET status = 'awaiting_auth', tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`, job.id);
         await this.maybeSendReauthAlert("OAuth kedaluwarsa saat create_runtime");
+      } else if (isAccountThrottle) {
+        const cd = setProvisionCooldown(this.sql, now);
+        if (nextAttempt < maxRetriesOnCurrent) {
+          const delaySec = Math.round(cd.delayMs / 1000);
+          this.sql.exec(
+            `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
+            cd.until,
+            `Colab 412/429 cooldown ${delaySec}d, mencoba ulang ${job.gpu_profile.toUpperCase()}...`,
+            job.id
+          );
+          appendJobLog(
+            this.sql,
+            job.id,
+            "warn",
+            `Global provision cooldown ${delaySec}s (streak=${cd.streak}, attempt ${nextAttempt}/${maxRetriesOnCurrent}) pada ${job.gpu_profile}: ${created.message.slice(0, 300)}`,
+            now
+          );
+        } else {
+          const failErr = `Colab menolak provisioning (HTTP 412/429 account cooldown/concurrency limit) pada ${job.gpu_profile.toUpperCase()} setelah ${nextAttempt} percobaan: ${created.message.slice(0, 350)}`;
+          const failedUpd = this.sql.exec(
+            `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
+            now,
+            failErr.slice(0, 600),
+            job.id
+          );
+          appendJobLog(
+            this.sql,
+            job.id,
+            "error",
+            `Provision gagal permanen (${job.gpu_profile}, account throttle): ${failErr.slice(0, 480)}`,
+            now
+          );
+          if (failedUpd.rowsWritten > 0) {
+            cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+          }
+        }
       } else if (created.retryable && nextAttempt < maxRetriesOnCurrent) {
         this.sql.exec(
           `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
@@ -1223,7 +2181,7 @@ export class OrchestratorCore {
           now
         );
       } else {
-        const hint = getFallbackExhaustedHint(job.recipe, jobParamsForFallback);
+        const hint = getFallbackExhaustedHint(job.recipe, parsedParams);
         const failErr = hint ? `${created.message.slice(0, 320)} ${hint}` : created.message.slice(0, 500);
         const failedUpd = this.sql.exec(
           `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
@@ -1246,6 +2204,7 @@ export class OrchestratorCore {
     }
 
     const runtimeName = created.runtimeName;
+    clearProvisionCooldown(this.sql);
 
     // CRITICAL RACE CHECK: synchronously re-read status right after createRuntime resolves!
     const afterCreate = this.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, job.id).one();
@@ -1272,63 +2231,98 @@ export class OrchestratorCore {
       return;
     }
 
-    // Generate raw 32-byte job_secret ONLY here in memory; commit SHA-256 hash before execute_code
-    const rawJobSecret = randomHex(32);
-    const jobSecretHash = await sha256Hex(rawJobSecret);
-    this.sql.exec(
-      `UPDATE jobs
-       SET runtime_name = ?, runtime_cleanup_state = 'active', job_secret_hash = ?
-       WHERE id = ?`,
-      runtimeName,
-      jobSecretHash,
-      job.id
-    );
-
-    let parsedParams: Record<string, unknown> = {};
-    try {
-      parsedParams = JSON.parse(job.params_json) as Record<string, unknown>;
-    } catch {
-      parsedParams = {};
+    // Create Drive output folder ONLY after createRuntime succeeds (prevents orphaned empty folders on provision failure!)
+    const driveRes = await this.ensureJobDriveFolders(tok.accessToken, job, now);
+    if (!driveRes.ok) {
+      reportWorkerError(driveRes.err, {
+        job_id: job.id,
+        recipe: job.recipe,
+        stage: "ensure_drive_folders",
+      });
+      this.tx(() => {
+        const isEphemeral = retentionMode === "ephemeral";
+        registerActiveRuntime(this.sql, {
+          runtime_name: runtimeName,
+          gpu_profile: job.gpu_profile,
+          pool: job.pool,
+          state: isEphemeral ? "pending_delete" : "idle",
+          current_job_id: null,
+          retention_mode: retentionMode,
+          locked: 0,
+          nowMs: now,
+        });
+        if (isEphemeral) {
+          this.sql.exec(
+            `UPDATE active_runtimes SET next_cleanup_at = ? WHERE runtime_name = ?`,
+            now,
+            runtimeName
+          );
+        }
+        this.sql.exec(
+          `UPDATE jobs
+           SET status = 'queued', runtime_name = NULL, runtime_cleanup_state = 'none',
+               job_secret_hash = NULL, next_provision_at = ?, progress_msg = ?
+           WHERE id = ? AND status = 'starting'`,
+          now + 30_000,
+          `Menunggu Google Drive siap: ${String(driveRes.err).slice(0, 120)}`,
+          job.id
+        );
+      });
+      return;
     }
 
-    const bootstrapCode = buildBootstrapPython(
-      {
-        job_id: job.id,
-        job_secret: rawJobSecret,
-        worker_base_url: this.getBaseUrl(),
-        recipe: job.recipe,
-        params: parsedParams,
-        drive_input: resolvedInput,
-        drive_folder_ids: {
-          ...folders,
-          job_output: outFolderId,
-        },
-        resume_from_checkpoint: job.resume_from_checkpoint === 1,
-        max_runtime_sec: job.max_runtime_sec,
-        cache_hf_to_drive: this.env.CACHE_HF_TO_DRIVE !== "false",
-        recipe_repo_raw_url: this.env.RECIPE_REPO_RAW_URL,
-      },
-      {
-        recipeRepoRawUrl: this.env.RECIPE_REPO_RAW_URL,
-        githubToken: this.env.GITHUB_TOKEN,
-      }
-    );
+    // Generate raw 32-byte job_secret ONLY here in memory; commit SHA-256 hash & register runtime in pool before execute_code
+    const rawJobSecret = randomHex(32);
+    const jobSecretHash = await sha256Hex(rawJobSecret);
+    this.tx(() => {
+      registerActiveRuntime(this.sql, {
+        runtime_name: runtimeName,
+        gpu_profile: job.gpu_profile,
+        pool: job.pool,
+        state: "busy",
+        current_job_id: job.id,
+        retention_mode: retentionMode,
+        locked: 0,
+        nowMs: now,
+      });
+      this.sql.exec(
+        `UPDATE jobs
+         SET runtime_name = ?, runtime_cleanup_state = 'active', job_secret_hash = ?
+         WHERE id = ?`,
+        runtimeName,
+        jobSecretHash,
+        job.id
+      );
+    });
 
-    const execRes = await this.colab.executeCode(tok.accessToken, runtimeName, bootstrapCode, 20_000);
+    const execRes = await this.colab.executeCode(
+      tok.accessToken,
+      runtimeName,
+      makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
+      20_000
+    );
     const bootstrapSucceeded = execRes.ok && execRes.output.includes("BOOTSTRAP_OK");
     if (!bootstrapSucceeded) {
       const detail = execRes.ok
         ? `Bootstrap Python error: ${execRes.output.slice(0, 450)}`
         : `Bootstrap execute_code gagal: ${execRes.error ?? "unknown"}`;
+      const rel = releaseRuntimeForJob(
+        this.sql,
+        { id: job.id, runtime_name: runtimeName },
+        "bootstrap_failed",
+        now,
+        detail
+      );
       const failExec = this.sql.exec(
         `UPDATE jobs
          SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
-             error_msg = ?, runtime_cleanup_state = 'pending_delete', next_cleanup_at = ?,
+             error_msg = ?, runtime_cleanup_state = ?, next_cleanup_at = ?,
              tg_notify_pending = 1
          WHERE id = ? AND status = 'starting'`,
         now,
         detail.slice(0, 500),
-        now,
+        rel.cleanupState,
+        rel.nextCleanupAt,
         job.id
       );
       if (failExec.rowsWritten > 0) {

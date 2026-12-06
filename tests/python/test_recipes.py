@@ -173,6 +173,192 @@ class TestWave1Recipes(unittest.TestCase):
             os.environ.pop("JOB_SECRET", None)
             os.environ.pop("TELEGRAM_BOT_TOKEN", None)
 
+    def test_e01_ocr_pins_transformers_v4_propagates_attribute_error_and_runs_script_file(self):
+        import subprocess
+        from unittest import mock
+        import ocr_pdf_to_drive
+        import uv_env
+
+        ocr_constraints = (REPO_ROOT / "recipes" / "constraints" / "ocr.txt").read_text(encoding="utf-8")
+        self.assertIn("transformers", ocr_constraints)
+        self.assertIn("<5.0.0", ocr_constraints)
+
+        # Surya AttributeError inside FoundationPredictor must NOT be masked as ModuleNotFoundError
+        fake_site = self.tmp_path / "broken_surya"
+        (fake_site / "PIL").mkdir(parents=True)
+        (fake_site / "PIL" / "__init__.py").write_text("class Image: pass\n", encoding="utf-8")
+        (fake_site / "surya").mkdir(parents=True)
+        (fake_site / "surya" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "surya" / "foundation.py").write_text(
+            "class FoundationPredictor:\n"
+            "    def __init__(self):\n"
+            "        raise AttributeError(\"'SuryaDecoderConfig' object has no attribute 'pad_token_id'\")\n",
+            encoding="utf-8",
+        )
+        (fake_site / "surya" / "detection.py").write_text("class DetectionPredictor: pass\n", encoding="utf-8")
+        (fake_site / "surya" / "recognition.py").write_text(
+            "class RecognitionPredictor:\n    def __init__(self, foundation_predictor): pass\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        worker_path = self.tmp_path / "check_surya_err.py"
+        worker_path.write_text(ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT, encoding="utf-8")
+        # Create dummy image if PIL exists, otherwise check load_surya directly via python -c
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, inspect; sys.path.insert(0, sys.argv[1]); "
+                "txt = open(sys.argv[2], encoding='utf-8').read(); "
+                "fn_src = 'def load_surya():' + txt.split('def load_surya():', 1)[1].split('\\n\\ndef ', 1)[0]; "
+                "ns = {'inspect': inspect}; exec(fn_src, ns); ns['load_surya']()",
+                str(fake_site),
+                str(worker_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertIn("AttributeError", probe.stderr)
+        self.assertIn("pad_token_id", probe.stderr)
+        self.assertNotIn("surya.ocr", probe.stderr)
+
+        # ocr_pdf_to_drive.run writes .py file (not -c) and surfaces stderr tail on failure
+        ctx, _, _ = make_ctx(self.tmp_path / "ocr_run", params={"engine": "surya"})
+        (ctx.input_dir / "page1.png").write_bytes(b"PNG")
+        seen_cmds = []
+
+        def fake_ocr_subproc(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=1, stdout="", stderr="Traceback...\nAttributeError: pad_token_id")
+
+        with (
+            mock.patch.object(ocr_pdf_to_drive, "ensure_recipe_venv", return_value=Path("/fake/py")),
+            mock.patch.object(ocr_pdf_to_drive.subprocess, "run", side_effect=fake_ocr_subproc),
+        ):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                ocr_pdf_to_drive.run(ctx)
+
+        self.assertNotIn("-c", seen_cmds[0])
+        self.assertTrue(seen_cmds[0][1].endswith("run_surya_ocr.py"))
+        self.assertIn("pad_token_id", str(err_ctx.exception))
+
+        # uv_env strips UV_SYSTEM_PYTHON before invoking uv
+        seen_envs = []
+
+        def fake_uv_run(cmd, **kwargs):
+            seen_envs.append(kwargs.get("env"))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        os.environ["UV_SYSTEM_PYTHON"] = "1"
+        try:
+            with (
+                mock.patch.object(uv_env, "ensure_uv_installed", return_value="/usr/bin/uv"),
+                mock.patch.object(uv_env.subprocess, "run", side_effect=fake_uv_run),
+            ):
+                uv_env.ensure_recipe_venv(
+                    "test_uv_strip",
+                    packages=["pillow"],
+                    venv_root=self.tmp_path / "venvs",
+                )
+            self.assertTrue(all(e is not None and "UV_SYSTEM_PYTHON" not in e for e in seen_envs))
+        finally:
+            os.environ.pop("UV_SYSTEM_PYTHON", None)
+
+    def test_e04_shamela_openiti_fails_fast_on_empty_input_and_zero_records(self):
+        import shamela_bulk_export
+
+        ctx_empty, _, _ = make_ctx(
+            self.tmp_path / "openiti_empty",
+            params={"source": "openiti", "book_ids": ["0310Tabari.Tarikh"]},
+        )
+        with self.assertRaises(FileNotFoundError):
+            shamela_bulk_export.run(ctx_empty)
+
+        ctx_zero, _, _ = make_ctx(
+            self.tmp_path / "openiti_zero",
+            params={"source": "openiti"},
+        )
+        (ctx_zero.input_dir / "random.bin").write_bytes(b"\x00\x01\x02")
+        with self.assertRaises(RuntimeError) as err_ctx:
+            shamela_bulk_export.run(ctx_zero)
+        self.assertIn("0 record", str(err_ctx.exception))
+
+    def test_e06_download_to_drive_uses_deno_and_falls_back_to_web_embedded(self):
+        from unittest import mock
+        import download_to_drive
+
+        ctx, saved_cp, _ = make_ctx(
+            self.tmp_path / "yt_fallback",
+            params={
+                "urls": ["https://www.youtube.com/watch?v=Ms_l8Ydv3Wg"],
+                "mode": "video",
+                "cookies_drive_id": "inbox/cookies.txt",
+                "extract_metadata": False,
+            },
+        )
+        ctx.drive_io.resolve_and_download_input = lambda d_in, dst: [
+            (dst.mkdir(parents=True, exist_ok=True) or (dst / "cookies.txt")).write_text("# cookie\n", encoding="utf-8")
+            and (dst / "cookies.txt")
+        ]
+
+        seen_cmds = []
+
+        def fake_yt_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            if len(seen_cmds) == 1:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: [youtube] Ms_l8Ydv3Wg: Requested format is not available. The provided YouTube account cookies are no longer valid.",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(download_to_drive, "ensure_recipe_venv", return_value=Path("/fake/py")),
+            mock.patch.object(download_to_drive, "ensure_deno_runtime", return_value="/tmp/deno/deno"),
+            mock.patch.object(download_to_drive.subprocess, "run", side_effect=fake_yt_run),
+        ):
+            download_to_drive.run(ctx)
+
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("deno:/tmp/deno/deno", seen_cmds[0])
+        self.assertIn("youtube:player_client=web_embedded", seen_cmds[1])
+        self.assertNotIn("--cookies", seen_cmds[1])
+        self.assertEqual(saved_cp["completed_urls"], ["https://www.youtube.com/watch?v=Ms_l8Ydv3Wg"])
+
+    def test_e07_meja_a_filters_camel_pseudo_roots_and_pins_transformers(self):
+        from unittest import mock
+        import lab_morphology_semantics as meja_a
+
+        c_txt = (REPO_ROOT / "recipes" / "constraints" / "lab_morphology_semantics.txt").read_text(encoding="utf-8")
+        self.assertIn("transformers", c_txt)
+        self.assertIn("<5.0.0", c_txt)
+
+        for bad in ("PUNC", "O", "NTWS", "ntws", "DIGIT", "FOREIGN", "NA", "123", "...", ""):
+            self.assertFalse(meja_a.is_valid_arabic_root(bad), f"Expected pseudo-root rejected: {bad}")
+        for good in ("عقل", "كتب", "عل#", "ق.و.ل"):
+            self.assertTrue(meja_a.is_valid_arabic_root(good), f"Expected Arabic root accepted: {good}")
+
+        # Failing worker stage surfaces stderr tail instead of bare CalledProcessError
+        ctx, _, _ = make_ctx(self.tmp_path / "meja_a_err", params={"mode": "morphology", "disambiguator": "mle"})
+        (ctx.input_dir / "sample.txt").write_text("باب في العلم والعمل", encoding="utf-8")
+
+        with (
+            mock.patch.object(meja_a, "ensure_recipe_venv", return_value=Path("/fake/py")),
+            mock.patch.object(
+                meja_a.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=1, stdout="", stderr="RuntimeError: VRAM OOM in Meja A"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                meja_a.run(ctx)
+        self.assertIn("VRAM OOM in Meja A", str(err_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,8 @@ import { isTerminalStatus, profileToPool } from "../types";
 import { randomBase62 } from "../utils/crypto";
 import { computeStageNeedsHfToken, type StageSubmitInput } from "../recipes/validator";
 import { cascadeBlockedByFailure, unblockDownstreamStages } from "./pipeline";
-import { appendJobLog } from "./schema";
+import { clearGpuLockRequest, releaseRuntimeForJob } from "./runtime_pool";
+import { appendJobLog, truncateHeadTail } from "./schema";
 import { isGoogleAuthValid } from "./scheduler";
 
 export { cascadeBlockedByFailure };
@@ -124,7 +125,7 @@ export function enqueueSubmission(
 
       const outputFolder = s.output_subpath
         ? `Colab-Hub/outputs/${s.output_subpath.replace(/^\/+|\/+$/g, "")}`
-        : `Colab-Hub/outputs/${datePrefix}_${slugify(s.name)}_${shortId.slice(0, 6)}`;
+        : `Colab-Hub/outputs/${datePrefix}_${slugify(s.name)}_${shortId}`;
 
       const status = i === 0 && !authValid ? "awaiting_auth" : "queued";
       const progressMsg =
@@ -186,7 +187,8 @@ export function cancelJobState(
   sql: SqlStorageLike,
   tx: TxRunner,
   jobId: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: { forceDeleteRuntime?: boolean }
 ): CancelResult {
   return tx(() => {
     const rows = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).toArray();
@@ -217,18 +219,30 @@ export function cancelJobState(
       job.status === "running" ||
       (job.status === "starting" && job.runtime_name !== null)
     ) {
+      const rel = releaseRuntimeForJob(
+        sql,
+        job,
+        opts?.forceDeleteRuntime ? "stop_all" : "cancelled",
+        nowMs
+      );
+      const msg =
+        rel.cleanupState === "released_to_pool"
+          ? "Dibatalkan — GPU tetap menyala (siap pakai)"
+          : "Dibatalkan — mematikan runtime Colab...";
       sql.exec(
         `UPDATE jobs
          SET status = 'cancelled',
              finished_at = ?,
              job_secret_hash = NULL,
-             runtime_cleanup_state = 'pending_delete',
+             runtime_cleanup_state = ?,
              next_cleanup_at = ?,
-             progress_msg = 'Dibatalkan — mematikan runtime Colab...',
+             progress_msg = ?,
              tg_notify_pending = 1
          WHERE id = ?`,
         nowMs,
-        nowMs,
+        rel.cleanupState,
+        rel.nextCleanupAt,
+        msg,
         jobId
       );
     } else if (job.status === "starting" && job.runtime_name === null) {
@@ -255,8 +269,14 @@ export function stopAllJobsState(
   sql: SqlStorageLike,
   tx: TxRunner,
   nowMs = Date.now()
-): { cancelled_count: number; blocked_downstream_count: number } {
+): {
+  cancelled_count: number;
+  blocked_downstream_count: number;
+  released_runtimes_count: number;
+} {
   return tx(() => {
+    clearGpuLockRequest(sql);
+
     // Process in ascending stage_index order so cancelling root/active stage blocks never-started downstream stages cleanly
     const targets = sql
       .exec<JobRow>(
@@ -296,18 +316,20 @@ export function stopAllJobsState(
         current.status === "running" ||
         (current.status === "starting" && current.runtime_name !== null)
       ) {
+        const rel = releaseRuntimeForJob(sql, current, "stop_all", nowMs);
         sql.exec(
           `UPDATE jobs
            SET status = 'cancelled',
                finished_at = ?,
                job_secret_hash = NULL,
-               runtime_cleanup_state = 'pending_delete',
+               runtime_cleanup_state = ?,
                next_cleanup_at = ?,
                progress_msg = 'Dihentikan via STOP ALL GPUs — mematikan runtime...',
                tg_notify_pending = 1
            WHERE id = ?`,
           nowMs,
-          nowMs,
+          rel.cleanupState,
+          rel.nextCleanupAt,
           current.id
         );
       } else if (current.status === "starting" && current.runtime_name === null) {
@@ -327,7 +349,26 @@ export function stopAllJobsState(
       blockedDownstream += cascadeBlockedByFailure(sql, current.pipeline_id, current.stage_index);
     }
 
-    return { cancelled_count: cancelled, blocked_downstream_count: blockedDownstream };
+    // Also mark ALL remaining pooled active/idle/locked/draining runtimes for immediate teardown
+    const markAll = sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'pending_delete', locked = 0, current_job_id = NULL,
+           next_cleanup_at = ?, drain_until_at = NULL,
+           checkin_prompted_at = NULL, checkin_deadline_at = NULL
+       WHERE state IN ('idle', 'busy', 'draining')`,
+      nowMs
+    );
+    sql.exec(
+      `UPDATE runtime_sessions
+       SET release_reason = COALESCE(release_reason, 'stop_all')
+       WHERE released_at IS NULL`
+    );
+
+    return {
+      cancelled_count: cancelled,
+      blocked_downstream_count: blockedDownstream,
+      released_runtimes_count: markAll.rowsWritten,
+    };
   });
 }
 
@@ -374,7 +415,7 @@ export function resumeJobState(
         error: `Job ${jobId} berstatus '${job.status}' — hanya job failed/timed_out/cancelled yang bisa di-resume.`,
       };
     }
-    if (!["none", "deleted"].includes(job.runtime_cleanup_state)) {
+    if (!["none", "deleted", "released_to_pool"].includes(job.runtime_cleanup_state)) {
       return {
         ok: false,
         code: "cleanup_in_progress",
@@ -490,7 +531,7 @@ export function applyColabWebhook(
     }
 
     if (payload.event === "completed") {
-      const hasRuntime = job.runtime_name !== null;
+      const rel = releaseRuntimeForJob(sql, job, "completed", nowMs);
       const hasPhoto = Boolean(payload.preview_chart_file_id);
       sql.exec(
         `UPDATE jobs
@@ -505,8 +546,8 @@ export function applyColabWebhook(
              result_files_json = ?,
              drive_output_folder_id = COALESCE(?, drive_output_folder_id),
              drive_output_url = COALESCE(?, drive_output_url),
-             runtime_cleanup_state = CASE WHEN ? = 1 THEN 'pending_delete' ELSE runtime_cleanup_state END,
-             next_cleanup_at = CASE WHEN ? = 1 THEN ? ELSE next_cleanup_at END,
+             runtime_cleanup_state = ?,
+             next_cleanup_at = ?,
              tg_notify_pending = 1,
              tg_notify_attempts = 0,
              next_tg_notify_at = NULL,
@@ -522,9 +563,8 @@ export function applyColabWebhook(
         payload.result_files ? JSON.stringify(payload.result_files) : job.result_files_json,
         payload.drive_output_folder_id ?? null,
         payload.drive_output_url ?? null,
-        hasRuntime ? 1 : 0,
-        hasRuntime ? 1 : 0,
-        nowMs + 2000, // 2s clean exit grace before delete_runtime
+        rel.cleanupState,
+        rel.nextCleanupAt,
         hasPhoto ? 1 : 0,
         jobId
       );
@@ -533,8 +573,12 @@ export function applyColabWebhook(
     }
 
     // payload.event === "failed"
-    const hasRuntime = job.runtime_name !== null;
-    const errText = (payload.error ?? payload.message ?? "Job gagal di Colab").slice(0, 1500);
+    const errText = truncateHeadTail(
+      payload.error ?? payload.message ?? "Job gagal di Colab",
+      8000,
+      500
+    );
+    const rel = releaseRuntimeForJob(sql, job, "failed", nowMs, errText);
     sql.exec(
       `UPDATE jobs
        SET status = 'failed',
@@ -544,20 +588,19 @@ export function applyColabWebhook(
            last_heartbeat_at = ?,
            job_secret_hash = NULL,
            summary_file_id = COALESCE(?, summary_file_id),
-           runtime_cleanup_state = CASE WHEN ? = 1 THEN 'pending_delete' ELSE runtime_cleanup_state END,
-           next_cleanup_at = CASE WHEN ? = 1 THEN ? ELSE next_cleanup_at END,
+           runtime_cleanup_state = ?,
+           next_cleanup_at = ?,
            tg_notify_pending = 1,
            tg_notify_attempts = 0,
            next_tg_notify_at = NULL
        WHERE id = ?`,
       errText,
-      errText.slice(0, 300),
+      truncateHeadTail(errText, 300, 80),
       nowMs,
       nowMs,
       payload.summary_file_id ?? null,
-      hasRuntime ? 1 : 0,
-      hasRuntime ? 1 : 0,
-      nowMs + 2000,
+      rel.cleanupState,
+      rel.nextCleanupAt,
       jobId
     );
     cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);

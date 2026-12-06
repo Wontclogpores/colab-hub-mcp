@@ -62,6 +62,7 @@ export const MCP_TOOLS = [
         recipe: { type: "string" },
         gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
         fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
+        retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
         recipe_params: { type: "object" },
         custom_code: { type: "string" },
         needs_hf_token: { type: "boolean" },
@@ -80,6 +81,7 @@ export const MCP_TOOLS = [
               recipe: { type: "string" },
               gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
               fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
+              retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
               params: { type: "object" },
               custom_code: { type: "string" },
               needs_hf_token: { type: "boolean" },
@@ -95,12 +97,29 @@ export const MCP_TOOLS = [
   {
     name: "get_job_status",
     description:
-      "Returns status, queue state, progress, Drive folder link, and output files from local DO SQLite (<10ms). Lists recent 10 jobs if job_id omitted.",
+      "Returns status, queue state, progress, Drive folder link, and output files from local DO SQLite (<10ms). Lists recent jobs with optional limit, offset, and status filter if job_id omitted.",
     inputSchema: {
       type: "object",
       properties: {
         job_id: { type: "string" },
         pipeline_id: { type: "string" },
+        limit: { type: "number", minimum: 1, maximum: 100, default: 10 },
+        offset: { type: "number", minimum: 0, default: 0 },
+        status: {
+          type: "string",
+          enum: [
+            "queued",
+            "awaiting_auth",
+            "blocked_by_failure",
+            "starting",
+            "running",
+            "cancelling",
+            "completed",
+            "failed",
+            "timed_out",
+            "cancelled",
+          ],
+        },
       },
     },
   },
@@ -140,6 +159,39 @@ export const MCP_TOOLS = [
       properties: {
         job_id: { type: "string" },
         action: { type: "string", enum: ["cancel", "resume"] },
+      },
+    },
+  },
+  {
+    name: "release_runtime",
+    description:
+      "Manually unlocks and shuts down active/idle Colab runtimes in the persistent pool to stop Compute Units billing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runtime_name: {
+          type: "string",
+          description:
+            "Optional specific runtime ID (e.g. runtimes/r-...). Omit to release all matching runtimes in pool.",
+        },
+        pool: { type: "string", enum: ["gpu", "cpu", "all"], default: "gpu" },
+        force: {
+          type: "boolean",
+          default: false,
+          description: "If true, cancels any busy job on the runtime before deleting it.",
+        },
+      },
+    },
+  },
+  {
+    name: "lock_runtime",
+    description:
+      "Acquires and locks a Colab GPU runtime (t4, l4, or a100) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
+    inputSchema: {
+      type: "object",
+      required: ["gpu_profile"],
+      properties: {
+        gpu_profile: { type: "string", enum: ["t4", "l4", "a100"] },
       },
     },
   },

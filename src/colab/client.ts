@@ -160,7 +160,20 @@ export class ColabClient {
     timeoutMs?: number
   ): Promise<
     | { ok: true; data: unknown }
-    | { ok: false; status: number; code: "auth_expired" | "not_found" | "deadline" | "retryable" | "fatal"; message: string; timedOut?: boolean }
+    | {
+        ok: false;
+        status: number;
+        code:
+          | "auth_expired"
+          | "not_found"
+          | "deadline"
+          | "precondition"
+          | "rate_limited"
+          | "retryable"
+          | "fatal";
+        message: string;
+        timedOut?: boolean;
+      }
   > {
     const controller = timeoutMs ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
@@ -207,7 +220,18 @@ export class ColabClient {
       if (res.status === 504 || res.status === 408) {
         return { ok: false, status: res.status, code: "deadline", message: `Colab MCP HTTP ${res.status}` };
       }
-      if (res.status === 429 || res.status >= 500) {
+      if (res.status === 412) {
+        return {
+          ok: false,
+          status: 412,
+          code: "precondition",
+          message: `Colab MCP HTTP 412: ${bodyText.slice(0, 200)}`,
+        };
+      }
+      if (res.status === 429) {
+        return { ok: false, status: 429, code: "rate_limited", message: "Colab MCP HTTP 429" };
+      }
+      if (res.status >= 500) {
         return { ok: false, status: res.status, code: "retryable", message: `Colab MCP HTTP ${res.status}` };
       }
 
@@ -244,6 +268,16 @@ export class ColabClient {
         if (upper.includes("UNAUTHENTICATED") || upper.includes("INVALID_GRANT")) {
           return { ok: false, status: res.status, code: "auth_expired", message: msg };
         }
+        if (upper.includes("PRECONDITION")) {
+          return { ok: false, status: res.status, code: "precondition", message: msg };
+        }
+        if (
+          upper.includes("RATE_LIMIT") ||
+          upper.includes("TOO_MANY_REQUESTS") ||
+          upper.includes("HTTP 429")
+        ) {
+          return { ok: false, status: res.status, code: "rate_limited", message: msg };
+        }
         if (upper.includes("UNAVAILABLE") || upper.includes("RESOURCE_EXHAUSTED")) {
           return { ok: false, status: res.status, code: "retryable", message: msg };
         }
@@ -259,6 +293,16 @@ export class ColabClient {
         }
         if (upper.includes("DEADLINE_EXCEEDED")) {
           return { ok: false, status: res.status, code: "deadline", message: msg };
+        }
+        if (upper.includes("PRECONDITION")) {
+          return { ok: false, status: res.status, code: "precondition", message: msg };
+        }
+        if (
+          upper.includes("RATE_LIMIT") ||
+          upper.includes("TOO_MANY_REQUESTS") ||
+          upper.includes("HTTP 429")
+        ) {
+          return { ok: false, status: res.status, code: "rate_limited", message: msg };
         }
         return { ok: false, status: res.status, code: "retryable", message: msg };
       }
@@ -383,7 +427,13 @@ export class ColabClient {
     requestId: string
   ): Promise<
     | { ok: true; runtimeName: string }
-    | { ok: false; retryable: boolean; authExpired?: boolean; message: string }
+    | {
+        ok: false;
+        retryable: boolean;
+        authExpired?: boolean;
+        errorKind?: "precondition" | "rate_limited" | "capacity" | "deadline" | "other";
+        message: string;
+      }
   > {
     const res = await this.callTool(
       accessToken,
@@ -392,10 +442,25 @@ export class ColabClient {
       45_000
     );
     if (!res.ok) {
+      const errorKind =
+        res.code === "precondition"
+          ? "precondition"
+          : res.code === "rate_limited"
+            ? "rate_limited"
+            : res.code === "deadline"
+              ? "deadline"
+              : res.code === "retryable"
+                ? "capacity"
+                : "other";
       return {
         ok: false,
-        retryable: res.code === "deadline" || res.code === "retryable",
+        retryable:
+          res.code === "deadline" ||
+          res.code === "retryable" ||
+          res.code === "precondition" ||
+          res.code === "rate_limited",
         authExpired: res.code === "auth_expired",
+        errorKind,
         message: res.message,
       };
     }
@@ -416,7 +481,14 @@ export class ColabClient {
     runtimeName: string,
     code: string,
     timeoutMs = 15_000
-  ): Promise<{ ok: boolean; output: string; timedOut?: boolean; authExpired?: boolean; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    output: string;
+    timedOut?: boolean;
+    authExpired?: boolean;
+    notFound?: boolean;
+    error?: string;
+  }> {
     const res = await this.callTool(
       accessToken,
       "execute_code",
@@ -429,6 +501,7 @@ export class ColabClient {
         output: "",
         timedOut: res.timedOut,
         authExpired: res.code === "auth_expired",
+        notFound: res.code === "not_found",
         error: res.message,
       };
     }

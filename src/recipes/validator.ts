@@ -7,6 +7,7 @@ import {
   isCudaOnlyJob,
   isHighVramOnlyJob,
   isValidFallbackPolicy,
+  isValidRetentionMode,
   VIDEO_SAMPLING_STRATEGIES,
   VIDEO_VISUAL_MODES,
 } from "../do/compute_prefs";
@@ -148,14 +149,26 @@ export function validateAndNormalizeSubmission(
       };
     }
 
+    const rawRetention = s.retention_mode ?? args.retention_mode;
+    if (rawRetention !== undefined && rawRetention !== null && !isValidRetentionMode(rawRetention)) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: retention_mode '${String(rawRetention)}' tidak valid. Pilihan: persistent, ephemeral.`,
+      };
+    }
+
     const baseParams =
       s.params && typeof s.params === "object" && !Array.isArray(s.params)
         ? (s.params as Record<string, unknown>)
         : {};
-    const params: Record<string, unknown> =
-      rawFallback !== undefined && rawFallback !== null
-        ? { ...baseParams, _fallback_policy: rawFallback }
-        : baseParams;
+    const params: Record<string, unknown> = { ...baseParams };
+    if (rawFallback !== undefined && rawFallback !== null) {
+      params._fallback_policy = rawFallback;
+    }
+    if (rawRetention !== undefined && rawRetention !== null) {
+      params._retention_mode = rawRetention;
+    }
     const customCode =
       typeof s.custom_code === "string"
         ? s.custom_code

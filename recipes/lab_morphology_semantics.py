@@ -21,6 +21,18 @@ RECIPE_META = {
 }
 
 CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
+IGNORED_CAMEL_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"})
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
+
+
+def is_valid_arabic_root(raw_root: str) -> bool:
+    """Return True for genuine Arabic roots while filtering CAMeL pseudo-tags (PUNC, O, NTWS, etc.)."""
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", (raw_root or "").replace(".", "")).strip()
+    if not cleaned:
+        return False
+    if cleaned.upper() in IGNORED_CAMEL_ROOTS:
+        return False
+    return bool(_ARABIC_LETTER_RE.search(cleaned))
 
 
 def discover_parquet_files(input_dir: Path) -> List[Path]:
@@ -135,6 +147,16 @@ def _norm_ar(s: str) -> str:
     return s.strip()
 
 
+_IGNORED_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"})
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
+
+
+def _is_valid_root(r: str) -> bool:
+    if not r or r.upper() in _IGNORED_ROOTS:
+        return False
+    return bool(_ARABIC_LETTER_RE.search(r))
+
+
 if stage == "morphology":
     import shutil
     passages = json.loads(Path(cfg["passages_path"]).read_text(encoding="utf-8"))
@@ -215,10 +237,10 @@ if stage == "morphology":
                         r = _norm_ar(str(a.get("root") or "").replace(".", ""))
                         l = _norm_ar(str(a.get("lex") or ""))
                         pos = str(a.get("pos") or "unk")
-                        if r and r != "ntws":
+                        if _is_valid_root(r):
                             roots.append(r)
                             root_freq[r] += 1
-                        if l:
+                        if l and l.upper() not in _IGNORED_ROOTS:
                             lemmas.append(l)
                         pos_counts[pos] += 1
                         pos_freq[pos] += 1
@@ -227,7 +249,7 @@ if stage == "morphology":
         else:
             for tok in tokens:
                 nt = _norm_ar(tok)
-                if len(nt) >= 3:
+                if len(nt) >= 3 and _is_valid_root(nt):
                     roots.append(nt)
                     root_freq[nt] += 1
 
@@ -245,6 +267,13 @@ if stage == "morphology":
                 }
             )
 
+    highlights = [
+        f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}`).",
+        f"Top roots: {', '.join(f'{r} ({c})' for r, c in root_freq.most_common(6)) or 'n/a'}.",
+    ]
+    if disambig is None:
+        highlights.append("WARNING: CAMeL Tools disambiguator unavailable — fell back to surface_fallback.")
+
     out_obj = {
         "total_passages": len(passages),
         "matched_count": len(matched),
@@ -252,10 +281,7 @@ if stage == "morphology":
         "top_roots": root_freq.most_common(25),
         "pos_distribution": dict(pos_freq.most_common(15)),
         "matched": matched,
-        "highlights": [
-            f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}`).",
-            f"Top roots: {', '.join(f'{r} ({c})' for r, c in root_freq.most_common(6)) or 'n/a'}.",
-        ],
+        "highlights": highlights,
     }
     Path(cfg["morph_out"]).write_text(json.dumps(out_obj, ensure_ascii=False), encoding="utf-8")
 
@@ -404,6 +430,20 @@ elif stage == "stanza":
 '''
 
 
+def _run_worker_stage(py_bin: Path, worker_py: Path, cfg_path: Path, stage_name: str) -> None:
+    res = subprocess.run(
+        [str(py_bin), str(worker_py), str(cfg_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        tail = (
+            (getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")
+        ).strip()[-3000:]
+        raise RuntimeError(f"Meja A stage '{stage_name}' gagal (exit {res.returncode}):\n{tail}")
+
+
 def run(ctx: Any) -> None:
     mode = str(ctx.params.get("mode") or "full").lower()
     if mode not in ("full", "morphology", "semantics"):
@@ -442,6 +482,8 @@ def run(ctx: Any) -> None:
         "arabic-reshaper",
         "python-bidi",
     ]
+    if mode in ("full", "semantics") or disambiguator == "bert":
+        packages.append("transformers")
     if mode in ("full", "semantics"):
         packages.extend(["sentence-transformers", "faiss-cpu"])
     if enable_stanza:
@@ -490,7 +532,7 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([str(py_bin), str(worker_py), str(cfg1)], check=True)
+            _run_worker_stage(py_bin, worker_py, cfg1, "morphology")
             ctx.save_checkpoint({"stage": "morphology_done", "target_root": target_root})
             if morph_out.exists():
                 m_res = json.loads(morph_out.read_text(encoding="utf-8"))
@@ -518,7 +560,7 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([str(py_bin), str(worker_py), str(cfg2)], check=True)
+            _run_worker_stage(py_bin, worker_py, cfg2, "semantics")
             if sem_out.exists():
                 s_res = json.loads(sem_out.read_text(encoding="utf-8"))
                 highlights = list(s_res.get("highlights") or highlights)
@@ -539,7 +581,7 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([str(py_bin), str(worker_py), str(cfg3)], check=True)
+            _run_worker_stage(py_bin, worker_py, cfg3, "stanza")
 
     if ctx.cache_hf_to_drive and ctx.drive_io:
         if (ctx.cache_dir / "camel").exists():

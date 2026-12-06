@@ -3,23 +3,38 @@ import type {
   GpuProfile,
   JobLogRow,
   JobRow,
+  RuntimeRetentionMode,
   SqlStorageLike,
   TxRunner,
 } from "../types";
 import { isValidGpuProfile } from "../types";
 import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
-import { getAuthRow, getPoolOccupancy } from "../do/scheduler";
+import { getAuthRow, getPoolOccupancy, isGoogleAuthValid } from "../do/scheduler";
 import {
   formatDefaultGpuLabel,
   formatFallbackPolicyLabel,
+  formatRetentionModeLabel,
   getComputePrefs,
   isValidDefaultGpuPref,
   isValidFallbackPolicy,
+  isValidRetentionMode,
   setComputePrefs,
   type DefaultGpuPref,
   type FallbackPolicy,
 } from "../do/compute_prefs";
-import { getCuUsageSummary, setCuBaseline } from "../do/cu_ledger";
+import { CU_RATE_PER_HOUR, estimateRuntimeCu, getCuUsageSummary, setCuBaseline } from "../do/cu_ledger";
+import {
+  confirmLockedCheckinState,
+  getGpuLockRequest,
+  getLiveGpuRuntime,
+  getLockCheckinIntervalMs,
+  isLockableGpuProfile,
+  listActiveRuntimes,
+  releaseRuntimesState,
+  requestGpuLockState,
+  unlockAfterCurrentJobState,
+  type LockableGpuProfile,
+} from "../do/runtime_pool";
 import {
   cancelJobState,
   consumeOneTimeAction,
@@ -100,6 +115,32 @@ function makeNavBtn(
   return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
 }
 
+function formatActiveRuntimesLines(sql: SqlStorageLike, nowMs: number): string[] {
+  const lines: string[] = [];
+  const lockReq = getGpuLockRequest(sql);
+  if (lockReq) {
+    lines.push(`• ⏳ <b>Sedang menyalakan GPU ${lockReq.profile.toUpperCase()}</b> untuk dikunci...`);
+  }
+
+  const runtimes = listActiveRuntimes(sql, ["idle", "busy", "draining", "pending_delete"]);
+  for (const rt of runtimes) {
+    const dur = formatDuration(rt.acquired_at, nowMs);
+    const cu = estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, nowMs, nowMs).toFixed(2);
+    const gpuName = gpuButtonLabel(rt.gpu_profile);
+    if (rt.state === "pending_delete") {
+      lines.push(`• 🔌 <b>${gpuName}</b> sedang dimatikan... (~${cu} CU)`);
+    } else if (rt.locked === 1) {
+      const statusText = rt.state === "busy" ? "sedang dipakai kerja" : "siap dipakai";
+      lines.push(`• 🔒 <b>GPU ${gpuName} Terkunci</b> (${statusText}) • Nyala ${dur} (~${cu} CU)`);
+    } else if (rt.state === "busy") {
+      lines.push(`• ⚙️ <b>${gpuName}</b> sedang dipakai kerja • Nyala ${dur} (~${cu} CU)`);
+    } else {
+      lines.push(`• 🟢 <b>${gpuName} Stand-by</b> (siap pakai) • Nyala ${dur} (~${cu} CU)`);
+    }
+  }
+  return lines;
+}
+
 async function renderMainMenu(
   env: Env,
   deps: TelegramWebhookDeps,
@@ -112,15 +153,57 @@ async function renderMainMenu(
     .one().c;
   const authTxt = formatOAuthStatus(deps.sql, nowMs);
   const prefs = getComputePrefs(deps.sql);
+  const rtLines = formatActiveRuntimesLines(deps.sql, nowMs);
+  const liveGpu = getLiveGpuRuntime(deps.sql);
+  const lockReq = getGpuLockRequest(deps.sql);
 
-  const text =
-    `🎛️ <b>Colab-Hub Control Center</b>\n` +
-    `• Pool: <b>GPU ${occ.gpu}/${env.MAX_CONCURRENT_GPU}</b> | <b>CPU ${occ.cpu}/${env.MAX_CONCURRENT_CPU}</b>\n` +
-    `• Antrian/Tertunda: <b>${queued}</b>\n` +
-    `• Hardware: <b>${escapeHtml(formatDefaultGpuLabel(prefs.default_gpu))}</b> | Fallback: <b>${escapeHtml(formatFallbackPolicyLabel(prefs.fallback_policy))}</b>\n` +
-    `• Google OAuth: ${authTxt}`;
+  const textLines = [
+    `🎛️ <b>Colab-Hub Control Center</b>`,
+    `• Pemakaian Mesin: <b>GPU ${occ.gpu}/${env.MAX_CONCURRENT_GPU}</b> | <b>CPU ${occ.cpu}/${env.MAX_CONCURRENT_CPU}</b>`,
+    ...rtLines,
+    `• Antrian/Tertunda: <b>${queued}</b>`,
+    `• Hardware: <b>${escapeHtml(formatDefaultGpuLabel(prefs.default_gpu))}</b> | Fallback: <b>${escapeHtml(formatFallbackPolicyLabel(prefs.fallback_policy))}</b>`,
+    `• Mode Tahan GPU: <b>${escapeHtml(formatRetentionModeLabel(prefs.retention_mode))}</b>`,
+    `• Google OAuth: ${authTxt}`,
+  ];
+
+  const gpuControlRow: InlineButton[] = [];
+  if (liveGpu && liveGpu.locked === 1) {
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: liveGpu.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    gpuControlRow.push({ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${relTok}` });
+    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Status Kunci GPU", "lock_gpu", nowMs));
+  } else if (liveGpu) {
+    gpuControlRow.push(makeNavBtn(deps.sql, `🔒 Kunci ${gpuButtonLabel(liveGpu.gpu_profile)}`, "lock_gpu", nowMs));
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: liveGpu.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    gpuControlRow.push({ text: "🔌 Matikan GPU", callback_data: `a:${relTok}` });
+  } else if (lockReq) {
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { pool: "gpu" },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    gpuControlRow.push(makeNavBtn(deps.sql, "⏳ Cek Status Kunci", "lock_gpu", nowMs));
+    gpuControlRow.push({ text: "❌ Batalkan Kunci", callback_data: `a:${relTok}` });
+  } else {
+    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Kunci GPU (T4 / L4 / A100)", "lock_gpu", nowMs));
+  }
 
   const keyboard: InlineButton[][] = [
+    gpuControlRow,
     [
       makeNavBtn(deps.sql, "📊 Job Aktif & Antrian", "active", nowMs),
       makeNavBtn(deps.sql, "📥 Inbox Quick Run", "inbox", nowMs),
@@ -136,7 +219,265 @@ async function renderMainMenu(
     [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
   ];
 
-  await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
+  await deps.tg.upsertMenuMessage(textLines.join("\n"), keyboard, { forceNew, nowMs });
+}
+
+async function renderLockGpuPanel(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number,
+  banner?: string
+): Promise<void> {
+  const liveGpu = getLiveGpuRuntime(deps.sql);
+  const lockReq = getGpuLockRequest(deps.sql);
+  const lines: string[] = [];
+  if (banner) {
+    lines.push(banner, "");
+  }
+
+  lines.push(`🔒 <b>Kunci GPU Khusus untuk Anda</b>`);
+
+  const keyboard: InlineButton[][] = [];
+
+  if (liveGpu && liveGpu.locked === 1) {
+    const dur = formatDuration(liveGpu.acquired_at, nowMs);
+    const cu = estimateRuntimeCu(liveGpu.gpu_profile, liveGpu.acquired_at, nowMs, nowMs).toFixed(2);
+    const intervalMin = Math.round(getLockCheckinIntervalMs(liveGpu.gpu_profile) / 60_000);
+    lines.push(
+      `• Status: <b>Terkunci (${gpuButtonLabel(liveGpu.gpu_profile)})</b>`,
+      `• Lama menyala: ${dur} (perkiraan ~${cu} CU)`,
+      `• Pengaman kuota: jika menganggur ${intervalMin} menit, saya akan tanya "Masih dipakai?".`
+    );
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: liveGpu.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    keyboard.push([{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${relTok}` }]);
+  } else if (liveGpu) {
+    const dur = formatDuration(liveGpu.acquired_at, nowMs);
+    const gpuLbl = gpuButtonLabel(liveGpu.gpu_profile);
+    lines.push(
+      `• Saat ini sudah ada GPU <b>${gpuLbl}</b> yang sedang menyala (${dur}).`,
+      `• Anda bisa langsung mengunci GPU ini, atau matikan dulu jika ingin ganti jenis lain.`
+    );
+    if (isLockableGpuProfile(liveGpu.gpu_profile)) {
+      const lockSameTok = createTgAction(deps.sql, {
+        action_type: "lock_gpu_select",
+        payload: { gpu_profile: liveGpu.gpu_profile },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      keyboard.push([{ text: `🔒 Kunci ${gpuLbl} Sekarang`, callback_data: `a:${lockSameTok}` }]);
+    }
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: liveGpu.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    keyboard.push([{ text: `🔌 Matikan ${gpuLbl} Dulu`, callback_data: `a:${relTok}` }]);
+  } else if (lockReq) {
+    lines.push(
+      `• ⏳ Sedang mencarikan dan menyalakan GPU <b>${lockReq.profile.toUpperCase()}</b>...`,
+      `• Anda akan langsung mendapat pesan begitu GPU siap dan terkunci.`
+    );
+    const cancelTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { pool: "gpu" },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    keyboard.push([{ text: "❌ Batalkan Pencarian", callback_data: `a:${cancelTok}` }]);
+  } else {
+    lines.push(
+      `Pilih jenis GPU yang ingin langsung dinyalakan dan ditahan untuk Anda:`,
+      `• <b>T4</b> (~${CU_RATE_PER_HOUR.t4.toFixed(2)} CU/jam) — hemat, cocok untuk kerja standar`,
+      `• <b>L4</b> (~${CU_RATE_PER_HOUR.l4.toFixed(2)} CU/jam) — kencang & memori lega`,
+      `• <b>A100</b> (~${CU_RATE_PER_HOUR.a100.toFixed(2)} CU/jam) — paling cepat, kuota cepat terpakai`,
+      "",
+      `<i>Selama terkunci, pekerjaan Anda langsung jalan tanpa menunggu dan GPU tidak akan dimatikan otomatis setelah selesai.</i>`
+    );
+    const btnRow = (["t4", "l4", "a100"] as LockableGpuProfile[]).map((p) => {
+      const tok = createTgAction(deps.sql, {
+        action_type: "lock_gpu_select",
+        payload: { gpu_profile: p },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      return { text: `🔒 Kunci ${p.toUpperCase()}`, callback_data: `a:${tok}` };
+    });
+    keyboard.push(btnRow);
+  }
+
+  keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+  await deps.tg.upsertMenuMessage(lines.join("\n"), keyboard, { forceNew, nowMs });
+}
+
+async function handleLockGpuSelection(
+  deps: TelegramWebhookDeps,
+  profile: LockableGpuProfile,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  if (!isGoogleAuthValid(deps.sql)) {
+    const msg =
+      `🔑 <b>Belum bisa mengunci GPU ${profile.toUpperCase()}</b>\n` +
+      `Sambungan akun Google belum aktif atau sudah habis masa berlakunya. Silakan tekan /auth untuk login ulang dulu.`;
+    if (forceNew) {
+      await deps.tg.sendReply(msg, [[makeNavBtn(deps.sql, "🔑 Buka /auth", "auth", nowMs)]], { nowMs });
+    } else {
+      await deps.tg.upsertMenuMessage(
+        msg,
+        [[makeNavBtn(deps.sql, "🔑 Buka /auth", "auth", nowMs)]],
+        { forceNew: false, nowMs }
+      );
+    }
+    return;
+  }
+
+  const outcome = requestGpuLockState(deps.sql, deps.tx, profile, nowMs);
+  if (outcome.kind === "conflict") {
+    const curLabel = gpuButtonLabel(outcome.activeRuntime.gpu_profile);
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: outcome.activeRuntime.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    const text =
+      `⚠️ <b>Sudah Ada GPU ${curLabel} yang Sedang Menyala</b>\n` +
+      `Matikan GPU yang sekarang dulu sebelum mengunci <b>${profile.toUpperCase()}</b>.`;
+    const kb: InlineButton[][] = [
+      [{ text: `🔌 Matikan ${curLabel} Sekarang`, callback_data: `a:${relTok}` }],
+      [makeNavBtn(deps.sql, "⬅️ Kembali", "lock_gpu", nowMs)],
+    ];
+    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    return;
+  }
+
+  await deps.scheduleAlarm();
+
+  if (outcome.kind === "locked_existing") {
+    const intervalMin = Math.round(getLockCheckinIntervalMs(profile) / 60_000);
+    const relTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: outcome.runtime.runtime_name },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    const text =
+      `🔒 <b>GPU ${profile.toUpperCase()} Sekarang Terkunci untuk Anda!</b>\n` +
+      `• GPU ini tidak akan dimatikan otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
+      `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?".`;
+    const kb: InlineButton[][] = [
+      [{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${relTok}` }],
+      [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
+    ];
+    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    return;
+  }
+
+  const text =
+    `⏳ <b>Mencarikan &amp; Menyalakan GPU ${profile.toUpperCase()}...</b>\n` +
+    `Tunggu sebentar, Anda akan langsung diberi tahu begitu GPU siap dan terkunci.`;
+  const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
+  if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+  else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+}
+
+async function handleReleaseRuntimeRequest(
+  deps: TelegramWebhookDeps,
+  opts: { runtime_name?: string; pool?: "gpu" | "cpu" | "all"; force?: boolean; mode?: string },
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  if (opts.mode === "after_job" && opts.runtime_name) {
+    const res = unlockAfterCurrentJobState(deps.sql, deps.tx, opts.runtime_name);
+    const text = res.ok
+      ? `🔓 <b>Kunci GPU Dilepas</b>\nGPU akan tetap menyelesaikan pekerjaan yang sedang berjalan, lalu dimatikan otomatis setelah selesai.`
+      : `ℹ️ Pekerjaan sudah selesai atau GPU sudah dilepas sebelumnya.`;
+    const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
+    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    return;
+  }
+
+  const rel = releaseRuntimesState(
+    deps.sql,
+    deps.tx,
+    {
+      runtime_name: opts.runtime_name,
+      pool: opts.pool ?? "gpu",
+      force: opts.force === true,
+      reason: "manual_telegram",
+      cancelBusyJob: (jobId) => {
+        cancelJobState(deps.sql, deps.tx, jobId, nowMs, { forceDeleteRuntime: true });
+      },
+    },
+    nowMs
+  );
+
+  if (!rel.ok) {
+    const rt = rel.busyRuntime;
+    const afterJobTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: rt.runtime_name, mode: "after_job" },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    const forceTok = createTgAction(deps.sql, {
+      action_type: "release_runtime_confirm",
+      payload: { runtime_name: rt.runtime_name, force: true },
+      one_time: true,
+      ttl_ms: 86_400_000,
+      nowMs,
+    });
+    const text =
+      `⚙️ <b>GPU ${gpuButtonLabel(rt.gpu_profile)} Sedang Dipakai Kerja</b>\n` +
+      `Ada pekerjaan yang sedang berjalan (<code>${escapeHtml(rt.current_job_id ?? "-")}</code>). Pilih tindakan yang Anda mau:`;
+    const kb: InlineButton[][] = [
+      [{ text: "🔓 Lepas Kunci (Matikan Setelah Selesai)", callback_data: `a:${afterJobTok}` }],
+      [{ text: "🛑 Hentikan Kerja & Matikan Sekarang", callback_data: `a:${forceTok}` }],
+      [makeNavBtn(deps.sql, "❌ Batal", "main", nowMs)],
+    ];
+    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    return;
+  }
+
+  await deps.scheduleAlarm();
+
+  let text: string;
+  if (rel.released.length > 0) {
+    const summaryLines = rel.released.map((r) => {
+      const dur = formatDuration(r.acquired_at, nowMs);
+      return `• <b>${gpuButtonLabel(r.gpu_profile)}</b>: nyala ${dur} (perkiraan ~${r.estimated_cu.toFixed(2)} CU)`;
+    });
+    text =
+      `🔌 <b>GPU Dimatikan</b>\n` +
+      `${summaryLines.join("\n")}\n` +
+      `Pemakaian kuota sudah dihentikan.`;
+  } else if (rel.cancelledLockProfile) {
+    text = `❌ Pencarian GPU <b>${rel.cancelledLockProfile.toUpperCase()}</b> dibatalkan.`;
+  } else {
+    text = `ℹ️ Tidak ada GPU atau mesin yang sedang menyala.`;
+  }
+
+  const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
+  if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+  else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
 }
 
 async function renderActiveJobs(
@@ -153,7 +494,11 @@ async function renderActiveJobs(
     .toArray();
 
   const keyboard: InlineButton[][] = [];
+  const rtLines = formatActiveRuntimesLines(deps.sql, nowMs);
   let text = `📊 <b>Job Aktif & Antrian (${rows.length})</b>\n`;
+  if (rtLines.length > 0) {
+    text += `\n${rtLines.join("\n")}\n`;
+  }
   if (rows.length === 0) {
     text += `\n<i>Tidak ada job yang sedang berjalan atau antri.</i>`;
   } else {
@@ -439,12 +784,16 @@ async function renderCuDashboard(
   }
 
   const summary = getCuUsageSummary(deps.sql, nowMs);
+  const rtLines = formatActiveRuntimesLines(deps.sql, nowMs);
   const lines: string[] = [];
   if (banner) {
     lines.push(banner, "");
   }
   lines.push(`💳 <b>Saldo &amp; Riwayat Compute Units (CU)</b>`);
   lines.push(`• Paket Colab: <b>${escapeHtml(tierText)}</b>`);
+  for (const l of rtLines) {
+    lines.push(l);
+  }
 
   if (summary.baseline) {
     const calDate = new Date(summary.baseline.updated_at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -511,10 +860,15 @@ async function renderComputePrefs(
   banner?: string
 ): Promise<void> {
   const prefs = getComputePrefs(deps.sql);
+  const rtLines = formatActiveRuntimesLines(deps.sql, nowMs);
   const makePrefBtn = (
     label: string,
     active: boolean,
-    patch: { default_gpu?: DefaultGpuPref; fallback_policy?: FallbackPolicy }
+    patch: {
+      default_gpu?: DefaultGpuPref;
+      fallback_policy?: FallbackPolicy;
+      retention_mode?: RuntimeRetentionMode;
+    }
   ): InlineButton => {
     const tok = createTgAction(deps.sql, {
       action_type: "compute_pref_set",
@@ -531,14 +885,18 @@ async function renderComputePrefs(
     lines.push(banner, "");
   }
   lines.push(`🎛️ <b>Pengaturan GPU/CPU &amp; Fallback Otomatis</b>`);
+  for (const l of rtLines) {
+    lines.push(l);
+  }
   lines.push(`• Default Hardware: <b>${escapeHtml(formatDefaultGpuLabel(prefs.default_gpu))}</b>`);
   lines.push(`• Mode Fallback: <b>${escapeHtml(formatFallbackPolicyLabel(prefs.fallback_policy))}</b>`);
+  lines.push(`• Mode Tahan GPU: <b>${escapeHtml(formatRetentionModeLabel(prefs.retention_mode))}</b>`);
   lines.push(
     "",
     `<b>Prioritas:</b> Prompt eksplisit di Gemini <b>&gt;</b> Setting Telegram ini <b>&gt;</b> Default Recipe.`,
     `<b>Keamanan CU:</b> Fallback <b>hanya turun tingkat</b> (A100 → L4 → T4), tidak pernah auto-upgrade ke GPU lebih mahal.`,
     "",
-    `<i>Tip cepat: bisa juga ketik <code>/gpu t4</code>, <code>/gpu l4</code>, <code>/gpu auto</code>, atau <code>/gpu strict</code>.</i>`
+    `<i>Tip cepat: ketik <code>/gpu t4</code>, <code>/gpu strict</code>, atau <code>/kunci_gpu l4</code>.</i>`
   );
 
   const keyboard: InlineButton[][] = [
@@ -563,6 +921,14 @@ async function renderComputePrefs(
         fallback_policy: "strict",
       }),
     ],
+    [
+      makePrefBtn("♻️ Tahan GPU", prefs.retention_mode === "persistent", {
+        retention_mode: "persistent",
+      }),
+      makePrefBtn("⚡ Matikan Tiap Selesai", prefs.retention_mode === "ephemeral", {
+        retention_mode: "ephemeral",
+      }),
+    ],
     [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
   ];
 
@@ -579,10 +945,11 @@ async function renderStopAllConfirm(
       `SELECT COUNT(*) as c FROM jobs WHERE status IN ('starting', 'running', 'queued', 'awaiting_auth')`
     )
     .one().c;
+  const rtCount = listActiveRuntimes(deps.sql, ["idle", "busy", "draining"]).length;
 
   const confirmTok = createTgAction(deps.sql, {
     action_type: "stop_all_confirm",
-    payload: { count },
+    payload: { count, rtCount },
     one_time: true,
     ttl_ms: 900_000,
     nowMs,
@@ -590,7 +957,7 @@ async function renderStopAllConfirm(
 
   const text =
     `🚨 <b>Konfirmasi STOP ALL GPUs</b>\n` +
-    `Yakin matikan semua <b>${count}</b> job aktif/antrian/tertunda dan hentikan runtime Colab?`;
+    `Yakin hentikan semua <b>${count}</b> pekerjaan aktif/antrian dan matikan <b>${rtCount}</b> GPU/mesin yang menyala?`;
 
   await deps.tg.upsertMenuMessage(
     text,
@@ -633,6 +1000,25 @@ export async function handleTelegramWebhook(
       const cmd = (parts[0] ?? "").toLowerCase().split("@")[0] ?? "";
       if (cmd === "/menu" || cmd === "/start") {
         await renderMainMenu(env, deps, true, nowMs);
+      } else if (cmd === "/kunci_gpu") {
+        const arg1 = (parts[1] ?? "").toLowerCase();
+        if (!arg1) {
+          await renderLockGpuPanel(deps, true, nowMs);
+        } else if (isLockableGpuProfile(arg1)) {
+          await handleLockGpuSelection(deps, arg1, true, nowMs);
+        } else {
+          await deps.tg.sendReply(
+            `⚠️ Pilihan GPU tidak dikenal. Gunakan <code>/kunci_gpu</code> lalu pilih tombol, atau ketik <code>/kunci_gpu t4</code>, <code>/kunci_gpu l4</code>, atau <code>/kunci_gpu a100</code>.`,
+            undefined,
+            { nowMs }
+          );
+        }
+      } else if (cmd === "/lepas_gpu" || cmd === "/gpu_off") {
+        const arg1 = (parts[1] ?? "").toLowerCase();
+        const pool: "gpu" | "cpu" | "all" =
+          arg1 === "all" || arg1 === "semua" ? "all" : arg1 === "cpu" ? "cpu" : "gpu";
+        const force = parts.some((p) => p.toLowerCase() === "force" || p.toLowerCase() === "paksa");
+        await handleReleaseRuntimeRequest(deps, { pool, force }, true, nowMs);
       } else if (cmd === "/status") {
         await renderActiveJobs(deps, true, nowMs);
       } else if (cmd === "/gpu") {
@@ -640,6 +1026,14 @@ export async function handleTelegramWebhook(
         const arg2 = (parts[2] ?? "").toLowerCase();
         if (!arg1) {
           await renderComputePrefs(deps, true, nowMs);
+        } else if (isValidRetentionMode(arg1)) {
+          const saved = setComputePrefs(deps.sql, { retention_mode: arg1 }, nowMs);
+          await renderComputePrefs(
+            deps,
+            true,
+            nowMs,
+            `✅ <b>Mode Tahan GPU diubah ke:</b> ${escapeHtml(formatRetentionModeLabel(saved.retention_mode))}`
+          );
         } else if (arg1 === "fallback" && isValidFallbackPolicy(arg2)) {
           const saved = setComputePrefs(deps.sql, { fallback_policy: arg2 }, nowMs);
           await renderComputePrefs(
@@ -668,7 +1062,7 @@ export async function handleTelegramWebhook(
             );
           } else {
             await deps.tg.sendReply(
-              `⚠️ <b>Argumen /gpu tidak dikenal.</b>\nPilihan hardware: <code>auto</code>, <code>cpu</code>, <code>cpu_highram</code>, <code>t4</code>, <code>l4</code>, <code>a100</code>\nPilihan fallback: <code>smart_gpu</code>, <code>step_down_cpu</code>, <code>strict</code>\nContoh: <code>/gpu t4</code> atau <code>/gpu strict</code>`,
+              `⚠️ <b>Argumen /gpu tidak dikenal.</b>\nPilihan hardware: <code>auto</code>, <code>cpu</code>, <code>cpu_highram</code>, <code>t4</code>, <code>l4</code>, <code>a100</code>\nPilihan fallback: <code>smart_gpu</code>, <code>step_down_cpu</code>, <code>strict</code>\nMode tahan GPU: <code>persistent</code>, <code>ephemeral</code>\nContoh: <code>/gpu t4</code> atau <code>/gpu strict</code>`,
               undefined,
               { nowMs }
             );
@@ -808,10 +1202,87 @@ export async function handleTelegramWebhook(
         await deps.scheduleAlarm();
         await deps.tg.answerCallbackQuery(cq.id, `Menghentikan ${stopRes.cancelled_count} job.`);
         await deps.tg.upsertMenuMessage(
-          `🛑 <b>STOP ALL GPUs Dieksekusi</b>\n• Dibatalkan: <b>${stopRes.cancelled_count}</b> job\n• Tahap lanjutan ditahan: <b>${stopRes.blocked_downstream_count}</b>\n• Runtime aktif sedang dimatikan otomatis.`,
+          `🛑 <b>STOP ALL GPUs Dieksekusi</b>\n• Pekerjaan dihentikan: <b>${stopRes.cancelled_count}</b>\n• Tahap lanjutan ditahan: <b>${stopRes.blocked_downstream_count}</b>\n• GPU/mesin dimatikan: <b>${stopRes.released_runtimes_count}</b>`,
           [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
           { forceNew: false, nowMs }
         );
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "lock_gpu_select") {
+        const consumed = consumeOneTimeAction(
+          deps.sql,
+          deps.tx,
+          token,
+          "lock_gpu_select",
+          nowMs
+        );
+        if (!consumed) {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+        const p = JSON.parse(consumed.payload_json) as { gpu_profile?: string };
+        const profile = (p.gpu_profile ?? "").toLowerCase();
+        if (!isLockableGpuProfile(profile)) {
+          await deps.tg.answerCallbackQuery(cq.id, "Jenis GPU tidak valid.", true);
+          return new Response("OK", { status: 200 });
+        }
+        await deps.tg.answerCallbackQuery(cq.id, `Memproses kunci GPU ${profile.toUpperCase()}...`);
+        await handleLockGpuSelection(deps, profile, false, nowMs);
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "lock_checkin_keep") {
+        const consumed = consumeOneTimeAction(
+          deps.sql,
+          deps.tx,
+          token,
+          "lock_checkin_keep",
+          nowMs
+        );
+        if (!consumed) {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+        const p = JSON.parse(consumed.payload_json) as { runtime_name?: string };
+        const res = p.runtime_name
+          ? confirmLockedCheckinState(deps.sql, deps.tx, p.runtime_name, nowMs)
+          : { ok: false };
+        await deps.scheduleAlarm();
+        if (res.ok && res.runtime) {
+          const gpuName = gpuButtonLabel(res.runtime.gpu_profile);
+          await deps.tg.answerCallbackQuery(cq.id, `Siap! GPU ${gpuName} tetap terkunci.`);
+          await deps.tg.sendReply(
+            `✅ <b>Siap! GPU ${gpuName} tetap terkunci untuk Anda.</b>`,
+            undefined,
+            { nowMs }
+          );
+        } else {
+          await deps.tg.answerCallbackQuery(cq.id, "GPU sudah dimatikan atau terputus.");
+        }
+        return new Response("OK", { status: 200 });
+      }
+
+      if (peek.action_type === "release_runtime_confirm") {
+        const consumed = consumeOneTimeAction(
+          deps.sql,
+          deps.tx,
+          token,
+          "release_runtime_confirm",
+          nowMs
+        );
+        if (!consumed) {
+          await deps.tg.answerCallbackQuery(cq.id, "Sudah diproses.");
+          return new Response("OK", { status: 200 });
+        }
+        const p = JSON.parse(consumed.payload_json) as {
+          runtime_name?: string;
+          pool?: "gpu" | "cpu" | "all";
+          force?: boolean;
+          mode?: string;
+        };
+        await deps.tg.answerCallbackQuery(cq.id, "Memproses...");
+        await handleReleaseRuntimeRequest(deps, p, false, nowMs);
         return new Response("OK", { status: 200 });
       }
 
@@ -826,6 +1297,7 @@ export async function handleTelegramWebhook(
         else if (view === "history") await renderHistory(deps, false, nowMs);
         else if (view === "cu") await renderCuDashboard(deps, false, nowMs);
         else if (view === "gpu") await renderComputePrefs(deps, false, nowMs);
+        else if (view === "lock_gpu") await renderLockGpuPanel(deps, false, nowMs);
         else if (view === "auth") await renderAuthStatus(env, deps, false, nowMs);
         else if (view === "stopall") await renderStopAllConfirm(deps, false, nowMs);
         else await renderMainMenu(env, deps, false, nowMs);
@@ -833,12 +1305,19 @@ export async function handleTelegramWebhook(
       }
 
       if (peek.action_type === "compute_pref_set") {
-        const patch: Partial<{ default_gpu: DefaultGpuPref; fallback_policy: FallbackPolicy }> = {};
+        const patch: Partial<{
+          default_gpu: DefaultGpuPref;
+          fallback_policy: FallbackPolicy;
+          retention_mode: RuntimeRetentionMode;
+        }> = {};
         if (isValidDefaultGpuPref(payload.default_gpu)) {
           patch.default_gpu = payload.default_gpu;
         }
         if (isValidFallbackPolicy(payload.fallback_policy)) {
           patch.fallback_policy = payload.fallback_policy;
+        }
+        if (isValidRetentionMode(payload.retention_mode)) {
+          patch.retention_mode = payload.retention_mode;
         }
         setComputePrefs(deps.sql, patch, nowMs);
         await deps.tg.answerCallbackQuery(cq.id, "Pengaturan GPU/Fallback disimpan.");

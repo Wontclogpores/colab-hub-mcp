@@ -14,11 +14,21 @@ export type JobStatus =
   | "timed_out"
   | "cancelled";
 
+export type RuntimeRetentionMode = "persistent" | "ephemeral";
+
+export type ActiveRuntimeState =
+  | "idle"
+  | "busy"
+  | "draining"
+  | "pending_delete"
+  | "leaked_alerted";
+
 export type CleanupState =
   | "none"
   | "active"
   | "pending_delete"
   | "deleted"
+  | "released_to_pool"
   | "leaked_alerted";
 
 export type AuthState = "valid" | "expired";
@@ -33,7 +43,10 @@ export type TgActionType =
   | "quick_run_confirm"
   | "stop_all_confirm"
   | "compute_pref_set"
-  | "oauth_state";
+  | "oauth_state"
+  | "release_runtime_confirm"
+  | "lock_gpu_select"
+  | "lock_checkin_keep";
 
 export interface Env {
   ORCHESTRATOR: DurableObjectNamespace;
@@ -50,6 +63,11 @@ export interface Env {
   SHAMELA_MCP_URL?: string;
   SHAMELA_MCP_TOKEN?: string;
   GITHUB_TOKEN?: string;
+  SENTRY_DSN?: string;
+  SENTRY_COLAB_DSN?: string;
+
+  // Cloudflare bindings
+  CF_VERSION_METADATA?: { id: string; tag?: string };
 
   // Worker vars (wrangler.jsonc)
   RECIPE_REPO_RAW_URL: string;
@@ -57,6 +75,10 @@ export interface Env {
   MAX_CONCURRENT_CPU: string;
   DEFAULT_MAX_RUNTIME_MINUTES: string;
   CACHE_HF_TO_DRIVE: string;
+  IDLE_GPU_WARN_MINUTES?: string;
+  IDLE_GPU_TTL_MINUTES?: string;
+  LOCK_CHECKIN_INTERVAL_MINUTES?: string;
+  LOCK_CHECKIN_GRACE_MINUTES?: string;
 }
 
 export interface SqlCursorLike<T = Record<string, unknown>> {
@@ -169,6 +191,44 @@ export interface TgActionRow {
   one_time: number;
   expires_at: number;
   created_at: number;
+}
+
+export interface ActiveRuntimeRow {
+  runtime_name: string;
+  gpu_profile: GpuProfile;
+  pool: PoolType;
+  state: ActiveRuntimeState;
+  current_job_id: string | null;
+  retention_mode: RuntimeRetentionMode;
+  locked: number;
+  acquired_at: number;
+  last_active_at: number;
+  last_verified_at: number | null;
+  idle_warned_at: number | null;
+  checkin_prompted_at: number | null;
+  checkin_deadline_at: number | null;
+  drain_until_at: number | null;
+  cleanup_attempts: number;
+  next_cleanup_at: number | null;
+}
+
+export interface RuntimeSessionRow {
+  id: number;
+  runtime_name: string;
+  gpu_profile: GpuProfile;
+  retention_mode: RuntimeRetentionMode;
+  locked: number;
+  acquired_at: number;
+  released_at: number | null;
+  release_reason: string | null;
+}
+
+export interface GpuLockRequest {
+  profile: "t4" | "l4" | "a100";
+  request_id: string;
+  requested_at: number;
+  attempts: number;
+  next_try_at: number;
 }
 
 export interface ResultFileMeta {

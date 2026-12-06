@@ -1,4 +1,4 @@
-import type { GpuProfile, SqlStorageLike } from "../types";
+import type { GpuProfile, RuntimeRetentionMode, SqlStorageLike } from "../types";
 import { isValidGpuProfile } from "../types";
 import { getRecipe } from "../recipes/registry";
 
@@ -7,16 +7,19 @@ export const COMPUTE_PREFS_KEY = "compute_prefs";
 export const FALLBACK_POLICIES = ["smart_gpu", "step_down_cpu", "strict"] as const;
 export type FallbackPolicy = (typeof FALLBACK_POLICIES)[number];
 export type DefaultGpuPref = "auto" | GpuProfile;
+export const RETENTION_MODES = ["persistent", "ephemeral"] as const;
 
 export interface ComputePrefs {
   default_gpu: DefaultGpuPref;
   fallback_policy: FallbackPolicy;
+  retention_mode: RuntimeRetentionMode;
   updated_at: number;
 }
 
 const DEFAULT_PREFS: ComputePrefs = {
   default_gpu: "auto",
   fallback_policy: "smart_gpu",
+  retention_mode: "persistent",
   updated_at: 0,
 };
 
@@ -109,6 +112,10 @@ export function isValidDefaultGpuPref(value: unknown): value is DefaultGpuPref {
   return value === "auto" || (typeof value === "string" && isValidGpuProfile(value));
 }
 
+export function isValidRetentionMode(value: unknown): value is RuntimeRetentionMode {
+  return typeof value === "string" && (RETENTION_MODES as readonly string[]).includes(value);
+}
+
 export function isCpuProfile(profile: GpuProfile): boolean {
   return profile === "cpu" || profile === "cpu_highram";
 }
@@ -136,6 +143,9 @@ export function getComputePrefs(sql: SqlStorageLike): ComputePrefs {
       fallback_policy: isValidFallbackPolicy(parsed.fallback_policy)
         ? parsed.fallback_policy
         : DEFAULT_PREFS.fallback_policy,
+      retention_mode: isValidRetentionMode(parsed.retention_mode)
+        ? parsed.retention_mode
+        : DEFAULT_PREFS.retention_mode,
       updated_at: typeof parsed.updated_at === "number" ? parsed.updated_at : 0,
     };
   } catch {
@@ -145,7 +155,7 @@ export function getComputePrefs(sql: SqlStorageLike): ComputePrefs {
 
 export function setComputePrefs(
   sql: SqlStorageLike,
-  patch: Partial<Pick<ComputePrefs, "default_gpu" | "fallback_policy">>,
+  patch: Partial<Pick<ComputePrefs, "default_gpu" | "fallback_policy" | "retention_mode">>,
   nowMs = Date.now()
 ): ComputePrefs {
   const current = getComputePrefs(sql);
@@ -158,6 +168,10 @@ export function setComputePrefs(
       patch.fallback_policy !== undefined && isValidFallbackPolicy(patch.fallback_policy)
         ? patch.fallback_policy
         : current.fallback_policy,
+    retention_mode:
+      patch.retention_mode !== undefined && isValidRetentionMode(patch.retention_mode)
+        ? patch.retention_mode
+        : current.retention_mode,
     updated_at: nowMs,
   };
   sql.exec(
@@ -167,6 +181,33 @@ export function setComputePrefs(
     nowMs
   );
   return next;
+}
+
+export function resolveJobRetentionMode(
+  jobGpuProfile: GpuProfile,
+  explicitParam?: unknown,
+  globalPref?: RuntimeRetentionMode
+): RuntimeRetentionMode {
+  if (isValidRetentionMode(explicitParam)) {
+    return explicitParam;
+  }
+  if (isCpuProfile(jobGpuProfile)) {
+    return "ephemeral";
+  }
+  return globalPref ?? "persistent";
+}
+
+export function extractJobRetentionMode(
+  paramsJson: string,
+  jobGpuProfile: GpuProfile,
+  globalPref: RuntimeRetentionMode
+): RuntimeRetentionMode {
+  try {
+    const parsed = JSON.parse(paramsJson) as Record<string, unknown>;
+    return resolveJobRetentionMode(jobGpuProfile, parsed._retention_mode, globalPref);
+  } catch {
+    return resolveJobRetentionMode(jobGpuProfile, undefined, globalPref);
+  }
 }
 
 /**
@@ -230,4 +271,8 @@ export function formatFallbackPolicyLabel(policy: FallbackPolicy): string {
   if (policy === "smart_gpu") return "Smart Step-Down (GPU)";
   if (policy === "step_down_cpu") return "Step-Down + CPU";
   return "Strict (Tanpa Fallback)";
+}
+
+export function formatRetentionModeLabel(mode: RuntimeRetentionMode): string {
+  return mode === "persistent" ? "Tahan GPU (Siap Pakai)" : "Matikan Tiap Selesai";
 }

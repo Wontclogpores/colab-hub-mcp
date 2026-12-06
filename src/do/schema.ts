@@ -1,4 +1,5 @@
 import type { SqlStorageLike } from "../types";
+import { reportWorkerEvent } from "../utils/sentry";
 
 export const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS oauth_tokens (
@@ -113,10 +114,65 @@ CREATE TABLE IF NOT EXISTS tg_actions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tg_actions_expires ON tg_actions(expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS active_runtimes (
+  runtime_name        TEXT PRIMARY KEY,
+  gpu_profile         TEXT NOT NULL,
+  pool                TEXT NOT NULL,
+  state               TEXT NOT NULL DEFAULT 'idle',
+  current_job_id      TEXT,
+  retention_mode      TEXT NOT NULL DEFAULT 'persistent',
+  locked              INTEGER NOT NULL DEFAULT 0,
+  acquired_at         INTEGER NOT NULL,
+  last_active_at      INTEGER NOT NULL,
+  last_verified_at    INTEGER,
+  idle_warned_at      INTEGER,
+  checkin_prompted_at INTEGER,
+  checkin_deadline_at INTEGER,
+  drain_until_at      INTEGER,
+  cleanup_attempts    INTEGER NOT NULL DEFAULT 0,
+  next_cleanup_at     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_active_runtimes_state
+  ON active_runtimes(state, pool, last_active_at ASC);
+
+CREATE TABLE IF NOT EXISTS runtime_sessions (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  runtime_name   TEXT NOT NULL,
+  gpu_profile    TEXT NOT NULL,
+  retention_mode TEXT NOT NULL,
+  locked         INTEGER NOT NULL DEFAULT 0,
+  acquired_at    INTEGER NOT NULL,
+  released_at    INTEGER,
+  release_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_sessions_acquired
+  ON runtime_sessions(acquired_at DESC);
 `;
 
 export function initSchema(sql: SqlStorageLike): void {
   sql.exec(SCHEMA_DDL);
+}
+
+export function truncateHeadTail(text: string, maxLen: number, headLen = 400): string {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 64) return text.slice(-maxLen);
+  const head = Math.min(headLen, Math.floor(maxLen * 0.25));
+  const preliminaryOmitted = text.length - maxLen;
+  const markerTemplate = `\n... [truncated ${preliminaryOmitted} chars] ...\n`;
+  if (head + markerTemplate.length >= maxLen) {
+    return text.slice(-maxLen);
+  }
+  const tailLen = maxLen - head - markerTemplate.length;
+  const omitted = text.length - head - tailLen;
+  const marker = `\n... [truncated ${omitted} chars] ...\n`;
+  if (head + marker.length >= maxLen) {
+    return text.slice(-maxLen);
+  }
+  const finalTailLen = maxLen - head - marker.length;
+  return `${text.slice(0, head)}${marker}${text.slice(-finalTailLen)}`;
 }
 
 export function appendJobLog(
@@ -126,7 +182,7 @@ export function appendJobLog(
   message: string,
   nowMs = Date.now()
 ): void {
-  const truncated = message.length > 2000 ? message.slice(0, 2000) : message;
+  const truncated = truncateHeadTail(message, 4000, 400);
   sql.exec(
     `INSERT INTO job_logs (job_id, ts, level, message) VALUES (?, ?, ?, ?)`,
     jobId,
@@ -134,6 +190,9 @@ export function appendJobLog(
     level,
     truncated
   );
+  if (level === "error") {
+    reportWorkerEvent(truncated, "error", { job_id: jobId, source: "job_log" });
+  }
   // Keep at most 100 latest entries per job
   sql.exec(
     `DELETE FROM job_logs
@@ -161,9 +220,15 @@ export function pruneStorage(sql: SqlStorageLike, nowMs = Date.now()): void {
   sql.exec(
     `DELETE FROM jobs
      WHERE status IN ('completed', 'failed', 'timed_out', 'cancelled')
-       AND runtime_cleanup_state IN ('none', 'deleted', 'leaked_alerted')
+       AND runtime_cleanup_state IN ('none', 'deleted', 'leaked_alerted', 'released_to_pool')
        AND finished_at IS NOT NULL
        AND finished_at < ?`,
+    ninetyDaysAgo
+  );
+  sql.exec(
+    `DELETE FROM runtime_sessions
+     WHERE released_at IS NOT NULL
+       AND released_at < ?`,
     ninetyDaysAgo
   );
   sql.exec(
