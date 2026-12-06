@@ -238,6 +238,112 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "obsidian_vault_builder") {
+      const mode = params.mode === undefined || params.mode === null ? "new" : params.mode;
+      if (mode !== "new" && mode !== "update") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: mode obsidian_vault_builder tidak valid ('${String(mode)}'). Pilihan: new, update.`,
+        };
+      }
+      if (mode === "new") {
+        if (typeof params.vault_name !== "string" || !params.vault_name.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: obsidian_vault_builder mode 'new' memerlukan parameter vault_name.`,
+          };
+        }
+      } else {
+        if (typeof params.existing_vault_drive_id !== "string" || !params.existing_vault_drive_id.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: obsidian_vault_builder mode 'update' memerlukan parameter existing_vault_drive_id.`,
+          };
+        }
+      }
+      if (params.additional_drive_inputs !== undefined && params.additional_drive_inputs !== null) {
+        if (
+          !Array.isArray(params.additional_drive_inputs) ||
+          params.additional_drive_inputs.length > 20 ||
+          params.additional_drive_inputs.some((x) => typeof x !== "string" || !x.trim())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: additional_drive_inputs harus berupa array berisi 1-20 string non-kosong.`,
+          };
+        }
+      }
+      if (params.split_strategy !== undefined && params.split_strategy !== null) {
+        if (!["headings", "pages", "auto"].includes(String(params.split_strategy))) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: split_strategy tidak valid. Pilihan: headings, pages, auto.`,
+          };
+        }
+      }
+      if (params.max_section_chars !== undefined && params.max_section_chars !== null) {
+        if (
+          typeof params.max_section_chars !== "number" ||
+          !Number.isFinite(params.max_section_chars) ||
+          params.max_section_chars < 500 ||
+          params.max_section_chars > 50_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_section_chars harus berupa angka antara 500 dan 50000.`,
+          };
+        }
+      }
+      if (params.top_k_links !== undefined && params.top_k_links !== null) {
+        if (
+          typeof params.top_k_links !== "number" ||
+          !Number.isInteger(params.top_k_links) ||
+          params.top_k_links < 1 ||
+          params.top_k_links > 15
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: top_k_links harus berupa bilangan bulat antara 1 dan 15.`,
+          };
+        }
+      }
+      if (params.min_similarity !== undefined && params.min_similarity !== null) {
+        if (
+          typeof params.min_similarity !== "number" ||
+          !Number.isFinite(params.min_similarity) ||
+          params.min_similarity < 0 ||
+          params.min_similarity > 1
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_similarity harus berupa angka antara 0.0 dan 1.0.`,
+          };
+        }
+      }
+      if (params.export_zip !== undefined && params.export_zip !== null && typeof params.export_zip !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: export_zip harus berupa boolean.`,
+        };
+      }
+      if (params.rtl !== undefined && params.rtl !== null && typeof params.rtl !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: rtl harus berupa boolean.`,
+        };
+      }
+    }
+
     if (recipeName === "video_multimodal_intel") {
       if (params.visual_mode !== undefined && params.visual_mode !== null) {
         if (

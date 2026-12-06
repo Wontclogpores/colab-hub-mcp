@@ -129,6 +129,7 @@ export const OPPORTUNISTIC_HF_TOKEN_RECIPES: ReadonlySet<string> = new Set([
   "audio_lecture_pipeline",
   "video_multimodal_intel",
   "ocr_pdf_to_drive",
+  "obsidian_vault_builder",
   "lab_morphology_semantics",
   "lab_acoustic_phonetics",
   "lab_arudh_stylometry",

@@ -1,0 +1,6 @@
+# Pinned constraints for obsidian_vault_builder (Zone 2: Documents & Knowledge Maps)
+sentence-transformers>=3.0.0,<4.0.0
+scikit-learn>=1.5.0,<2.0.0
+numpy>=1.26.0,<3.0.0
+matplotlib>=3.9.0,<4.0.0
+PyYAML>=6.0.1,<7.0.0
