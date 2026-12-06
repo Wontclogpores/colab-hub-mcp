@@ -337,5 +337,161 @@ class TestObsidianSemantics(unittest.TestCase):
             self.assertTrue(bool(t.slug.strip()))
 
 
+class TestObsidianRender(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _sample_books(self):
+        from obsidian_ingest import BookDocument, SectionRecord
+
+        s1 = SectionRecord(
+            section_uid="kitab_a::0001",
+            book_slug="kitab_a",
+            book_title="كتاب الأصول",
+            author="المؤلف أ",
+            source_type="shamela",
+            section_index=1,
+            section_title="باب القياس",
+            citations=["[ج 1 / ص 10]"],
+            text="هذا نص أصلي في باب القياس [ج 1 / ص 10].",
+            content_sha256="sha_a1",
+        )
+        s2 = SectionRecord(
+            section_uid="kitab_b::0001",
+            book_slug="kitab_b",
+            book_title="كتاب الفروع",
+            author="المؤلف ب",
+            source_type="markdown",
+            section_index=1,
+            section_title="فصل الاجتهاد",
+            citations=[],
+            text="نص في فصل الاجتهاد والقياس.",
+            content_sha256="sha_b1",
+        )
+        b1 = BookDocument("kitab_a", "كتاب الأصول", "المؤلف أ", "shamela", [s1])
+        b2 = BookDocument("kitab_b", "كتاب الفروع", "المؤلف ب", "markdown", [s2])
+        return [b1, b2]
+
+    def test_render_new_vault_structure_canvas_and_valid_wikilinks(self):
+        import re
+        import zipfile
+        from obsidian_render import render_vault
+        from obsidian_semantics import RelatedLink, ThemeCluster
+
+        books = self._sample_books()
+        note_stems = {
+            "kitab_a::0001": "kitab_a_01_باب_القياس",
+            "kitab_b::0001": "kitab_b_01_فصل_الاجتهاد",
+        }
+        themes = [
+            ThemeCluster(
+                theme_id=1,
+                label="باب القياس",
+                slug="Tema_01_باب_القياس",
+                member_uids=["kitab_a::0001", "kitab_b::0001"],
+            )
+        ]
+        related = {
+            "kitab_a::0001": [
+                RelatedLink("kitab_b::0001", "kitab_b", note_stems["kitab_b::0001"], "فصل الاجتهاد", 0.87)
+            ],
+            "kitab_b::0001": [
+                RelatedLink("kitab_a::0001", "kitab_a", note_stems["kitab_a::0001"], "باب القياس", 0.87)
+            ],
+        }
+        vault_dir = self.tmp_path / "MyVault"
+        zip_path = self.tmp_path / "MyVault.zip"
+        stats = render_vault(
+            vault_dir=vault_dir,
+            vault_name="MyVault",
+            books=books,
+            themes=themes,
+            related_links=related,
+            note_stems=note_stems,
+            rtl=True,
+            export_zip_path=zip_path,
+        )
+
+        self.assertEqual(stats["book_count"], 2)
+        self.assertEqual(stats["section_count"], 2)
+        self.assertTrue((vault_dir / "00_Peta_Utama.md").exists())
+        self.assertTrue((vault_dir / "00_Peta_Visual.canvas").exists())
+        self.assertTrue((vault_dir / "01_Buku" / "kitab_a" / "_Peta_kitab_a.md").exists())
+        self.assertTrue((vault_dir / "02_Peta_Tema" / "Tema_01_باب_القياس.md").exists())
+        self.assertTrue((vault_dir / "03_Catatan_Saya" / "README.md").exists())
+        self.assertTrue((vault_dir / ".obsidian" / "graph.json").exists())
+        self.assertTrue((vault_dir / ".obsidian" / "snippets" / "colab-hub-rtl.css").exists())
+        self.assertTrue((vault_dir / ".colab_hub" / "manifest.json").exists())
+        self.assertTrue(zip_path.exists())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            self.assertIn("MyVault/00_Peta_Utama.md", zf.namelist())
+
+        canvas = json.loads((vault_dir / "00_Peta_Visual.canvas").read_text(encoding="utf-8"))
+        self.assertIn("nodes", canvas)
+        self.assertIn("edges", canvas)
+        self.assertGreaterEqual(len(canvas["nodes"]), 3)
+
+        # Verify every [[wikilink]] in every generated .md resolves to an existing .md stem
+        all_stems = {p.stem for p in vault_dir.rglob("*.md")}
+        for md_file in vault_dir.rglob("*.md"):
+            content = md_file.read_text(encoding="utf-8")
+            for link in re.findall(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", content):
+                self.assertIn(link, all_stems, f"Broken wikilink [[{link}]] in {md_file}")
+
+    def test_update_mode_preserves_user_notes_and_avoids_personal_vault_collision(self):
+        from obsidian_render import load_existing_vault_for_update, render_vault
+        from obsidian_semantics import ThemeCluster
+
+        existing = self.tmp_path / "PersonalVault"
+        (existing / "03_Catatan_Saya").mkdir(parents=True)
+        (existing / ".obsidian").mkdir(parents=True)
+        (existing / "00_Peta_Utama.md").write_text("# My Personal Home\nDo not overwrite!", encoding="utf-8")
+        (existing / "00_Peta_Visual.canvas").write_text('{"nodes":[],"edges":[]}', encoding="utf-8")
+        (existing / "03_Catatan_Saya" / "ide.md").write_text("Catatan pribadi rahasia.", encoding="utf-8")
+        (existing / ".obsidian" / "app.json").write_text('{"custom": true}', encoding="utf-8")
+
+        existing_books, existing_npz, has_manifest = load_existing_vault_for_update(existing)
+        self.assertEqual(existing_books, [])
+        self.assertIsNone(existing_npz)
+        self.assertFalse(has_manifest)
+
+        books = self._sample_books()[:1]
+        stems = {"kitab_a::0001": "kitab_a_01_باب_القياس"}
+        themes = [ThemeCluster(1, "باب القياس", "Tema_01_باب_القياس", ["kitab_a::0001"])]
+        out_vault = self.tmp_path / "UpdatedSnapshot"
+        stats = render_vault(
+            vault_dir=out_vault,
+            vault_name="UpdatedSnapshot",
+            books=books,
+            themes=themes,
+            related_links={"kitab_a::0001": []},
+            note_stems=stems,
+            rtl=True,
+            existing_vault_dir=existing,
+        )
+
+        self.assertEqual(stats["home_map_name"], "00_Peta_Utama_ColabHub.md")
+        self.assertEqual(stats["canvas_name"], "00_Peta_Visual_ColabHub.canvas")
+        self.assertEqual((out_vault / "00_Peta_Utama.md").read_text(encoding="utf-8"), "# My Personal Home\nDo not overwrite!")
+        self.assertTrue((out_vault / "00_Peta_Utama_ColabHub.md").exists())
+        self.assertTrue((out_vault / "00_Peta_Visual_ColabHub.canvas").exists())
+        self.assertEqual((out_vault / "03_Catatan_Saya" / "ide.md").read_text(encoding="utf-8"), "Catatan pribadi rahasia.")
+        self.assertEqual((out_vault / ".obsidian" / "app.json").read_text(encoding="utf-8"), '{"custom": true}')
+        # Source folder never mutated
+        self.assertFalse((existing / "00_Peta_Utama_ColabHub.md").exists())
+
+    def test_load_existing_vault_fails_fast_on_empty_dir(self):
+        from obsidian_render import load_existing_vault_for_update
+
+        empty = self.tmp_path / "EmptyVault"
+        empty.mkdir()
+        with self.assertRaises(ValueError):
+            load_existing_vault_for_update(empty)
+
+
 if __name__ == "__main__":
     unittest.main()
