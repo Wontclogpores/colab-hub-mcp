@@ -191,7 +191,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     zone_label: "Documents, OCR, Publishing & Big Data",
     wave: 2,
     runnable: true,
-    quick_runnable: false,
+    quick_runnable: true,
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:

@@ -105,6 +105,7 @@ interface TgUpdate {
 
 export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   ocr_pdf_to_drive: "📄 Salin Teks PDF",
+  obsidian_vault_builder: "🗺️ Buat Vault Obsidian",
   audio_lecture_pipeline: "🎙️ Transkrip Audio",
   media_restore_upscale: "✨ Jernihkan Media",
   publish_document: "📖 Cetak PDF Rapi",
@@ -1527,6 +1528,7 @@ export async function handleTelegramWebhook(
           const p = JSON.parse(consumed.payload_json) as {
             file_id: string;
             name: string;
+            mime_type?: string;
             recipe: string;
             gpu_profile: GpuProfile;
           };
@@ -1536,17 +1538,59 @@ export async function handleTelegramWebhook(
           }
           const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
           const effectiveGpu = liveGpuStatus?.profile ?? p.gpu_profile;
+          const isPdfToObsidian =
+            p.recipe === "obsidian_vault_builder" &&
+            p.mime_type !== FOLDER_MIME &&
+            p.name.toLowerCase().endsWith(".pdf");
+          const derivedVaultName = p.name.replace(/\.[^.]+$/, "").trim() || "ColabHub_Vault";
+          const defaultMin = Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90;
           const sub = enqueueSubmission(
             deps.sql,
             deps.tx,
-            {
-              name: p.name,
-              recipe: p.recipe,
-              gpu_profile: effectiveGpu,
-              drive_input: p.file_id,
-              params: p.recipe === "shamela_bulk_export" ? { source: "drive_dump" } : {},
-              default_max_runtime_minutes: Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
-            },
+            isPdfToObsidian
+              ? {
+                  name: `${derivedVaultName} → Vault Obsidian`,
+                  stages: [
+                    {
+                      name: `${p.name} (OCR)`,
+                      recipe: "ocr_pdf_to_drive",
+                      gpu_profile: effectiveGpu,
+                      drive_input: p.file_id,
+                      params: {},
+                    },
+                    {
+                      name: `${derivedVaultName} (Vault Obsidian)`,
+                      recipe: "obsidian_vault_builder",
+                      gpu_profile: effectiveGpu,
+                      drive_input: "$PREV_OUTPUT",
+                      params: {
+                        vault_name: derivedVaultName,
+                        mode: "new",
+                        export_zip: true,
+                        rtl: true,
+                      },
+                    },
+                  ],
+                  default_max_runtime_minutes: defaultMin,
+                }
+              : {
+                  name: p.name,
+                  recipe: p.recipe,
+                  gpu_profile: effectiveGpu,
+                  drive_input: p.file_id,
+                  params:
+                    p.recipe === "shamela_bulk_export"
+                      ? { source: "drive_dump" }
+                      : p.recipe === "obsidian_vault_builder"
+                        ? {
+                            vault_name: derivedVaultName,
+                            mode: "new",
+                            export_zip: true,
+                            rtl: true,
+                          }
+                        : {},
+                  default_max_runtime_minutes: defaultMin,
+                },
             nowMs
           );
           return { kind: "ok" as const, result: sub };
@@ -1568,8 +1612,12 @@ export async function handleTelegramWebhook(
         await deps.scheduleAlarm();
         await deps.tg.answerCallbackQuery(cq.id, "Job masuk antrian!");
         const j = outcome.result.jobs[0]!;
+        const pipelineNote =
+          outcome.result.jobs.length > 1
+            ? `\n• Alur: <b>Pipeline ${outcome.result.jobs.length} tahap</b> (OCR PDF → Vault Obsidian)`
+            : "";
         await deps.tg.upsertMenuMessage(
-          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Tugas: <b>${escapeHtml(quickRunTaskLabel(j.recipe))}</b>\n• Mesin: <b>${gpuButtonLabel(j.gpu_profile)}</b>\n• Status: <code>${j.status}</code>`,
+          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Tugas: <b>${escapeHtml(quickRunTaskLabel(j.recipe))}</b>${pipelineNote}\n• Mesin: <b>${gpuButtonLabel(j.gpu_profile)}</b>\n• Status: <code>${j.status}</code>`,
           [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
           { forceNew: false, nowMs }
         );

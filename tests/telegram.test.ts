@@ -1249,4 +1249,79 @@ describe("Interactive Telegram Control Center", () => {
     const prevBtns = (prevMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
     expect(prevBtns.some((b) => b.text.includes("Pilih GPU"))).toBe(false);
   });
+
+  it("exposes Buat Vault Obsidian in /inbox Quick Run and auto-chains OCR -> Vault for PDFs", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      listInboxFiles: async () => [
+        { id: "pdf_kitab_1", name: "Al_Risalah.pdf", mimeType: "application/pdf" },
+        { id: "md_kitab_2", name: "Ushul.md", mimeType: "text/markdown" },
+      ],
+      nowMs: BASE_NOW + 500,
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    };
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const inboxMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const pdfBtn = (inboxMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Al_Risalah.pdf"));
+
+    const preview = await sendCb(pdfBtn!.callback_data!, "cq_prev_pdf");
+    const obsBtn = (preview.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Buat Vault Obsidian"));
+    expect(obsBtn?.callback_data).toBeTruthy();
+
+    const obsPreview = await sendCb(obsBtn!.callback_data!, "cq_pick_obs");
+    const confirmBtn = (obsPreview.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Konfirmasi Jalankan"));
+    await sendCb(confirmBtn!.callback_data!, "cq_confirm_obs_pdf");
+
+    const jobs = store.sql.exec<JobRow>(`SELECT * FROM jobs ORDER BY stage_index ASC`).toArray();
+    expect(jobs).toHaveLength(2);
+    expect(jobs[0]!.recipe).toBe("ocr_pdf_to_drive");
+    expect(jobs[0]!.drive_input).toBe("pdf_kitab_1");
+    expect(jobs[1]!.recipe).toBe("obsidian_vault_builder");
+    expect(jobs[1]!.drive_input).toBe("$PREV_OUTPUT");
+    expect(JSON.parse(jobs[1]!.params_json)).toMatchObject({
+      vault_name: "Al_Risalah",
+      mode: "new",
+      export_zip: true,
+      rtl: true,
+    });
+  });
 });
