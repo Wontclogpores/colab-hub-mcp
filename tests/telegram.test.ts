@@ -962,4 +962,76 @@ describe("Interactive Telegram Control Center", () => {
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain("'fld_direct_123' in parents");
   });
+
+  it("dynamically filters Telegram GPU buttons to eligible Colab account profiles (shows G4, hides L4-HM)", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const syncedDeps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      getAvailableProfiles: async () => [
+        "cpu" as const,
+        "cpu_highram" as const,
+        "t4" as const,
+        "t4_highmem" as const,
+        "l4" as const,
+        "g4" as const,
+        "a100" as const,
+        "a100_highmem" as const,
+      ],
+      nowMs: BASE_NOW + 50,
+    };
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 10, chat: { id: 998877 }, text: "/gpu" } }),
+      }),
+      env,
+      syncedDeps
+    );
+    const gpuPanel = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const gpuTexts = (gpuPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    expect(gpuTexts).toContain("G4");
+    expect(gpuTexts).toContain("T4-HM");
+    expect(gpuTexts).toContain("A100-HM");
+    expect(gpuTexts).not.toContain("L4-HM");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 11, chat: { id: 998877 }, text: "/kunci_gpu" } }),
+      }),
+      env,
+      syncedDeps
+    );
+    const lockPanel = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const lockTexts = (lockPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    expect(lockTexts).toContain("🔒 Kunci G4");
+    expect(lockTexts).toContain("🔒 Kunci T4-HM");
+    expect(lockTexts).toContain("🔒 Kunci A100-HM");
+    expect(lockTexts).not.toContain("🔒 Kunci L4-HM");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 12, chat: { id: 998877 }, text: "/kunci_gpu l4-hm" } }),
+      }),
+      env,
+      syncedDeps
+    );
+    expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain(
+      "tidak tersedia di akun Colab Anda"
+    );
+  });
 });

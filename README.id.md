@@ -8,7 +8,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 
-**Colab-Hub** adalah server **Remote Streamable HTTP MCP** pribadi (**\$0/bulan di Cloudflare Workers Free Plan**) yang mengubah **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `A100` / `A100-HM`) menjadi mesin komputasi asinkron jarak jauh yang dikendalikan langsung dari **Gemini Chat**, dengan **Google Drive 5 TB (`Drive:/Colab-Hub/`)** sebagai gudang input/output & cache persisten, serta **Telegram** sebagai **Interactive Control Center** secara *real-time*.
+**Colab-Hub** adalah server **Remote Streamable HTTP MCP** pribadi (**\$0/bulan di Cloudflare Workers Free Plan**) yang mengubah **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) menjadi mesin komputasi asinkron jarak jauh yang dikendalikan langsung dari **Gemini Chat**, dengan **Google Drive 5 TB (`Drive:/Colab-Hub/`)** sebagai gudang input/output & cache persisten, serta **Telegram** sebagai **Interactive Control Center** secara *real-time*.
 
 ---
 
@@ -30,7 +30,7 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~181 KiB gzip)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~182 KiB gzip)"]
         Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
         DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**196 test:** 87 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**199 test:** 90 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -109,7 +109,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 87 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 90 test Vitest + dry-run)
 npm ci
 npm run check
 

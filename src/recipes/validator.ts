@@ -1,7 +1,7 @@
 import {
   formatGpuProfileLabel,
   GPU_PROFILES,
-  isA100Profile,
+  isHighCostGpuProfile,
   isHighVramProfile,
   isValidGpuProfile,
   type GpuProfile,
@@ -333,7 +333,7 @@ export function validateAndNormalizeSubmission(
 
     const maxMin =
       typeof s.max_runtime_minutes === "number" ? s.max_runtime_minutes : defaultMin;
-    if (isA100Profile(rawGpu)) {
+    if (isHighCostGpuProfile(rawGpu)) {
       highCostReasons.push(`Stage ${i} menggunakan GPU ${formatGpuProfileLabel(rawGpu)}`);
     }
     if (maxMin > HIGH_COST_RUNTIME_MINUTES) {

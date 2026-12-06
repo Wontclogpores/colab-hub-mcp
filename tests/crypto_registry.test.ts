@@ -58,6 +58,7 @@ describe("4-Zone recipe registry", () => {
       "t4_highmem",
       "l4",
       "l4_highmem",
+      "g4",
       "a100",
       "a100_highmem",
     ]);

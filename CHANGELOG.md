@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.1] — 2026-12-06 (Telegram Inbox Folder Browsing & Pagination)
+
+### Added
+- **Direct Folder Listing (`src/drive/client.ts`, `src/do/orchestrator.ts`):**
+  - Added optional `folderId` parameter to `DriveClient.listDriveFiles()` so nested folders can be listed directly without re-resolving hub area roots.
+  - Updated `OrchestratorCore.handleTelegram()` `listInboxFiles(folderId?)` to pass `folderId` and raise the Drive fetch cap to `limit: 50`.
+- **Nested Inbox Navigation & Pagination (`src/telegram/webhook.ts`):**
+  - Updated `renderInboxList()` so tapping a `📁` folder in `/inbox` opens that folder (with `InboxTrailEntry` breadcrumb header `Drive:/Colab-Hub/inbox/...`, folder-first sorting, 10-item pagination via `⬅️ Sebelumnya` / `Berikutnya ➡️`, and parent back navigation `⬅️ Kembali ke ...` + `🏠 Menu Utama`).
+  - Added `[⚡ Jalankan Folder Ini]` inside non-empty subfolders to run an entire folder as `drive_input`, and preserved `inbox_trail` / `inbox_page` across `quick_run_preview` and `quick_run_config` so `[❌ Batal]` returns to the exact folder and page.
+- **Documentation & Tests (`tests/telegram.test.ts`, `README.md`, `README.id.md`, `docs/USAGE.md`):**
+  - Added unit tests for nested folder browsing, pagination, context-preserving cancel, folder quick run, and `DriveClient.listDriveFiles({ folderId })` (89 Vitest + 109 Python `unittest` = 198 automated tests).
+
+---
+
+## [1.2.1] — 2026-12-06 (G4 GPU Support & Dynamic Colab Account Sync in Telegram)
+
+### Added
+- **NVIDIA G4 (RTX PRO 6000 96 GB VRAM) GPU Profile (`g4`):**
+  - Added `g4` across `GPU_PROFILES`, `LOCKABLE_GPU_PROFILES`, `ColabClient` (`SHAPE_STANDARD`), `STEP_DOWN_CHAINS`, `CU_RATE_PER_HOUR` (`~9.50 CU/hr`), `GPU_TIER_RANK`, `isHighVramProfile` (supports `omni`), and `isHighCostGpuProfile` (`confirm_high_cost` & Quick Run warning).
+- **Dynamic Telegram GPU Filtering (`src/telegram/webhook.ts`, `src/do/orchestrator.ts`):**
+  - Telegram `/gpu`, `/kunci_gpu`, and Inbox Quick Run config panels now dynamically filter options against the account's live/cached `ColabClient.listRuntimeSpecs` (`available_profiles`), automatically showing `G4` and hiding options not offered by the user's Colab account (such as `L4-HM`).
+
+---
+
 ## [1.2.0] — 2026-12-06 (HighMem GPU Profiles & Telegram Control Center Sync)
 
 ### Added

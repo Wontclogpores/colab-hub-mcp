@@ -18,6 +18,7 @@ export const STATIC_FALLBACK_SPECS: Record<GpuProfile, Record<string, unknown>> 
   t4_highmem: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_HIGHMEM" },
   l4: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
   l4_highmem: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_HIGHMEM" },
+  g4: { variant: "VARIANT_GPU", accelerator: "G4", shape: "SHAPE_STANDARD" },
   a100: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
   a100_highmem: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
 };
@@ -30,6 +31,7 @@ const GPU_SPEC_MATCHERS: Record<
   t4_highmem: { tokens: ['"T4"', "TESLA_T4"], highMemOnly: true },
   l4: { tokens: ['"L4"', "NVIDIA_L4"], highMemOnly: false },
   l4_highmem: { tokens: ['"L4"', "NVIDIA_L4"], highMemOnly: true },
+  g4: { tokens: ['"G4"', "NVIDIA_G4"], highMemOnly: false },
   a100: { tokens: ["A100"], highMemOnly: false },
   a100_highmem: { tokens: ["A100"], highMemOnly: true },
 };
@@ -91,6 +93,8 @@ function matchProfileSpec(
       str.includes("TESLA_T4") ||
       str.includes('"L4"') ||
       str.includes("NVIDIA_L4") ||
+      str.includes('"G4"') ||
+      str.includes("NVIDIA_G4") ||
       str.includes("A100") ||
       str.includes("V100") ||
       str.includes("H100") ||

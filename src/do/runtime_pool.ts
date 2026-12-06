@@ -38,6 +38,7 @@ const DEFAULT_IDLE_WARN_MIN: Record<GpuProfile, number> = {
   t4_highmem: 45,
   l4: 30,
   l4_highmem: 30,
+  g4: 20,
   a100: 15,
   a100_highmem: 15,
   cpu: 15,
@@ -49,6 +50,7 @@ const DEFAULT_IDLE_TTL_MIN: Record<GpuProfile, number> = {
   t4_highmem: 90,
   l4: 60,
   l4_highmem: 60,
+  g4: 40,
   a100: 30,
   a100_highmem: 30,
   cpu: 30,
@@ -58,6 +60,7 @@ const DEFAULT_IDLE_TTL_MIN: Record<GpuProfile, number> = {
 const DEFAULT_LOCK_CHECKIN_MIN: Record<GpuProfile, number> = {
   a100: 30,
   a100_highmem: 30,
+  g4: 30,
   l4: 60,
   l4_highmem: 60,
   t4: 60,
@@ -73,8 +76,9 @@ const GPU_TIER_RANK: Record<GpuProfile, number> = {
   t4_highmem: 3,
   l4: 4,
   l4_highmem: 5,
-  a100: 6,
-  a100_highmem: 7,
+  g4: 6,
+  a100: 7,
+  a100_highmem: 8,
 };
 
 function parsePositiveMinutes(raw?: string): number | null {

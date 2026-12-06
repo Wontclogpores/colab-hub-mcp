@@ -99,6 +99,7 @@ export function getFallbackExhaustedHint(
 const STEP_DOWN_CHAINS: Record<GpuProfile, readonly GpuProfile[]> = {
   a100_highmem: ["a100", "l4_highmem", "l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   a100: ["l4", "t4", "cpu_highram", "cpu"],
+  g4: ["l4_highmem", "l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   l4_highmem: ["l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   l4: ["t4", "cpu_highram", "cpu"],
   t4_highmem: ["t4", "cpu_highram", "cpu"],

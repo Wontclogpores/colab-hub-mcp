@@ -368,12 +368,13 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
     expect(omniRow.error_msg).toContain("hybrid");
   });
 
-  it("exhaustively enforces the 96-cell fallback matrix (4 visual modes x 3 policies x 8 profiles)", () => {
+  it("exhaustively enforces the 108-cell fallback matrix (4 visual modes x 3 policies x 9 profiles)", () => {
     const modes = ["slides_ocr", "scene_vlm", "hybrid", "omni"] as const;
     const policies = ["smart_gpu", "step_down_cpu", "strict"] as const;
     const profiles = [
       "a100_highmem",
       "a100",
+      "g4",
       "l4_highmem",
       "l4",
       "t4_highmem",

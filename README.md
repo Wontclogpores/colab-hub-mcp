@@ -8,9 +8,9 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 
-**Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
+**Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~798 KiB raw / ~181 KiB gzip including Sentry instrumentation) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**196 automated tests:** 87 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~805 KiB raw / ~183 KiB gzip including Sentry instrumentation) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**199 automated tests:** 90 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
 
 ---
 
@@ -69,7 +69,7 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 | :--- | :--- | :--- |
 | **Anti-Timeout MCP & Pure-SQLite Hooks** | `submit_colab_job` and `control_job` only mutate SQLite DO and schedule `alarm(+250ms)` (`<150 ms`). Terminal webhooks (`completed`/`failed`) from Colab perform **0 outbound subrequests** — Telegram card edits and chart uploads run asynchronously via extracted notification & CU ledger helpers. | [src/do/state.ts](src/do/state.ts), [src/do/notifications.ts](src/do/notifications.ts), [src/do/cu_ledger.ts](src/do/cu_ledger.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
 | **Anti-Zombie GPU Teardown & Pool Caps** | Strict FIFO pool limits (`1 GPU` + `2 CPU`) count active + `pending_delete` runtimes and block downstream pipeline stages (`PARENT_STAGE_READY_SQL`) until parent `delete_runtime` finishes cleanly. Guards against post-`await` cancel races (`starting` vs `cancelling`), enforces 3m startup & 10m heartbeat watchdogs + hard kill switch, and logs provision retries into `job_logs`. | [src/do/scheduler.ts](src/do/scheduler.ts), [src/do/pipeline.ts](src/do/pipeline.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
-| **Cost, Calibration & Contract Guards** | High-cost requests (`a100`, `a100_highmem`, or `max_runtime_minutes > 120`) require `confirm_high_cost: true`, plus Telegram `/gpu` default hardware (Standard & HighMem variants) & safe step-down fallback (`smart_gpu`, `step_down_cpu`, `strict` — never auto-upgrades), `/kunci_gpu` & `/lepas_gpu` persistent runtime pool locking, `/cu` + `/setcu <balance>` CU ledger calibration, and cross-layer/external MCP contract tests in CI. | [src/recipes/validator.ts](src/recipes/validator.ts), [src/do/compute_prefs.ts](src/do/compute_prefs.ts), [src/do/cu_ledger.ts](src/do/cu_ledger.ts), [tests/contract_recipes.test.ts](tests/contract_recipes.test.ts) |
+| **Cost, Calibration & Contract Guards** | High-cost requests (`g4`, `a100`, `a100_highmem`, or `max_runtime_minutes > 120`) require `confirm_high_cost: true`, plus Telegram `/gpu` default hardware (dynamically filtered to your account's eligible Colab `runtimeSpecs`) & safe step-down fallback (`smart_gpu`, `step_down_cpu`, `strict` — never auto-upgrades), `/kunci_gpu` & `/lepas_gpu` persistent runtime pool locking, `/cu` + `/setcu <balance>` CU ledger calibration, and cross-layer/external MCP contract tests in CI. | [src/recipes/validator.ts](src/recipes/validator.ts), [src/do/compute_prefs.ts](src/do/compute_prefs.ts), [src/do/cu_ledger.ts](src/do/cu_ledger.ts), [tests/contract_recipes.test.ts](tests/contract_recipes.test.ts) |
 | **Mid-Job OAuth Rescue (7-Day Gmail Cycle)** | Personal `@gmail.com` Testing-mode OAuth tokens expire every 7 days. Colab-Hub sends a proactive Day-6 Telegram reminder even when idle, pauses queued jobs in `awaiting_auth`, and returns HTTP `503 google_reauth_required` (vs `401` revocation) so long-running Colab VMs pause up to 15 min for 1-click re-auth instead of losing work. | [src/auth/google.ts](src/auth/google.ts), [runner/drive_io.py](runner/drive_io.py) |
 | **Zero Secret Leaks & Opportunistic HF Allowlist** | Per-job `job_secret` is hashed (SHA-256) in SQLite; `colab_runner.py` immediately `unlink()`s `/tmp/job_config.json` and scrubs `hf_token`, `job_secret`, OAuth `ya29.*`, `Bearer`, and `X-Job-Secret` headers from every webhook & `live_tail`; token broker injects `HF_TOKEN` opportunistically only for an explicit 8-recipe first-party HF allowlist (**strictly excluding `custom_script`**); `custom_script.py` strips Worker/runner secrets; double-tap Telegram actions consume atomic one-time tokens inside `transactionSync()`. | [src/do/orchestrator.ts](src/do/orchestrator.ts), [runner/colab_runner.py](runner/colab_runner.py), [recipes/custom_script.py](recipes/custom_script.py), [SECURITY.md](SECURITY.md) |
 | **Battle-Tested Production Edge Fixes** | Live deployment surfaced and permanently fixed: `workerd` `globalThis.fetch` binding (`Illegal invocation`), RFC 6265bis `Path=/` requirement on `__Host-oauth_state` cookies, live `colaboratory.googleapis.com/mcp` nested `runtime.runtimeSpec` & `execute_code.runtime` schemas, `BOOTSTRAP_OK` stdout verification, and custom `ColabHubRunner/1.0` `User-Agent` for Cloudflare `*.workers.dev` edge filtering. | [src/auth/google.ts](src/auth/google.ts), [src/colab/client.ts](src/colab/client.ts), [runner/colab_runner.py](runner/colab_runner.py) |
@@ -117,7 +117,7 @@ sequenceDiagram
     participant DO as JobOrchestratorDO (SQLite)
     participant Colab as Colab Pro VM
 
-    User->>TG: /inbox → Tap PDF → [Confirm Run]
+    User->>TG: /inbox → Browse Folder / Tap File → [Confirm Run]
     TG->>DO: POST /api/telegram/webhook (atomic one-time token)
     DO-->>TG: 200 OK + Enqueue job (<150ms) + alarm(+250ms)
     DO->>Colab: alarm() → create_runtime + Base64 bootstrap
@@ -152,7 +152,7 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 87 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 90 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 

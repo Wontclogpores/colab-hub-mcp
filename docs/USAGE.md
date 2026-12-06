@@ -53,12 +53,12 @@ Ketik salah satu slash command berikut di chat bot Telegram Anda:
 | :--- | :--- |
 | `/menu` | Membuka panel utama (status GPU/CPU live, jumlah antrian, preferensi hardware/fallback, umur OAuth Google hari ke-X/7, dan navigasi). |
 | `/status` | Daftar semua job aktif & antrian dengan tombol cepat `[📜 Log]` dan `[🛑 Stop]`. |
-| `/gpu` | Membuka panel **Pengaturan GPU/CPU & Fallback Otomatis** (atau ketik cepat mis. `/gpu t4`, `/gpu t4_highmem`, `/gpu l4-hm`, `/gpu a100-hm`, `/gpu auto`, `/gpu strict`). |
-| `/kunci_gpu` | Membuka panel **Kunci GPU Khusus** (`T4`, `L4`, `A100`, serta varian HighMem `T4-HM`, `L4-HM`, `A100-HM`) atau ketik cepat mis. `/kunci_gpu l4_highmem` / `/kunci_gpu l4-hm`. |
+| `/gpu` | Membuka panel **Pengaturan GPU/CPU & Fallback Otomatis** (disaring otomatis sesuai GPU yang tersedia di akun Colab Anda; atau ketik cepat mis. `/gpu t4`, `/gpu t4-hm`, `/gpu g4`, `/gpu a100-hm`, `/gpu auto`, `/gpu strict`). |
+| `/kunci_gpu` | Membuka panel **Kunci GPU Khusus** sesuai GPU yang *eligible* di akun Colab Anda (`T4`, `T4-HM`, `L4`, `G4`, `A100`, `A100-HM`, dst.) atau ketik cepat mis. `/kunci_gpu g4` / `/kunci_gpu t4-hm`. |
 | `/lepas_gpu` | Melepas kunci & mematikan GPU yang menyala (`/gpu_off` untuk mematikan GPU/CPU yang menganggur; tambahkan `force` bila ingin menghentikan job aktif). |
 | `/cu` | Melihat tier langganan Colab (`get_subscription`), estimasi sisa saldo Compute Units (CU), rekap 7/30 hari, & riwayat pemakaian CU per job terakhir. |
 | `/setcu <angka>` | Mengkalibrasi saldo CU awal sesuai halaman *Resources* Google Colab Anda (mis. `/setcu 95.5`) agar estimasi sisa saldo selalu sinkron. |
-| `/inbox` | **Inbox Quick Run:** menampilkan 10 item terbaru di `Drive:/Colab-Hub/inbox/`. |
+| `/inbox` | **Inbox Quick Run:** menampilkan isi `Drive:/Colab-Hub/inbox/` (folder diurutkan di atas, mendukung buka folder bersarang, paginasi 10 item/halaman dari hingga 50 item, dan opsi jalankan satu folder penuh). |
 | `/stopall` | **Darurat:** membuka layar konfirmasi 1-tap untuk mematikan semua GPU aktif, antrian, dan job `awaiting_auth`. |
 | `/auth` | Cek umur token Google (siklus 7 hari) dan dapatkan tombol **Re-Auth 1-Klik**. |
 
@@ -75,16 +75,19 @@ Setiap job memiliki **kartu pesan tersendiri** (terpisah dari pesan `/menu`, seh
   - Kartu menampilkan durasi + estimasi pemakaian (`~X.XX CU`), tombol `[🔁 Resume Checkpoint]` untuk melanjutkan dari item terakhir di `_checkpoint.json` pada folder Drive yang sama, plus `[📜 Lihat Log Error]`.
 
 ### Inbox Quick Run (Tanpa Membuka Gemini)
-1. Upload PDF atau MP3 ke `Drive:/Colab-Hub/inbox/` dari HP/laptop.
-2. Ketik `/inbox` di Telegram → tap nama file.
-3. Bot otomatis menebak recipe & GPU (mis. `.pdf` → `ocr_pdf_to_drive @ T4`, `.mp3` → `audio_lecture_pipeline @ T4`).
-4. Ketuk `[⚙️ Ganti GPU/Recipe]` jika ingin mengganti profil (tersedia juga opsi HighMem `T4-HM`, `L4-HM`, `A100-HM`; memilih `A100` atau `A100-HM` akan memunculkan peringatan `⚠️ HIGH COST`), lalu ketuk `[✅ Konfirmasi Jalankan]` (aman terhadap klik dobel!).
+1. Upload PDF, audio, dataset, atau rapikan ke dalam subfolder di `Drive:/Colab-Hub/inbox/` dari HP/laptop.
+2. Ketik `/inbox` di Telegram (atau buka lewat `/menu` → **📥 Inbox Quick Run**):
+   - Folder (`📁`) tampil di bagian atas dan dapat diketuk untuk membuka isinya secara bertingkat (lengkap dengan path *breadcrumb* `Drive:/Colab-Hub/inbox/...`, tombol kembali ke folder induk `⬅️ Kembali ke ...`, dan `🏠 Menu Utama`).
+   - Jika folder berisi lebih dari 10 item, gunakan tombol `⬅️ Sebelumnya` / `Berikutnya ➡️` untuk berpindah halaman (hingga 50 item per folder).
+   - Di dalam subfolder, Anda dapat mengetuk satu file (`📄`) untuk memproses file tersebut saja, atau mengetuk `[⚡ Jalankan Folder Ini]` untuk memproses seluruh isi subfolder sekaligus sebagai `drive_input`.
+3. Bot otomatis menebak recipe & GPU (mis. `.pdf` / folder → `ocr_pdf_to_drive @ T4`, `.mp3` → `audio_lecture_pipeline @ T4`).
+4. Ketuk `[⚙️ Ganti GPU/Recipe]` jika ingin mengganti profil (tombol GPU disaring otomatis mengikuti `runtimeSpecs` akun Colab Anda; memilih `G4`, `A100`, atau `A100-HM` akan memunculkan peringatan `⚠️ HIGH COST`), lalu ketuk `[✅ Konfirmasi Jalankan]` (aman terhadap klik dobel!). Jika menekan `[❌ Batal]`, bot mengembalikan Anda tepat ke folder & halaman Inbox terakhir.
 
 ---
 
 ## 3. Guardrail Biaya, Checkpoint Resume & Siklus OAuth 7 Hari
 
-- **Guardrail Biaya Tinggi (`confirm_high_cost`):** Setiap job dari Gemini yang meminta `gpu_profile: "a100"` / `"a100_highmem"` atau `max_runtime_minutes > 120` tidak langsung dieksekusi — MCP mengembalikan pesan konfirmasi agar Gemini meminta persetujuan Anda terlebih dahulu sebelum memanggil ulang dengan `confirm_high_cost: true`.
+- **Guardrail Biaya Tinggi (`confirm_high_cost`):** Setiap job dari Gemini yang meminta `gpu_profile: "g4"` / `"a100"` / `"a100_highmem"` atau `max_runtime_minutes > 120` tidak langsung dieksekusi — MCP mengembalikan pesan konfirmasi agar Gemini meminta persetujuan Anda terlebih dahulu sebelum memanggil ulang dengan `confirm_high_cost: true`.
 - **Partial Resume pada Pipeline Multi-Tahap:**
   - Jika Tahap 1 gagal, Tahap 2 otomatis ditahan dengan status `blocked_by_failure`.
   - Me-resume Tahap 1 otomatis membuka kembali Tahap 2 ke `queued`.

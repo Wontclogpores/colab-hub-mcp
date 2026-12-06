@@ -5,6 +5,7 @@ export const GPU_PROFILES = [
   "t4_highmem",
   "l4",
   "l4_highmem",
+  "g4",
   "a100",
   "a100_highmem",
 ] as const;
@@ -14,6 +15,7 @@ export const LOCKABLE_GPU_PROFILES = [
   "t4_highmem",
   "l4",
   "l4_highmem",
+  "g4",
   "a100",
   "a100_highmem",
 ] as const;
@@ -268,10 +270,15 @@ export function isA100Profile(profile: GpuProfile): boolean {
   return profile === "a100" || profile === "a100_highmem";
 }
 
+export function isHighCostGpuProfile(profile: GpuProfile): boolean {
+  return profile === "g4" || isA100Profile(profile);
+}
+
 export function isHighVramProfile(profile: GpuProfile): boolean {
   return (
     profile === "l4" ||
     profile === "l4_highmem" ||
+    profile === "g4" ||
     profile === "a100" ||
     profile === "a100_highmem"
   );

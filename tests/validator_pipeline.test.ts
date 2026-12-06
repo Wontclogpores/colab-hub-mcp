@@ -332,6 +332,14 @@ describe("Recipe Validator & Pipeline Module", () => {
       opts
     );
     expect(l4HmOmni.ok).toBe(true);
+    const g4Omni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "g4", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(g4Omni.ok).toBe(false);
+    if (!g4Omni.ok && !g4Omni.isError) {
+      expect(g4Omni.requiresConfirmation).toBe(true);
+    }
     const a100HmOmni = validateAndNormalizeSubmission(
       { recipe: "video_multimodal_intel", gpu_profile: "a100_highmem", params: { visual_mode: "omni" } },
       opts

@@ -8,7 +8,12 @@ import type {
   SqlStorageLike,
   TxRunner,
 } from "../types";
-import { formatGpuProfileLabel, LOCKABLE_GPU_PROFILES, profileToPool } from "../types";
+import {
+  formatGpuProfileLabel,
+  GPU_PROFILES,
+  LOCKABLE_GPU_PROFILES,
+  profileToPool,
+} from "../types";
 import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
@@ -915,6 +920,19 @@ export class OrchestratorCore {
           return sub.ok ? { ok: true, tier: sub.tier } : { ok: false };
         } catch {
           return { ok: false };
+        }
+      },
+      getAvailableProfiles: async () => {
+        try {
+          const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+          const specs = await this.colab.listRuntimeSpecs(
+            tok.ok ? tok.accessToken : null,
+            this.sql,
+            { nowMs: now }
+          );
+          return specs.available_profiles;
+        } catch {
+          return [...GPU_PROFILES];
         }
       },
       nowMs: now,

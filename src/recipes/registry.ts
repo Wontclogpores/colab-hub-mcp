@@ -46,7 +46,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 1,
     runnable: true,
     default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem"],
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
       "Faster-Whisper large-v3-turbo transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
     params_schema: {
@@ -73,7 +73,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     runnable: true,
     quick_runnable: false,
     default_gpu_profile: "l4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "a100", "a100_highmem"],
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
       "Isolated multi-venv multimodal video analysis: Faster-Whisper large-v3-turbo ASR + 3-layer smart keyframe sampler + pluggable visual backend (Surya OCR / Qwen2.5-VL-7B / Hybrid / Qwen2.5-Omni-7B) + temporal alignment.",
     params_schema: {
@@ -108,7 +108,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 2,
     runnable: true,
     default_gpu_profile: "l4",
-    recommended_profiles: ["l4", "l4_highmem", "a100", "a100_highmem"],
+    recommended_profiles: ["l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
       "GPU photo/video restoration & upscaling via Real-ESRGAN, CodeFormer (spandrel), and Practical-RIFE / ffmpeg with Before/After preview.",
     params_schema: {
@@ -129,7 +129,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 1,
     runnable: true,
     default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem"],
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
       "Surya/Marker printed Arabic/RTL OCR + Kraken manuscript OCR (Lab Meja D) + optional CATT/CAMeLBERT-Tashkeel.",
     params_schema: {
@@ -220,7 +220,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 2,
     runnable: true,
     default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem"],
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
       "Meja A (Sharf & Nahwu): CAMeL Tools (CAMeLBERT-CA / MLE), optional Stanza UD, and bge-m3 + FAISS diachronic semantic evolution (2H–9H).",
     params_schema: {
@@ -310,7 +310,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     runnable: true,
     quick_runnable: false,
     default_gpu_profile: "cpu",
-    recommended_profiles: ["cpu", "cpu_highram", "t4", "t4_highmem", "l4", "l4_highmem", "a100", "a100_highmem"],
+    recommended_profiles: ["cpu", "cpu_highram", "t4", "t4_highmem", "l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
       "Full Python escape hatch (<= 64 KB) with automatic PYTHONPATH=/tmp/custom_modules and automatic /tmp/job_output/ upload.",
     params_schema: {
@@ -329,7 +329,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     runnable: true,
     quick_runnable: false,
     default_gpu_profile: "l4",
-    recommended_profiles: ["l4", "l4_highmem", "a100", "a100_highmem"],
+    recommended_profiles: ["l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
       "Unsloth QLoRA, PEFT, or ByT5 fine-tuning with epoch checkpoint streaming & final adapter upload to Drive:/Colab-Hub/models/<model_name>/.",
     params_schema: {

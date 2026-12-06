@@ -53,7 +53,7 @@ export const MCP_TOOLS = [
   {
     name: "submit_colab_job",
     description:
-      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. If the user explicitly names a GPU/CPU (cpu, cpu_highram, t4, t4_highmem, l4, l4_highmem, a100, a100_highmem), pass gpu_profile; otherwise omit gpu_profile so their Telegram /gpu default or recipe default applies. Optional fallback_policy controls automatic step-down (smart_gpu, step_down_cpu, strict). Requires confirm_high_cost: true for a100/a100_highmem or >120 min.",
+      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. If the user explicitly names a GPU/CPU (cpu, cpu_highram, t4, t4_highmem, l4, l4_highmem, g4, a100, a100_highmem), pass gpu_profile; otherwise omit gpu_profile so their Telegram /gpu default or recipe default applies. Optional fallback_policy controls automatic step-down (smart_gpu, step_down_cpu, strict). Requires confirm_high_cost: true for g4/a100/a100_highmem or >120 min.",
     inputSchema: {
       type: "object",
       required: ["name"],
@@ -186,7 +186,7 @@ export const MCP_TOOLS = [
   {
     name: "lock_runtime",
     description:
-      "Acquires and locks a Colab GPU runtime (t4, t4_highmem, l4, l4_highmem, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
+      "Acquires and locks a Colab GPU runtime (t4, t4_highmem, l4, l4_highmem, g4, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
     inputSchema: {
       type: "object",
       required: ["gpu_profile"],
