@@ -889,12 +889,13 @@ export class OrchestratorCore {
       scheduleAlarm: async () => {
         await this.recomputeNextAlarm();
       },
-      listInboxFiles: async () => {
+      listInboxFiles: async (folderId?: string) => {
         const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
         if (!tok.ok) throw new Error(tok.message);
         const res = await this.drive.listDriveFiles(tok.accessToken, {
           area: "inbox",
-          limit: 10,
+          folderId,
+          limit: 50,
           timeoutMs: 4000,
           nowMs: now,
         });

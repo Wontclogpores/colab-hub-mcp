@@ -9,6 +9,7 @@ import {
   type InlineButton,
 } from "../src/telegram/client";
 import { handleTelegramWebhook } from "../src/telegram/webhook";
+import { DriveClient, type DriveFileItem } from "../src/drive/client";
 import type { Env, JobRow } from "../src/types";
 
 const BASE_NOW = 1_700_000_000_000;
@@ -813,5 +814,152 @@ describe("Interactive Telegram Control Center", () => {
     expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain(
       "Argumen /gpu tidak dikenal"
     );
+  });
+
+  it("opens nested folders in /inbox, preserves folder/page context on cancel, supports running a folder, and paginates >10 items", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+
+    const FOLDER = "application/vnd.google-apps.folder";
+    const driveTree: Record<string, DriveFileItem[]> = {
+      root: [
+        { id: "file_root_1", name: "catatan.pdf", mimeType: "application/pdf" },
+        { id: "fld_kitab", name: "Kitab", mimeType: FOLDER },
+      ],
+      fld_kitab: [
+        { id: "fld_fiqh", name: "Fiqh", mimeType: FOLDER },
+        ...Array.from({ length: 11 }, (_, idx) => ({
+          id: `kitab_file_${idx + 1}`,
+          name: `kitab_${String(idx + 1).padStart(2, "0")}.pdf`,
+          mimeType: "application/pdf",
+        })),
+      ],
+      fld_fiqh: [
+        { id: "fiqh_pdf_1", name: "al-umm.pdf", mimeType: "application/pdf" },
+      ],
+    };
+    const seenFolderArgs: Array<string | undefined> = [];
+
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      listInboxFiles: async (folderId?: string) => {
+        seenFolderArgs.push(folderId);
+        return driveTree[folderId ?? "root"] ?? [];
+      },
+      nowMs: BASE_NOW + 100,
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    };
+
+    // 1. Open /inbox -> folders sorted before files
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const rootMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const rootKb = (rootMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    expect(rootKb[0]![0]!.text).toBe("📁 Kitab");
+    expect(rootKb[1]![0]!.text).toBe("📄 catatan.pdf");
+
+    // 2. Tap 📁 Kitab -> opens Kitab folder (12 items -> page 1 of 2, sorted with 📁 Fiqh first)
+    const kitabMsg = await sendCb(rootKb[0]![0]!.callback_data!, "cq_open_kitab");
+    expect(seenFolderArgs).toEqual([undefined, "fld_kitab"]);
+    expect(String(kitabMsg.body.text)).toContain("Drive:/Colab-Hub/inbox/Kitab/");
+    expect(String(kitabMsg.body.text)).toContain("Halaman 1/2");
+    const kitabKb = (kitabMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    expect(kitabKb[0]![0]!.text).toBe("📁 Fiqh");
+    const nextBtn = kitabKb.flat().find((b) => b.text.includes("Berikutnya"));
+    expect(nextBtn?.callback_data).toBeTruthy();
+
+    // 3. Paginate to page 2 -> see remaining 2 items and tap kitab_11.pdf -> tap ❌ Batal -> stays on page 2 of Kitab!
+    const page2Msg = await sendCb(nextBtn!.callback_data!, "cq_page2");
+    expect(String(page2Msg.body.text)).toContain("Halaman 2/2");
+    const page2Kb = (page2Msg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    const file11Btn = page2Kb.flat().find((b) => b.text.includes("kitab_11.pdf"));
+    expect(file11Btn?.callback_data).toBeTruthy();
+
+    const preview11 = await sendCb(file11Btn!.callback_data!, "cq_prev_11");
+    expect(String(preview11.body.text)).toContain("kitab_11.pdf");
+    const cancelBtn = (preview11.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Batal"));
+    expect(cancelBtn?.callback_data).toBeTruthy();
+
+    const backToPage2 = await sendCb(cancelBtn!.callback_data!, "cq_cancel_11");
+    expect(String(backToPage2.body.text)).toContain("Drive:/Colab-Hub/inbox/Kitab/");
+    expect(String(backToPage2.body.text)).toContain("Halaman 2/2");
+
+    // 4. Go back to page 1, open nested 📁 Fiqh -> check breadcrumb & parent back button
+    const prevBtn = (backToPage2.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Sebelumnya"));
+    const backToPage1 = await sendCb(prevBtn!.callback_data!, "cq_page1");
+    const fiqhBtn = (backToPage1.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text === "📁 Fiqh");
+    const fiqhMsg = await sendCb(fiqhBtn!.callback_data!, "cq_open_fiqh");
+    expect(String(fiqhMsg.body.text)).toContain("Drive:/Colab-Hub/inbox/Kitab/Fiqh/");
+    const fiqhKb = (fiqhMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    expect(fiqhKb.flat().some((b) => b.text === "⬅️ Kembali ke Kitab")).toBe(true);
+    expect(fiqhKb.flat().some((b) => b.text === "🏠 Menu Utama")).toBe(true);
+
+    // 5. Tap ⚡ Jalankan Folder Ini inside Fiqh -> preview shows Folder & confirming enqueues fld_fiqh
+    const runFolderBtn = fiqhKb.flat().find((b) => b.text.includes("Jalankan Folder Ini"));
+    expect(runFolderBtn?.callback_data).toBeTruthy();
+    const folderPreview = await sendCb(runFolderBtn!.callback_data!, "cq_run_folder");
+    expect(String(folderPreview.body.text)).toContain("• Folder: <code>Fiqh</code>");
+    const confirmFolderBtn = (folderPreview.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Konfirmasi Jalankan"));
+    await sendCb(confirmFolderBtn!.callback_data!, "cq_confirm_folder");
+    const jobs = store.sql.exec<JobRow>(`SELECT * FROM jobs`).toArray();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.drive_input).toBe("fld_fiqh");
+    expect(jobs[0]!.name).toBe("Fiqh");
+  });
+
+  it("DriveClient.listDriveFiles lists directly by folderId without resolving hub folders", async () => {
+    const requestedUrls: string[] = [];
+    const drive = new DriveClient(store.sql, async (input) => {
+      const url = decodeURIComponent(String(input));
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          files: [{ id: "child_1", name: "subfile.pdf", mimeType: "application/pdf" }],
+        }),
+        { status: 200 }
+      );
+    });
+    const res = await drive.listDriveFiles("at_1", { folderId: "fld_direct_123", limit: 30 });
+    expect(res.folder_id).toBe("fld_direct_123");
+    expect(res.files).toHaveLength(1);
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain("'fld_direct_123' in parents");
   });
 });

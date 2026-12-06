@@ -282,6 +282,7 @@ export class DriveClient {
     accessToken: string,
     opts: {
       area?: string;
+      folderId?: string;
       subpath?: string;
       query?: string;
       limit?: number;
@@ -289,11 +290,13 @@ export class DriveClient {
       nowMs?: number;
     } = {}
   ): Promise<{ folder_id: string; files: DriveFileItem[] }> {
-    let folderId = await this.resolveAreaFolderId(
-      accessToken,
-      opts.area ?? "inbox",
-      opts.nowMs ?? Date.now()
-    );
+    let folderId = opts.folderId?.trim()
+      ? opts.folderId.trim()
+      : await this.resolveAreaFolderId(
+          accessToken,
+          opts.area ?? "inbox",
+          opts.nowMs ?? Date.now()
+        );
     if (opts.subpath?.trim()) {
       const subId = await this.findSubfolderId(accessToken, folderId, opts.subpath.trim());
       if (!subId) {

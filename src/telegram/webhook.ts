@@ -58,13 +58,18 @@ import {
   type TelegramClient,
 } from "./client";
 
+export interface InboxTrailEntry {
+  id: string;
+  name: string;
+}
+
 export interface TelegramWebhookDeps {
   sql: SqlStorageLike;
   tx: TxRunner;
   tg: TelegramClient;
   baseUrl: string;
   scheduleAlarm: () => void | Promise<void>;
-  listInboxFiles?: () => Promise<DriveFileItem[]>;
+  listInboxFiles?: (folderId?: string) => Promise<DriveFileItem[]>;
   readSummaryText?: (summaryFileId: string) => Promise<string>;
   fetchLiveLogTail?: (job: JobRow) => Promise<string | null>;
   getColabSubscription?: () => Promise<{ ok: boolean; tier?: string }>;
@@ -134,6 +139,39 @@ function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
   return `Hari ke-${days}/7 ✅`;
 }
 
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const INBOX_PAGE_SIZE = 10;
+
+function parseInboxTrail(raw: unknown): InboxTrailEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: InboxTrailEntry[] = [];
+  for (const item of raw.slice(0, 12)) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as { id?: unknown }).id === "string" &&
+      typeof (item as { name?: unknown }).name === "string"
+    ) {
+      const id = (item as { id: string }).id.trim();
+      const name = (item as { name: string }).name;
+      if (id) out.push({ id, name });
+    }
+  }
+  return out;
+}
+
+function parsePageIndex(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+function formatInboxPath(trail: InboxTrailEntry[]): string {
+  if (trail.length === 0) return "Drive:/Colab-Hub/inbox/";
+  const joined = trail.map((t) => t.name).join("/");
+  if (joined.length <= 90) return `Drive:/Colab-Hub/inbox/${joined}/`;
+  const last = trail[trail.length - 1]!.name;
+  return `Drive:/Colab-Hub/inbox/.../${truncateLabel(last, 60)}/`;
+}
+
 function makeNavBtn(
   sql: SqlStorageLike,
   label: string,
@@ -145,6 +183,23 @@ function makeNavBtn(
     payload: { view },
     one_time: false,
     ttl_ms: 86_400_000,
+    nowMs,
+  });
+  return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
+}
+
+function makeInboxNavBtn(
+  sql: SqlStorageLike,
+  label: string,
+  trail: InboxTrailEntry[],
+  page: number,
+  nowMs: number
+): InlineButton {
+  const tok = createTgAction(sql, {
+    action_type: "menu_nav",
+    payload: { view: "inbox", trail, page },
+    one_time: false,
+    ttl_ms: 3_600_000,
     nowMs,
   });
   return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
@@ -614,10 +669,22 @@ async function renderHistory(
   await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
 }
 
+interface QuickRunPayload {
+  file_id: string;
+  name: string;
+  mime_type?: string;
+  recipe: string;
+  gpu_profile: GpuProfile;
+  inbox_trail?: InboxTrailEntry[];
+  inbox_page?: number;
+}
+
 async function renderInboxList(
   deps: TelegramWebhookDeps,
   forceNew: boolean,
-  nowMs: number
+  nowMs: number,
+  trail: InboxTrailEntry[] = [],
+  page = 0
 ): Promise<void> {
   if (!deps.listInboxFiles) {
     await deps.tg.upsertMenuMessage(
@@ -628,53 +695,137 @@ async function renderInboxList(
     return;
   }
 
+  const currentFolder = trail.length > 0 ? trail[trail.length - 1]! : null;
+  const pathLabel = formatInboxPath(trail);
+
   let files: DriveFileItem[];
   try {
-    files = await deps.listInboxFiles();
+    files = await deps.listInboxFiles(currentFolder?.id);
   } catch (err) {
+    const errKeyboard: InlineButton[][] = [];
+    if (trail.length > 0) {
+      const parentName = trail.length > 1 ? trail[trail.length - 2]!.name : "Inbox";
+      errKeyboard.push([
+        makeInboxNavBtn(deps.sql, `⬅️ Kembali ke ${parentName}`, trail.slice(0, -1), 0, nowMs),
+        makeNavBtn(deps.sql, "🏠 Menu Utama", "main", nowMs),
+      ]);
+    } else {
+      errKeyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+    }
     await deps.tg.upsertMenuMessage(
-      `📥 <b>Inbox Quick Run</b>\n\n❌ Gagal membaca <code>Drive:/Colab-Hub/inbox/</code>: ${escapeHtml(String(err).slice(0, 200))}`,
-      [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
+      `📥 <b>Inbox Quick Run</b>\n\n❌ Gagal membaca <code>${escapeHtml(pathLabel)}</code>: ${escapeHtml(String(err).slice(0, 200))}`,
+      errKeyboard,
       { forceNew, nowMs }
     );
     return;
   }
 
+  const sorted = [
+    ...files.filter((f) => f.mimeType === FOLDER_MIME),
+    ...files.filter((f) => f.mimeType !== FOLDER_MIME),
+  ];
+
   const keyboard: InlineButton[][] = [];
-  let text = `📥 <b>Inbox Quick Run (Drive:/Colab-Hub/inbox/)</b>\n`;
-  if (files.length === 0) {
-    text += `\n<i>Inbox kosong. Upload PDF/audio/dataset ke folder Colab-Hub/inbox di Google Drive.</i>`;
+  let text = `📥 <b>Inbox Quick Run (${escapeHtml(pathLabel)})</b>\n`;
+  if (sorted.length === 0) {
+    text += currentFolder
+      ? `\n<i>Folder ini kosong.</i>`
+      : `\n<i>Inbox kosong. Upload PDF/audio/dataset ke folder Colab-Hub/inbox di Google Drive.</i>`;
   } else {
-    text += `\nPilih file untuk dijalankan cepat:`;
+    const totalPages = Math.max(1, Math.ceil(sorted.length / INBOX_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const pageItems = sorted.slice(
+      safePage * INBOX_PAGE_SIZE,
+      (safePage + 1) * INBOX_PAGE_SIZE
+    );
+    text += `\nPilih folder untuk dibuka atau file untuk dijalankan cepat:`;
+    if (totalPages > 1) {
+      text += `\n<i>Halaman ${safePage + 1}/${totalPages} • ${sorted.length} item</i>`;
+    }
+
     const prefs = getComputePrefs(deps.sql);
-    for (const f of files.slice(0, 10)) {
-      const isFolder = f.mimeType === "application/vnd.google-apps.folder";
-      const prefix = isFolder ? "📁 " : "📄 ";
-      const inferred = inferRecipeFromFilename(f.name, f.mimeType);
+    for (const f of pageItems) {
+      const isFolder = f.mimeType === FOLDER_MIME;
+      if (isFolder) {
+        keyboard.push([
+          makeInboxNavBtn(
+            deps.sql,
+            `📁 ${f.name}`,
+            [...trail, { id: f.id, name: f.name }],
+            0,
+            nowMs
+          ),
+        ]);
+      } else {
+        const inferred = inferRecipeFromFilename(f.name, f.mimeType);
+        const initialGpu = prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile;
+        const tok = createTgAction(deps.sql, {
+          action_type: "quick_run_preview",
+          payload: {
+            file_id: f.id,
+            name: f.name,
+            mime_type: f.mimeType,
+            recipe: inferred.recipe,
+            gpu_profile: initialGpu,
+            inbox_trail: trail,
+            inbox_page: safePage,
+          },
+          one_time: false,
+          ttl_ms: 3_600_000,
+          nowMs,
+        });
+        keyboard.push([{ text: truncateLabel(`📄 ${f.name}`, 48), callback_data: `a:${tok}` }]);
+      }
+    }
+
+    if (totalPages > 1) {
+      const pageRow: InlineButton[] = [];
+      if (safePage > 0) {
+        pageRow.push(makeInboxNavBtn(deps.sql, "⬅️ Sebelumnya", trail, safePage - 1, nowMs));
+      }
+      if (safePage + 1 < totalPages) {
+        pageRow.push(makeInboxNavBtn(deps.sql, "Berikutnya ➡️", trail, safePage + 1, nowMs));
+      }
+      if (pageRow.length > 0) keyboard.push(pageRow);
+    }
+
+    if (currentFolder) {
+      const inferred = inferRecipeFromFilename(currentFolder.name, FOLDER_MIME);
       const initialGpu = prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile;
-      const tok = createTgAction(deps.sql, {
+      const runFolderTok = createTgAction(deps.sql, {
         action_type: "quick_run_preview",
         payload: {
-          file_id: f.id,
-          name: f.name,
-          mime_type: f.mimeType,
+          file_id: currentFolder.id,
+          name: currentFolder.name,
+          mime_type: FOLDER_MIME,
           recipe: inferred.recipe,
           gpu_profile: initialGpu,
+          inbox_trail: trail,
+          inbox_page: safePage,
         },
         one_time: false,
-        ttl_ms: 900_000,
+        ttl_ms: 3_600_000,
         nowMs,
       });
-      keyboard.push([{ text: truncateLabel(`${prefix}${f.name}`, 48), callback_data: `a:${tok}` }]);
+      keyboard.push([{ text: "⚡ Jalankan Folder Ini", callback_data: `a:${runFolderTok}` }]);
     }
   }
-  keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+
+  if (trail.length > 0) {
+    const parentName = trail.length > 1 ? trail[trail.length - 2]!.name : "Inbox";
+    keyboard.push([
+      makeInboxNavBtn(deps.sql, `⬅️ Kembali ke ${parentName}`, trail.slice(0, -1), 0, nowMs),
+      makeNavBtn(deps.sql, "🏠 Menu Utama", "main", nowMs),
+    ]);
+  } else {
+    keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
+  }
   await deps.tg.upsertMenuMessage(text, keyboard, { forceNew, nowMs });
 }
 
 async function renderQuickRunPreview(
   deps: TelegramWebhookDeps,
-  payload: { file_id: string; name: string; recipe: string; gpu_profile: GpuProfile },
+  payload: QuickRunPayload,
   nowMs: number
 ): Promise<void> {
   const def = getRecipe(payload.recipe);
@@ -687,10 +838,11 @@ async function renderQuickRunPreview(
     isA100Profile(payload.gpu_profile)
       ? `\n⚠️ <b>HIGH COST (${gpuLabel}):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
       : "";
+  const targetKind = payload.mime_type === FOLDER_MIME ? "Folder" : "File";
 
   const text =
     `⚡ <b>Konfirmasi Quick Run</b>\n` +
-    `• File: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
+    `• ${targetKind}: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
     `• Recipe: <code>${escapeHtml(payload.recipe)}</code>\n` +
     `• GPU: <b>${gpuLabel}</b>` +
     wave2Notice +
@@ -698,7 +850,7 @@ async function renderQuickRunPreview(
 
   const cfgTok = createTgAction(deps.sql, {
     action_type: "quick_run_config",
-    payload,
+    payload: { ...payload },
     one_time: false,
     ttl_ms: 900_000,
     nowMs,
@@ -708,28 +860,31 @@ async function renderQuickRunPreview(
   if (runnable) {
     const confirmTok = createTgAction(deps.sql, {
       action_type: "quick_run_confirm",
-      payload,
+      payload: { ...payload },
       one_time: true,
       ttl_ms: 900_000,
       nowMs,
     });
     keyboard.push([{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }]);
   }
+  const backTrail = payload.inbox_trail ?? [];
+  const backPage = payload.inbox_page ?? 0;
   keyboard.push([
     { text: "⚙️ Ganti GPU/Recipe", callback_data: `a:${cfgTok}` },
-    makeNavBtn(deps.sql, "❌ Batal", "inbox", nowMs),
+    makeInboxNavBtn(deps.sql, "❌ Batal", backTrail, backPage, nowMs),
   ]);
   await deps.tg.upsertMenuMessage(text, keyboard, { forceNew: false, nowMs });
 }
 
 async function renderQuickRunConfig(
   deps: TelegramWebhookDeps,
-  payload: { file_id: string; name: string; recipe: string; gpu_profile: GpuProfile },
+  payload: QuickRunPayload,
   nowMs: number
 ): Promise<void> {
+  const targetKind = payload.mime_type === FOLDER_MIME ? "Folder" : "File";
   const text =
     `⚙️ <b>Pilih GPU / Recipe untuk Quick Run</b>\n` +
-    `• File: <code>${escapeHtml(payload.name)}</code>\n` +
+    `• ${targetKind}: <code>${escapeHtml(payload.name)}</code>\n` +
     `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
 
   const gpuGroups: GpuProfile[][] = [
@@ -774,7 +929,7 @@ async function renderQuickRunConfig(
 
   const backTok = createTgAction(deps.sql, {
     action_type: "quick_run_preview",
-    payload,
+    payload: { ...payload },
     one_time: false,
     ttl_ms: 900_000,
     nowMs,
@@ -1341,12 +1496,20 @@ export async function handleTelegramWebhook(
 
       if (peek.action_type === "menu_nav") {
         const view = String(payload.view ?? "main");
+        const trail = view === "inbox" ? parseInboxTrail(payload.trail) : [];
+        const page = view === "inbox" ? parsePageIndex(payload.page) : 0;
         await deps.tg.answerCallbackQuery(
           cq.id,
-          view === "inbox" ? "⏳ Memuat Inbox..." : view === "cu" ? "⏳ Memuat Saldo CU..." : undefined
+          view === "inbox"
+            ? trail.length > 0
+              ? `⏳ Membuka ${truncateLabel(trail[trail.length - 1]!.name, 24)}...`
+              : "⏳ Memuat Inbox..."
+            : view === "cu"
+              ? "⏳ Memuat Saldo CU..."
+              : undefined
         );
         if (view === "active") await renderActiveJobs(deps, false, nowMs);
-        else if (view === "inbox") await renderInboxList(deps, false, nowMs);
+        else if (view === "inbox") await renderInboxList(deps, false, nowMs, trail, page);
         else if (view === "history") await renderHistory(deps, false, nowMs);
         else if (view === "cu") await renderCuDashboard(deps, false, nowMs);
         else if (view === "gpu") await renderComputePrefs(deps, false, nowMs);
@@ -1385,10 +1548,13 @@ export async function handleTelegramWebhook(
           {
             file_id: String(payload.file_id),
             name: String(payload.name),
+            mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
             recipe: String(payload.recipe),
             gpu_profile: isValidGpuProfile(String(payload.gpu_profile))
               ? (String(payload.gpu_profile) as GpuProfile)
               : "t4",
+            inbox_trail: parseInboxTrail(payload.inbox_trail),
+            inbox_page: parsePageIndex(payload.inbox_page),
           },
           nowMs
         );
@@ -1411,11 +1577,14 @@ export async function handleTelegramWebhook(
                 ? (String(payload.gpu_profile) as GpuProfile)
                 : "t4";
 
-        const nextPayload = {
+        const nextPayload: QuickRunPayload = {
           file_id: String(payload.file_id),
           name: String(payload.name),
+          mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
           recipe: updatedRecipe,
           gpu_profile: updatedGpu,
+          inbox_trail: parseInboxTrail(payload.inbox_trail),
+          inbox_page: parsePageIndex(payload.inbox_page),
         };
 
         if (payload.set_gpu || payload.set_recipe) {
