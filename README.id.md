@@ -30,7 +30,7 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~182 KiB gzip)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~184 KiB gzip)"]
         Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
         DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**199 test:** 90 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**202 test:** 93 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -109,7 +109,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 90 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 93 test Vitest + dry-run)
 npm ci
 npm run check
 

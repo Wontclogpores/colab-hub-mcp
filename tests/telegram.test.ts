@@ -8,7 +8,9 @@ import {
   TelegramClient,
   type InlineButton,
 } from "../src/telegram/client";
-import { handleTelegramWebhook } from "../src/telegram/webhook";
+import { handleTelegramWebhook, quickRunTaskLabel } from "../src/telegram/webhook";
+import { RECIPES } from "../src/recipes/registry";
+import { registerActiveRuntime, setGpuLockRequest } from "../src/do/runtime_pool";
 import { DriveClient, type DriveFileItem } from "../src/drive/client";
 import type { Env, JobRow } from "../src/types";
 
@@ -419,10 +421,69 @@ describe("Interactive Telegram Control Center", () => {
     expect(store.sql.exec<JobRow>(`SELECT * FROM jobs`).one().status).toBe("cancelled");
   });
 
-  it("renders CPU-HR, excludes non-quick-runnable recipes in compact 2-col layout, and auto-updates GPU on recipe switch", async () => {
+  it("renders GPU picker in quick_run_config when no GPU is live, shows short task buttons on preview, and auto-updates GPU on task switch", async () => {
     const { calls, fetchImpl } = makeMockTgFetch();
     const tg = new TelegramClient(env, store.sql, fetchImpl);
 
+    // Every quick_runnable recipe must have a short non-technical label <= 22 chars (<= 24 with "✓ ")
+    for (const r of RECIPES.filter((rec) => rec.runnable && rec.quick_runnable !== false)) {
+      const lbl = quickRunTaskLabel(r.name);
+      expect(lbl).not.toBe(r.name);
+      expect(Array.from(`✓ ${lbl}`).length).toBeLessThanOrEqual(24);
+    }
+
+    // 1. Preview without live GPU shows short non-technical task buttons in 2-col layout + Pilih GPU
+    const prevTok = createTgAction(store.sql, {
+      action_type: "quick_run_preview",
+      payload: {
+        file_id: "f_pdf",
+        name: "book.pdf",
+        recipe: "ocr_pdf_to_drive",
+        gpu_profile: "t4",
+      },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs: BASE_NOW,
+    });
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_open_prev",
+            data: `a:${prevTok}`,
+            message: { message_id: 500, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      {
+        sql: store.sql,
+        tx: store.tx,
+        tg,
+        baseUrl: "https://hub.workers.dev",
+        scheduleAlarm: () => {},
+        nowMs: BASE_NOW + 5,
+      }
+    );
+
+    const prevCall = calls.find((c) => c.method === "editMessageText" || c.method === "sendMessage");
+    const prevKb = (prevCall?.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
+    const prevTexts = prevKb.flat().map((b) => b.text);
+    expect(prevTexts.some((t) => t.includes("Salin Teks PDF"))).toBe(true);
+    expect(prevTexts.some((t) => t.includes("Ambil Kitab"))).toBe(true);
+    expect(prevTexts.some((t) => t.includes("Pilih GPU"))).toBe(true);
+    expect(prevTexts.some((t) => t.includes("download_to_drive"))).toBe(false);
+    expect(prevTexts.some((t) => t.includes("bootstrap_hub"))).toBe(false);
+    expect(prevTexts.some((t) => t.includes("custom_script"))).toBe(false);
+    // Task rows use max 2 columns (before Confirm and Pilih GPU/Batal rows)
+    const taskRows = prevKb.slice(0, -2);
+    expect(taskRows.length).toBeGreaterThan(0);
+    expect(taskRows.every((row) => row.length <= 2)).toBe(true);
+
+    // 2. Opening quick_run_config when no GPU is live shows CPU-HR, T4-HM, L4-HM, A100-HM
     const openCfgTok = createTgAction(store.sql, {
       action_type: "quick_run_config",
       payload: {
@@ -459,7 +520,7 @@ describe("Interactive Telegram Control Center", () => {
       }
     );
 
-    const cfgCall = calls.find((c) => c.method === "editMessageText" || c.method === "sendMessage");
+    const cfgCall = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop();
     const kb = (cfgCall?.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard;
     const allTexts = kb.flat().map((b) => b.text);
 
@@ -467,15 +528,8 @@ describe("Interactive Telegram Control Center", () => {
     expect(allTexts.some((t) => t.includes("T4-HM"))).toBe(true);
     expect(allTexts.some((t) => t.includes("L4-HM"))).toBe(true);
     expect(allTexts.some((t) => t.includes("A100-HM"))).toBe(true);
-    expect(allTexts.some((t) => t.includes("download_to_drive"))).toBe(false);
-    expect(allTexts.some((t) => t.includes("bootstrap_hub"))).toBe(false);
-    expect(allTexts.some((t) => t.includes("custom_script"))).toBe(false);
-    // Recipe rows use max 2 columns (after 3 GPU rows: CPU, GPU Standard, GPU HighMem)
-    const recipeRows = kb.slice(3, -1);
-    expect(recipeRows.length).toBeGreaterThan(0);
-    expect(recipeRows.every((row) => row.length <= 2)).toBe(true);
 
-    // Switching recipe from ocr_pdf_to_drive (t4) to shamela_bulk_export auto-switches GPU to cpu
+    // Switching recipe from ocr_pdf_to_drive (t4) to shamela_bulk_export auto-switches GPU to cpu when no GPU is live
     const switchTok = createTgAction(store.sql, {
       action_type: "quick_run_config",
       payload: {
@@ -514,7 +568,7 @@ describe("Interactive Telegram Control Center", () => {
     );
 
     const previewCall = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop();
-    expect(String(previewCall?.body.text)).toContain("shamela_bulk_export");
+    expect(String(previewCall?.body.text)).toContain("📚 Ambil Kitab");
     expect(String(previewCall?.body.text)).toContain("GPU: <b>CPU</b>");
   });
 
@@ -1033,5 +1087,166 @@ describe("Interactive Telegram Control Center", () => {
     expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain(
       "tidak tersedia di akun Colab Anda"
     );
+  });
+
+  it("hides GPU selection in /inbox and reuses live GPU when choosing a file or folder and switching short tasks", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const FOLDER = "application/vnd.google-apps.folder";
+
+    // Register an active T4 runtime (already running!)
+    registerActiveRuntime(store.sql, {
+      runtime_name: "rt_live_t4",
+      gpu_profile: "t4",
+      pool: "gpu",
+      state: "idle",
+      current_job_id: null,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: BASE_NOW,
+    });
+
+    const driveTree: Record<string, DriveFileItem[]> = {
+      root: [
+        { id: "fld_kitab", name: "Kitab", mimeType: FOLDER },
+      ],
+      fld_kitab: [
+        { id: "file_kitab_md", name: "catatan.md", mimeType: "text/markdown" },
+      ],
+    };
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      listInboxFiles: async (folderId?: string) => driveTree[folderId ?? "root"] ?? [],
+      nowMs: BASE_NOW + 100,
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    };
+
+    // Open /inbox -> open Kitab folder -> select catatan.md (default inferred recipe is publish_document -> cpu!)
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const rootMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const kitabBtn = (rootMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text === "📁 Kitab");
+    const kitabMsg = await sendCb(kitabBtn!.callback_data!, "cq_open_kitab_live");
+    const fileBtn = (kitabMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("catatan.md"));
+
+    // Preview must already pin T4 (running) and hide Pilih GPU!
+    const previewMsg = await sendCb(fileBtn!.callback_data!, "cq_prev_md_live");
+    expect(String(previewMsg.body.text)).toContain("GPU: <b>T4</b>");
+    expect(String(previewMsg.body.text)).toContain("pakai yang sudah menyala");
+    expect(String(previewMsg.body.text)).toContain("📖 Cetak PDF Rapi");
+    const prevBtns = (previewMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    expect(prevBtns.some((b) => b.text.includes("Pilih GPU"))).toBe(false);
+    expect(prevBtns.some((b) => b.text === "L4" || b.text === "A100")).toBe(false);
+
+    // Switch task to Ambil Kitab (normally CPU) -> must STILL keep live T4 GPU!
+    const ambilKitabBtn = prevBtns.find((b) => b.text.includes("Ambil Kitab"));
+    expect(ambilKitabBtn?.callback_data).toBeTruthy();
+    const switchedMsg = await sendCb(ambilKitabBtn!.callback_data!, "cq_switch_kitab_live");
+    expect(String(switchedMsg.body.text)).toContain("📚 Ambil Kitab");
+    expect(String(switchedMsg.body.text)).toContain("GPU: <b>T4</b>");
+    const switchedBtns = (switchedMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    expect(switchedBtns.some((b) => b.text.includes("Pilih GPU"))).toBe(false);
+
+    // Confirm -> job is enqueued on live T4 GPU!
+    const confirmBtn = switchedBtns.find((b) => b.text.includes("Konfirmasi Jalankan"));
+    await sendCb(confirmBtn!.callback_data!, "cq_confirm_live");
+    const jobs = store.sql.exec<JobRow>(`SELECT * FROM jobs`).toArray();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.recipe).toBe("shamela_bulk_export");
+    expect(jobs[0]!.gpu_profile).toBe("t4");
+  });
+
+  it("pins pending gpu_lock_request GPU in /inbox quick run when GPU is starting", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    setGpuLockRequest(
+      store.sql,
+      {
+        request_id: "req_l4_1",
+        profile: "l4",
+        requested_at: BASE_NOW,
+        attempts: 0,
+        next_try_at: BASE_NOW,
+      },
+      BASE_NOW
+    );
+
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      listInboxFiles: async () => [{ id: "f1", name: "kitab.pdf", mimeType: "application/pdf" }],
+      nowMs: BASE_NOW + 50,
+    };
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const inboxMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const fileBtn = (inboxMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("kitab.pdf"));
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cq_prev_lock_req",
+            data: fileBtn!.callback_data,
+            message: { message_id: 100, chat: { id: 998877 } },
+          },
+        }),
+      }),
+      env,
+      deps
+    );
+    const prevMsg = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    expect(String(prevMsg.body.text)).toContain("GPU: <b>L4</b>");
+    expect(String(prevMsg.body.text)).toContain("pakai yang sedang dinyalakan");
+    const prevBtns = (prevMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    expect(prevBtns.some((b) => b.text.includes("Pilih GPU"))).toBe(false);
   });
 });

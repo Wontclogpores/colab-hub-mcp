@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { buildCloudflareSentryOptions, scrubSentryUrl } from "../src/utils/sentry";
+import {
+  buildCloudflareSentryOptions,
+  extractEventHeadline,
+  normalizeSentryFingerprint,
+  scrubSentryUrl,
+} from "../src/utils/sentry";
 import { buildBootstrapPython } from "../src/colab/bootstrap";
 import type { Env } from "../src/types";
 
@@ -32,9 +37,31 @@ describe("Sentry configuration", () => {
     );
   });
 
-  it("disables Cloudflare Sentry cleanly when SENTRY_DSN is not set", () => {
+  it("disables Cloudflare Sentry cleanly when SENTRY_DSN is not set and sets attachStacktrace=false", () => {
     const opts = buildCloudflareSentryOptions(makeMinEnv());
     expect(opts.dsn).toBeUndefined();
+    expect(opts.attachStacktrace).toBe(false);
+  });
+
+  it("extracts concise error headlines and normalizes transient IDs for Sentry grouping", () => {
+    const tb = [
+      "Traceback (most recent call last):",
+      '  File "/tmp/colab_hub/runner/colab_runner.py", line 499, in run_job',
+      "    mod.run(ctx)",
+      '  File "/tmp/tmp_ocfdeup/custom_job.py", line 98, in <module>',
+      '    raise RuntimeError("Gagal mengunduh")',
+      "RuntimeError: Gagal mengunduh file utama hulwani_md (1SxqpmgsROG14hCgAwISunSt0XpWUox2t)",
+    ].join("\n");
+    const headline = extractEventHeadline(tb);
+    expect(headline).toBe(
+      "RuntimeError: Gagal mengunduh file utama hulwani_md (1SxqpmgsROG14hCgAwISunSt0XpWUox2t)"
+    );
+    expect(normalizeSentryFingerprint(headline)).toBe(
+      "RuntimeError: Gagal mengunduh file utama hulwani_md (<drive_id>)"
+    );
+    expect(extractEventHeadline("Bootstrap execute_code gagal: Colab MCP request timed out")).toBe(
+      "Bootstrap execute_code gagal: Colab MCP request timed out"
+    );
   });
 
   it("redacts sensitive headers and MCP URLs in beforeSend", async () => {

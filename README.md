@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~805 KiB raw / ~183 KiB gzip including Sentry instrumentation) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**199 automated tests:** 90 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~810 KiB raw / ~184 KiB gzip including Sentry instrumentation) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**202 automated tests:** 93 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
 
 ---
 
@@ -117,7 +117,7 @@ sequenceDiagram
     participant DO as JobOrchestratorDO (SQLite)
     participant Colab as Colab Pro VM
 
-    User->>TG: /inbox → Browse Folder / Tap File → [Confirm Run]
+    User->>TG: /inbox → Browse Folder / Tap File → Pick Short Task → [Confirm Run]
     TG->>DO: POST /api/telegram/webhook (atomic one-time token)
     DO-->>TG: 200 OK + Enqueue job (<150ms) + alarm(+250ms)
     DO->>Colab: alarm() → create_runtime + Base64 bootstrap
@@ -152,7 +152,7 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 90 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 93 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 

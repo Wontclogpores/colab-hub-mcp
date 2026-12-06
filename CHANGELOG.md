@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.2] — 2026-12-06 (Telegram Inbox Live-GPU Reuse, Short Task Labels & Sentry/OCR Fixes)
+
+### Added & Changed
+- **Telegram Inbox Quick Run UX (`src/telegram/webhook.ts`):**
+  - Added `resolveLiveGpuStatus()` so selecting any inbox file or subfolder (`⚡ Jalankan Folder Ini`) automatically pins and reuses any currently running (`getLiveGpuRuntime`) or starting (`getGpuLockRequest`) GPU, **hiding** `⚙️ Pilih GPU` and GPU picker buttons even when switching tasks.
+  - Added short, non-technical Indonesian task labels (`QUICK_RUN_TASK_LABELS` / `quickRunTaskLabel()`) for all 9 quick-runnable tasks and moved the 2-column task selector directly onto `renderQuickRunPreview()`. When no GPU is live, `⚙️ Pilih GPU` remains available in `renderQuickRunConfig()`.
+
+### Fixed
+- **Surya OCR T4 CUDA OOM (`recipes/ocr_pdf_to_drive.py` — `COLAB-HUB-RUNNER-2`):**
+  - Enabled `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, VRAM-aware batch defaults (`PDF_BATCH_SIZE=4`, `DETECTOR_BATCH_SIZE=2`, `RECOGNITION_BATCH_SIZE=8` on `<= 16.5 GiB` GPUs), and `run_surya_pages_with_oom_fallback()` to split OOM batches down to single pages and lower render scales (`1.5`, `1.25`) instead of aborting.
+- **Sentry Grouping & Duplicate Failure Events (`src/utils/sentry.ts`, `src/do/schema.ts`, `src/do/state.ts` — `COLAB-HUB-CLOUDFLARE-4` / `-5`):**
+  - Set `attachStacktrace: false` on Cloudflare Sentry options, added `extractEventHeadline()` + `normalizeSentryFingerprint()` in `reportWorkerEvent()` so distinct failures are titled and grouped cleanly instead of collapsing under `Object.withScope`, and added `{ skipSentry: true }` to `appendJobLog()` inside `applyColabWebhook()` to prevent duplicate reports alongside `handleColabWebhook()`.
+
+---
+
 ## [1.2.1] — 2026-12-06 (Telegram Inbox Folder Browsing & Pagination)
 
 ### Added

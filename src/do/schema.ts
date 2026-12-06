@@ -180,7 +180,8 @@ export function appendJobLog(
   jobId: string,
   level: "info" | "warn" | "error",
   message: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: { skipSentry?: boolean }
 ): void {
   const truncated = truncateHeadTail(message, 4000, 400);
   sql.exec(
@@ -190,7 +191,7 @@ export function appendJobLog(
     level,
     truncated
   );
-  if (level === "error") {
+  if (level === "error" && !opts?.skipSentry) {
     reportWorkerEvent(truncated, "error", { job_id: jobId, source: "job_log" });
   }
   // Keep at most 100 latest entries per job

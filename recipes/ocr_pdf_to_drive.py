@@ -20,18 +20,78 @@ RECIPE_META = {
 }
 
 _SURYA_OCR_WORKER_SCRIPT = r'''
+import gc
 import inspect
 import json
+import os
 import sys
 from pathlib import Path
 from PIL import Image
 
-PDF_BATCH_SIZE = 16
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+def _select_vram_profile():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if total_gb <= 16.5:
+                return 4, 2, 8
+            return 8, 4, 16
+    except Exception:
+        pass
+    return 4, 2, 8
+
+
+PDF_BATCH_SIZE, DEFAULT_DET_BATCH, DEFAULT_REC_BATCH = _select_vram_profile()
+os.environ.setdefault("DETECTOR_BATCH_SIZE", str(DEFAULT_DET_BATCH))
+os.environ.setdefault("RECOGNITION_BATCH_SIZE", str(DEFAULT_REC_BATCH))
 
 src_path = Path(sys.argv[1])
 langs = [x.strip() for x in sys.argv[2].split(",") if x.strip()] or ["ar", "en"]
 out_md_path = Path(sys.argv[3])
 out_json_path = Path(sys.argv[4])
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "out of memory" in msg or type(exc).__name__ == "OutOfMemoryError"
+
+
+def _clear_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _render_pdf_page_range(path: Path, start_idx: int, end_idx: int, scale: float = 2.0):
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    imgs = []
+    try:
+        for idx in range(start_idx, end_idx):
+            page = pdf[idx]
+            try:
+                bitmap = page.render(scale=scale)
+                imgs.append(bitmap.to_pil().convert("RGB"))
+            finally:
+                page.close()
+        return imgs
+    except Exception:
+        for img in imgs:
+            try:
+                img.close()
+            except Exception:
+                pass
+        raise
+    finally:
+        pdf.close()
 
 
 def iter_page_batches(path: Path, batch_size: int = PDF_BATCH_SIZE):
@@ -41,27 +101,20 @@ def iter_page_batches(path: Path, batch_size: int = PDF_BATCH_SIZE):
         pdf = pdfium.PdfDocument(str(path))
         try:
             total = len(pdf)
-            step = max(1, int(batch_size))
-            for start_idx in range(0, total, step):
-                end_idx = min(total, start_idx + step)
-                batch_imgs = []
-                try:
-                    for idx in range(start_idx, end_idx):
-                        page = pdf[idx]
-                        try:
-                            bitmap = page.render(scale=2.0)
-                            batch_imgs.append(bitmap.to_pil().convert("RGB"))
-                        finally:
-                            page.close()
-                    yield (start_idx + 1, batch_imgs)
-                finally:
-                    for img in batch_imgs:
-                        try:
-                            img.close()
-                        except Exception:
-                            pass
         finally:
             pdf.close()
+        step = max(1, int(batch_size))
+        for start_idx in range(0, total, step):
+            end_idx = min(total, start_idx + step)
+            batch_imgs = _render_pdf_page_range(path, start_idx, end_idx, scale=2.0)
+            try:
+                yield (start_idx + 1, batch_imgs)
+            finally:
+                for img in batch_imgs:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
         return
 
     with Image.open(path) as opened:
@@ -123,11 +176,62 @@ def run_surya_pages(ocr_ctx, images, target_langs, start_page: int = 1):
     return results
 
 
+def run_surya_pages_with_oom_fallback(ocr_ctx, path: Path, images, target_langs, start_page: int = 1):
+    try:
+        return run_surya_pages(ocr_ctx, images, target_langs, start_page=start_page)
+    except Exception as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        _clear_cuda_cache()
+
+    results = []
+    for offset, img in enumerate(images):
+        page_idx = start_page + offset
+        try:
+            results.extend(run_surya_pages(ocr_ctx, [img], target_langs, start_page=page_idx))
+            _clear_cuda_cache()
+            continue
+        except Exception as single_exc:
+            if not _is_cuda_oom(single_exc):
+                raise
+            _clear_cuda_cache()
+
+        if path.suffix.lower() != ".pdf":
+            raise RuntimeError(f"CUDA OOM pada halaman {page_idx}")
+        last_exc = None
+        for fallback_scale in (1.5, 1.25):
+            scaled_imgs = _render_pdf_page_range(path, page_idx - 1, page_idx, scale=fallback_scale)
+            try:
+                results.extend(run_surya_pages(ocr_ctx, scaled_imgs, target_langs, start_page=page_idx))
+                last_exc = None
+                break
+            except Exception as scale_exc:
+                if not _is_cuda_oom(scale_exc):
+                    raise
+                last_exc = scale_exc
+                _clear_cuda_cache()
+            finally:
+                for simg in scaled_imgs:
+                    try:
+                        simg.close()
+                    except Exception:
+                        pass
+        if last_exc is not None:
+            raise last_exc
+        _clear_cuda_cache()
+    return results
+
+
 ocr_ctx = load_surya()
 page_results = []
 for start_page, batch_imgs in iter_page_batches(src_path, batch_size=PDF_BATCH_SIZE):
     if batch_imgs:
-        page_results.extend(run_surya_pages(ocr_ctx, batch_imgs, langs, start_page=start_page))
+        page_results.extend(
+            run_surya_pages_with_oom_fallback(
+                ocr_ctx, src_path, batch_imgs, langs, start_page=start_page
+            )
+        )
+        _clear_cuda_cache()
 
 out_json_path.write_text(json.dumps(page_results, ensure_ascii=False, indent=2), encoding="utf-8")
 if len(page_results) == 1:
@@ -143,6 +247,7 @@ def _build_ocr_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> Dict
     env["HF_HOME"] = str(cache_hf_dir)
     # surya-ocr >=0.14,<0.18 downloads Datalab checkpoints into MODEL_CACHE_DIR
     env["MODEL_CACHE_DIR"] = str(cache_hf_dir / "surya_models")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if hf_token:
         env["HF_TOKEN"] = hf_token
     ld_path = build_cuda_ld_library_path(py_bin, env)

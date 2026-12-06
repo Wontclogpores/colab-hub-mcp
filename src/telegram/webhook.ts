@@ -94,6 +94,35 @@ interface TgUpdate {
   };
 }
 
+export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
+  ocr_pdf_to_drive: "📄 Salin Teks PDF",
+  audio_lecture_pipeline: "🎙️ Transkrip Audio",
+  media_restore_upscale: "✨ Jernihkan Media",
+  publish_document: "📖 Cetak PDF Rapi",
+  data_crunch: "📊 Olah Data Tabel",
+  shamela_bulk_export: "📚 Ambil Kitab",
+  lab_morphology_semantics: "🔍 Teliti Kata Arab",
+  lab_acoustic_phonetics: "🔊 Ukur Suara Arab",
+  lab_arudh_stylometry: "✍️ Cek Syair Arab",
+};
+
+export function quickRunTaskLabel(recipe: string): string {
+  return QUICK_RUN_TASK_LABELS[recipe] ?? recipe;
+}
+
+interface LiveGpuStatus {
+  profile: GpuProfile;
+  source: "running" | "starting";
+}
+
+function resolveLiveGpuStatus(sql: SqlStorageLike): LiveGpuStatus | null {
+  const liveGpu = getLiveGpuRuntime(sql);
+  if (liveGpu) return { profile: liveGpu.gpu_profile, source: "running" };
+  const lockReq = getGpuLockRequest(sql);
+  if (lockReq) return { profile: lockReq.profile, source: "starting" };
+  return null;
+}
+
 function getQuickRunRecipes(): string[] {
   return RECIPES.filter((r) => r.runnable && r.quick_runnable !== false).map((r) => r.name);
 }
@@ -716,6 +745,7 @@ interface QuickRunPayload {
   mime_type?: string;
   recipe: string;
   gpu_profile: GpuProfile;
+  gpu_overridden?: boolean;
   inbox_trail?: InboxTrailEntry[];
   inbox_page?: number;
 }
@@ -785,6 +815,7 @@ async function renderInboxList(
     }
 
     const prefs = getComputePrefs(deps.sql);
+    const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
     for (const f of pageItems) {
       const isFolder = f.mimeType === FOLDER_MIME;
       if (isFolder) {
@@ -799,7 +830,9 @@ async function renderInboxList(
         ]);
       } else {
         const inferred = inferRecipeFromFilename(f.name, f.mimeType);
-        const initialGpu = prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile;
+        const initialGpu =
+          liveGpuStatus?.profile ??
+          (prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile);
         const tok = createTgAction(deps.sql, {
           action_type: "quick_run_preview",
           payload: {
@@ -832,7 +865,9 @@ async function renderInboxList(
 
     if (currentFolder) {
       const inferred = inferRecipeFromFilename(currentFolder.name, FOLDER_MIME);
-      const initialGpu = prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile;
+      const initialGpu =
+        liveGpuStatus?.profile ??
+        (prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile);
       const runFolderTok = createTgAction(deps.sql, {
         action_type: "quick_run_preview",
         payload: {
@@ -869,51 +904,81 @@ async function renderQuickRunPreview(
   payload: QuickRunPayload,
   nowMs: number
 ): Promise<void> {
-  const def = getRecipe(payload.recipe);
+  const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
+  const effectivePayload: QuickRunPayload = liveGpuStatus
+    ? { ...payload, gpu_profile: liveGpuStatus.profile, gpu_overridden: false }
+    : payload;
+
+  const def = getRecipe(effectivePayload.recipe);
   const runnable = Boolean(def?.runnable);
+  const taskLabel = quickRunTaskLabel(effectivePayload.recipe);
   const wave2Notice = !runnable
-    ? `\n⚠️ <b>Recipe belum aktif:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe aktif.\n`
+    ? `\n⚠️ <b>Tugas belum aktif:</b> <code>${escapeHtml(effectivePayload.recipe)}</code> belum aktif. Pilih tugas lain di bawah.\n`
     : "";
-  const gpuLabel = gpuButtonLabel(payload.gpu_profile);
+  const gpuLabel = gpuButtonLabel(effectivePayload.gpu_profile);
+  const liveGpuHint = liveGpuStatus
+    ? liveGpuStatus.source === "running"
+      ? " <i>(pakai yang sudah menyala)</i>"
+      : " <i>(pakai yang sedang dinyalakan)</i>"
+    : "";
   const highCostBanner =
-    isHighCostGpuProfile(payload.gpu_profile)
+    isHighCostGpuProfile(effectivePayload.gpu_profile)
       ? `\n⚠️ <b>HIGH COST (${gpuLabel}):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
       : "";
-  const targetKind = payload.mime_type === FOLDER_MIME ? "Folder" : "File";
+  const targetKind = effectivePayload.mime_type === FOLDER_MIME ? "Folder" : "File";
 
   const text =
-    `⚡ <b>Konfirmasi Quick Run</b>\n` +
-    `• ${targetKind}: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
-    `• Recipe: <code>${escapeHtml(payload.recipe)}</code>\n` +
-    `• GPU: <b>${gpuLabel}</b>` +
+    `⚡ <b>Pilih Tugas &amp; Jalankan</b>\n` +
+    `• ${targetKind}: <code>${escapeHtml(truncateLabel(effectivePayload.name, 120))}</code>\n` +
+    `• Tugas: <b>${escapeHtml(taskLabel)}</b>\n` +
+    `• GPU: <b>${gpuLabel}</b>${liveGpuHint}` +
     wave2Notice +
     highCostBanner;
 
-  const cfgTok = createTgAction(deps.sql, {
-    action_type: "quick_run_config",
-    payload: { ...payload },
-    one_time: false,
-    ttl_ms: 900_000,
-    nowMs,
+  const quickRecipes = getQuickRunRecipes();
+  const taskButtons: InlineButton[] = quickRecipes.map((r) => {
+    const tok = createTgAction(deps.sql, {
+      action_type: "quick_run_config",
+      payload: { ...effectivePayload, set_recipe: r },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    const label = quickRunTaskLabel(r);
+    return {
+      text: truncateLabel(r === effectivePayload.recipe ? `✓ ${label}` : label, 24),
+      callback_data: `a:${tok}`,
+    };
   });
+  const keyboard: InlineButton[][] = chunkButtons(taskButtons, 2);
 
-  const keyboard: InlineButton[][] = [];
   if (runnable) {
     const confirmTok = createTgAction(deps.sql, {
       action_type: "quick_run_confirm",
-      payload: { ...payload },
+      payload: { ...effectivePayload },
       one_time: true,
       ttl_ms: 900_000,
       nowMs,
     });
     keyboard.push([{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }]);
   }
-  const backTrail = payload.inbox_trail ?? [];
-  const backPage = payload.inbox_page ?? 0;
-  keyboard.push([
-    { text: "⚙️ Ganti GPU/Recipe", callback_data: `a:${cfgTok}` },
-    makeInboxNavBtn(deps.sql, "❌ Batal", backTrail, backPage, nowMs),
-  ]);
+  const backTrail = effectivePayload.inbox_trail ?? [];
+  const backPage = effectivePayload.inbox_page ?? 0;
+  if (liveGpuStatus) {
+    keyboard.push([makeInboxNavBtn(deps.sql, "❌ Batal", backTrail, backPage, nowMs)]);
+  } else {
+    const cfgTok = createTgAction(deps.sql, {
+      action_type: "quick_run_config",
+      payload: { ...effectivePayload },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    keyboard.push([
+      { text: "⚙️ Pilih GPU", callback_data: `a:${cfgTok}` },
+      makeInboxNavBtn(deps.sql, "❌ Batal", backTrail, backPage, nowMs),
+    ]);
+  }
   await deps.tg.upsertMenuMessage(text, keyboard, { forceNew: false, nowMs });
 }
 
@@ -922,11 +987,21 @@ async function renderQuickRunConfig(
   payload: QuickRunPayload,
   nowMs: number
 ): Promise<void> {
+  const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
+  if (liveGpuStatus) {
+    await renderQuickRunPreview(
+      deps,
+      { ...payload, gpu_profile: liveGpuStatus.profile, gpu_overridden: false },
+      nowMs
+    );
+    return;
+  }
+
   const targetKind = payload.mime_type === FOLDER_MIME ? "Folder" : "File";
   const text =
-    `⚙️ <b>Pilih GPU / Recipe untuk Quick Run</b>\n` +
+    `⚙️ <b>Pilih GPU untuk Quick Run</b>\n` +
     `• ${targetKind}: <code>${escapeHtml(payload.name)}</code>\n` +
-    `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
+    `• Tugas: <b>${escapeHtml(quickRunTaskLabel(payload.recipe))}</b> • GPU: <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
 
   const availSet = await resolveUiProfileSet(deps);
   const rawGpuGroups: GpuProfile[][] = [
@@ -951,27 +1026,6 @@ async function renderQuickRunConfig(
     })
   );
 
-  const quickRecipes = getQuickRunRecipes();
-  const recipeRows: InlineButton[][] = [];
-  for (let i = 0; i < quickRecipes.length; i += 2) {
-    const pair = quickRecipes.slice(i, i + 2);
-    recipeRows.push(
-      pair.map((r) => {
-        const tok = createTgAction(deps.sql, {
-          action_type: "quick_run_config",
-          payload: { ...payload, set_recipe: r },
-          one_time: false,
-          ttl_ms: 900_000,
-          nowMs,
-        });
-        return {
-          text: truncateLabel(r === payload.recipe ? `✓ ${r}` : r, 24),
-          callback_data: `a:${tok}`,
-        };
-      })
-    );
-  }
-
   const backTok = createTgAction(deps.sql, {
     action_type: "quick_run_preview",
     payload: { ...payload },
@@ -982,7 +1036,7 @@ async function renderQuickRunConfig(
 
   await deps.tg.upsertMenuMessage(
     text,
-    [...gpuRows, ...recipeRows, [{ text: "⬅️ Kembali ke Konfirmasi", callback_data: `a:${backTok}` }]],
+    [...gpuRows, [{ text: "⬅️ Kembali ke Konfirmasi", callback_data: `a:${backTok}` }]],
     { forceNew: false, nowMs }
   );
 }
@@ -1430,13 +1484,15 @@ export async function handleTelegramWebhook(
           if (!def || !def.runnable) {
             return { kind: "not_runnable" as const, recipe: p.recipe };
           }
+          const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
+          const effectiveGpu = liveGpuStatus?.profile ?? p.gpu_profile;
           const sub = enqueueSubmission(
             deps.sql,
             deps.tx,
             {
               name: p.name,
               recipe: p.recipe,
-              gpu_profile: p.gpu_profile,
+              gpu_profile: effectiveGpu,
               drive_input: p.file_id,
               params: p.recipe === "shamela_bulk_export" ? { source: "drive_dump" } : {},
               default_max_runtime_minutes: Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90,
@@ -1463,7 +1519,7 @@ export async function handleTelegramWebhook(
         await deps.tg.answerCallbackQuery(cq.id, "Job masuk antrian!");
         const j = outcome.result.jobs[0]!;
         await deps.tg.upsertMenuMessage(
-          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Status: <code>${j.status}</code>`,
+          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Tugas: <b>${escapeHtml(quickRunTaskLabel(j.recipe))}</b>\n• Mesin: <b>${gpuButtonLabel(j.gpu_profile)}</b>\n• Status: <code>${j.status}</code>`,
           [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
           { forceNew: false, nowMs }
         );
@@ -1627,6 +1683,10 @@ export async function handleTelegramWebhook(
 
       if (peek.action_type === "quick_run_preview") {
         await deps.tg.answerCallbackQuery(cq.id);
+        const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
+        const fallbackGpu = isValidGpuProfile(String(payload.gpu_profile))
+          ? (String(payload.gpu_profile) as GpuProfile)
+          : "t4";
         await renderQuickRunPreview(
           deps,
           {
@@ -1634,9 +1694,8 @@ export async function handleTelegramWebhook(
             name: String(payload.name),
             mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
             recipe: String(payload.recipe),
-            gpu_profile: isValidGpuProfile(String(payload.gpu_profile))
-              ? (String(payload.gpu_profile) as GpuProfile)
-              : "t4",
+            gpu_profile: liveGpuStatus?.profile ?? fallbackGpu,
+            gpu_overridden: liveGpuStatus ? false : payload.gpu_overridden === true,
             inbox_trail: parseInboxTrail(payload.inbox_trail),
             inbox_page: parsePageIndex(payload.inbox_page),
           },
@@ -1647,19 +1706,26 @@ export async function handleTelegramWebhook(
 
       if (peek.action_type === "quick_run_config") {
         await deps.tg.answerCallbackQuery(cq.id);
+        const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
         const updatedRecipe =
           typeof payload.set_recipe === "string" ? payload.set_recipe : String(payload.recipe);
-        const updatedGpu: GpuProfile =
-          typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu)
-            ? payload.set_gpu
-            : typeof payload.set_recipe === "string"
-              ? (getRecipe(updatedRecipe)?.default_gpu_profile ??
-                (isValidGpuProfile(String(payload.gpu_profile))
-                  ? (String(payload.gpu_profile) as GpuProfile)
-                  : "t4"))
-              : isValidGpuProfile(String(payload.gpu_profile))
-                ? (String(payload.gpu_profile) as GpuProfile)
-                : "t4";
+        const hasExplicitSetGpu =
+          typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu);
+        const gpuOverridden = liveGpuStatus
+          ? false
+          : hasExplicitSetGpu
+            ? true
+            : payload.gpu_overridden === true;
+        const fallbackGpu = isValidGpuProfile(String(payload.gpu_profile))
+          ? (String(payload.gpu_profile) as GpuProfile)
+          : "t4";
+        const updatedGpu: GpuProfile = liveGpuStatus
+          ? liveGpuStatus.profile
+          : hasExplicitSetGpu
+            ? (payload.set_gpu as GpuProfile)
+            : typeof payload.set_recipe === "string" && !gpuOverridden
+              ? (getRecipe(updatedRecipe)?.default_gpu_profile ?? fallbackGpu)
+              : fallbackGpu;
 
         const nextPayload: QuickRunPayload = {
           file_id: String(payload.file_id),
@@ -1667,11 +1733,12 @@ export async function handleTelegramWebhook(
           mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
           recipe: updatedRecipe,
           gpu_profile: updatedGpu,
+          gpu_overridden: gpuOverridden,
           inbox_trail: parseInboxTrail(payload.inbox_trail),
           inbox_page: parsePageIndex(payload.inbox_page),
         };
 
-        if (payload.set_gpu || payload.set_recipe) {
+        if (liveGpuStatus || payload.set_gpu || payload.set_recipe) {
           await renderQuickRunPreview(deps, nextPayload, nowMs);
         } else {
           await renderQuickRunConfig(deps, nextPayload, nowMs);

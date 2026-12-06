@@ -604,7 +604,7 @@ export function applyColabWebhook(
       jobId
     );
     cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
-    appendJobLog(sql, jobId, "error", errText, nowMs);
+    appendJobLog(sql, jobId, "error", errText, nowMs, { skipSentry: true });
     return { accepted: true };
   });
 }

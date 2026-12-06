@@ -80,8 +80,10 @@ Setiap job memiliki **kartu pesan tersendiri** (terpisah dari pesan `/menu`, seh
    - Folder (`📁`) tampil di bagian atas dan dapat diketuk untuk membuka isinya secara bertingkat (lengkap dengan path *breadcrumb* `Drive:/Colab-Hub/inbox/...`, tombol kembali ke folder induk `⬅️ Kembali ke ...`, dan `🏠 Menu Utama`).
    - Jika folder berisi lebih dari 10 item, gunakan tombol `⬅️ Sebelumnya` / `Berikutnya ➡️` untuk berpindah halaman (hingga 50 item per folder).
    - Di dalam subfolder, Anda dapat mengetuk satu file (`📄`) untuk memproses file tersebut saja, atau mengetuk `[⚡ Jalankan Folder Ini]` untuk memproses seluruh isi subfolder sekaligus sebagai `drive_input`.
-3. Bot otomatis menebak recipe & GPU (mis. `.pdf` / folder → `ocr_pdf_to_drive @ T4`, `.mp3` → `audio_lecture_pipeline @ T4`).
-4. Ketuk `[⚙️ Ganti GPU/Recipe]` jika ingin mengganti profil (tombol GPU disaring otomatis mengikuti `runtimeSpecs` akun Colab Anda; memilih `G4`, `A100`, atau `A100-HM` akan memunculkan peringatan `⚠️ HIGH COST`), lalu ketuk `[✅ Konfirmasi Jalankan]` (aman terhadap klik dobel!). Jika menekan `[❌ Batal]`, bot mengembalikan Anda tepat ke folder & halaman Inbox terakhir.
+3. Bot otomatis menebak tugas & mesin awal (mis. `.pdf` / folder → `📄 Salin Teks PDF`, `.mp3` → `🎙️ Transkrip Audio`).
+   - **Jika sudah ada GPU yang sedang menyala (atau sedang dinyalakan via `/kunci_gpu`):** Bot otomatis memakai GPU yang sudah menyala tersebut, **menyembunyikan tombol pilih GPU**, dan tetap mempertahankan GPU tersebut meskipun Anda berganti tugas.
+   - **Jika belum ada GPU yang menyala:** Tombol `[⚙️ Pilih GPU]` muncul di bagian bawah (pilihan disaring otomatis mengikuti `runtimeSpecs` akun Colab Anda; memilih `G4`, `A100`, atau `A100-HM` memunculkan peringatan `⚠️ HIGH COST`).
+4. Langsung di layar konfirmasi yang sama, ketuk salah satu tombol tugas berlabel pendek non-teknis bila ingin mengganti tugas (`📄 Salin Teks PDF`, `🎙️ Transkrip Audio`, `✨ Jernihkan Media`, `📖 Cetak PDF Rapi`, `📊 Olah Data Tabel`, `📚 Ambil Kitab`, `🔍 Teliti Kata Arab`, `🔊 Ukur Suara Arab`, `✍️ Cek Syair Arab`), lalu ketuk `[✅ Konfirmasi Jalankan]` (aman terhadap klik dobel!). Jika menekan `[❌ Batal]`, bot mengembalikan Anda tepat ke folder & halaman Inbox terakhir.
 
 ---
 
