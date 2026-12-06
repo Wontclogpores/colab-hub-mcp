@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~356 KiB raw / ~79 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**212 automated tests:** 103 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~356 KiB raw / ~79 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 15/15 recipes across 4 zones live & runnable** (**237 automated tests:** 105 Vitest + 132 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, opportunistic `HF_TOKEN` allowlist/redaction security matrix, Obsidian Vault Builder multi-source/update suites, and Batch A/B logic stress tests).
 
 ---
 
@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 14 Live Recipes Across 4 Zones
+## Capabilities: All 15 Live Recipes Across 4 Zones
 
-All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 8 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **15 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 9 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,7 +91,7 @@ All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (8 Recipes)
+### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (9 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -99,6 +99,7 @@ All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
+| | `obsidian_vault_builder` | `t4` / `l4` | Multi-source Obsidian Vault builder combining OCR PDF Markdown, Shamela JSONL, OpenITI `-ara1`, and plain text into one unified vault with GPU `BAAI/bge-m3` cross-book `[[wikilinks]]`, topic hubs (`02_Peta_Tema/`), JSON Canvas v1.0 (`00_Peta_Visual.canvas`), Arabic RTL `.obsidian/` config, optional `.zip`, and safe non-destructive `update` snapshots. |
 | **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
 | | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine with OCR/Markdown sanitizer, Poetry Gate (`input_mode`), calibrated confidence, & HarfBuzz Arabic PDF (`fpdf2`) + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta (with single-doc univariate & intra-doc rolling Delta fallback). |

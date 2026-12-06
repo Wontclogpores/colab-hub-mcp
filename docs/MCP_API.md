@@ -21,7 +21,7 @@
 ## 2. Daftar Lengkap 10 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`, Stateless Edge)*
-Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
+Mengembalikan katalog **15/15 recipe aktif** (6 Wave 1 + 9 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
 - **Parameter:**
   - `zone?: "media" | "docs" | "turats" | "ai"`
   - `recipe?: string`
@@ -43,7 +43,7 @@ Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = fals
 Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
-  - `recipe: string` — salah satu dari 14 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
+  - `recipe: string` — salah satu dari 15 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `obsidian_vault_builder`, `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
   - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"`
   - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/T4-HM/CPU atau `scene_vlm`/`hybrid` ke CPU)
   - `retention_mode?: "persistent" | "ephemeral"` — override mode tahan GPU per job (`persistent` membiarkan runtime idle di pool; `ephemeral` langsung mematikan runtime setelah job selesai)
