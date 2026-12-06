@@ -7,7 +7,11 @@ import type {
   SqlStorageLike,
   TxRunner,
 } from "../types";
-import { isValidGpuProfile } from "../types";
+import {
+  formatGpuProfileLabel,
+  isA100Profile,
+  isValidGpuProfile,
+} from "../types";
 import { signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { getAuthRow, getPoolOccupancy, isGoogleAuthValid } from "../do/scheduler";
 import {
@@ -88,7 +92,38 @@ function getQuickRunRecipes(): string[] {
 }
 
 function gpuButtonLabel(g: GpuProfile): string {
-  return g === "cpu_highram" ? "CPU-HR" : g.toUpperCase();
+  return formatGpuProfileLabel(g);
+}
+
+const GPU_ARG_ALIASES: Record<string, string> = {
+  "cpu-hr": "cpu_highram",
+  cpuhr: "cpu_highram",
+  cpu_highmem: "cpu_highram",
+  "cpu-highmem": "cpu_highram",
+  "cpu-highram": "cpu_highram",
+  "t4-hm": "t4_highmem",
+  t4hm: "t4_highmem",
+  t4_hm: "t4_highmem",
+  "t4-highmem": "t4_highmem",
+  t4_highram: "t4_highmem",
+  "t4-highram": "t4_highmem",
+  "l4-hm": "l4_highmem",
+  l4hm: "l4_highmem",
+  l4_hm: "l4_highmem",
+  "l4-highmem": "l4_highmem",
+  l4_highram: "l4_highmem",
+  "l4-highram": "l4_highmem",
+  "a100-hm": "a100_highmem",
+  a100hm: "a100_highmem",
+  a100_hm: "a100_highmem",
+  "a100-highmem": "a100_highmem",
+  a100_highram: "a100_highmem",
+  "a100-highram": "a100_highmem",
+};
+
+function normalizeGpuArg(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  return GPU_ARG_ALIASES[lower] ?? lower;
 }
 
 function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
@@ -119,7 +154,7 @@ function formatActiveRuntimesLines(sql: SqlStorageLike, nowMs: number): string[]
   const lines: string[] = [];
   const lockReq = getGpuLockRequest(sql);
   if (lockReq) {
-    lines.push(`• ⏳ <b>Sedang menyalakan GPU ${lockReq.profile.toUpperCase()}</b> untuk dikunci...`);
+    lines.push(`• ⏳ <b>Sedang menyalakan GPU ${gpuButtonLabel(lockReq.profile)}</b> untuk dikunci...`);
   }
 
   const runtimes = listActiveRuntimes(sql, ["idle", "busy", "draining", "pending_delete"]);
@@ -199,7 +234,7 @@ async function renderMainMenu(
     gpuControlRow.push(makeNavBtn(deps.sql, "⏳ Cek Status Kunci", "lock_gpu", nowMs));
     gpuControlRow.push({ text: "❌ Batalkan Kunci", callback_data: `a:${relTok}` });
   } else {
-    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Kunci GPU (T4 / L4 / A100)", "lock_gpu", nowMs));
+    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Kunci GPU (T4/L4/A100 + HM)", "lock_gpu", nowMs));
   }
 
   const keyboard: InlineButton[][] = [
@@ -283,7 +318,7 @@ async function renderLockGpuPanel(
     keyboard.push([{ text: `🔌 Matikan ${gpuLbl} Dulu`, callback_data: `a:${relTok}` }]);
   } else if (lockReq) {
     lines.push(
-      `• ⏳ Sedang mencarikan dan menyalakan GPU <b>${lockReq.profile.toUpperCase()}</b>...`,
+      `• ⏳ Sedang mencarikan dan menyalakan GPU <b>${gpuButtonLabel(lockReq.profile)}</b>...`,
       `• Anda akan langsung mendapat pesan begitu GPU siap dan terkunci.`
     );
     const cancelTok = createTgAction(deps.sql, {
@@ -297,23 +332,30 @@ async function renderLockGpuPanel(
   } else {
     lines.push(
       `Pilih jenis GPU yang ingin langsung dinyalakan dan ditahan untuk Anda:`,
-      `• <b>T4</b> (~${CU_RATE_PER_HOUR.t4.toFixed(2)} CU/jam) — hemat, cocok untuk kerja standar`,
-      `• <b>L4</b> (~${CU_RATE_PER_HOUR.l4.toFixed(2)} CU/jam) — kencang & memori lega`,
-      `• <b>A100</b> (~${CU_RATE_PER_HOUR.a100.toFixed(2)} CU/jam) — paling cepat, kuota cepat terpakai`,
+      `• <b>T4</b> (~${CU_RATE_PER_HOUR.t4.toFixed(2)} CU/jam) | <b>T4-HM</b> (~${CU_RATE_PER_HOUR.t4_highmem.toFixed(2)} CU/jam, HighMem)`,
+      `• <b>L4</b> (~${CU_RATE_PER_HOUR.l4.toFixed(2)} CU/jam) | <b>L4-HM</b> (~${CU_RATE_PER_HOUR.l4_highmem.toFixed(2)} CU/jam, HighMem)`,
+      `• <b>A100</b> (~${CU_RATE_PER_HOUR.a100.toFixed(2)} CU/jam) | <b>A100-HM</b> (~${CU_RATE_PER_HOUR.a100_highmem.toFixed(2)} CU/jam, HighMem)`,
       "",
       `<i>Selama terkunci, pekerjaan Anda langsung jalan tanpa menunggu dan GPU tidak akan dimatikan otomatis setelah selesai.</i>`
     );
-    const btnRow = (["t4", "l4", "a100"] as LockableGpuProfile[]).map((p) => {
-      const tok = createTgAction(deps.sql, {
-        action_type: "lock_gpu_select",
-        payload: { gpu_profile: p },
-        one_time: true,
-        ttl_ms: 86_400_000,
-        nowMs,
-      });
-      return { text: `🔒 Kunci ${p.toUpperCase()}`, callback_data: `a:${tok}` };
-    });
-    keyboard.push(btnRow);
+    const lockGroups: LockableGpuProfile[][] = [
+      ["t4", "l4", "a100"],
+      ["t4_highmem", "l4_highmem", "a100_highmem"],
+    ];
+    for (const group of lockGroups) {
+      keyboard.push(
+        group.map((p) => {
+          const tok = createTgAction(deps.sql, {
+            action_type: "lock_gpu_select",
+            payload: { gpu_profile: p },
+            one_time: true,
+            ttl_ms: 86_400_000,
+            nowMs,
+          });
+          return { text: `🔒 Kunci ${gpuButtonLabel(p)}`, callback_data: `a:${tok}` };
+        })
+      );
+    }
   }
 
   keyboard.push([makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]);
@@ -326,9 +368,10 @@ async function handleLockGpuSelection(
   forceNew: boolean,
   nowMs: number
 ): Promise<void> {
+  const profileLabel = gpuButtonLabel(profile);
   if (!isGoogleAuthValid(deps.sql)) {
     const msg =
-      `🔑 <b>Belum bisa mengunci GPU ${profile.toUpperCase()}</b>\n` +
+      `🔑 <b>Belum bisa mengunci GPU ${profileLabel}</b>\n` +
       `Sambungan akun Google belum aktif atau sudah habis masa berlakunya. Silakan tekan /auth untuk login ulang dulu.`;
     if (forceNew) {
       await deps.tg.sendReply(msg, [[makeNavBtn(deps.sql, "🔑 Buka /auth", "auth", nowMs)]], { nowMs });
@@ -354,7 +397,7 @@ async function handleLockGpuSelection(
     });
     const text =
       `⚠️ <b>Sudah Ada GPU ${curLabel} yang Sedang Menyala</b>\n` +
-      `Matikan GPU yang sekarang dulu sebelum mengunci <b>${profile.toUpperCase()}</b>.`;
+      `Matikan GPU yang sekarang dulu sebelum mengunci <b>${profileLabel}</b>.`;
     const kb: InlineButton[][] = [
       [{ text: `🔌 Matikan ${curLabel} Sekarang`, callback_data: `a:${relTok}` }],
       [makeNavBtn(deps.sql, "⬅️ Kembali", "lock_gpu", nowMs)],
@@ -376,7 +419,7 @@ async function handleLockGpuSelection(
       nowMs,
     });
     const text =
-      `🔒 <b>GPU ${profile.toUpperCase()} Sekarang Terkunci untuk Anda!</b>\n` +
+      `🔒 <b>GPU ${profileLabel} Sekarang Terkunci untuk Anda!</b>\n` +
       `• GPU ini tidak akan dimatikan otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
       `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?".`;
     const kb: InlineButton[][] = [
@@ -389,7 +432,7 @@ async function handleLockGpuSelection(
   }
 
   const text =
-    `⏳ <b>Mencarikan &amp; Menyalakan GPU ${profile.toUpperCase()}...</b>\n` +
+    `⏳ <b>Mencarikan &amp; Menyalakan GPU ${profileLabel}...</b>\n` +
     `Tunggu sebentar, Anda akan langsung diberi tahu begitu GPU siap dan terkunci.`;
   const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
   if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
@@ -470,7 +513,7 @@ async function handleReleaseRuntimeRequest(
       `${summaryLines.join("\n")}\n` +
       `Pemakaian kuota sudah dihentikan.`;
   } else if (rel.cancelledLockProfile) {
-    text = `❌ Pencarian GPU <b>${rel.cancelledLockProfile.toUpperCase()}</b> dibatalkan.`;
+    text = `❌ Pencarian GPU <b>${gpuButtonLabel(rel.cancelledLockProfile)}</b> dibatalkan.`;
   } else {
     text = `ℹ️ Tidak ada GPU atau mesin yang sedang menyala.`;
   }
@@ -504,7 +547,7 @@ async function renderActiveJobs(
   } else {
     for (const j of rows) {
       const pct = typeof j.progress_pct === "number" ? ` [${j.progress_pct}%]` : "";
-      text += `\n• <b>${escapeHtml(j.name)}</b> (<code>${j.id}</code>)\n  ${j.status}${pct} · ${escapeHtml(j.recipe)} @ ${j.gpu_profile.toUpperCase()}`;
+      text += `\n• <b>${escapeHtml(j.name)}</b> (<code>${j.id}</code>)\n  ${j.status}${pct} · ${escapeHtml(j.recipe)} @ ${gpuButtonLabel(j.gpu_profile)}`;
       const logTok = createTgAction(deps.sql, {
         action_type: "job_action",
         payload: { job_id: j.id, op: "logs" },
@@ -639,16 +682,17 @@ async function renderQuickRunPreview(
   const wave2Notice = !runnable
     ? `\n⚠️ <b>Recipe belum aktif:</b> <code>${escapeHtml(payload.recipe)}</code> belum aktif. Tap <b>⚙️ Ganti GPU/Recipe</b> untuk memilih recipe aktif.\n`
     : "";
+  const gpuLabel = gpuButtonLabel(payload.gpu_profile);
   const highCostBanner =
-    payload.gpu_profile === "a100"
-      ? `\n⚠️ <b>HIGH COST (A100):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
+    isA100Profile(payload.gpu_profile)
+      ? `\n⚠️ <b>HIGH COST (${gpuLabel}):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
       : "";
 
   const text =
     `⚡ <b>Konfirmasi Quick Run</b>\n` +
     `• File: <code>${escapeHtml(truncateLabel(payload.name, 120))}</code>\n` +
     `• Recipe: <code>${escapeHtml(payload.recipe)}</code>\n` +
-    `• GPU: <b>${payload.gpu_profile.toUpperCase()}</b>` +
+    `• GPU: <b>${gpuLabel}</b>` +
     wave2Notice +
     highCostBanner;
 
@@ -686,11 +730,12 @@ async function renderQuickRunConfig(
   const text =
     `⚙️ <b>Pilih GPU / Recipe untuk Quick Run</b>\n` +
     `• File: <code>${escapeHtml(payload.name)}</code>\n` +
-    `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${payload.gpu_profile.toUpperCase()}</b>`;
+    `• Saat ini: <code>${escapeHtml(payload.recipe)}</code> @ <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
 
   const gpuGroups: GpuProfile[][] = [
     ["cpu", "cpu_highram"],
     ["t4", "l4", "a100"],
+    ["t4_highmem", "l4_highmem", "a100_highmem"],
   ];
   const gpuRows: InlineButton[][] = gpuGroups.map((group) =>
     group.map((g) => {
@@ -894,9 +939,9 @@ async function renderComputePrefs(
   lines.push(
     "",
     `<b>Prioritas:</b> Prompt eksplisit di Gemini <b>&gt;</b> Setting Telegram ini <b>&gt;</b> Default Recipe.`,
-    `<b>Keamanan CU:</b> Fallback <b>hanya turun tingkat</b> (A100 → L4 → T4), tidak pernah auto-upgrade ke GPU lebih mahal.`,
+    `<b>Keamanan CU:</b> Fallback <b>hanya turun tingkat</b> (A100-HM → A100 → L4-HM → L4 → T4-HM → T4), tidak pernah auto-upgrade ke GPU lebih mahal.`,
     "",
-    `<i>Tip cepat: ketik <code>/gpu t4</code>, <code>/gpu strict</code>, atau <code>/kunci_gpu l4</code>.</i>`
+    `<i>Tip cepat: ketik <code>/gpu t4</code>, <code>/gpu l4_highmem</code>, <code>/gpu strict</code>, atau <code>/kunci_gpu l4_highmem</code>.</i>`
   );
 
   const keyboard: InlineButton[][] = [
@@ -909,6 +954,11 @@ async function renderComputePrefs(
       makePrefBtn("T4", prefs.default_gpu === "t4", { default_gpu: "t4" }),
       makePrefBtn("L4", prefs.default_gpu === "l4", { default_gpu: "l4" }),
       makePrefBtn("A100", prefs.default_gpu === "a100", { default_gpu: "a100" }),
+    ],
+    [
+      makePrefBtn("T4-HM", prefs.default_gpu === "t4_highmem", { default_gpu: "t4_highmem" }),
+      makePrefBtn("L4-HM", prefs.default_gpu === "l4_highmem", { default_gpu: "l4_highmem" }),
+      makePrefBtn("A100-HM", prefs.default_gpu === "a100_highmem", { default_gpu: "a100_highmem" }),
     ],
     [
       makePrefBtn("⬇️ Smart GPU", prefs.fallback_policy === "smart_gpu", {
@@ -1001,14 +1051,14 @@ export async function handleTelegramWebhook(
       if (cmd === "/menu" || cmd === "/start") {
         await renderMainMenu(env, deps, true, nowMs);
       } else if (cmd === "/kunci_gpu") {
-        const arg1 = (parts[1] ?? "").toLowerCase();
+        const arg1 = normalizeGpuArg(parts[1] ?? "");
         if (!arg1) {
           await renderLockGpuPanel(deps, true, nowMs);
         } else if (isLockableGpuProfile(arg1)) {
           await handleLockGpuSelection(deps, arg1, true, nowMs);
         } else {
           await deps.tg.sendReply(
-            `⚠️ Pilihan GPU tidak dikenal. Gunakan <code>/kunci_gpu</code> lalu pilih tombol, atau ketik <code>/kunci_gpu t4</code>, <code>/kunci_gpu l4</code>, atau <code>/kunci_gpu a100</code>.`,
+            `⚠️ Pilihan GPU tidak dikenal. Gunakan <code>/kunci_gpu</code> lalu pilih tombol, atau ketik <code>/kunci_gpu t4</code>, <code>/kunci_gpu t4_highmem</code> (<code>t4-hm</code>), <code>/kunci_gpu l4</code>, <code>/kunci_gpu l4_highmem</code> (<code>l4-hm</code>), <code>/kunci_gpu a100</code>, atau <code>/kunci_gpu a100_highmem</code> (<code>a100-hm</code>).`,
             undefined,
             { nowMs }
           );
@@ -1051,7 +1101,7 @@ export async function handleTelegramWebhook(
             `✅ <b>Mode fallback diubah ke:</b> ${escapeHtml(formatFallbackPolicyLabel(saved.fallback_policy))}`
           );
         } else {
-          const normGpu = arg1 === "cpu-hr" || arg1 === "cpuhr" ? "cpu_highram" : arg1;
+          const normGpu = normalizeGpuArg(arg1);
           if (isValidDefaultGpuPref(normGpu)) {
             const saved = setComputePrefs(deps.sql, { default_gpu: normGpu }, nowMs);
             await renderComputePrefs(
@@ -1062,7 +1112,7 @@ export async function handleTelegramWebhook(
             );
           } else {
             await deps.tg.sendReply(
-              `⚠️ <b>Argumen /gpu tidak dikenal.</b>\nPilihan hardware: <code>auto</code>, <code>cpu</code>, <code>cpu_highram</code>, <code>t4</code>, <code>l4</code>, <code>a100</code>\nPilihan fallback: <code>smart_gpu</code>, <code>step_down_cpu</code>, <code>strict</code>\nMode tahan GPU: <code>persistent</code>, <code>ephemeral</code>\nContoh: <code>/gpu t4</code> atau <code>/gpu strict</code>`,
+              `⚠️ <b>Argumen /gpu tidak dikenal.</b>\nPilihan hardware: <code>auto</code>, <code>cpu</code>, <code>cpu_highram</code>, <code>t4</code>, <code>t4_highmem</code>, <code>l4</code>, <code>l4_highmem</code>, <code>a100</code>, <code>a100_highmem</code>\nPilihan fallback: <code>smart_gpu</code>, <code>step_down_cpu</code>, <code>strict</code>\nMode tahan GPU: <code>persistent</code>, <code>ephemeral</code>\nContoh: <code>/gpu t4_highmem</code> (atau <code>/gpu t4-hm</code>) atau <code>/gpu strict</code>`,
               undefined,
               { nowMs }
             );
@@ -1222,12 +1272,15 @@ export async function handleTelegramWebhook(
           return new Response("OK", { status: 200 });
         }
         const p = JSON.parse(consumed.payload_json) as { gpu_profile?: string };
-        const profile = (p.gpu_profile ?? "").toLowerCase();
+        const profile = normalizeGpuArg(p.gpu_profile ?? "");
         if (!isLockableGpuProfile(profile)) {
           await deps.tg.answerCallbackQuery(cq.id, "Jenis GPU tidak valid.", true);
           return new Response("OK", { status: 200 });
         }
-        await deps.tg.answerCallbackQuery(cq.id, `Memproses kunci GPU ${profile.toUpperCase()}...`);
+        await deps.tg.answerCallbackQuery(
+          cq.id,
+          `Memproses kunci GPU ${gpuButtonLabel(profile)}...`
+        );
         await handleLockGpuSelection(deps, profile, false, nowMs);
         return new Response("OK", { status: 200 });
       }

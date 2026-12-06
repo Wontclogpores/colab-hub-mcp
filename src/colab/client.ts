@@ -1,22 +1,37 @@
-import type { GpuProfile, RuntimeSpecsCacheRow, SqlStorageLike } from "../types";
+import {
+  GPU_PROFILES,
+  type GpuProfile,
+  type LockableGpuProfile,
+  type RuntimeSpecsCacheRow,
+  type SqlStorageLike,
+} from "../types";
 
 export const COLAB_MCP_URL = "https://colaboratory.googleapis.com/mcp";
 const SPECS_TTL_MS = 3_600_000; // 1 hour
 
-export const STATIC_FALLBACK_PROFILES: GpuProfile[] = [
-  "cpu",
-  "cpu_highram",
-  "t4",
-  "l4",
-  "a100",
-];
+export const STATIC_FALLBACK_PROFILES: GpuProfile[] = [...GPU_PROFILES];
 
 export const STATIC_FALLBACK_SPECS: Record<GpuProfile, Record<string, unknown>> = {
   cpu: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" },
   cpu_highram: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" },
   t4: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" },
+  t4_highmem: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_HIGHMEM" },
   l4: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_STANDARD" },
+  l4_highmem: { variant: "VARIANT_GPU", accelerator: "L4", shape: "SHAPE_HIGHMEM" },
   a100: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
+  a100_highmem: { variant: "VARIANT_GPU", accelerator: "A100", shape: "SHAPE_HIGHMEM" },
+};
+
+const GPU_SPEC_MATCHERS: Record<
+  LockableGpuProfile,
+  { tokens: readonly string[]; highMemOnly: boolean }
+> = {
+  t4: { tokens: ['"T4"', "TESLA_T4"], highMemOnly: false },
+  t4_highmem: { tokens: ['"T4"', "TESLA_T4"], highMemOnly: true },
+  l4: { tokens: ['"L4"', "NVIDIA_L4"], highMemOnly: false },
+  l4_highmem: { tokens: ['"L4"', "NVIDIA_L4"], highMemOnly: true },
+  a100: { tokens: ["A100"], highMemOnly: false },
+  a100_highmem: { tokens: ["A100"], highMemOnly: true },
 };
 
 interface JsonRpcResponse {
@@ -84,20 +99,25 @@ function matchProfileSpec(
       str.includes('"GPU"');
     const isHighMem = str.includes("HIGHMEM") || str.includes("HIGH_RAM") || str.includes("HIGHRAM");
 
-    if (profile === "t4" && (str.includes('"T4"') || str.includes("TESLA_T4"))) {
-      if (!isHighMem) return s;
-      if (!fallbackMatch) fallbackMatch = s;
+    if (profile === "cpu_highram") {
+      if (!hasGpu && isHighMem) return s;
+      continue;
     }
-    if (profile === "l4" && (str.includes('"L4"') || str.includes("NVIDIA_L4"))) {
-      if (!isHighMem) return s;
-      if (!fallbackMatch) fallbackMatch = s;
+    if (profile === "cpu") {
+      if (!hasGpu && !isHighMem) return s;
+      continue;
     }
-    if (profile === "a100" && str.includes("A100")) {
-      if (isHighMem) return s;
-      if (!fallbackMatch) fallbackMatch = s;
+
+    const matcher = GPU_SPEC_MATCHERS[profile];
+    if (matcher.tokens.some((t) => str.includes(t))) {
+      if (matcher.highMemOnly) {
+        if (isHighMem) return s;
+      } else if (!isHighMem) {
+        return s;
+      } else if (!fallbackMatch) {
+        fallbackMatch = s;
+      }
     }
-    if (profile === "cpu_highram" && !hasGpu && isHighMem) return s;
-    if (profile === "cpu" && !hasGpu && !isHighMem) return s;
   }
   return fallbackMatch;
 }

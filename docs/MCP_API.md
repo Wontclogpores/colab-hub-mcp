@@ -18,7 +18,7 @@
 
 ---
 
-## 2. Daftar Lengkap 8 Anti-Timeout MCP Tools
+## 2. Daftar Lengkap 10 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`)*
 Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan.
@@ -27,7 +27,7 @@ Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona bes
   - `recipe?: string`
 
 ### 2. `list_gpu_profiles` *(Latensi: `<10 ms` cached 1 jam)*
-Mengembalikan profil hardware Colab Pro dari `list_runtime_specs`. Jika cache dingin dan OAuth belum aktif/gagal, jatuh kembali (*fallback*) ke daftar profil statis (`cpu`, `cpu_highram`, `t4`, `l4`, `a100`) dengan flag `stale: true`.
+Mengembalikan profil hardware Colab Pro dari `list_runtime_specs`. Jika cache dingin dan OAuth belum aktif/gagal, jatuh kembali (*fallback*) ke daftar profil statis (`cpu`, `cpu_highram`, `t4`, `t4_highmem`, `l4`, `l4_highmem`, `a100`, `a100_highmem`) dengan flag `stale: true`.
 - **Parameter:**
   - `refresh?: boolean` (default `false`)
 
@@ -44,15 +44,16 @@ Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, ma
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
   - `recipe: string` — salah satu dari 14 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
-  - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "l4" | "a100"`
-  - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/CPU atau `scene_vlm`/`hybrid` ke CPU)
+  - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "a100" | "a100_highmem"`
+  - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/T4-HM/CPU atau `scene_vlm`/`hybrid` ke CPU)
+  - `retention_mode?: "persistent" | "ephemeral"` — override mode tahan GPU per job (`persistent` membiarkan runtime idle di pool; `ephemeral` langsung mematikan runtime setelah job selesai)
   - `recipe_params?: object` (mis. `cache_upload_large: true` pada `video_multimodal_intel` untuk override batas auto-upload cache 2,5 GB di GPU)
   - `custom_code?: string` — wajib jika `recipe = "custom_script"` (maks **64 KB**)
   - `needs_hf_token?: boolean` — otomatis `true` untuk model gated (`diarize: true` di `audio_lecture_pipeline`/`video_multimodal_intel`, fail-fast bila `HF_TOKEN` kosong); untuk resep first-party HF non-gated, token broker menginjeksi `HF_TOKEN` secara oportunistik bila tersedia (**tidak pernah** untuk `custom_script` tanpa opt-in eksplisit)
   - `drive_input?: string` — Drive ID, URL `drive.google.com`, atau path relatif (`"inbox/file.pdf"`)
   - `output_subpath?: string` — subfolder kustom di bawah `Colab-Hub/outputs/` (mendukung nested path seperti `"turats/run1"`)
   - `max_runtime_minutes?: number` — dibatasi `5..360`, default `90`
-  - `confirm_high_cost?: boolean` — wajib `true` jika memakai `a100` atau `max_runtime_minutes > 120` (jika belum, mengembalikan `isError: false` dengan `requires_confirmation: true`)
+  - `confirm_high_cost?: boolean` — wajib `true` jika memakai `a100` / `a100_highmem` atau `max_runtime_minutes > 120` (jika belum, mengembalikan `isError: false` dengan `requires_confirmation: true`)
 - **Parameter (Pipeline Multi-Tahap):**
   - `stages: Stage[]` (1–5 tahap; tahap `i > 0` otomatis mendapat `depends_on_job_id` ke tahap `i - 1` dan default `drive_input: "$PREV_OUTPUT"`).
 - **Batas Payload:** `custom_code <= 64 KB`, `params_json <= 80 KB`, `stages.length <= 5`.
@@ -82,6 +83,18 @@ Kontrol terpadu untuk pembatalan dan pelanjutan dari checkpoint:
   - `action: "cancel" | "resume"` *(wajib)*
 - **Perilaku `cancel`:** Membatalkan job (`queued`/`awaiting_auth`/`blocked_by_failure` → langsung `cancelled`; `running` → `cancelled` + `pending_delete` + revokasi `job_secret_hash`; in-flight `starting` → `cancelling`), menandai tahap lanjutan menjadi `blocked_by_failure`, dan menjadwalkan teardown asinkron. Idempoten jika dipanggil lebih dari sekali.
 - **Perilaku `resume`:** Menolak jika parent stage belum `completed` (`parent_not_completed`) atau teardown runtime lama masih berjalan (`cleanup_in_progress`). Mengatur `resume_from_checkpoint = 1`, mempertahankan `drive_output_folder_id` lama agar runner membaca `_checkpoint.json`, dan membuka kembali tahap `blocked_by_failure` ke `queued`.
+
+### 9. `release_runtime` *(Latensi: `<50 ms`)*
+Membuka kunci dan mematikan runtime Colab aktif/idle pada pool persisten untuk menghentikan pemakaian Compute Units (CU).
+- **Parameter:**
+  - `runtime_name?: string` — ID runtime spesifik (mis. `runtimes/r-...`). Kosongkan untuk mematikan semua runtime pada `pool` target.
+  - `pool?: "gpu" | "cpu" | "all"` (default `"gpu"`)
+  - `force?: boolean` (default `false`; jika `true`, membatalkan job yang sedang berjalan sebelum mematikan runtime)
+
+### 10. `lock_runtime` *(Latensi: `<100 ms`)*
+Menyalakan dan mengunci satu runtime GPU Colab (`t4`, `t4_highmem`, `l4`, `l4_highmem`, `a100`, atau `a100_highmem`) untuk pemakaian ulang langsung tanpa auto-teardown setelah job selesai. Bersifat ketat (*strict*): tidak pernah diam-diam menurunkan profil GPU.
+- **Parameter:**
+  - `gpu_profile: "t4" | "t4_highmem" | "l4" | "l4_highmem" | "a100" | "a100_highmem"` *(wajib)*
 
 ---
 

@@ -1,5 +1,5 @@
 import type { GpuProfile, RuntimeRetentionMode, SqlStorageLike } from "../types";
-import { isValidGpuProfile } from "../types";
+import { formatGpuProfileLabel, isHighVramProfile, isValidGpuProfile } from "../types";
 import { getRecipe } from "../recipes/registry";
 
 export const COMPUTE_PREFS_KEY = "compute_prefs";
@@ -97,8 +97,11 @@ export function getFallbackExhaustedHint(
  * Strict step-down chains (NEVER auto-upgrade to a more expensive GPU tier).
  */
 const STEP_DOWN_CHAINS: Record<GpuProfile, readonly GpuProfile[]> = {
+  a100_highmem: ["a100", "l4_highmem", "l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   a100: ["l4", "t4", "cpu_highram", "cpu"],
+  l4_highmem: ["l4", "t4_highmem", "t4", "cpu_highram", "cpu"],
   l4: ["t4", "cpu_highram", "cpu"],
+  t4_highmem: ["t4", "cpu_highram", "cpu"],
   t4: ["cpu_highram", "cpu"],
   cpu_highram: ["cpu"],
   cpu: [],
@@ -230,7 +233,7 @@ export function getNextFallbackProfile(
     (policy === "step_down_cpu" || (policy === "smart_gpu" && isCpuFriendlyRecipe(recipe)));
 
   const allowed = chain.filter((candidate) => {
-    if (highVramOnly && candidate !== "l4" && candidate !== "a100") return false;
+    if (highVramOnly && !isHighVramProfile(candidate)) return false;
     return !isCpuProfile(candidate) ? true : allowCpu;
   });
   if (allowed.length === 0) return null;
@@ -263,8 +266,7 @@ export function extractJobFallbackPolicy(
 
 export function formatDefaultGpuLabel(pref: DefaultGpuPref): string {
   if (pref === "auto") return "Auto (Ikut Recipe)";
-  if (pref === "cpu_highram") return "CPU-HR";
-  return pref.toUpperCase();
+  return formatGpuProfileLabel(pref);
 }
 
 export function formatFallbackPolicyLabel(policy: FallbackPolicy): string {

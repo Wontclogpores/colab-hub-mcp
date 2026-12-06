@@ -117,7 +117,7 @@ npx wrangler secret put GITHUB_TOKEN       # Wajib HANYA jika repositori GitHub 
    # Expected: {"ok":true,"service":"colab-hub-mcp","version":"1.0.0"}
    ```
 
-3. Daftarkan webhook Telegram, slash commands (`/menu`, `/status`, `/inbox`, `/stopall`, `/auth`), dan kirim link OAuth 1-klik ke Telegram Anda dalam satu perintah:
+3. Daftarkan webhook Telegram, slash commands (`/menu`, `/kunci_gpu`, `/lepas_gpu`, `/gpu_off`, `/status`, `/gpu`, `/cu`, `/setcu`, `/inbox`, `/stopall`, `/auth`), dan kirim link OAuth 1-klik ke Telegram Anda dalam satu perintah:
    ```bash
    curl -X POST "https://colab-hub-mcp.namaanda.workers.dev/admin/telegram/setup" \
      -H "Authorization: Bearer <ADMIN_SECRET>"

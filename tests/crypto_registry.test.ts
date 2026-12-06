@@ -53,7 +53,14 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("finetune_model")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.default_gpu_profile).toBe("l4");
-    expect(getRecipe("video_multimodal_intel")?.recommended_profiles).toEqual(["t4", "l4", "a100"]);
+    expect(getRecipe("video_multimodal_intel")?.recommended_profiles).toEqual([
+      "t4",
+      "t4_highmem",
+      "l4",
+      "l4_highmem",
+      "a100",
+      "a100_highmem",
+    ]);
     expect(all.recipes.filter((r) => r.wave === 1).map((r) => r.name).sort()).toEqual([
       "audio_lecture_pipeline",
       "bootstrap_hub",

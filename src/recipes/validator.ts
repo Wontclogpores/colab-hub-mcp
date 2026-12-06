@@ -1,5 +1,11 @@
-import type { GpuProfile } from "../types";
-import { isValidGpuProfile } from "../types";
+import {
+  formatGpuProfileLabel,
+  GPU_PROFILES,
+  isA100Profile,
+  isHighVramProfile,
+  isValidGpuProfile,
+  type GpuProfile,
+} from "../types";
 import type { DefaultGpuPref } from "../do/compute_prefs";
 import {
   getFallbackExhaustedHint,
@@ -136,7 +142,7 @@ export function validateAndNormalizeSubmission(
       return {
         ok: false,
         isError: true,
-        error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: cpu, cpu_highram, t4, l4, a100.`,
+        error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: ${GPU_PROFILES.join(", ")}.`,
       };
     }
 
@@ -283,7 +289,7 @@ export function validateAndNormalizeSubmission(
           error: `Stage ${i}: cache_upload_large harus berupa boolean.`,
         };
       }
-      if (isHighVramOnlyJob(recipeName, params) && (rawGpu === "t4" || isCpuProfile(rawGpu))) {
+      if (isHighVramOnlyJob(recipeName, params) && !isHighVramProfile(rawGpu)) {
         const hint = getFallbackExhaustedHint(recipeName, params);
         return {
           ok: false,
@@ -327,8 +333,8 @@ export function validateAndNormalizeSubmission(
 
     const maxMin =
       typeof s.max_runtime_minutes === "number" ? s.max_runtime_minutes : defaultMin;
-    if (rawGpu === "a100") {
-      highCostReasons.push(`Stage ${i} menggunakan GPU A100`);
+    if (isA100Profile(rawGpu)) {
+      highCostReasons.push(`Stage ${i} menggunakan GPU ${formatGpuProfileLabel(rawGpu)}`);
     }
     if (maxMin > HIGH_COST_RUNTIME_MINUTES) {
       highCostReasons.push(`Stage ${i} berdurasi maks ${maxMin} menit (> ${HIGH_COST_RUNTIME_MINUTES}m)`);

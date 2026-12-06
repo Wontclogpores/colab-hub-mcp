@@ -1,15 +1,18 @@
-import type {
-  ActiveRuntimeRow,
-  ActiveRuntimeState,
-  CleanupState,
-  Env,
-  GpuLockRequest,
-  GpuProfile,
-  JobRow,
-  PoolType,
-  RuntimeRetentionMode,
-  SqlStorageLike,
-  TxRunner,
+import {
+  LOCKABLE_GPU_PROFILES,
+  isHighVramProfile,
+  type ActiveRuntimeRow,
+  type ActiveRuntimeState,
+  type CleanupState,
+  type Env,
+  type GpuLockRequest,
+  type GpuProfile,
+  type JobRow,
+  type LockableGpuProfile,
+  type PoolType,
+  type RuntimeRetentionMode,
+  type SqlStorageLike,
+  type TxRunner,
 } from "../types";
 import {
   isCudaOnlyJob,
@@ -18,12 +21,10 @@ import {
 } from "./compute_prefs";
 import { estimateRuntimeCu } from "./cu_ledger";
 
+export { LOCKABLE_GPU_PROFILES, type LockableGpuProfile };
 export const GPU_LOCK_REQUEST_KEY = "gpu_lock_request";
 export const IDLE_VERIFY_INTERVAL_MS = 10 * 60_000;
 export const DRAIN_GRACE_MS = 5_000;
-
-export const LOCKABLE_GPU_PROFILES = ["t4", "l4", "a100"] as const;
-export type LockableGpuProfile = (typeof LOCKABLE_GPU_PROFILES)[number];
 
 export function isLockableGpuProfile(value: unknown): value is LockableGpuProfile {
   return (
@@ -34,24 +35,33 @@ export function isLockableGpuProfile(value: unknown): value is LockableGpuProfil
 
 const DEFAULT_IDLE_WARN_MIN: Record<GpuProfile, number> = {
   t4: 45,
+  t4_highmem: 45,
   l4: 30,
+  l4_highmem: 30,
   a100: 15,
+  a100_highmem: 15,
   cpu: 15,
   cpu_highram: 15,
 };
 
 const DEFAULT_IDLE_TTL_MIN: Record<GpuProfile, number> = {
   t4: 90,
+  t4_highmem: 90,
   l4: 60,
+  l4_highmem: 60,
   a100: 30,
+  a100_highmem: 30,
   cpu: 30,
   cpu_highram: 30,
 };
 
 const DEFAULT_LOCK_CHECKIN_MIN: Record<GpuProfile, number> = {
   a100: 30,
+  a100_highmem: 30,
   l4: 60,
+  l4_highmem: 60,
   t4: 60,
+  t4_highmem: 60,
   cpu: 60,
   cpu_highram: 60,
 };
@@ -60,8 +70,11 @@ const GPU_TIER_RANK: Record<GpuProfile, number> = {
   cpu: 0,
   cpu_highram: 1,
   t4: 2,
-  l4: 3,
-  a100: 4,
+  t4_highmem: 3,
+  l4: 4,
+  l4_highmem: 5,
+  a100: 6,
+  a100_highmem: 7,
 };
 
 function parsePositiveMinutes(raw?: string): number | null {
@@ -287,7 +300,7 @@ export function isRuntimeCompatibleForJob(
   }
 
   if (isHighVramOnlyJob(job.recipe, params)) {
-    if (rt.gpu_profile !== "l4" && rt.gpu_profile !== "a100") return false;
+    if (!isHighVramProfile(rt.gpu_profile)) return false;
   }
   if (isCudaOnlyJob(job.recipe, params)) {
     if (rt.pool !== "gpu") return false;

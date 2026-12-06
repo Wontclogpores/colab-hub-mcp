@@ -8,7 +8,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 
-**Colab-Hub** adalah server **Remote Streamable HTTP MCP** pribadi (**\$0/bulan di Cloudflare Workers Free Plan**) yang mengubah **Google Colab Pro** (CPU / T4 / L4 / A100) menjadi mesin komputasi asinkron jarak jauh yang dikendalikan langsung dari **Gemini Chat**, dengan **Google Drive 5 TB (`Drive:/Colab-Hub/`)** sebagai gudang input/output & cache persisten, serta **Telegram** sebagai **Interactive Control Center** secara *real-time*.
+**Colab-Hub** adalah server **Remote Streamable HTTP MCP** pribadi (**\$0/bulan di Cloudflare Workers Free Plan**) yang mengubah **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `A100` / `A100-HM`) menjadi mesin komputasi asinkron jarak jauh yang dikendalikan langsung dari **Gemini Chat**, dengan **Google Drive 5 TB (`Drive:/Colab-Hub/`)** sebagai gudang input/output & cache persisten, serta **Telegram** sebagai **Interactive Control Center** secara *real-time*.
 
 ---
 
@@ -30,7 +30,7 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~52 KiB gzip)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~181 KiB gzip)"]
         Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
         DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**159 test:** 74 Vitest + 85 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**196 test:** 87 Vitest + 109 Python `unittest` termasuk stress test Batch A/B & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -98,7 +98,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, allowlist oportunistik `HF_TOKEN`, redaksi log, batas payload, dan pelaporan kerentanan. |
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
-| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 8 MCP tool, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
+| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 10 MCP tool, profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
 | **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 14 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |
@@ -109,11 +109,11 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 74 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 87 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (85 test: runner + reporting + 14 recipe + kontrak Shamela MCP + stress test Batch A/B)
+# 2. Jalankan pengujian Python (109 test: runner + reporting + 14 recipe + kontrak Shamela MCP + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

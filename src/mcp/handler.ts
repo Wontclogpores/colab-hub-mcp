@@ -1,4 +1,4 @@
-import type { Env } from "../types";
+import { GPU_PROFILES, LOCKABLE_GPU_PROFILES, type Env } from "../types";
 import { timingSafeEqualStr } from "../utils/crypto";
 import type { McpToolResult } from "../do/orchestrator";
 
@@ -53,14 +53,14 @@ export const MCP_TOOLS = [
   {
     name: "submit_colab_job",
     description:
-      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. If the user explicitly names a GPU/CPU (cpu, cpu_highram, t4, l4, a100), pass gpu_profile; otherwise omit gpu_profile so their Telegram /gpu default or recipe default applies. Optional fallback_policy controls automatic step-down (smart_gpu, step_down_cpu, strict). Requires confirm_high_cost: true for a100 or >120 min.",
+      "Submits an async Colab job OR multi-stage CPU->GPU pipeline (stages: [...]). Returns <150ms with job_id; never waits for GPU boot. If the user explicitly names a GPU/CPU (cpu, cpu_highram, t4, t4_highmem, l4, l4_highmem, a100, a100_highmem), pass gpu_profile; otherwise omit gpu_profile so their Telegram /gpu default or recipe default applies. Optional fallback_policy controls automatic step-down (smart_gpu, step_down_cpu, strict). Requires confirm_high_cost: true for a100/a100_highmem or >120 min.",
     inputSchema: {
       type: "object",
       required: ["name"],
       properties: {
         name: { type: "string" },
         recipe: { type: "string" },
-        gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+        gpu_profile: { type: "string", enum: [...GPU_PROFILES] },
         fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
         retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
         recipe_params: { type: "object" },
@@ -79,7 +79,7 @@ export const MCP_TOOLS = [
             properties: {
               name: { type: "string" },
               recipe: { type: "string" },
-              gpu_profile: { type: "string", enum: ["cpu", "cpu_highram", "t4", "l4", "a100"] },
+              gpu_profile: { type: "string", enum: [...GPU_PROFILES] },
               fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
               retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
               params: { type: "object" },
@@ -186,12 +186,12 @@ export const MCP_TOOLS = [
   {
     name: "lock_runtime",
     description:
-      "Acquires and locks a Colab GPU runtime (t4, l4, or a100) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
+      "Acquires and locks a Colab GPU runtime (t4, t4_highmem, l4, l4_highmem, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Strict: never silently downgrades profile.",
     inputSchema: {
       type: "object",
       required: ["gpu_profile"],
       properties: {
-        gpu_profile: { type: "string", enum: ["t4", "l4", "a100"] },
+        gpu_profile: { type: "string", enum: [...LOCKABLE_GPU_PROFILES] },
       },
     },
   },

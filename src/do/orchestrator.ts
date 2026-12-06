@@ -8,7 +8,7 @@ import type {
   SqlStorageLike,
   TxRunner,
 } from "../types";
-import { profileToPool } from "../types";
+import { formatGpuProfileLabel, LOCKABLE_GPU_PROFILES, profileToPool } from "../types";
 import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
 import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
@@ -563,7 +563,9 @@ export class OrchestratorCore {
       if (!isLockableGpuProfile(rawGpu)) {
         return {
           isError: true,
-          data: { error: "gpu_profile harus salah satu dari: t4, l4, a100." },
+          data: {
+            error: `gpu_profile harus salah satu dari: ${LOCKABLE_GPU_PROFILES.join(", ")}.`,
+          },
         };
       }
       if (!isGoogleAuthValid(this.sql)) {
@@ -575,14 +577,16 @@ export class OrchestratorCore {
         };
       }
       const outcome = requestGpuLockState(this.sql, this.tx, rawGpu, now);
+      const gpuLabel = formatGpuProfileLabel(rawGpu);
       if (outcome.kind === "conflict") {
+        const activeLabel = formatGpuProfileLabel(outcome.activeRuntime.gpu_profile);
         return {
           isError: true,
           data: {
             status: "conflict",
             active_runtime: outcome.activeRuntime.runtime_name,
             active_profile: outcome.activeRuntime.gpu_profile,
-            error: `Saat ini sudah ada GPU ${outcome.activeRuntime.gpu_profile.toUpperCase()} aktif (${outcome.activeRuntime.runtime_name}). Matikan dulu lewat release_runtime sebelum mengunci ${rawGpu.toUpperCase()}.`,
+            error: `Saat ini sudah ada GPU ${activeLabel} aktif (${outcome.activeRuntime.runtime_name}). Matikan dulu lewat release_runtime sebelum mengunci ${gpuLabel}.`,
           },
         };
       }
@@ -594,7 +598,7 @@ export class OrchestratorCore {
             status: "locked",
             runtime_name: outcome.runtime.runtime_name,
             gpu_profile: outcome.runtime.gpu_profile,
-            message: `GPU ${rawGpu.toUpperCase()} yang sudah menyala berhasil dikunci.`,
+            message: `GPU ${gpuLabel} yang sudah menyala berhasil dikunci.`,
           },
         };
       }
@@ -603,7 +607,7 @@ export class OrchestratorCore {
         data: {
           status: "acquiring",
           gpu_profile: rawGpu,
-          message: `Sedang mencarikan dan menyalakan GPU ${rawGpu.toUpperCase()} untuk dikunci.`,
+          message: `Sedang mencarikan dan menyalakan GPU ${gpuLabel} untuk dikunci.`,
         },
       };
     }
@@ -1412,11 +1416,12 @@ export class OrchestratorCore {
                   ttl_ms: 86_400_000,
                   nowMs: now,
                 });
+                const rtLabel = formatGpuProfileLabel(rt.gpu_profile);
                 await this.tg.sendReply(
-                  `⚠️ <b>GPU ${rt.gpu_profile.toUpperCase()} Terputus oleh Google Colab</b>\n` +
+                  `⚠️ <b>GPU ${rtLabel} Terputus oleh Google Colab</b>\n` +
                     `Google Colab menutup GPU yang sedang dikunci. Hitungan kuota sudah berhenti.\n` +
                     `• Lama menyala: ${formatDuration(rt.acquired_at, now)} (~${usedCu.toFixed(2)} CU)`,
-                  [[{ text: `🔒 Kunci ${rt.gpu_profile.toUpperCase()} Lagi`, callback_data: `a:${retryLockTok}` }]],
+                  [[{ text: `🔒 Kunci ${rtLabel} Lagi`, callback_data: `a:${retryLockTok}` }]],
                   { nowMs: now }
                 );
               }
@@ -1449,7 +1454,7 @@ export class OrchestratorCore {
             rt.runtime_name
           );
           await this.tg.sendReply(
-            `🔌 <b>GPU ${rt.gpu_profile.toUpperCase()} Dimatikan Otomatis</b>\n` +
+            `🔌 <b>GPU ${formatGpuProfileLabel(rt.gpu_profile)} Dimatikan Otomatis</b>\n` +
               `Tidak ada jawaban saat GPU menganggur, jadi GPU dimatikan supaya kuota Anda tidak habis sia-sia.\n` +
               `• Total menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)`,
             undefined,
@@ -1486,7 +1491,7 @@ export class OrchestratorCore {
             nowMs: now,
           });
           await this.tg.sendReply(
-            `🔔 <b>GPU ${rt.gpu_profile.toUpperCase()} Terkunci — Masih Dipakai?</b>\n` +
+            `🔔 <b>GPU ${formatGpuProfileLabel(rt.gpu_profile)} Terkunci — Masih Dipakai?</b>\n` +
               `GPU sudah menganggur <b>${idleMin} menit</b> (total menyala ${durText}, perkiraan ~${usedCu.toFixed(2)} CU).\n` +
               `Jika tidak dijawab dalam <b>${graceMin} menit</b>, GPU akan dimatikan otomatis.`,
             [
@@ -1519,7 +1524,7 @@ export class OrchestratorCore {
           rt.runtime_name
         );
         await this.tg.sendReply(
-          `🔌 <b>GPU ${rt.gpu_profile.toUpperCase()} Dimatikan Otomatis</b>\n` +
+          `🔌 <b>GPU ${formatGpuProfileLabel(rt.gpu_profile)} Dimatikan Otomatis</b>\n` +
             `GPU sudah terlalu lama menganggur tanpa pekerjaan baru.\n` +
             `• Total menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)`,
           undefined,
@@ -1540,7 +1545,7 @@ export class OrchestratorCore {
           nowMs: now,
         });
         await this.tg.sendReply(
-          `⏳ <b>GPU ${rt.gpu_profile.toUpperCase()} Masih Menyala (Menganggur)</b>\n` +
+          `⏳ <b>GPU ${formatGpuProfileLabel(rt.gpu_profile)} Masih Menyala (Menganggur)</b>\n` +
             `• Lama menyala: ${durText} (perkiraan ~${usedCu.toFixed(2)} CU)\n` +
             `• Akan dimatikan otomatis dalam ~<b>${remainMin} menit</b> jika tidak ada pekerjaan baru.`,
           [[{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${offTok}` }]],
@@ -1559,34 +1564,38 @@ export class OrchestratorCore {
       (p) => profileToPool(p) === "gpu" && p !== excludeProfile && isLockableGpuProfile(p)
     );
     if (gpuAlternatives.length === 0) return [];
-    return [
-      gpuAlternatives.map((p) => {
-        const tok = createTgAction(this.sql, {
-          action_type: "lock_gpu_select",
-          payload: { gpu_profile: p },
-          one_time: true,
-          ttl_ms: 86_400_000,
-          nowMs,
-        });
-        return { text: `🔒 Kunci ${p.toUpperCase()}`, callback_data: `a:${tok}` };
-      }),
-    ];
+    const buttons = gpuAlternatives.map((p) => {
+      const tok = createTgAction(this.sql, {
+        action_type: "lock_gpu_select",
+        payload: { gpu_profile: p },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      return { text: `🔒 Kunci ${formatGpuProfileLabel(p)}`, callback_data: `a:${tok}` };
+    });
+    const rows: InlineButton[][] = [];
+    for (let i = 0; i < buttons.length; i += 3) {
+      rows.push(buttons.slice(i, i + 3));
+    }
+    return rows;
   }
 
   private async alarmStepAcquireLockedRuntime(now: number): Promise<void> {
     const req = getGpuLockRequest(this.sql);
     if (!req || now < req.next_try_at || now < getProvisionCooldownUntil(this.sql)) return;
 
+    const reqLabel = formatGpuProfileLabel(req.profile);
     const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
     if (!tok.ok) {
       clearGpuLockRequest(this.sql);
       if (tok.reason === "invalid_grant" || tok.reason === "not_connected") {
         await this.maybeSendReauthAlert(
-          `OAuth diperlukan untuk menyalakan & mengunci GPU ${req.profile.toUpperCase()}`
+          `OAuth diperlukan untuk menyalakan & mengunci GPU ${reqLabel}`
         );
       } else {
         await this.tg.sendReply(
-          `⚠️ Gagal menyalakan GPU ${req.profile.toUpperCase()} karena koneksi Google sementara bermasalah. Silakan coba /kunci_gpu lagi.`,
+          `⚠️ Gagal menyalakan GPU ${reqLabel} karena koneksi Google sementara bermasalah. Silakan coba /kunci_gpu lagi.`,
           undefined,
           { nowMs: now }
         );
@@ -1612,13 +1621,13 @@ export class OrchestratorCore {
           existing.runtime_name
         );
         await this.tg.sendReply(
-          `🔒 <b>GPU ${req.profile.toUpperCase()} Terkunci untuk Anda!</b>`,
+          `🔒 <b>GPU ${reqLabel} Terkunci untuk Anda!</b>`,
           undefined,
           { nowMs: now }
         );
       } else {
         await this.tg.sendReply(
-          `⚠️ Saat ini sudah ada GPU <b>${existing.gpu_profile.toUpperCase()}</b> yang menyala. Matikan dulu lewat /lepas_gpu sebelum mengunci ${req.profile.toUpperCase()}.`,
+          `⚠️ Saat ini sudah ada GPU <b>${formatGpuProfileLabel(existing.gpu_profile)}</b> yang menyala. Matikan dulu lewat /lepas_gpu sebelum mengunci ${reqLabel}.`,
           undefined,
           { nowMs: now }
         );
@@ -1632,7 +1641,7 @@ export class OrchestratorCore {
       clearGpuLockRequest(this.sql);
       const altBtns = this.buildAlternativeGpuButtons(specRes.available_profiles, req.profile, now);
       await this.tg.sendReply(
-        `⚠️ <b>GPU ${req.profile.toUpperCase()} sedang tidak tersedia di akun Colab Anda.</b>\n` +
+        `⚠️ <b>GPU ${reqLabel} sedang tidak tersedia di akun Colab Anda.</b>\n` +
           `Saya tidak menggantinya diam-diam. Silakan pilih jenis GPU lain yang tersedia di bawah ini:`,
         altBtns,
         { nowMs: now }
@@ -1681,9 +1690,9 @@ export class OrchestratorCore {
         nowMs: now,
       });
       await this.tg.sendReply(
-        `⚠️ <b>Belum berhasil menyalakan GPU ${req.profile.toUpperCase()} sekarang.</b>\n` +
+        `⚠️ <b>Belum berhasil menyalakan GPU ${reqLabel} sekarang.</b>\n` +
           `Slot dari Google Colab sedang penuh atau sibuk. Anda bisa coba lagi atau pilih jenis GPU lain:`,
-        [[{ text: `🔄 Coba ${req.profile.toUpperCase()} Lagi`, callback_data: `a:${retryTok}` }], ...altBtns],
+        [[{ text: `🔄 Coba ${reqLabel} Lagi`, callback_data: `a:${retryTok}` }], ...altBtns],
         { nowMs: now }
       );
       return;
@@ -1721,7 +1730,7 @@ export class OrchestratorCore {
       nowMs: now,
     });
     await this.tg.sendReply(
-      `🔒 <b>GPU ${req.profile.toUpperCase()} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
+      `🔒 <b>GPU ${reqLabel} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
         `• Semua pekerjaan Anda berikutnya akan langsung berjalan tanpa menunggu lama.\n` +
         `• GPU tidak akan mati otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
         `• Jika menganggur ${intervalMin} menit, saya akan mengirim pertanyaan "Masih dipakai?" sebagai pengaman kuota.`,
@@ -2025,7 +2034,7 @@ export class OrchestratorCore {
         parsedParams
       );
       if (nextProfile) {
-        const msg = `⚠️ ${job.gpu_profile.toUpperCase()} tidak tersedia → fallback otomatis ke ${nextProfile.toUpperCase()}...`;
+        const msg = `⚠️ ${formatGpuProfileLabel(job.gpu_profile)} tidak tersedia → fallback otomatis ke ${formatGpuProfileLabel(nextProfile)}...`;
         this.sql.exec(
           `UPDATE jobs
            SET gpu_profile = ?, pool = ?, request_id = ?, provision_attempts = 0,
@@ -2116,7 +2125,7 @@ export class OrchestratorCore {
           this.sql.exec(
             `UPDATE jobs SET status = 'queued', next_provision_at = ?, progress_msg = ? WHERE id = ? AND status = 'starting'`,
             cd.until,
-            `Colab 412/429 cooldown ${delaySec}d, mencoba ulang ${job.gpu_profile.toUpperCase()}...`,
+            `Colab 412/429 cooldown ${delaySec}d, mencoba ulang ${formatGpuProfileLabel(job.gpu_profile)}...`,
             job.id
           );
           appendJobLog(
@@ -2127,7 +2136,7 @@ export class OrchestratorCore {
             now
           );
         } else {
-          const failErr = `Colab menolak provisioning (HTTP 412/429 account cooldown/concurrency limit) pada ${job.gpu_profile.toUpperCase()} setelah ${nextAttempt} percobaan: ${created.message.slice(0, 350)}`;
+          const failErr = `Colab menolak provisioning (HTTP 412/429 account cooldown/concurrency limit) pada ${formatGpuProfileLabel(job.gpu_profile)} setelah ${nextAttempt} percobaan: ${created.message.slice(0, 350)}`;
           const failedUpd = this.sql.exec(
             `UPDATE jobs SET status = 'failed', finished_at = ?, error_msg = ?, tg_notify_pending = 1 WHERE id = ? AND status = 'starting'`,
             now,
@@ -2160,7 +2169,7 @@ export class OrchestratorCore {
           now
         );
       } else if (fallbackProfile) {
-        const msg = `⚠️ ${job.gpu_profile.toUpperCase()} sibuk → fallback otomatis ke ${fallbackProfile.toUpperCase()}...`;
+        const msg = `⚠️ ${formatGpuProfileLabel(job.gpu_profile)} sibuk → fallback otomatis ke ${formatGpuProfileLabel(fallbackProfile)}...`;
         this.sql.exec(
           `UPDATE jobs
            SET status = 'queued', gpu_profile = ?, pool = ?, request_id = ?,

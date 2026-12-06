@@ -1,4 +1,10 @@
-import type { Env, JobRow, ResultFileMeta, SqlStorageLike } from "../types";
+import {
+  formatGpuProfileLabel,
+  type Env,
+  type JobRow,
+  type ResultFileMeta,
+  type SqlStorageLike,
+} from "../types";
 import { estimateJobCu } from "../do/cu_ledger";
 import { getActiveRuntimeByName } from "../do/runtime_pool";
 import { createTgAction } from "../do/state";
@@ -258,7 +264,7 @@ export class TelegramClient {
     const safeRecipe = escapeHtml(job.recipe);
     const safeProgress = escapeHtml(job.progress_msg ?? "-");
     const dur = formatDuration(job.started_at, job.finished_at ?? nowMs);
-    const gpuUpper = job.gpu_profile.toUpperCase();
+    const gpuUpper = formatGpuProfileLabel(job.gpu_profile);
 
     const makeJobBtn = (label: string, op: string): InlineButton => {
       const tok = createTgAction(this.sql, {
@@ -300,8 +306,8 @@ export class TelegramClient {
           : null;
       const keepNote = keepAlive
         ? keepAlive.locked === 1
-          ? `\n• 🔒 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap terkunci untuk pekerjaan berikutnya`
-          : `\n• 💤 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap menyala (siap pakai) untuk pekerjaan berikutnya`
+          ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
+          : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai) untuk pekerjaan berikutnya`
         : "";
 
       const text =
@@ -357,8 +363,8 @@ export class TelegramClient {
           : null;
       const keepNote = keepAlive
         ? keepAlive.locked === 1
-          ? `\n• 🔒 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap terkunci untuk pekerjaan berikutnya`
-          : `\n• 💤 GPU <b>${keepAlive.gpu_profile.toUpperCase()}</b> tetap menyala (siap pakai)`
+          ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
+          : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai)`
         : "";
 
       const text =

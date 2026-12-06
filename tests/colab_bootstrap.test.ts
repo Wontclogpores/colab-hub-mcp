@@ -60,7 +60,16 @@ describe("Official Colab MCP JSON-RPC client", () => {
     const failClient = new ColabClient(async () => new Response("<html>502</html>", { status: 502 }));
     const fallback = await failClient.listRuntimeSpecs("at_1", freshStore.sql, { nowMs: BASE_NOW });
     expect(fallback.stale).toBe(true);
-    expect(fallback.available_profiles).toEqual(["cpu", "cpu_highram", "t4", "l4", "a100"]);
+    expect(fallback.available_profiles).toEqual([
+      "cpu",
+      "cpu_highram",
+      "t4",
+      "t4_highmem",
+      "l4",
+      "l4_highmem",
+      "a100",
+      "a100_highmem",
+    ]);
   });
 
   it("treats delete_runtime 404/NOT_FOUND as deleted, 401 as auth_expired, and 502/503 as retryable_error", async () => {
@@ -231,6 +240,20 @@ describe("Official Colab MCP JSON-RPC client", () => {
       accelerator: "T4",
       shape: "SHAPE_STANDARD",
     });
+
+    const resolvedT4Hm = await client.resolveRuntimeSpec("t4_highmem", "at_live", store.sql, BASE_NOW);
+    expect(resolvedT4Hm.ok).toBe(true);
+    if (resolvedT4Hm.ok) {
+      expect(resolvedT4Hm.spec).toEqual({
+        variant: "VARIANT_GPU",
+        accelerator: "T4",
+        shape: "SHAPE_HIGHMEM",
+      });
+    }
+
+    // l4_highmem is unavailable when Colab only offers L4 SHAPE_STANDARD
+    const resolvedL4Hm = await client.resolveRuntimeSpec("l4_highmem", "at_live", store.sql, BASE_NOW);
+    expect(resolvedL4Hm.ok).toBe(false);
   });
 });
 

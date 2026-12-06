@@ -1,5 +1,23 @@
-export const GPU_PROFILES = ["cpu", "cpu_highram", "t4", "l4", "a100"] as const;
+export const GPU_PROFILES = [
+  "cpu",
+  "cpu_highram",
+  "t4",
+  "t4_highmem",
+  "l4",
+  "l4_highmem",
+  "a100",
+  "a100_highmem",
+] as const;
 export type GpuProfile = (typeof GPU_PROFILES)[number];
+export const LOCKABLE_GPU_PROFILES = [
+  "t4",
+  "t4_highmem",
+  "l4",
+  "l4_highmem",
+  "a100",
+  "a100_highmem",
+] as const;
+export type LockableGpuProfile = (typeof LOCKABLE_GPU_PROFILES)[number];
 export type PoolType = "cpu" | "gpu";
 
 export type JobStatus =
@@ -224,7 +242,7 @@ export interface RuntimeSessionRow {
 }
 
 export interface GpuLockRequest {
-  profile: "t4" | "l4" | "a100";
+  profile: LockableGpuProfile;
   request_id: string;
   requested_at: number;
   attempts: number;
@@ -244,6 +262,33 @@ export function profileToPool(profile: GpuProfile): PoolType {
 
 export function isValidGpuProfile(value: string): value is GpuProfile {
   return (GPU_PROFILES as readonly string[]).includes(value);
+}
+
+export function isA100Profile(profile: GpuProfile): boolean {
+  return profile === "a100" || profile === "a100_highmem";
+}
+
+export function isHighVramProfile(profile: GpuProfile): boolean {
+  return (
+    profile === "l4" ||
+    profile === "l4_highmem" ||
+    profile === "a100" ||
+    profile === "a100_highmem"
+  );
+}
+
+const GPU_PROFILE_LABELS: Partial<Record<GpuProfile, string>> = {
+  cpu_highram: "CPU-HR",
+  t4_highmem: "T4-HM",
+  l4_highmem: "L4-HM",
+  a100_highmem: "A100-HM",
+};
+
+/**
+ * Formats a GpuProfile into a compact UI label (e.g. "T4-HM", "CPU-HR").
+ */
+export function formatGpuProfileLabel(profile: GpuProfile): string {
+  return GPU_PROFILE_LABELS[profile] ?? profile.toUpperCase();
 }
 
 export const TERMINAL_STATUSES: ReadonlySet<JobStatus> = new Set([

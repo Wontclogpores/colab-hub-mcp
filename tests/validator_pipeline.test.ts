@@ -302,7 +302,7 @@ describe("Recipe Validator & Pipeline Module", () => {
     );
     expect(badMode.ok).toBe(false);
 
-    // Sprint 2 'omni' requires L4/A100 (rejects T4 and CPU profiles)
+    // Sprint 2 'omni' requires L4/A100 (rejects T4, T4-HM, and CPU profiles; allows L4-HM & A100-HM)
     const t4Omni = validateAndNormalizeSubmission(
       { recipe: "video_multimodal_intel", gpu_profile: "t4", params: { visual_mode: "omni" } },
       opts
@@ -312,6 +312,11 @@ describe("Recipe Validator & Pipeline Module", () => {
       expect(t4Omni.error).toContain("hybrid");
       expect(t4Omni.error).toContain("L4");
     }
+    const t4HmOmni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "t4_highmem", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(t4HmOmni.ok).toBe(false);
     const cpuOmni = validateAndNormalizeSubmission(
       { recipe: "video_multimodal_intel", gpu_profile: "cpu", params: { visual_mode: "omni" } },
       opts
@@ -322,6 +327,19 @@ describe("Recipe Validator & Pipeline Module", () => {
       opts
     );
     expect(l4Omni.ok).toBe(true);
+    const l4HmOmni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "l4_highmem", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(l4HmOmni.ok).toBe(true);
+    const a100HmOmni = validateAndNormalizeSubmission(
+      { recipe: "video_multimodal_intel", gpu_profile: "a100_highmem", params: { visual_mode: "omni" } },
+      opts
+    );
+    expect(a100HmOmni.ok).toBe(false);
+    if (!a100HmOmni.ok && !a100HmOmni.isError) {
+      expect(a100HmOmni.requiresConfirmation).toBe(true);
+    }
 
     // Rejects invalid sampling_strategy
     const badSamp = validateAndNormalizeSubmission(

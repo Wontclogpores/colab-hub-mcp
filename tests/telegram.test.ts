@@ -463,11 +463,14 @@ describe("Interactive Telegram Control Center", () => {
     const allTexts = kb.flat().map((b) => b.text);
 
     expect(allTexts.some((t) => t.includes("CPU-HR"))).toBe(true);
+    expect(allTexts.some((t) => t.includes("T4-HM"))).toBe(true);
+    expect(allTexts.some((t) => t.includes("L4-HM"))).toBe(true);
+    expect(allTexts.some((t) => t.includes("A100-HM"))).toBe(true);
     expect(allTexts.some((t) => t.includes("download_to_drive"))).toBe(false);
     expect(allTexts.some((t) => t.includes("bootstrap_hub"))).toBe(false);
     expect(allTexts.some((t) => t.includes("custom_script"))).toBe(false);
-    // Recipe rows use max 2 columns
-    const recipeRows = kb.slice(2, -1);
+    // Recipe rows use max 2 columns (after 3 GPU rows: CPU, GPU Standard, GPU HighMem)
+    const recipeRows = kb.slice(3, -1);
     expect(recipeRows.length).toBeGreaterThan(0);
     expect(recipeRows.every((row) => row.length <= 2)).toBe(true);
 
@@ -702,8 +705,14 @@ describe("Interactive Telegram Control Center", () => {
     const gpuPanel = calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
     const panelBtns = (gpuPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
     const l4Btn = panelBtns.find((b) => b.text === "L4");
+    const t4HmBtn = panelBtns.find((b) => b.text === "T4-HM");
+    const l4HmBtn = panelBtns.find((b) => b.text === "L4-HM");
+    const a100HmBtn = panelBtns.find((b) => b.text === "A100-HM");
     const strictBtn = panelBtns.find((b) => b.text.includes("Strict"));
     expect(l4Btn?.callback_data).toBeDefined();
+    expect(t4HmBtn?.callback_data).toBeDefined();
+    expect(l4HmBtn?.callback_data).toBeDefined();
+    expect(a100HmBtn?.callback_data).toBeDefined();
     expect(strictBtn?.callback_data).toBeDefined();
 
     // Tap L4 and Strict
@@ -757,7 +766,46 @@ describe("Interactive Telegram Control Center", () => {
       new Request("https://hub.workers.dev/api/telegram/webhook", {
         method: "POST",
         headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
-        body: JSON.stringify({ message: { message_id: 3, chat: { id: 998877 }, text: "/gpu invalid_xyz" } }),
+        body: JSON.stringify({ message: { message_id: 3, chat: { id: 998877 }, text: "/gpu t4-hm" } }),
+      }),
+      env,
+      deps
+    );
+    expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain("T4-HM");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 4, chat: { id: 998877 }, text: "/gpu l4_highmem" } }),
+      }),
+      env,
+      deps
+    );
+    expect(String(calls.filter((c) => c.method === "sendMessage").pop()!.body.text)).toContain("L4-HM");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 5, chat: { id: 998877 }, text: "/kunci_gpu" } }),
+      }),
+      env,
+      deps
+    );
+    const lockPanel = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const lockTexts = (lockPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    expect(lockTexts).toContain("🔒 Kunci T4-HM");
+    expect(lockTexts).toContain("🔒 Kunci L4-HM");
+    expect(lockTexts).toContain("🔒 Kunci A100-HM");
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 6, chat: { id: 998877 }, text: "/gpu invalid_xyz" } }),
       }),
       env,
       deps

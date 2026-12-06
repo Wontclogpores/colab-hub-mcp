@@ -9,7 +9,7 @@ import {
 } from "../src/do/compute_prefs";
 import { validateAndNormalizeSubmission } from "../src/recipes/validator";
 import { OrchestratorCore } from "../src/do/orchestrator";
-import type { Env, JobLogRow, JobRow } from "../src/types";
+import { isHighVramProfile, type Env, type JobLogRow, type JobRow } from "../src/types";
 
 const BASE_NOW = 1_700_000_000_000;
 
@@ -368,10 +368,19 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
     expect(omniRow.error_msg).toContain("hybrid");
   });
 
-  it("exhaustively enforces the 60-cell fallback matrix (4 visual modes x 3 policies x 5 profiles)", () => {
+  it("exhaustively enforces the 96-cell fallback matrix (4 visual modes x 3 policies x 8 profiles)", () => {
     const modes = ["slides_ocr", "scene_vlm", "hybrid", "omni"] as const;
     const policies = ["smart_gpu", "step_down_cpu", "strict"] as const;
-    const profiles = ["a100", "l4", "t4", "cpu_highram", "cpu"] as const;
+    const profiles = [
+      "a100_highmem",
+      "a100",
+      "l4_highmem",
+      "l4",
+      "t4_highmem",
+      "t4",
+      "cpu_highram",
+      "cpu",
+    ] as const;
 
     for (const mode of modes) {
       for (const policy of policies) {
@@ -392,9 +401,9 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
           if (mode === "scene_vlm" || mode === "hybrid") {
             expect(next === "cpu" || next === "cpu_highram").toBe(false);
           }
-          // Invariant 4: omni ONLY permits L4/A100 (NEVER T4, CPU-HighRAM, or CPU)
+          // Invariant 4: omni ONLY permits L4/A100 (Standard or HighMem; NEVER T4, CPU-HighRAM, or CPU)
           if (mode === "omni") {
-            expect(next === null || next === "l4" || next === "a100").toBe(true);
+            expect(next === null || isHighVramProfile(next)).toBe(true);
           }
           // Invariant 5: slides_ocr under smart_gpu NEVER steps down to CPU
           if (mode === "slides_ocr" && policy === "smart_gpu") {

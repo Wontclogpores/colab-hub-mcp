@@ -96,7 +96,7 @@ describe("External Colab MCP Golden JSON-RPC Contract Tests", () => {
 
     const specs = await client.listRuntimeSpecs("tok_google", store.sql, { refresh: true, nowMs: 1_700_000_000_000 });
     expect(specs.stale).toBe(false);
-    expect(specs.available_profiles).toEqual(["cpu", "cpu_highram", "t4", "l4", "a100"]);
+    expect(specs.available_profiles).toEqual(["cpu", "cpu_highram", "t4", "l4", "a100", "a100_highmem"]);
 
     const created = await client.createRuntime(
       "tok_google",

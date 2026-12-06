@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.0] — 2026-12-06 (HighMem GPU Profiles & Telegram Control Center Sync)
+
+### Added
+- **HighMem GPU Profiles (`t4_highmem`, `l4_highmem`, `a100_highmem`):**
+  - Expanded `GPU_PROFILES` and `LOCKABLE_GPU_PROFILES` in `src/types.ts` to include High-RAM variants for every existing GPU tier alongside `cpu_highram`.
+  - Updated `ColabClient` (`src/colab/client.ts`) `STATIC_FALLBACK_SPECS` and `matchProfileSpec` so `_highmem` profiles strictly require `SHAPE_HIGHMEM` / `HIGHMEM` runtime specs without silently falling back to standard memory, while standard profiles keep backward-compatible matching.
+  - Updated `STEP_DOWN_CHAINS` (`src/do/compute_prefs.ts`), `GPU_TIER_RANK` (`src/do/runtime_pool.ts`), `CU_RATE_PER_HOUR` (`src/do/cu_ledger.ts`), `MCP_TOOLS` (`src/mcp/handler.ts`), `validateAndNormalizeSubmission` (`src/recipes/validator.ts`), and `OrchestratorCore` (`src/do/orchestrator.ts`), including `confirm_high_cost` enforcement for `a100_highmem` and blocking `t4_highmem` for VRAM-bound `omni` jobs.
+- **Telegram UI & Command Updates (`src/telegram/webhook.ts`, `src/telegram/client.ts`):**
+  - Added `T4-HM`, `L4-HM`, and `A100-HM` inline buttons to `/gpu`, `/kunci_gpu`, and Inbox Quick Run GPU pickers, plus `HIGH COST (A100-HM)` confirmation warnings and compact HighMem labels on job cards and `/cu` dashboards.
+  - Added `/gpu` and `/kunci_gpu` text command alias normalization (`t4_highmem`, `t4-hm`, `t4hm`, `l4_highmem`, `l4-hm`, `a100_highmem`, `a100-hm`, etc.).
+- **Documentation & Test Updates:**
+  - Synced `README.md`, `README.id.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/MCP_API.md`, `docs/SETUP.md`, and `docs/USAGE.md`, and expanded Vitest coverage across `tests/` (87 Vitest + 109 Python `unittest` = 196 automated tests).
+
+---
+
 ## [1.1.1] — 2026-12-06 (Meja C `'Arudh` & Stylometry Hardening + Arabic Unicode PDF)
 
 ### Added

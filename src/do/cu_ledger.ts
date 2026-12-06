@@ -9,8 +9,11 @@ export const CU_RATE_PER_HOUR: Record<GpuProfile, number> = {
   cpu: 0.08,
   cpu_highram: 0.14,
   t4: 1.96,
+  t4_highmem: 2.09,
   l4: 4.82,
+  l4_highmem: 5.04,
   a100: 13.08,
+  a100_highmem: 13.45,
 };
 
 export interface CuBaseline {
