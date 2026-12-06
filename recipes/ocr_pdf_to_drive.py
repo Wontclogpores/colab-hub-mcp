@@ -26,28 +26,53 @@ import sys
 from pathlib import Path
 from PIL import Image
 
+PDF_BATCH_SIZE = 16
+
 src_path = Path(sys.argv[1])
 langs = [x.strip() for x in sys.argv[2].split(",") if x.strip()] or ["ar", "en"]
 out_md_path = Path(sys.argv[3])
 out_json_path = Path(sys.argv[4])
 
 
-def load_pages(path: Path):
+def iter_page_batches(path: Path, batch_size: int = PDF_BATCH_SIZE):
     if path.suffix.lower() == ".pdf":
         import pypdfium2 as pdfium
 
         pdf = pdfium.PdfDocument(str(path))
-        pages = []
         try:
-            for idx in range(len(pdf)):
-                page = pdf[idx]
-                bitmap = page.render(scale=2.0)
-                pages.append(bitmap.to_pil().convert("RGB"))
-                page.close()
+            total = len(pdf)
+            step = max(1, int(batch_size))
+            for start_idx in range(0, total, step):
+                end_idx = min(total, start_idx + step)
+                batch_imgs = []
+                try:
+                    for idx in range(start_idx, end_idx):
+                        page = pdf[idx]
+                        try:
+                            bitmap = page.render(scale=2.0)
+                            batch_imgs.append(bitmap.to_pil().convert("RGB"))
+                        finally:
+                            page.close()
+                    yield (start_idx + 1, batch_imgs)
+                finally:
+                    for img in batch_imgs:
+                        try:
+                            img.close()
+                        except Exception:
+                            pass
         finally:
             pdf.close()
-        return pages
-    return [Image.open(path).convert("RGB")]
+        return
+
+    with Image.open(path) as opened:
+        img = opened.convert("RGB")
+        try:
+            yield (1, [img])
+        finally:
+            try:
+                img.close()
+            except Exception:
+                pass
 
 
 def load_surya():
@@ -76,7 +101,7 @@ def load_surya():
     return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
 
 
-def run_surya_pages(ocr_ctx, images, target_langs):
+def run_surya_pages(ocr_ctx, images, target_langs, start_page: int = 1):
     if ocr_ctx[0] == "v2":
         det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
         call_params = list(inspect.signature(rec_pred.__call__).parameters.keys())
@@ -91,15 +116,18 @@ def run_surya_pages(ocr_ctx, images, target_langs):
         preds = run_ocr_fn(images, [target_langs] * len(images), det_m, det_p, rec_m, rec_p)
 
     results = []
-    for page_idx, pred in enumerate(preds, start=1):
+    for offset, pred in enumerate(preds):
+        page_idx = start_page + offset
         lines = [ln.text for ln in getattr(pred, "text_lines", []) if getattr(ln, "text", "").strip()]
         results.append({"page": page_idx, "text": "\n".join(lines).strip(), "lines": lines})
     return results
 
 
-pages = load_pages(src_path)
 ocr_ctx = load_surya()
-page_results = run_surya_pages(ocr_ctx, pages, langs)
+page_results = []
+for start_page, batch_imgs in iter_page_batches(src_path, batch_size=PDF_BATCH_SIZE):
+    if batch_imgs:
+        page_results.extend(run_surya_pages(ocr_ctx, batch_imgs, langs, start_page=start_page))
 
 out_json_path.write_text(json.dumps(page_results, ensure_ascii=False, indent=2), encoding="utf-8")
 if len(page_results) == 1:

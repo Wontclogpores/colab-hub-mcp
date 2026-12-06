@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import subprocess
@@ -9,7 +10,9 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+OMNI_SAMPLE_FPS = 1.0
 
 
 def emit(obj: Dict[str, Any]) -> None:
@@ -55,6 +58,60 @@ def parse_omni_json_response(raw_out: str) -> Dict[str, Any]:
     return parsed
 
 
+def _import_process_vision_info() -> Callable[..., Any]:
+    """Import process_vision_info across qwen_omni_utils package layouts."""
+    candidates = (
+        "qwen_omni_utils",
+        "qwen_omni_utils.v2_5",
+        "qwen_omni_utils.v2_5.vision_process",
+    )
+    for mod_name in candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        fn = getattr(mod, "process_vision_info", None)
+        if callable(fn):
+            return fn
+    raise ImportError(
+        "Tidak dapat mengimpor 'process_vision_info' dari qwen_omni_utils "
+        f"(dicoba: {', '.join(candidates)})."
+    )
+
+
+def build_omni_processor_kwargs(
+    text_in: str,
+    audios: Any,
+    images: Any,
+    videos: Any,
+    use_audio: bool,
+    fps: float = OMNI_SAMPLE_FPS,
+) -> Dict[str, Any]:
+    """Build Qwen2_5OmniProcessor kwargs with explicit TMRoPE fps alignment for video clips."""
+    kwargs: Dict[str, Any] = {
+        "text": text_in,
+        "audio": audios,
+        "images": images,
+        "videos": videos,
+        "return_tensors": "pt",
+        "padding": True,
+        "use_audio_in_video": bool(use_audio),
+    }
+    if videos is not None:
+        kwargs["fps"] = float(fps)
+    return kwargs
+
+
+def build_omni_generate_kwargs(use_audio: bool, max_new_tokens: int = 360) -> Dict[str, Any]:
+    """Build Qwen2_5OmniForConditionalGeneration.generate kwargs using thinker_* prefixes."""
+    return {
+        "use_audio_in_video": bool(use_audio),
+        "return_audio": False,
+        "thinker_max_new_tokens": int(max_new_tokens),
+        "thinker_do_sample": False,
+    }
+
+
 def main(cfg_path: str) -> None:
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     keyframes = cfg["keyframes"]
@@ -94,7 +151,7 @@ def main(cfg_path: str) -> None:
             "Gunakan visual_mode='hybrid' atau 'scene_vlm' untuk GPU T4."
         )
 
-    from qwen_omni_utils import process_vision_info
+    process_vision_info = _import_process_vision_info()
     from transformers import BitsAndBytesConfig, Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
 
     model_id = "Qwen/Qwen2.5-Omni-7B"
@@ -149,7 +206,7 @@ def main(cfg_path: str) -> None:
                 "-t",
                 f"{clip_window_sec:.2f}",
                 "-vf",
-                "fps=1.0,scale='min(720,iw)':-2",
+                f"fps={OMNI_SAMPLE_FPS},scale='min(720,iw)':-2",
                 "-q:v",
                 "3",
                 str(clip_dir / "f_%03d.jpg"),
@@ -207,7 +264,7 @@ def main(cfg_path: str) -> None:
         use_audio = use_video_clip and (audio_np is not None)
 
         if use_video_clip:
-            media_item: Dict[str, Any] = {"type": "video", "video": frame_paths, "sample_fps": 1.0}
+            media_item: Dict[str, Any] = {"type": "video", "video": frame_paths, "sample_fps": OMNI_SAMPLE_FPS}
         elif frame_paths:
             media_item = {"type": "image", "image": frame_paths[0]}
         else:
@@ -231,22 +288,25 @@ def main(cfg_path: str) -> None:
         text_in = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
         images, videos = process_vision_info(conversation)
         audios = [audio_np] if use_audio else None
-        inputs = processor(
-            text=text_in,
-            audio=audios,
+        proc_kwargs = build_omni_processor_kwargs(
+            text_in=text_in,
+            audios=audios,
             images=images,
             videos=videos,
-            return_tensors="pt",
-            padding=True,
-            use_audio_in_video=use_audio,
+            use_audio=use_audio,
+            fps=OMNI_SAMPLE_FPS,
         )
-        inputs = inputs.to(model.device).to(model.dtype)
+        inputs = processor(**proc_kwargs)
+        target_dtype = torch.bfloat16 if use_bf16 else torch.float16
+        inputs = inputs.to(model.device).to(target_dtype)
         with torch.inference_mode():
             gen_out = model.generate(
-                **inputs, use_audio_in_video=use_audio, return_audio=False, max_new_tokens=360
+                **inputs,
+                **build_omni_generate_kwargs(use_audio=use_audio, max_new_tokens=360),
             )
         seq = gen_out[0] if isinstance(gen_out, tuple) else gen_out
-        trimmed = seq[:, inputs.input_ids.shape[1] :]
+        prompt_len = inputs["input_ids"].shape[1]
+        trimmed = seq[:, prompt_len:]
         raw_out = processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
         parsed = parse_omni_json_response(raw_out)

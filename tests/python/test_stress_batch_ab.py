@@ -9,10 +9,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import ModuleType, SimpleNamespace
 import unittest
 import wave
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -490,6 +490,188 @@ class TestBatchABLogicStress(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"{worker_name} failed: {proc.stderr}")
             self.assertIn("@@COLAB_HUB_EVENT", proc.stdout)
             self.assertIn("checkpoint hit", proc.stdout)
+
+    def test_stress_omni_worker_wav_tmrope_fps_thinker_kwargs_and_import_fallback(self) -> None:
+        # 1. Missing WAV -> None
+        self.assertIsNone(video_omni_worker.load_wav_16k_float32(self.tmp_path / "missing.wav"))
+
+        # 2. Too-short WAV (< 160 samples) -> None
+        short_wav = self.tmp_path / "short_16k.wav"
+        with wave.open(str(short_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 100)
+        self.assertIsNone(video_omni_worker.load_wav_16k_float32(short_wav))
+
+        # 3. Non-16kHz stereo WAV -> None
+        stereo_wav = self.tmp_path / "stereo_44k.wav"
+        with wave.open(str(stereo_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(44100)
+            wf.writeframes(b"\x00\x00" * 500)
+        self.assertIsNone(video_omni_worker.load_wav_16k_float32(stereo_wav))
+
+        # 4. Valid 16kHz mono PCM16 WAV (320 samples) -> float32 ndarray in [-1.0, 1.0] if numpy installed
+        valid_wav = self.tmp_path / "valid_16k.wav"
+        with wave.open(str(valid_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes((b"\x00\x00\xff\x7f\x00\x80\x00\x40") * 80)
+        try:
+            import numpy as np
+
+            arr = video_omni_worker.load_wav_16k_float32(valid_wav)
+            self.assertIsInstance(arr, np.ndarray)
+            self.assertEqual(arr.dtype, np.float32)
+            self.assertEqual(len(arr), 320)
+            self.assertLessEqual(float(arr.max()), 1.0)
+            self.assertGreaterEqual(float(arr.min()), -1.0)
+        except ImportError:
+            pass
+
+        # 5. TMRoPE processor kwargs: video clip passes fps=1.0, image fallback omits fps
+        vid_kwargs = video_omni_worker.build_omni_processor_kwargs(
+            text_in="prompt",
+            audios=["aud"],
+            images=None,
+            videos=["vid"],
+            use_audio=True,
+        )
+        self.assertEqual(vid_kwargs["fps"], 1.0)
+        self.assertTrue(vid_kwargs["use_audio_in_video"])
+        self.assertTrue(vid_kwargs["padding"])
+        self.assertEqual(vid_kwargs["return_tensors"], "pt")
+
+        img_kwargs = video_omni_worker.build_omni_processor_kwargs(
+            text_in="prompt",
+            audios=None,
+            images=["img"],
+            videos=None,
+            use_audio=False,
+        )
+        self.assertNotIn("fps", img_kwargs)
+        self.assertFalse(img_kwargs["use_audio_in_video"])
+
+        # 6. Thinker generate kwargs use thinker_max_new_tokens and never bare max_new_tokens
+        gen_kwargs = video_omni_worker.build_omni_generate_kwargs(use_audio=True, max_new_tokens=360)
+        self.assertEqual(gen_kwargs["thinker_max_new_tokens"], 360)
+        self.assertFalse(gen_kwargs["thinker_do_sample"])
+        self.assertFalse(gen_kwargs["return_audio"])
+        self.assertTrue(gen_kwargs["use_audio_in_video"])
+        self.assertNotIn("max_new_tokens", gen_kwargs)
+
+        # 7. _import_process_vision_info resolves submodule fallback
+        top_mod = ModuleType("qwen_omni_utils")
+        v25_mod = ModuleType("qwen_omni_utils.v2_5")
+        vp_mod = ModuleType("qwen_omni_utils.v2_5.vision_process")
+        sentinel_fn = lambda conv: (None, conv)  # noqa: E731
+        vp_mod.process_vision_info = sentinel_fn  # type: ignore[attr-defined]
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "qwen_omni_utils": top_mod,
+                "qwen_omni_utils.v2_5": v25_mod,
+                "qwen_omni_utils.v2_5.vision_process": vp_mod,
+            },
+        ):
+            resolved = video_omni_worker._import_process_vision_info()
+            self.assertIs(resolved, sentinel_fn)
+
+    def test_stress_ocr_worker_batched_pdf_page_numbering(self) -> None:
+        fake_site = self.tmp_path / "fake_ocr_batch_site"
+        (fake_site / "surya").mkdir(parents=True)
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            # Stdlib-only Python CI fallback: provide minimal PIL.Image stub inside fake_site
+            (fake_site / "PIL").mkdir(parents=True)
+            (fake_site / "PIL" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_site / "PIL" / "Image.py").write_text(
+                "class _FakeImg:\n"
+                "    def convert(self, mode):\n"
+                "        return self\n"
+                "    def close(self):\n"
+                "        pass\n"
+                "    def __enter__(self):\n"
+                "        return self\n"
+                "    def __exit__(self, *a):\n"
+                "        pass\n"
+                "def open(path):\n"
+                "    return _FakeImg()\n"
+                "def new(mode, size, color=None):\n"
+                "    return _FakeImg()\n",
+                encoding="utf-8",
+            )
+        (fake_site / "surya" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "surya" / "foundation.py").write_text(
+            "class FoundationPredictor:\n    pass\n", encoding="utf-8"
+        )
+        (fake_site / "surya" / "detection.py").write_text(
+            "class DetectionPredictor:\n    pass\n", encoding="utf-8"
+        )
+        (fake_site / "surya" / "recognition.py").write_text(
+            "from types import SimpleNamespace\n"
+            "class RecognitionPredictor:\n"
+            "    def __init__(self, foundation_predictor):\n"
+            "        assert foundation_predictor is not None\n"
+            "    def __call__(self, images, det_predictor=None):\n"
+            "        assert det_predictor is not None\n"
+            "        assert len(images) <= 16, f'Expected <=16 images per batch, got {len(images)}'\n"
+            "        return [SimpleNamespace(text_lines=[SimpleNamespace(text=f'Text batch len {len(images)}')]) for _ in images]\n",
+            encoding="utf-8",
+        )
+        (fake_site / "pypdfium2.py").write_text(
+            "from PIL import Image\n"
+            "class _FakeBitmap:\n"
+            "    def to_pil(self):\n"
+            "        return Image.new('RGB', (16, 16), color=(255, 255, 255))\n"
+            "class _FakePage:\n"
+            "    def render(self, scale=2.0):\n"
+            "        return _FakeBitmap()\n"
+            "    def close(self):\n"
+            "        pass\n"
+            "class PdfDocument:\n"
+            "    def __init__(self, path):\n"
+            "        self._pages = [_FakePage() for _ in range(20)]\n"
+            "    def __len__(self):\n"
+            "        return len(self._pages)\n"
+            "    def __getitem__(self, idx):\n"
+            "        return self._pages[idx]\n"
+            "    def close(self):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+
+        pdf_file = self.tmp_path / "kitab_20p.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4\n%fake\n")
+        out_md = self.tmp_path / "kitab_20p.md"
+        out_json = self.tmp_path / "kitab_20p.surya.json"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT,
+                str(pdf_file),
+                "ar,en",
+                str(out_md),
+                str(out_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        parsed = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual([item["page"] for item in parsed], list(range(1, 21)))
+        md_text = out_md.read_text(encoding="utf-8")
+        self.assertIn("## Page 1", md_text)
+        self.assertIn("## Page 20", md_text)
 
 
 if __name__ == "__main__":
