@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import re
+import tempfile
 import textwrap
 import unicodedata
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 MAX_PREVIEW_CHART_BYTES = 1_500_000
 MAX_SUMMARY_BYTES = 65_536
+
+_HAS_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+ARABIC_FONT_URLS: Tuple[Tuple[str, str], ...] = (
+    ("Amiri-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf"),
+    (
+        "NotoNaskhArabic-Regular.ttf",
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+    ),
+)
+_FONT_MAGIC_HEADERS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "") -> str:
@@ -158,6 +173,192 @@ def _write_minimal_pdf(out_path: Path, title: str, sections: List[Tuple[str, str
     return out_path
 
 
+def _is_valid_font_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 10_000:
+            return False
+        with path.open("rb") as fh:
+            hdr = fh.read(4)
+        return hdr in _FONT_MAGIC_HEADERS
+    except OSError:
+        return False
+
+
+def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = True) -> Optional[Path]:
+    """Locate a Unicode Arabic TrueType/OpenType font, downloading & caching Amiri/Noto if absent."""
+    env_font = os.environ.get("COLAB_HUB_ARABIC_FONT", "").strip()
+    if env_font:
+        p = Path(env_font)
+        if _is_valid_font_file(p):
+            return p
+
+    preferred_names = (
+        "Amiri-Regular.ttf",
+        "NotoNaskhArabic-Regular.ttf",
+        "NotoSansArabic-Regular.ttf",
+        "ScheherazadeNew-Regular.ttf",
+    )
+    cache_candidates: List[Path] = []
+    if cache_dir is not None:
+        cache_candidates.append(Path(cache_dir) / "fonts")
+    cache_candidates.append(Path("/tmp/colab_hub_cache/fonts"))
+    cache_candidates.append(Path.home() / ".cache" / "colab_hub" / "fonts")
+
+    for cdir in cache_candidates:
+        for fname in preferred_names:
+            cand = cdir / fname
+            if _is_valid_font_file(cand):
+                return cand
+
+    system_candidates: List[Path] = [
+        # Linux / Colab
+        Path("/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/hosny-amiri/Amiri-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/scheherazade/ScheherazadeNew-Regular.ttf"),
+        # Windows
+        Path("C:/Windows/Fonts/Amiri-Regular.ttf"),
+        Path("C:/Windows/Fonts/NotoNaskhArabic-Regular.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("C:/Windows/Fonts/tahoma.ttf"),
+        Path("C:/Windows/Fonts/trado.ttf"),
+        # macOS
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+        Path("/Library/Fonts/Arial.ttf"),
+    ]
+    for cand in system_candidates:
+        if _is_valid_font_file(cand):
+            return cand
+
+    linux_fonts_root = Path("/usr/share/fonts")
+    if linux_fonts_root.exists():
+        for pattern in ("*amiri*regular*.ttf", "*notonaskharabic*.ttf", "*notosansarabic*.ttf"):
+            for cand in sorted(linux_fonts_root.rglob(pattern)):
+                if _is_valid_font_file(cand):
+                    return cand
+
+    if allow_download:
+        target_dir: Optional[Path] = None
+        if cache_dir is not None:
+            target_dir = Path(cache_dir) / "fonts"
+        elif os.name == "posix":
+            target_dir = Path("/tmp/colab_hub_cache/fonts")
+        else:
+            target_dir = Path.home() / ".cache" / "colab_hub" / "fonts"
+
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for fname, url in ARABIC_FONT_URLS:
+                dst = target_dir / fname
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "ColabHubRunner/1.0"})
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        data = resp.read()
+                    if len(data) > 10_000 and data[:4] in _FONT_MAGIC_HEADERS:
+                        fd, tmp_name = tempfile.mkstemp(dir=str(target_dir), suffix=".tmp")
+                        os.close(fd)
+                        tmp_path = Path(tmp_name)
+                        tmp_path.write_bytes(data)
+                        tmp_path.replace(dst)
+                        return dst
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    if _is_valid_font_file(dejavu):
+        return dejavu
+    return None
+
+
+def _find_latin_fallback_font(exclude: Optional[Path] = None) -> Optional[Path]:
+    candidates = (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("C:/Windows/Fonts/tahoma.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    )
+    ex_resolved = exclude.resolve() if exclude is not None else None
+    for cand in candidates:
+        if _is_valid_font_file(cand):
+            if ex_resolved is not None and cand.resolve() == ex_resolved:
+                continue
+            return cand
+    return None
+
+
+def _render_pdf_fpdf2(
+    out_path: Path,
+    title: str,
+    sections: List[Tuple[str, str]],
+    image_paths: Optional[List[Path]],
+    rtl: bool,
+    font_path: Path,
+) -> bool:
+    """Render report PDF via fpdf2 with optional HarfBuzz RTL shaping and Unicode /ToUnicode preservation."""
+    from fpdf import FPDF  # type: ignore
+
+    pdf = FPDF(format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.set_margins(15, 15, 15)
+    pdf.add_page()
+    pdf.add_font("ArabicFont", fname=str(font_path))
+    pdf.set_font("ArabicFont", size=11)
+
+    fallback_font = _find_latin_fallback_font(exclude=font_path)
+    if fallback_font is not None and hasattr(pdf, "set_fallback_fonts"):
+        try:
+            pdf.add_font("LatinFallback", fname=str(fallback_font))
+            pdf.set_fallback_fonts(["LatinFallback"])
+        except Exception:
+            pass
+
+    has_harfbuzz = (
+        importlib.util.find_spec("uharfbuzz") is not None
+        and hasattr(pdf, "set_text_shaping")
+    )
+
+    def _write_line(line: str, line_h: float, font_size: float) -> None:
+        pdf.set_font("ArabicFont", size=font_size)
+        if not line.strip():
+            pdf.ln(line_h * 0.6)
+            return
+        if rtl and has_harfbuzz:
+            if _HAS_ARABIC_RE.search(line):
+                pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
+            else:
+                pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+            rendered = line
+        else:
+            rendered = shape_arabic_text(line) if (rtl and _HAS_ARABIC_RE.search(line)) else line
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
+
+    _write_line(title, 8.5, 15)
+    pdf.ln(3)
+    for heading, body in sections:
+        _write_line(heading, 7.5, 12)
+        pdf.ln(1)
+        for raw_line in body.splitlines():
+            _write_line(raw_line, 5.5, 9.5)
+        pdf.ln(3)
+
+    for img_p in image_paths or []:
+        if not img_p.exists():
+            continue
+        pdf.add_page()
+        _write_line(img_p.name, 7.0, 11)
+        pdf.ln(2)
+        pdf.set_x(pdf.l_margin)
+        pdf.image(str(img_p), w=min(180.0, float(pdf.epw)))
+
+    pdf.output(str(out_path))
+    return True
+
+
 def render_report_pdf(
     output_dir: Path,
     title: str,
@@ -165,23 +366,37 @@ def render_report_pdf(
     image_paths: Optional[List[Path]] = None,
     filename: str = "report.pdf",
     rtl: bool = False,
+    cache_dir: Optional[Path] = None,
 ) -> Path:
-    """Render a multi-section PDF report using Matplotlib PdfPages or stdlib PDF-1.4 fallback."""
+    """Render a multi-section PDF report using fpdf2 (HarfBuzz Arabic), Matplotlib PdfPages, or stdlib PDF-1.4 fallback."""
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / filename
+    font_path = find_arabic_font(cache_dir=cache_dir, allow_download=rtl)
+
+    if font_path is not None:
+        try:
+            if _render_pdf_fpdf2(out_path, title, sections, image_paths, rtl, font_path):
+                return out_path
+        except Exception:
+            pass
 
     try:
         import matplotlib
 
         matplotlib.use("Agg")
+        matplotlib.rcParams["pdf.fonttype"] = 42
         import matplotlib.image as mpimg  # type: ignore
         import matplotlib.pyplot as plt  # type: ignore
         from matplotlib.backends.backend_pdf import PdfPages  # type: ignore
+        from matplotlib.font_manager import FontProperties  # type: ignore
 
-        fmt = (lambda s: shape_arabic_text(s)) if rtl else (lambda s: s)
+        font_prop = FontProperties(fname=str(font_path)) if font_path is not None else None
+        fmt = (lambda s: shape_arabic_text(s) if _HAS_ARABIC_RE.search(s) else s) if rtl else (lambda s: s)
+        fp_kw: Dict[str, Any] = {"fontproperties": font_prop} if font_prop is not None else {}
+
         with PdfPages(out_path) as pdf:
             fig = plt.figure(figsize=(8.27, 11.69))
-            fig.text(0.08, 0.94, fmt(title), fontsize=16, fontweight="bold", va="top")
+            fig.text(0.08, 0.94, fmt(title), fontsize=16, fontweight="bold", va="top", **fp_kw)
             y = 0.89
             for heading, body in sections:
                 if y < 0.14:
@@ -189,7 +404,7 @@ def render_report_pdf(
                     plt.close(fig)
                     fig = plt.figure(figsize=(8.27, 11.69))
                     y = 0.94
-                fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top")
+                fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top", **fp_kw)
                 y -= 0.03
                 for raw_line in body.splitlines():
                     for chunk in textwrap.wrap(raw_line, width=90) or [""]:
@@ -198,7 +413,7 @@ def render_report_pdf(
                             plt.close(fig)
                             fig = plt.figure(figsize=(8.27, 11.69))
                             y = 0.94
-                        fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top")
+                        fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
                         y -= 0.022
                 y -= 0.018
             pdf.savefig(fig)
@@ -211,7 +426,7 @@ def render_report_pdf(
                 fig_i, ax = plt.subplots(figsize=(8.27, 6.0))
                 ax.imshow(img)
                 ax.axis("off")
-                ax.set_title(fmt(img_p.name), fontsize=11)
+                ax.set_title(fmt(img_p.name), fontsize=11, **fp_kw)
                 pdf.savefig(fig_i, bbox_inches="tight")
                 plt.close(fig_i)
         return out_path

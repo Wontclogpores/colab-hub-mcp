@@ -1,4 +1,4 @@
-# Pinned Wave 2 Meja C constraints (ByT5 'Arudh + scikit-learn Stylometry + Matplotlib)
+# Pinned Wave 2 Meja C constraints (ByT5 'Arudh + scikit-learn Stylometry + Matplotlib + fpdf2)
 scikit-learn>=1.5.0,<2.0.0
 scipy>=1.13.0,<2.0.0
 numpy>=1.26.0,<3.0.0
@@ -7,3 +7,5 @@ sentencepiece>=0.2.0,<1.0.0
 matplotlib>=3.9.0,<4.0.0
 arabic-reshaper>=3.0.0,<4.0.0
 python-bidi>=0.6.0,<1.0.0
+fpdf2>=2.7.9,<3.0.0
+uharfbuzz>=0.39.0,<1.0.0

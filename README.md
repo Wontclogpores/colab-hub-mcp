@@ -101,7 +101,7 @@ All **14 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
 | **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
 | | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
-| | `lab_arudh_stylometry` | `t4` / `l4` | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta stylometry. |
+| | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine with OCR/Markdown sanitizer, Poetry Gate (`input_mode`), calibrated confidence, & HarfBuzz Arabic PDF (`fpdf2`) + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta (with single-doc univariate & intra-doc rolling Delta fallback). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

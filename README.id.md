@@ -84,7 +84,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
 | **Zona 3: 3 Meja Lab Arab** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
 | | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
-| | `lab_arudh_stylometry` | `t4` / `l4` | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani*. |
+| | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik dengan sanitizer OCR/Markdown, Poetry Gate (`input_mode`), kalibrasi `confidence`, & PDF Arab HarfBuzz (`fpdf2`) + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani* (termasuk profil univariat & *rolling Delta* otomatis untuk dokumen tunggal). |
 | **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

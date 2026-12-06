@@ -24,6 +24,12 @@ RECIPE_META = {
 
 MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 
+ARABIC_LETTER_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]")
+ARABIC_WORD_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]+")
+ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
+BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\u200b\u200c\u200d\ufeff]")
+DIGIT_RE = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
+
 # 16 classical Khalil-bin-Ahmad hemistich canonical binary patterns (1=harakah, 0=sukun)
 CLASSICAL_BUHUR: List[Tuple[str, str]] = [
     ("الطويل", "110101101010110101101010"),
@@ -36,13 +42,80 @@ CLASSICAL_BUHUR: List[Tuple[str, str]] = [
     ("الرمل", "101101010110101011010"),
     ("السريع", "1010110101011010110"),
     ("المنسرح", "101011010101011010110"),
-    ("الخفيف", "101101010110101011010"),
+    ("الخفيف", "101101010101101011010"),
     ("المضارع", "11010101011010"),
     ("المقتضب", "10101011010110"),
-    ("المجتث", "10110101011010"),
+    ("المجتث", "10101101011010"),
     ("المتقارب", "11010110101101011010"),
     ("المتدارك", "10110101101011010110"),
 ]
+
+# Canonical + standard zihafat/ilal hemistich templates for each of the 16 classical buhur
+CLASSICAL_BUHUR_TEMPLATES: Dict[str, List[str]] = {
+    "الطويل": [
+        "110101101010110101101010",  # فعولن مفاعيلن فعولن مفاعيلن
+        "11010110101011010110110",   # فعولن مفاعيلن فعولن مفاعلن (standard arudh/darb)
+        "110111010101101110110",     # فعول مفاعيلن فعول مفاعلن (qabd)
+        "1101110101011010110110",    # فعول مفاعيلن فعولن مفاعلن
+        "1101011010101101110110",    # فعولن مفاعيلن فعول مفاعلن
+        "1101011010101101011010",    # فعولن مفاعيلن فعولن فعولن (mahdhuf darb)
+    ],
+    "المديد": [
+        "1011010101101011010",       # فاعلاتن فاعلن فاعلاتن
+        "10110101011010110",         # فاعلاتن فاعلن فاعلن
+    ],
+    "البسيط": [
+        "10101101011010101101110",   # مستفعلن فاعلن مستفعلن فعلن
+        "10101101011010101101010",   # مستفعلن فاعلن مستفعلن فعْلن
+        "110110111010101101110",     # متفعلن فعلن مستفعلن فعلن
+    ],
+    "الوافر": [
+        "1101110110111011010",       # مفاعلتن مفاعلتن فعولن
+        "1101010110101011010",       # مفاعلْتن مفاعلْتن فعولن (asb)
+        "1101110110101011010",       # مفاعلتن مفاعلْتن فعولن
+        "1101010110111011010",       # مفاعلْتن مفاعلتن فعولن
+    ],
+    "الكامل": [
+        "111011011101101110110",     # متفاعلن متفاعلن متفاعلن
+        "101011011101101110110",     # متْفاعلن متفاعلن متفاعلن (idmar)
+        "111011010101101110110",
+        "111011011101101010110",
+        "101011010101101110110",
+        "11101101110110111010",      # مقطوع
+    ],
+    "الهزج": ["11010101101010"],
+    "الرجز": [
+        "101011010101101010110",     # مستفعلن x3
+        "11011010101101010110",      # متفعلن مستفعلن مستفعلن
+    ],
+    "الرمل": [
+        "101101010110101011010",     # فاعلاتن فاعلاتن فاعلاتن
+        "1011010101101010110",       # فاعلاتن فاعلاتن فاعلن (mahdhuf)
+    ],
+    "السريع": [
+        "1010110101011010110",       # مستفعلن مستفعلن فاعلن
+        "101011010101101010",        # مستفعلن مستفعلن فعْلن
+    ],
+    "المنسرح": ["101011010101011010110"],
+    "الخفيف": [
+        "101101010101101011010",     # فاعلاتن مستفعلن فاعلاتن
+        "111101010101101011010",     # فعلاتن مستفعلن فاعلاتن
+        "10110101101101011010",      # فاعلاتن متفعلن فاعلاتن
+    ],
+    "المضارع": ["11010101011010"],
+    "المقتضب": ["10101011010110"],
+    "المجتث": ["10101101011010"],
+    "المتقارب": [
+        "11010110101101011010",      # فعولن x4
+        "1101011010110101101",       # فعولن x3 فعول
+        "110101101011010110",        # فعولن x3 فعو
+    ],
+    "المتدارك": [
+        "10110101101011010110",      # فاعلن x4
+        "1110111011101110",          # فعلن x4 (khabab)
+        "1010101010101010",          # فعْلن x4
+    ],
+}
 
 # Curated Classical Arabic Huruf Ma'ani & function words for stylometry (Tahqiq al-Nisbah)
 DEFAULT_HURUF_MAANI: List[str] = [
@@ -62,6 +135,45 @@ TANWIN = {"\u064B": "\u064Eنْ", "\u064C": "\u064Fنْ", "\u064D": "\u0650نْ"
 SHADDAH = "\u0651"
 SUKUN = "\u0652"
 MAD_LETTERS = set("اويى")
+WEAK_ITHLAQ_LETTERS = set("اويى")
+
+# Particles, prepositions, hamzat qath' nouns/verbs, and Divine names starting with ال
+# that are NOT definite article (al-ta'rif) and must never undergo hamzah-washl reduction.
+NON_AL_TARIF_WORDS = {
+    "الى", "إلى", "الا", "إلا", "اليه", "إليه", "اليها", "إليها",
+    "اليهم", "إليهم", "اليهن", "إليهن", "اليهما", "إليهما",
+    "اليك", "إليك", "اليكم", "إليكم", "اليكما", "إليكما",
+    "الينا", "إلينا", "الي", "إلي",
+    "الوان", "ألوان", "الفاظ", "ألفاظ", "القاء", "إلقاء",
+    "الحان", "ألحان", "الهام", "إلهام", "الله", "اللهم",
+    "الف", "ألف", "الاف", "آلاف", "الم", "ألم", "الام", "آلام",
+    "اله", "إله", "الهة", "آلهة", "اليس", "أليس", "الان", "الآن",
+}
+
+# Relative pronouns with double-lam in prosodic spelling (not eliding into dha/ta)
+ISM_MAUSHUL_MAP: Dict[str, Tuple[str, str]] = {
+    "الذي": ("أَلْلَذِي", "لْلَذِي"),
+    "التي": ("أَلْلَتِي", "لْلَتِي"),
+    "الذين": ("أَلْلَذِينَ", "لْلَذِينَ"),
+}
+
+_VALID_INPUT_MODES = ("auto", "poetry_only", "mixed_prose")
+
+_HEMI_SPLIT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\s*\*{3,}\s*"),
+    re.compile(r"\s*\.{3,}\s*"),
+    re.compile(r"\s*[—–]\s*"),
+    re.compile(r"\s*\t+\s*"),
+    re.compile(r"\s{4,}"),
+    re.compile(r"(?:\s+-\s*|\s*-\s+)"),
+    re.compile(r"(?:\s+\|\s*|\s*\|\s+)"),
+)
+
+_POETRY_CUE_RE = re.compile(
+    r"(?:قال\s+الشاعر|قول\s+الشاعر|الشاعر\s*:|قال\s*:|قوله\s*:|قولهم\s*:|"
+    r"كقوله|كقول|ومنه\s+قول|أنشد|ينشد|البيت\s*:|الشاهد\s*:|في\s+شعره|قول\s+أبي|قال\s+أبو)"
+)
+_PROSE_START_RE = re.compile(r"^(?:الباب|الفصل|المبحث|المسألة|القاعدة|انظر|راجع|حاشية|المصدر|صفحة|النتيجة)\b")
 
 
 def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
@@ -83,33 +195,74 @@ def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
 
 
 def _kitabah_arudhiyyah(text: str) -> str:
-    """Apply core classical Arabic 'arudhi orthographic rules."""
-    s = re.sub(r"[\u0640،؛؟.,!:\-\(\)\[\]\"']", "", text).strip()
-    s = re.sub(r"\s+", " ", s)
+    """Apply core classical Arabic 'arudhi orthographic rules cleanly on Arabic-only text."""
+    s = BIDI_CONTROL_RE.sub("", text or "")
+    s = s.replace("\u0640", "")
+    # Strip all non-Arabic characters (Latin, ASCII/Arabic-Hindi/Persian digits, punctuation, Markdown)
+    s = re.sub(r"[^\u0621-\u063A\u0641-\u064A\u064B-\u0652\u0670\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+
+    # Remove orphan diacritics/shaddah/sukun at word start (prevents la yubda'u bi-sakin violation)
+    s = re.sub(r"(?:^|(?<=\s))[\u064B-\u065F\u0670]+", "", s)
+    # Normalize harakah-before-shaddah -> shaddah-before-harakah so shaddah expansion applies cleanly
+    s = re.sub(r"([\u064E\u064F\u0650])\u0651", "\u0651\\1", s)
     # Expand alif maddah (آ -> أَا)
     s = s.replace("آ", "أَا")
-    # Expand tanwin to harakah + nun sakinah
+
+    # Expand tanwin in strict phonological order:
+    # 1) Ta marbutah + tanwin -> ت + harakah + نْ
+    s = re.sub(r"ة\u064B", "ت\u064Eنْ", s)
+    s = re.sub(r"ة\u064C", "ت\u064Fنْ", s)
+    s = re.sub(r"ة\u064D", "ت\u0650نْ", s)
+    # 2) Hamzah + tanwin manshub (with or without trailing alif) -> ءَنْ
+    s = re.sub(r"ء(?:\u064B[\u0627\u0649]?|[\u0627\u0649]\u064B)", "ء\u064Eنْ", s)
+    # 3) Orthographic alif/alif-maqsura + fathatain (اً / ًا / ىً / ًى) -> َ نْ (delete silent alif!)
+    s = re.sub(r"(?:[\u0627\u0649]\u064B|\u064B[\u0627\u0649])", "\u064Eنْ", s)
+    # 4) Remaining standalone tanwin marks
     for tw, repl in TANWIN.items():
         s = s.replace(tw, repl)
-    # Handle al-shamsiyyah & al-qamariyyah
-    words = s.split(" ")
+
+    words = [w for w in s.split(" ") if w]
     out_words: List[str] = []
     for idx, w in enumerate(words):
-        if w.startswith("ال") and len(w) > 2:
+        bare = ARABIC_DIACRITICS_RE.sub("", w)
+        if not bare:
+            continue
+        if bare in ISM_MAUSHUL_MAP:
+            out_words.append(ISM_MAUSHUL_MAP[bare][0 if idx == 0 else 1])
+            continue
+
+        if bare.startswith("ال") and len(bare) > 2 and bare not in NON_AL_TARIF_WORDS:
+            m = re.match(
+                r"^ا[\u064B-\u0652\u0670]*ل[\u064B-\u0652\u0670]*([\u0621-\u063A\u0641-\u064A])(.*)$",
+                w,
+            )
+            if m:
+                nxt, rest = m.group(1), m.group(2)
+                prefix = "أَ" if idx == 0 else ""
+                if nxt in SHAMSIYYAH:
+                    rest = rest.lstrip(SHADDAH)
+                    w = prefix + nxt + SUKUN + nxt + rest
+                else:
+                    w = prefix + "لْ" + nxt + rest
+        elif bare.startswith("لل") and len(bare) > 3 and not any(c in HARAKAT or c == SUKUN for c in w[:3]):
+            # Unvocalized li- + al- (e.g. للأرامل -> لِلْأرامل, للناس -> لِنْناس)
             nxt = w[2]
             if nxt in SHAMSIYYAH:
-                prefix = "أَ" if idx == 0 else ""
-                w = prefix + nxt + SUKUN + nxt + w[3:]
+                w = "لِ" + nxt + SUKUN + nxt + w[3:].lstrip(SHADDAH)
             else:
-                prefix = "أَ" if idx == 0 else ""
-                w = prefix + "لْ" + w[2:]
-        # Expand shaddah (C + shaddah -> C + sukun + C)
+                w = "لِلْ" + w[2:]
+
+        # Expand shaddah only on an immediately preceding Arabic consonant letter
         expanded: List[str] = []
         for ch in w:
-            if ch == SHADDAH and expanded:
-                prev = expanded[-1]
-                expanded.append(SUKUN)
-                expanded.append(prev)
+            if ch == SHADDAH:
+                if expanded and ARABIC_LETTER_RE.match(expanded[-1]):
+                    prev = expanded[-1]
+                    expanded.append(SUKUN)
+                    expanded.append(prev)
             else:
                 expanded.append(ch)
         out_words.append("".join(expanded))
@@ -119,28 +272,52 @@ def _kitabah_arudhiyyah(text: str) -> str:
 def _arudhi_to_binary(kitabah: str) -> str:
     """Convert kitabah 'arudhiyyah into binary 1 (harakah) / 0 (sukun) prosodic string."""
     bits: List[str] = []
-    chars = [c for c in kitabah if c != " "]
-    i = 0
-    while i < len(chars):
-        ch = chars[i]
-        if ch in HARAKAT or ch == SUKUN or ch == SHADDAH:
-            i += 1
-            continue
-        nxt = chars[i + 1] if i + 1 < len(chars) else ""
-        if nxt == SUKUN:
-            bits.append("0")
-            i += 2
-        elif nxt in HARAKAT:
-            bits.append("1")
-            i += 2
-        elif ch in MAD_LETTERS and bits and bits[-1] == "1":
-            bits.append("0")
-            i += 1
-        else:
-            # Undiacritized consonant fallback: assume vowelized unless final
-            bits.append("0" if i == len(chars) - 1 else "1")
-            i += 1
-    return "".join(bits)
+    words = [w for w in kitabah.split(" ") if w]
+    last_consonant_had_harakah = False
+
+    for w_idx, w in enumerate(words):
+        # Iltiqa' al-sakinayn: elide trailing word-final long vowel (mad) before washl al-
+        if w_idx > 0 and len(w) >= 2 and w[1] == SUKUN and bits and bits[-1] == "0":
+            prev_bare = ARABIC_DIACRITICS_RE.sub("", words[w_idx - 1])
+            if prev_bare and prev_bare[-1] in MAD_LETTERS:
+                bits.pop()
+
+        chars = list(w)
+        i = 0
+        letter_in_word = 0
+        while i < len(chars):
+            ch = chars[i]
+            if not ARABIC_LETTER_RE.match(ch):
+                i += 1
+                continue
+            nxt = chars[i + 1] if i + 1 < len(chars) else ""
+            if nxt == SUKUN:
+                # La yubda'u bi-sakin: first emitted prosodic unit can never be '0'
+                bits.append("1" if not bits else "0")
+                last_consonant_had_harakah = False
+                i += 2
+            elif nxt in HARAKAT:
+                bits.append("1")
+                last_consonant_had_harakah = True
+                i += 2
+            elif ch in MAD_LETTERS and letter_in_word > 0 and bits and bits[-1] == "1":
+                bits.append("0")
+                last_consonant_had_harakah = False
+                i += 1
+            else:
+                is_final_char = w_idx == len(words) - 1 and i == len(chars) - 1
+                bits.append("0" if (is_final_char and bits) else "1")
+                last_consonant_had_harakah = False
+                i += 1
+            letter_in_word += 1
+
+    # Hemistich-final explicit harakah undergoes prosodic ishba' (adds trailing sukun 0)
+    if last_consonant_had_harakah:
+        bits.append("0")
+
+    result = "".join(bits)
+    assert not result.startswith("0"), f"Prosodic pattern cannot start with sukun ('0'): {result}"
+    return result
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -156,17 +333,39 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _pattern_similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    dist = _levenshtein(a, b)
+    return max(0.0, 1.0 - (dist / max(len(a), len(b), 1)))
+
+
 def _match_bahr(pattern: str) -> Tuple[str, float]:
     if not pattern:
         return ("غير محدد", 0.0)
     best_name = CLASSICAL_BUHUR[0][0]
     best_score = 0.0
-    for name, canon in CLASSICAL_BUHUR:
-        dist = _levenshtein(pattern, canon)
-        denom = max(len(pattern), len(canon), 1)
-        score = max(0.0, 1.0 - (dist / denom))
+    for name, templates in CLASSICAL_BUHUR_TEMPLATES.items():
+        score = max(_pattern_similarity(pattern, canon) for canon in templates)
         if score > best_score:
             best_score = score
+            best_name = name
+    return (best_name, round(best_score, 4))
+
+
+def _match_bahr_pair(p_sadr: str, p_ajuz: str) -> Tuple[str, float]:
+    if not p_sadr:
+        return ("غير محدد", 0.0)
+    if not p_ajuz:
+        return _match_bahr(p_sadr)
+    best_name = CLASSICAL_BUHUR[0][0]
+    best_score = 0.0
+    for name, templates in CLASSICAL_BUHUR_TEMPLATES.items():
+        s_score = max(_pattern_similarity(p_sadr, canon) for canon in templates)
+        a_score = max(_pattern_similarity(p_ajuz, canon) for canon in templates)
+        comb = 0.5 * (s_score + a_score)
+        if comb > best_score:
+            best_score = comb
             best_name = name
     return (best_name, round(best_score, 4))
 
@@ -193,45 +392,389 @@ def parse_byt5_arudh_output(raw: str) -> Dict[str, Any]:
 
 
 def _extract_rawi(text: str) -> str:
-    clean = re.sub(r"[\u064B-\u065F\u0670\s\W0-9]", "", text)
-    if not clean:
+    """Extract the rhyming consonant (rawi) from pure Arabic letters, ignoring digits/Latin/ishba'."""
+    letters = ARABIC_LETTER_RE.findall(text or "")
+    if not letters:
         return ""
-    # Strip trailing weak ishba' letter if preceded by consonant
-    if len(clean) >= 2 and clean[-1] in ("ا", "و", "ي", "ى", "ه"):
-        return clean[-2]
-    return clean[-1]
+    # Strip trailing weak ithlaq vowel (alif/waw/ya/alif-maqsura) or ha' al-sakt/wasl
+    if len(letters) >= 2 and letters[-1] in WEAK_ITHLAQ_LETTERS:
+        if len(letters) >= 3 and letters[-1] == "ا" and letters[-2] == "ه" and letters[-3] not in WEAK_ITHLAQ_LETTERS:
+            return letters[-3]
+        if letters[-2] not in WEAK_ITHLAQ_LETTERS:
+            return letters[-2]
+    if len(letters) >= 2 and letters[-1] == "ه" and letters[-2] not in WEAK_ITHLAQ_LETTERS:
+        return letters[-2]
+    return letters[-1]
+
+
+def _is_valid_hemistich_split(left: str, right: str) -> bool:
+    left_words = ARABIC_WORD_RE.findall(left)
+    right_words = ARABIC_WORD_RE.findall(right)
+    if len(left_words) < 2 or len(right_words) < 2:
+        return False
+    left_len = len(ARABIC_LETTER_RE.findall(left))
+    right_len = len(ARABIC_LETTER_RE.findall(right))
+    if left_len < 6 or right_len < 6:
+        return False
+    ratio = left_len / right_len
+    return 0.55 <= ratio <= 1.80
+
+
+def split_hemistichs(line: str) -> Tuple[str, str, bool]:
+    """Split a verse line into (sadr, ajuz, was_split) only when both halves form symmetric hemistichs."""
+    stripped = (line or "").strip()
+    if not stripped:
+        return ("", "", False)
+
+    midpoint = len(stripped) / 2.0
+    for sep_re in _HEMI_SPLIT_PATTERNS:
+        matches = list(sep_re.finditer(stripped))
+        if not matches:
+            continue
+        matches.sort(key=lambda m: abs(((m.start() + m.end()) / 2.0) - midpoint))
+        for m in matches:
+            left = stripped[: m.start()].strip()
+            right = stripped[m.end() :].strip()
+            if _is_valid_hemistich_split(left, right):
+                return (left, right, True)
+
+    return (stripped, "", False)
+
+
+def _compute_vocalized_ratio(text: str) -> float:
+    letters = 0
+    vocalized = 0
+    chars = list(text or "")
+    for i, ch in enumerate(chars):
+        if ARABIC_LETTER_RE.match(ch):
+            letters += 1
+            if i + 1 < len(chars) and ARABIC_DIACRITICS_RE.match(chars[i + 1]):
+                vocalized += 1
+    if letters == 0:
+        return 0.0
+    return round(vocalized / letters, 4)
+
+
+def _compute_discarded_ratio(raw_line: str) -> float:
+    cleaned = re.sub(r"\*{3,}|[—–\-]", " ", raw_line or "")
+    non_space = [c for c in cleaned if not c.isspace() and not ARABIC_DIACRITICS_RE.match(c)]
+    if not non_space:
+        return 0.0
+    discarded = sum(1 for c in non_space if not ARABIC_LETTER_RE.match(c))
+    return discarded / len(non_space)
+
+
+def _infer_midpoint_split(text: str) -> Optional[Tuple[str, str, str, str, str, float]]:
+    tokens = [t for t in (text or "").strip().split() if t]
+    if len(tokens) < 4:
+        return None
+    best: Optional[Tuple[str, str, str, str, str, float]] = None
+    for k in range(2, len(tokens) - 1):
+        left = " ".join(tokens[:k])
+        right = " ".join(tokens[k:])
+        if not _is_valid_hemistich_split(left, right):
+            continue
+        k_s = _kitabah_arudhiyyah(left)
+        k_a = _kitabah_arudhiyyah(right)
+        p_s = _arudhi_to_binary(k_s)
+        p_a = _arudhi_to_binary(k_a)
+        if not (10 <= len(p_s) <= 32 and 10 <= len(p_a) <= 32):
+            continue
+        bahr, score = _match_bahr_pair(p_s, p_a)
+        if best is None or score > best[5]:
+            best = (left, right, p_s, p_a, bahr, score)
+    return best
 
 
 def scan_arabic_verse(line: str) -> Dict[str, Any]:
-    """Scan a single Arabic poetic line (split into sadr + ajuz hemistichs)."""
-    parts = [p.strip() for p in re.split(r"\*\*\*|\||\t|\s{3,}", line.strip()) if p.strip()]
-    sadr = parts[0] if parts else line.strip()
-    ajuz = parts[1] if len(parts) > 1 else ""
+    """Scan a single Arabic poetic line (split into sadr + ajuz hemistichs) with calibrated confidence."""
+    raw = (line or "").strip()
+    sadr, ajuz, was_split = split_hemistichs(raw)
+    vocalized_ratio = _compute_vocalized_ratio(raw)
+    discarded_ratio = _compute_discarded_ratio(raw)
 
-    k_sadr = _kitabah_arudhiyyah(sadr)
-    p_sadr = _arudhi_to_binary(k_sadr)
-    bahr, conf = _match_bahr(p_sadr)
+    if was_split:
+        evaluation_mode = "split_hemistich"
+        k_sadr = _kitabah_arudhiyyah(sadr)
+        k_ajuz = _kitabah_arudhiyyah(ajuz)
+        p_sadr = _arudhi_to_binary(k_sadr)
+        p_ajuz = _arudhi_to_binary(k_ajuz)
+        bahr, raw_score = _match_bahr_pair(p_sadr, p_ajuz)
+    else:
+        k_sadr = _kitabah_arudhiyyah(sadr)
+        p_sadr = _arudhi_to_binary(k_sadr)
+        k_ajuz = ""
+        p_ajuz = ""
+        bahr, raw_score = _match_bahr(p_sadr)
+        evaluation_mode = "single_hemistich"
 
-    k_ajuz = _kitabah_arudhiyyah(ajuz) if ajuz else ""
-    p_ajuz = _arudhi_to_binary(k_ajuz) if ajuz else ""
+        if 36 <= len(p_sadr) <= 58:
+            inferred = _infer_midpoint_split(sadr)
+            if inferred is not None and inferred[5] > raw_score:
+                sadr, ajuz, p_sadr, p_ajuz, bahr, raw_score = inferred
+                k_sadr = _kitabah_arudhiyyah(sadr)
+                k_ajuz = _kitabah_arudhiyyah(ajuz)
+                evaluation_mode = "midpoint_inferred"
+
+    voc_factor = 0.93 + 0.07 * vocalized_ratio
+    if evaluation_mode == "split_hemistich":
+        mode_factor = 1.0
+    elif evaluation_mode == "midpoint_inferred":
+        mode_factor = 0.97
+    else:
+        mode_factor = 0.85 + 0.07 * vocalized_ratio
+
+    noise_penalty = 0.50 * discarded_ratio
+    if evaluation_mode == "single_hemistich" and vocalized_ratio < 0.10:
+        words = ARABIC_WORD_RE.findall(sadr)
+        if len(words) >= 3 and (sum(len(w) <= 2 for w in words) / len(words)) >= 0.40:
+            noise_penalty += 0.12
+
+    calibrated_conf = round(max(0.0, min(1.0, raw_score * voc_factor * mode_factor - noise_penalty)), 4)
+
     kitabah = f"{k_sadr} *** {k_ajuz}" if k_ajuz else k_sadr
     full_pat = f"{p_sadr} {p_ajuz}".strip()
+    assert not p_sadr.startswith("0") and (not p_ajuz or not p_ajuz.startswith("0"))
 
     return {
-        "original": line.strip(),
+        "original": raw,
         "sadr": sadr,
         "ajuz": ajuz,
         "kitabah_arudhiyyah": kitabah,
         "pattern": full_pat,
         "bahr": bahr,
         "rawi": _extract_rawi(ajuz or sadr),
-        "confidence": conf,
+        "confidence": calibrated_conf,
+        "vocalized_ratio": vocalized_ratio,
+        "evaluation_mode": evaluation_mode,
     }
+
+
+def sanitize_line(line: str, preserve_hemistich_sep: bool = True) -> Optional[str]:
+    """Filter Markdown headers, OCR cover/metadata noise, and non-Arabic junk lines."""
+    s = BIDI_CONTROL_RE.sub("", line or "").strip()
+    if not s:
+        return None
+    if re.match(r"^#{1,6}\s+", s):
+        return None
+    if re.match(r"^[-*_=]{3,}\s*$", s):
+        return None
+    if re.match(r"^\|?[-:\s|]+\|?\s*$", s):
+        return None
+    if re.search(r"(?:tesseract_ara_ocr|ocr_engine|\.pdf\b|\.md\b|https?://)", s, re.IGNORECASE):
+        return None
+    if re.match(r"^[-*•]\s*\*\*[^*]+\*\*\s*[:：]", s):
+        return None
+    if re.match(r"^(?:صفحة|ص)\s*[\d\u0660-\u0669]+\s*$", s):
+        return None
+
+    # Strip blockquote markers, Markdown links, HTML tags, inline emphasis
+    s = re.sub(r"^>\s*", "", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    if preserve_hemistich_sep:
+        s = s.replace("***", " \x00HEMI\x00 ")
+    s = re.sub(r"[*_`~]+", "", s)
+    if preserve_hemistich_sep:
+        s = s.replace("\x00HEMI\x00", "***")
+
+    # Normalize standalone OCR zero-as-period (٠ surrounded by spaces or at end of Arabic text)
+    s = re.sub(r"(?<![0-9\u0660-\u0669])٠(?![0-9\u0660-\u0669])", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return None
+
+    base = ARABIC_DIACRITICS_RE.sub("", s.replace("***", " "))
+    non_space = [c for c in base if not c.isspace()]
+    if not non_space:
+        return None
+
+    arabic_letters = ARABIC_LETTER_RE.findall(base)
+    arabic_words = ARABIC_WORD_RE.findall(base)
+    if len(arabic_words) < 3:
+        return None
+    if (len(arabic_letters) / len(non_space)) < 0.65:
+        return None
+
+    digit_or_sym = [
+        c for c in non_space
+        if not ARABIC_LETTER_RE.match(c) and c not in ("،", "؛", "؟", ".")
+    ]
+    if (len(digit_or_sym) / len(non_space)) > 0.20:
+        return None
+
+    # Reject fragmented single-letter OCR noise (e.g. "ا ل ب ح ر 1")
+    if (sum(len(w) == 1 for w in arabic_words) / len(arabic_words)) > 0.50 and sum(len(w) >= 2 for w in arabic_words) < 3:
+        return None
+
+    return s
+
+
+def sanitize_document_for_stylometry(text: str) -> str:
+    """Clean Markdown metadata, headers, and OCR noise lines prior to stylometric analysis."""
+    stripped = _strip_md_metadata(text)
+    clean_lines: List[str] = []
+    for ln in stripped.splitlines():
+        cleaned = sanitize_line(ln, preserve_hemistich_sep=False)
+        if cleaned:
+            clean_lines.append(cleaned)
+    return "\n".join(clean_lines)
+
+
+def detect_input_mode(raw_lines: List[str], sanitized_lines: List[str]) -> str:
+    """Infer whether corpus is 'mixed_prose' or 'poetry_only' from structure and line lengths."""
+    if not sanitized_lines:
+        return "poetry_only"
+    md_headings = sum(1 for ln in raw_lines if re.match(r"^\s*#{1,6}\s+", ln))
+    prose_markers = sum(
+        1 for ln in sanitized_lines
+        if _PROSE_START_RE.match(ln) or re.search(r"[.؛]\s+\S", ln)
+    )
+    word_counts = [len(ARABIC_WORD_RE.findall(ln)) for ln in sanitized_lines]
+    avg_words = sum(word_counts) / len(word_counts)
+    long_line_ratio = sum(1 for wc in word_counts if wc > 18) / len(word_counts)
+    split_ratio = sum(1 for ln in sanitized_lines if split_hemistichs(ln)[2]) / len(sanitized_lines)
+
+    if avg_words > 16.0 or long_line_ratio >= 0.20:
+        return "mixed_prose"
+    if (md_headings >= 2 or prose_markers >= 2) and split_ratio < 0.40:
+        return "mixed_prose"
+    return "poetry_only"
+
+
+def extract_candidate_verses(sanitized_lines: List[str]) -> List[str]:
+    """Poetry Gate: select likely poetic verses/shawahid from sanitized mixed-prose lines."""
+    candidates: List[str] = []
+    cue_window = 0
+
+    for ln in sanitized_lines:
+        had_cue = cue_window > 0
+        has_cue_here = bool(_POETRY_CUE_RE.search(ln))
+
+        text_to_check = ln
+        if has_cue_here:
+            cue_window = 2
+            # Handle inline lead-in like "قال الشاعر: <verse>"
+            m_inline = re.search(r"[:：]\s*(.+)$", ln)
+            if m_inline:
+                after_colon = m_inline.group(1).strip()
+                if len(ARABIC_WORD_RE.findall(after_colon)) >= 4:
+                    text_to_check = after_colon
+                    had_cue = True
+                else:
+                    continue
+            else:
+                continue
+        else:
+            cue_window = max(0, cue_window - 1)
+
+        if _PROSE_START_RE.match(text_to_check):
+            continue
+
+        sadr, ajuz, was_split = split_hemistichs(text_to_check)
+        words = ARABIC_WORD_RE.findall(text_to_check)
+        if not was_split and len(words) > 16:
+            continue
+        # Reject multi-sentence or period-terminated prose when no hemistich split is present
+        if not was_split and (text_to_check.endswith(".") or re.search(r"[.؟!؛]", text_to_check)):
+            continue
+
+        k_s = _kitabah_arudhiyyah(sadr)
+        p_s = _arudhi_to_binary(k_s)
+        if was_split:
+            k_a = _kitabah_arudhiyyah(ajuz)
+            p_a = _arudhi_to_binary(k_a)
+            total_beats = len(p_s) + len(p_a)
+            if 20 <= total_beats <= 60 and 10 <= len(p_s) <= 32 and 10 <= len(p_a) <= 32:
+                _, pair_score = _match_bahr_pair(p_s, p_a)
+                min_pair = 0.58 if had_cue else 0.65
+                if pair_score >= min_pair:
+                    candidates.append(text_to_check)
+                    cue_window = 0
+        else:
+            total_beats = len(p_s)
+            if not (20 <= total_beats <= 56):
+                continue
+            scanned = scan_arabic_verse(text_to_check)
+            if had_cue and 4 <= len(words) <= 16 and scanned["confidence"] >= 0.58:
+                candidates.append(text_to_check)
+                cue_window = 0
+            elif not had_cue and 5 <= len(words) <= 14 and scanned["confidence"] >= 0.72:
+                candidates.append(text_to_check)
+                cue_window = 0
+
+    return candidates
+
+
+def sample_evenly(items: List[str], max_items: int) -> List[str]:
+    """Return evenly distributed items across the sequence when len(items) > max_items."""
+    if max_items <= 0 or len(items) <= max_items:
+        return list(items)
+    if max_items == 1:
+        return [items[0]]
+    step = (len(items) - 1) / (max_items - 1)
+    indices = [round(i * step) for i in range(max_items)]
+    return [items[idx] for idx in indices]
 
 
 def _tokenize_arabic(text: str) -> List[str]:
     clean = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", text)
     return re.findall(r"[\u0621-\u064A]+", clean)
+
+
+def compute_univariate_stylometry(
+    doc_name: str,
+    text: str,
+    function_words: Optional[List[str]] = None,
+    n_mfw: int = 100,
+) -> Dict[str, Any]:
+    """Compute univariate lexical & function-word stylometric profile for a single document."""
+    tokens = _tokenize_arabic(text)
+    total_tokens = len(tokens)
+    counts = Counter(tokens)
+    unique_tokens = len(counts)
+    hapax_count = sum(1 for c in counts.values() if c == 1)
+
+    sentences = [
+        s for s in re.split(r"[.؟!؛\n]+", text or "")
+        if _tokenize_arabic(s)
+    ]
+    sentence_count = len(sentences)
+    avg_sentence_len = round(total_tokens / max(1, sentence_count), 2)
+
+    fw_list = list(dict.fromkeys(function_words or DEFAULT_HURUF_MAANI))
+    fw_entries = [
+        {
+            "word": w,
+            "count": counts[w],
+            "rel_per_1000": round(counts[w] * 1000.0 / max(1, total_tokens), 4),
+        }
+        for w in fw_list
+        if counts[w] > 0
+    ]
+    fw_entries.sort(key=lambda x: (-x["count"], x["word"]))
+
+    top_mfw = [
+        {
+            "word": w,
+            "count": c,
+            "rel_per_1000": round(c * 1000.0 / max(1, total_tokens), 4),
+        }
+        for w, c in counts.most_common(max(10, n_mfw))
+    ]
+
+    return {
+        "document": doc_name,
+        "total_tokens": total_tokens,
+        "unique_tokens": unique_tokens,
+        "type_token_ratio": round(unique_tokens / max(1, total_tokens), 4),
+        "hapax_legomena_count": hapax_count,
+        "hapax_legomena_ratio": round(hapax_count / max(1, total_tokens), 4),
+        "sentence_count": sentence_count,
+        "avg_sentence_length_words": avg_sentence_len,
+        "top_function_words": fw_entries[: max(10, n_mfw)],
+        "top_mfw": top_mfw,
+    }
 
 
 def compute_burrows_delta(
@@ -294,6 +837,57 @@ def compute_burrows_delta(
     }
 
 
+def compute_intra_document_rolling_delta(
+    doc_name: str,
+    text: str,
+    function_words: Optional[List[str]] = None,
+    n_mfw: int = 100,
+    min_words: int = 4000,
+) -> Dict[str, Any]:
+    """Split a long single document into K uniform segments and compute inter-segment Burrows' Delta."""
+    tokens = _tokenize_arabic(text)
+    if len(tokens) < min_words:
+        return {
+            "status": "skipped",
+            "reason": f"Document has {len(tokens)} words; requires >= {min_words} words for intra-document rolling Delta",
+            "total_tokens": len(tokens),
+            "min_words_required": min_words,
+        }
+
+    k = min(10, max(5, len(tokens) // 4000))
+    seg_docs: Dict[str, str] = {}
+    base_size, rem = divmod(len(tokens), k)
+    cursor = 0
+    for i in range(k):
+        size = base_size + (1 if i < rem else 0)
+        seg_toks = tokens[cursor : cursor + size]
+        cursor += size
+        seg_docs[f"{doc_name}__seg_{i + 1:02d}"] = " ".join(seg_toks)
+
+    delta_res = compute_burrows_delta(seg_docs, function_words=function_words, n_mfw=n_mfw)
+    seg_names = delta_res["documents"]
+    dm = delta_res["distance_matrix"]
+    seg_means: Dict[str, float] = {}
+    for seg in seg_names:
+        others = [dm[seg][other] for other in seg_names if other != seg]
+        seg_means[seg] = round(sum(others) / max(1, len(others)), 4)
+
+    most_div_name = max(seg_means, key=lambda s: seg_means[s])
+    return {
+        "status": "computed",
+        "segment_count": k,
+        "words_per_segment": len(tokens) // k,
+        "feature_count": delta_res["feature_count"],
+        "segments": seg_names,
+        "distance_matrix": dm,
+        "segment_mean_delta": seg_means,
+        "most_divergent_segment": {
+            "segment": most_div_name,
+            "mean_delta": seg_means[most_div_name],
+        },
+    }
+
+
 _BYT5_WORKER = r'''
 import json
 import sys
@@ -329,15 +923,24 @@ sys.path.insert(0, cfg["runner_dir"])
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.font_manager import FontProperties
 import numpy as np
 import reporting
 
 analysis = json.loads(Path(cfg["analysis_path"]).read_text(encoding="utf-8"))
 output_dir = Path(cfg["output_dir"])
-has_arudh = bool(analysis.get("arudh"))
-has_stylo = bool(analysis.get("stylometry"))
+cache_dir = Path(cfg["cache_dir"]) if cfg.get("cache_dir") else None
+font_path = reporting.find_arabic_font(cache_dir=cache_dir, allow_download=True)
+fp_kw = {"fontproperties": FontProperties(fname=str(font_path))} if font_path else {}
 
-ncols = 2 if (has_arudh and has_stylo) else 1
+has_arudh = bool(analysis.get("arudh"))
+stylo = analysis.get("stylometry") or {}
+stylo_dm = stylo.get("distance_matrix") or (stylo.get("intra_document_rolling_delta") or {}).get("distance_matrix")
+stylo_names = stylo.get("documents") or (stylo.get("intra_document_rolling_delta") or {}).get("segments") or []
+stylo_fw = (stylo.get("univariate_profile") or {}).get("top_function_words") or []
+has_stylo_plot = bool((stylo_dm and stylo_names) or stylo_fw)
+
+ncols = 2 if (has_arudh and has_stylo_plot) else 1
 fig, axes = plt.subplots(1, ncols, figsize=(6 * ncols, 4.6))
 if ncols == 1:
     axes = [axes]
@@ -351,25 +954,49 @@ if has_arudh:
         labels = [reporting.shape_arabic_text(k) for k in counts.keys()]
         vals = list(counts.values())
         ax.barh(labels, vals, color="#2563eb")
-        ax.set_title(reporting.shape_arabic_text("توزيع البحور العروضية (Meter Distribution)"))
+        ax.set_yticks(range(len(labels)))
+        ax.set_yticklabels(labels, **fp_kw)
+        ax.set_title(reporting.shape_arabic_text("توزيع البحور العروضية (Meter Distribution)"), **fp_kw)
         ax.set_xlabel("Verses")
+    else:
+        ax.text(0.5, 0.5, "No candidate verses detected", ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
 
-if has_stylo:
+if has_stylo_plot:
     ax = axes[ax_idx]
-    dm = analysis["stylometry"]["distance_matrix"]
-    names = analysis["stylometry"]["documents"]
-    mat = np.array([[dm[a][b] for b in names] for a in names], dtype=float)
-    im = ax.imshow(mat, cmap="viridis_r")
-    ax.set_xticks(range(len(names)))
-    ax.set_yticks(range(len(names)))
-    short_names = [reporting.shape_arabic_text(n[:16]) for n in names]
-    ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8)
-    ax.set_yticklabels(short_names, fontsize=8)
-    ax.set_title("Burrows' Delta Distance Matrix")
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    if stylo_dm and stylo_names:
+        mat = np.array([[stylo_dm[a][b] for b in stylo_names] for a in stylo_names], dtype=float)
+        im = ax.imshow(mat, cmap="viridis_r")
+        ax.set_xticks(range(len(stylo_names)))
+        ax.set_yticks(range(len(stylo_names)))
+        short_names = [reporting.shape_arabic_text(n[:16]) for n in stylo_names]
+        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8, **fp_kw)
+        ax.set_yticklabels(short_names, fontsize=8, **fp_kw)
+        title = "Intra-Doc Rolling Burrows' Delta" if stylo.get("mode") == "single_document" else "Burrows' Delta Distance Matrix"
+        ax.set_title(title)
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    elif stylo_fw:
+        top_items = stylo_fw[:12]
+        labels = [reporting.shape_arabic_text(item["word"]) for item in top_items]
+        vals = [item["rel_per_1000"] for item in top_items]
+        ax.barh(labels, vals, color="#0d9488")
+        ax.set_yticks(range(len(labels)))
+        ax.set_yticklabels(labels, **fp_kw)
+        ax.set_title("Top Function Words (per 1,000 tokens)")
+        ax.set_xlabel("Frequency / 1,000 words")
 
 fig.tight_layout()
 reporting.save_preview_chart(fig, output_dir, filename="preview_chart.png")
+
+if cfg.get("render_pdf"):
+    reporting.render_report_pdf(
+        output_dir,
+        title=cfg["pdf_title"],
+        sections=cfg["pdf_sections"],
+        image_paths=[output_dir / "preview_chart.png"] if (output_dir / "preview_chart.png").exists() else [],
+        rtl=True,
+        cache_dir=cache_dir,
+    )
 '''
 
 
@@ -424,6 +1051,13 @@ def run(ctx: Any) -> None:
     if task not in ("arudh", "stylometry", "both"):
         raise ValueError(f"Task tidak valid: '{task}'. Gunakan 'arudh', 'stylometry', atau 'both'.")
 
+    input_mode = str(ctx.params.get("input_mode") or "auto").strip().lower()
+    if input_mode not in _VALID_INPUT_MODES:
+        raise ValueError(f"input_mode tidak valid: '{input_mode}'. Gunakan 'auto', 'poetry_only', atau 'mixed_prose'.")
+
+    max_verses_raw = ctx.params.get("max_verses")
+    max_verses = max(1, int(max_verses_raw)) if max_verses_raw is not None else 500
+
     arudh_model = str(ctx.params.get("arudh_model") or "").strip()
     prompt_prefix = str(ctx.params.get("arudh_prompt_prefix") or "arudh: ")
     poem_lines_param = list(ctx.params.get("poem_lines") or [])
@@ -439,20 +1073,45 @@ def run(ctx: Any) -> None:
     highlights: List[str] = []
 
     if task in ("arudh", "both"):
-        lines = [str(l).strip() for l in poem_lines_param if str(l).strip()]
-        if not lines:
+        raw_lines = [str(l).strip() for l in poem_lines_param if str(l).strip()]
+        from_poem_lines = bool(raw_lines)
+        if not raw_lines:
             for txt in docs.values():
                 for ln in txt.splitlines():
-                    if len(ln.strip()) >= 6:
-                        lines.append(ln.strip())
-        if not lines:
+                    if ln.strip():
+                        raw_lines.append(ln.strip())
+        if not raw_lines:
             raise FileNotFoundError("Tidak ada bait syair ditemukan pada poem_lines maupun drive_input.")
 
-        ctx.report_progress(25, f"Menjalankan taqti' 'arudhi untuk {len(lines)} bait...")
-        scanned = [scan_arabic_verse(ln) for ln in lines[:500]]
+        lines_total = len(raw_lines)
+        sanitized_lines: List[str] = []
+        for ln in raw_lines:
+            cleaned = sanitize_line(ln, preserve_hemistich_sep=True)
+            if cleaned is not None:
+                sanitized_lines.append(cleaned)
+        lines_after_sanitization = len(sanitized_lines)
+
+        if from_poem_lines or input_mode == "poetry_only":
+            effective_mode = "poetry_only"
+        elif input_mode == "mixed_prose":
+            effective_mode = "mixed_prose"
+        else:
+            effective_mode = detect_input_mode(raw_lines, sanitized_lines)
+
+        if effective_mode == "mixed_prose":
+            candidate_verses = extract_candidate_verses(sanitized_lines)
+        else:
+            candidate_verses = sanitized_lines
+
+        candidate_count = len(candidate_verses)
+        sampling_applied = candidate_count > max_verses
+        selected_verses = sample_evenly(candidate_verses, max_verses)
+
+        ctx.report_progress(25, f"Menjalankan taqti' 'arudhi untuk {len(selected_verses)} bait (mode={effective_mode})...")
+        scanned = [scan_arabic_verse(ln) for ln in selected_verses]
         backend_used = "deterministic_khalil_16bahr"
 
-        if arudh_model:
+        if arudh_model and scanned:
             ref_kind, ref_target = resolve_arudh_model_ref(arudh_model)
             model_path = ref_target
             with tempfile.TemporaryDirectory() as td:
@@ -498,22 +1157,39 @@ def run(ctx: Any) -> None:
                 backend_used = f"byt5:{arudh_model}"
 
         bahr_counts = Counter(v["bahr"] for v in scanned)
-        dominant_bahr, dom_count = bahr_counts.most_common(1)[0]
+        if bahr_counts:
+            dominant_bahr, dom_count = bahr_counts.most_common(1)[0]
+        else:
+            dominant_bahr, dom_count = ("غير محدد", 0)
+
         analysis["arudh"] = {
             "backend": backend_used,
+            "input_mode_requested": input_mode,
+            "input_mode_effective": effective_mode,
+            "lines_total": lines_total,
+            "lines_after_sanitization": lines_after_sanitization,
+            "candidate_verses_detected": candidate_count,
+            "verses_scanned": len(scanned),
+            "sampling_applied": sampling_applied,
             "verse_count": len(scanned),
             "dominant_bahr": dominant_bahr,
             "bahr_counts": dict(bahr_counts),
             "verses": scanned,
         }
         highlights.append(
-            f"'Arudh ({backend_used}): {len(scanned)} verses scanned; dominant meter = `{dominant_bahr}` ({dom_count}/{len(scanned)})."
+            f"'Arudh ({backend_used}, mode={effective_mode}): {len(scanned)}/{candidate_count} candidate verses scanned "
+            f"(from {lines_after_sanitization}/{lines_total} sanitized lines); dominant meter = `{dominant_bahr}` ({dom_count}/{len(scanned)})."
         )
 
+    stylometry_mode = "none"
     if task in ("stylometry", "both"):
-        if len(docs) >= 2:
-            ctx.report_progress(60, f"Menghitung Burrows' Delta & huruf ma'ani pada {len(docs)} dokumen...")
-            stylo = compute_burrows_delta(docs, function_words=function_words, n_mfw=n_mfw)
+        clean_docs = {name: sanitize_document_for_stylometry(txt) for name, txt in docs.items()}
+        if len(clean_docs) >= 2:
+            stylometry_mode = "multi_document"
+            ctx.report_progress(60, f"Menghitung Burrows' Delta & huruf ma'ani pada {len(clean_docs)} dokumen...")
+            stylo = compute_burrows_delta(clean_docs, function_words=function_words, n_mfw=n_mfw)
+            stylo["mode"] = "multi_document"
+            stylo["cross_document_delta"] = {"status": "computed"}
             if target_doc and target_doc in stylo["distance_matrix"]:
                 ranking = sorted(
                     (
@@ -530,29 +1206,130 @@ def run(ctx: Any) -> None:
                     )
             else:
                 highlights.append(
-                    f"Stylometry computed across {len(docs)} documents using {stylo['feature_count']} features."
+                    f"Stylometry computed across {len(clean_docs)} documents using {stylo['feature_count']} features."
                 )
             analysis["stylometry"] = stylo
-        elif task == "stylometry":
-            raise ValueError("Task 'stylometry' memerlukan minimal 2 file teks pada drive_input.")
+        elif len(clean_docs) == 1:
+            stylometry_mode = "single_document"
+            doc_name, doc_text = next(iter(clean_docs.items()))
+            ctx.report_progress(60, f"Menjalankan Single-Document Stylometry Profile & Rolling Delta pada `{doc_name}`...")
+            uni = compute_univariate_stylometry(doc_name, doc_text, function_words=function_words, n_mfw=n_mfw)
+            rolling = compute_intra_document_rolling_delta(doc_name, doc_text, function_words=function_words, n_mfw=n_mfw)
+            cross_skipped = {
+                "status": "skipped",
+                "reason": "Requires >= 2 documents for inter-document Z-score standard deviation",
+            }
+            analysis["stylometry"] = {
+                "mode": "single_document",
+                "documents": [doc_name],
+                "cross_document_delta": cross_skipped,
+                "univariate_profile": uni,
+                "intra_document_rolling_delta": rolling,
+            }
+            top_fw_str = ", ".join(f"{f['word']} ({f['count']})" for f in uni["top_function_words"][:5]) or "(none)"
+            highlights.append(
+                f"Stylometry (single-document fallback for `{doc_name}`): cross-document Delta skipped "
+                f"({cross_skipped['reason']}). Tokens={uni['total_tokens']:,}, TTR={uni['type_token_ratio']}, "
+                f"Hapax={uni['hapax_legomena_ratio']}, AvgSentence={uni['avg_sentence_length_words']} words; "
+                f"top huruf ma'ani: {top_fw_str}."
+            )
+            if rolling["status"] == "computed":
+                mdiv = rolling["most_divergent_segment"]
+                highlights.append(
+                    f"Intra-document rolling Burrows' Delta computed across {rolling['segment_count']} segments "
+                    f"({rolling['feature_count']} features); most divergent = `{mdiv['segment']}` (mean Delta = {mdiv['mean_delta']})."
+                )
+            else:
+                highlights.append(f"Intra-document rolling Burrows' Delta skipped: {rolling['reason']}.")
+        else:
+            if task == "stylometry":
+                raise FileNotFoundError("Tidak ada dokumen ditemukan pada drive_input untuk analisis stylometry.")
+            if poem_lines_param:
+                stylometry_mode = "single_document"
+                joined = "\n".join(str(l).strip() for l in poem_lines_param if str(l).strip())
+                uni = compute_univariate_stylometry("poem_lines", joined, function_words=function_words, n_mfw=n_mfw)
+                rolling = compute_intra_document_rolling_delta("poem_lines", joined, function_words=function_words, n_mfw=n_mfw)
+                analysis["stylometry"] = {
+                    "mode": "single_document",
+                    "documents": ["poem_lines"],
+                    "cross_document_delta": {
+                        "status": "skipped",
+                        "reason": "Requires >= 2 documents for inter-document Z-score standard deviation",
+                    },
+                    "univariate_profile": uni,
+                    "intra_document_rolling_delta": rolling,
+                }
+                highlights.append(
+                    f"Stylometry (single-document fallback on `poem_lines`): cross-document Delta skipped; "
+                    f"Tokens={uni['total_tokens']:,}, TTR={uni['type_token_ratio']}."
+                )
+            else:
+                stylometry_mode = "skipped"
+                analysis["stylometry"] = {
+                    "mode": "skipped",
+                    "documents": [],
+                    "cross_document_delta": {"status": "skipped", "reason": "No documents loaded"},
+                }
 
     analysis_path = ctx.output_dir / "analysis.json"
     analysis_path.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Render preview_chart.png with connected Arabic RTL labels (via uv venv when running on Colab with DriveIO)
+    sections = [("Key Findings", "\n".join(highlights))]
+    if "arudh" in analysis:
+        sample_v = [
+            f"- {v['bahr']} ({v['confidence']}): {v['original'][:90]} -> {v['pattern']}"
+            for v in analysis["arudh"]["verses"][:12]
+        ]
+        sections.append(("'Arudh Scansion Sample", "\n".join(sample_v) or "(No candidate verses detected)"))
+    if "stylometry" in analysis:
+        st = analysis["stylometry"]
+        if st.get("target_ranking"):
+            rank_lines = [
+                f"- {r['document']}: Delta = {r['delta']}"
+                for r in st["target_ranking"][:10]
+            ]
+            sections.append(("Authorship Ranking (Burrows' Delta)", "\n".join(rank_lines)))
+        elif st.get("univariate_profile"):
+            uni = st["univariate_profile"]
+            prof_lines = [
+                f"- Mode: single_document (cross-document Delta skipped: {st['cross_document_delta']['reason']})",
+                f"- Tokens: {uni['total_tokens']:,} | Unique: {uni['unique_tokens']:,} | TTR: {uni['type_token_ratio']} | Hapax: {uni['hapax_legomena_ratio']}",
+                f"- Sentences: {uni['sentence_count']:,} | Avg length: {uni['avg_sentence_length_words']} words",
+            ]
+            for fw in uni.get("top_function_words", [])[:15]:
+                prof_lines.append(f"- {fw['word']}: {fw['count']} ({fw['rel_per_1000']} per 1,000)")
+            rolling = st.get("intra_document_rolling_delta") or {}
+            if rolling.get("status") == "computed":
+                mdiv = rolling["most_divergent_segment"]
+                prof_lines.append(
+                    f"- Rolling Delta ({rolling['segment_count']} segments): most divergent = {mdiv['segment']} (mean Delta = {mdiv['mean_delta']})"
+                )
+            sections.append(("Stylometry Profile (Single-Document Fallback)", "\n".join(prof_lines)))
+
+    # Render preview_chart.png (and report.pdf in venv when running on Colab with DriveIO)
     chart_path: Optional[Path] = None
     plot_py_bin = os.sys.executable
+    use_venv_pdf = False
     if ctx.drive_io is not None:
         try:
             constraints = Path("/tmp/colab_hub/recipes/constraints/lab_arudh_stylometry.txt")
             plot_py_bin = str(
                 ensure_recipe_venv(
                     "lab_arudh_stylometry",
-                    packages=["matplotlib", "numpy", "scikit-learn", "arabic-reshaper", "python-bidi"],
+                    packages=[
+                        "matplotlib",
+                        "numpy",
+                        "scikit-learn",
+                        "arabic-reshaper",
+                        "python-bidi",
+                        "fpdf2",
+                        "uharfbuzz",
+                    ],
                     constraints_path=constraints if constraints.exists() else None,
                     system_site_packages=True,
                 )
             )
+            use_venv_pdf = True
         except Exception:
             plot_py_bin = os.sys.executable
 
@@ -567,7 +1344,12 @@ def run(ctx: Any) -> None:
                         "runner_dir": str(Path(__file__).resolve().parents[1] / "runner"),
                         "analysis_path": str(analysis_path),
                         "output_dir": str(ctx.output_dir),
-                    }
+                        "cache_dir": str(ctx.cache_dir) if getattr(ctx, "cache_dir", None) else "",
+                        "render_pdf": use_venv_pdf,
+                        "pdf_title": "Meja C — Arabic 'Arudh & Stylometry Report",
+                        "pdf_sections": sections,
+                    },
+                    ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
@@ -581,35 +1363,25 @@ def run(ctx: Any) -> None:
     except Exception:
         pass
 
-    sections = [("Key Findings", "\n".join(highlights))]
-    if "arudh" in analysis:
-        sample_v = [
-            f"- {v['bahr']} ({v['confidence']}): {v['original'][:90]} -> {v['pattern']}"
-            for v in analysis["arudh"]["verses"][:12]
-        ]
-        sections.append(("'Arudh Scansion Sample", "\n".join(sample_v)))
-    if "stylometry" in analysis and analysis["stylometry"].get("target_ranking"):
-        rank_lines = [
-            f"- {r['document']}: Delta = {r['delta']}"
-            for r in analysis["stylometry"]["target_ranking"][:10]
-        ]
-        sections.append(("Authorship Ranking (Burrows' Delta)", "\n".join(rank_lines)))
-
-    render_report_pdf(
-        ctx.output_dir,
-        title="Meja C — Arabic 'Arudh & Stylometry Report",
-        sections=sections,
-        image_paths=[chart_path] if chart_path else [],
-        rtl=True,
-    )
+    if not (ctx.output_dir / "report.pdf").exists():
+        render_report_pdf(
+            ctx.output_dir,
+            title="Meja C — Arabic 'Arudh & Stylometry Report",
+            sections=sections,
+            image_paths=[chart_path] if chart_path else [],
+            rtl=True,
+            cache_dir=getattr(ctx, "cache_dir", None),
+        )
 
     write_summary_markdown(
         ctx.output_dir,
         title="Meja C — 'Arudh Prosody & Authorship Stylometry",
         metadata={
             "task": task,
+            "input_mode": input_mode,
             "arudh_model": arudh_model or "deterministic_khalil_16bahr",
             "documents_loaded": len(docs),
+            "stylometry_mode": stylometry_mode,
             "target_doc": target_doc or "(none)",
         },
         highlights=highlights or ["Analisis Meja C selesai."],

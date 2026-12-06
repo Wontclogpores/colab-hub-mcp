@@ -270,6 +270,8 @@ export const RECIPES: readonly RecipeDefinition[] = [
       "Meja C ('Arudh & Forensik): Classical 16-bahr Arabic scansion & Burrows' Delta stylometry (runs fast on CPU; use t4/l4 only when passing neural ByT5 arudh_model).",
     params_schema: {
       task: "'arudh' | 'stylometry' | 'both' (default 'both')",
+      input_mode: "'auto' | 'poetry_only' | 'mixed_prose' (default 'auto')",
+      max_verses: "number (default 500, applied after sanitization & poetry gate with even sampling)",
       arudh_model: "string (optional 'drive:<name>', 'models/<name>', or HF repo ID)",
       arudh_prompt_prefix: "string (default 'arudh: ')",
       needs_hf_token: "boolean (default false, for private/gated HF models)",

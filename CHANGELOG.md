@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.1.1] — 2026-12-06 (Meja C `'Arudh` & Stylometry Hardening + Arabic Unicode PDF)
+
+### Added
+- **Arabic Unicode PDF Rendering (`runner/reporting.py`, `recipes/constraints/lab_arudh_stylometry.txt`):**
+  - Added `find_arabic_font` (local/system *Amiri* / *Noto Naskh Arabic* discovery with auto-fetch fallback & caching) and `_render_pdf_fpdf2` using `fpdf2 >= 2.7.9` + `uharfbuzz` RTL/LTR per-line shaping, preserving `/ToUnicode` mappings so Arabic strings (`"الطويل"`, `"وأبيض"`) extract cleanly from `report.pdf`.
+  - Updated Matplotlib `PdfPages` fallback with `pdf.fonttype = 42` and explicit `FontProperties`.
+- **Single-Document Stylometry & Intra-Document Rolling Delta (`recipes/lab_arudh_stylometry.py`):**
+  - Always emits `"stylometry"` in `analysis.json` whenever `task in ("stylometry", "both")`.
+  - Added `compute_univariate_stylometry` (top-*huruf ma'ani* & MFW with absolute + per-1,000-word frequencies, token count, TTR, *hapax legomena* ratio, and average sentence length) and `compute_intra_document_rolling_delta` (5–10 uniform segments for documents $\ge 4,000$ words) when `documents_loaded == 1`, with explicit single-doc fallback reporting in `SUMMARY_FOR_GEMINI.md` and `report.pdf`.
+- **OCR/Markdown Sanitizer, Poetry Gate & Post-Gate Even Sampling (`recipes/lab_arudh_stylometry.py`, `src/recipes/registry.ts`):**
+  - Added `input_mode` (`'auto' | 'poetry_only' | 'mixed_prose'`) and `max_verses` (default `500`, applied *after* sanitization & Poetry Gate via `sample_evenly`).
+  - Added `sanitize_line`, `sanitize_document_for_stylometry`, `detect_input_mode`, and `extract_candidate_verses` to strip Markdown headings, technical metadata, bidi controls, OCR noise (`0 0 7 : 0 0 3 ال ١`, standalone `٠`), and prose paragraphs before scansion.
+- **Regression Test Suite (`tests/python/test_lab_arudh_stylometry_regression.py`):**
+  - Added 14 golden-case and end-to-end regression tests covering all 5 defect groups and `pypdf` Arabic text extraction from `report.pdf`.
+
+### Fixed
+- **Classical `'Arudh` Phonological Engine (`recipes/lab_arudh_stylometry.py`):**
+  - Excluded non-*al-ta'rif* words (`الى`, `إلى`, `الا`, `إلا`, `الله`, `اللهم`, `الوان`, etc.) from hamzah-washl reduction; fixed *ism maushul* (`الذي`, `التي`, `الذين`) to geminate *lam* (`أَلْلَذِي` / `لْلَذِي`); fixed *tanwin manshub* (`اً` $\rightarrow$ `َنْ`, `ةً` $\rightarrow$ `تَنْ`, `ءً` $\rightarrow$ `ءَنْ`) to delete orthographic alif; enforced `assert not pattern.startswith("0")` (*la yubda'u bi-sakin*); restricted `_extract_rawi` to pure Arabic letters `[\u0621-\u063A\u0641-\u064A]` with *ithlaq* stripping; and hardened `split_hemistichs` against false OCR `|` splits inside prose.
+- **Confidence Calibration & Dual-Hemistich Scoring (`recipes/lab_arudh_stylometry.py`):**
+  - Added `CLASSICAL_BUHUR_TEMPLATES` with standard *zihafat*/*ilal* variants, dual-hemistich scoring (`_match_bahr_pair`), dynamic midpoint inference (`midpoint_inferred`), unvocalized/OCR-noise penalties, `vocalized_ratio`, and `evaluation_mode`.
+
+---
+
 ## [1.1.0] — 2026-12-02 (Hardening Batch A & B + Logic Stress Suite)
 
 ### Added
