@@ -115,5 +115,97 @@ class TestDriveRecursiveDownload(unittest.TestCase):
         self.assertTrue((dest / ".colab_hub" / "manifest.json").exists())
 
 
+class TestObsidianIngest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_sanitize_obsidian_slug_strips_illegal_chars_and_preserves_arabic(self):
+        from obsidian_ingest import sanitize_obsidian_slug
+
+        slug = sanitize_obsidian_slug('كتاب: الفقه [ج1/ص2]? *"باب#^|')
+        for bad in ('/', '\\', ':', '*', '?', '"', '<', '>', '|', '^', '#', '[', ']'):
+            self.assertNotIn(bad, slug)
+        self.assertIn("كتاب", slug)
+        self.assertIn("الفقه", slug)
+
+    def test_ingest_mixed_sources_shamela_ocr_openiti_txt(self):
+        from obsidian_ingest import ingest_sources
+
+        src1 = self.tmp_path / "src_shamela"
+        src1.mkdir()
+        (src1 / "corpus.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "book_id": "101",
+                            "title": "الرسالة",
+                            "author": "الشافعي",
+                            "juz": 1,
+                            "page": 5,
+                            "text": "باب بيان الفرائض في كتاب الله.",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "book_id": "102",
+                            "title": "الموافقات",
+                            "author": "الشاطبي",
+                            "juz": 2,
+                            "page": 10,
+                            "text": "المقاصد الشرعية في التكليف.",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        src2 = self.tmp_path / "src_ocr"
+        src2.mkdir()
+        (src2 / "SUMMARY_FOR_GEMINI.md").write_text("# Ignore me", encoding="utf-8")
+        (src2 / "kitab_ocr.md").write_text(
+            "---\ntitle: \"Kitab OCR\"\nauthor: \"Imam X\"\n---\n\n## Bab Pertama\nIsi bab pertama.\n\n## Bab Kedua\nIsi bab kedua.\n",
+            encoding="utf-8",
+        )
+
+        src3 = self.tmp_path / "src_openiti"
+        src3.mkdir()
+        (src3 / "0310Tabari.Tarikh-ara1").write_text(
+            "######OpenITI#\n#META# 000.BookTitle :: Tarikh al-Tabari\n#META# 000.Author :: al-Tabari\n#META#Header#End#\n"
+            "### | ذكر ابتداء الخلق\nقال أبو جعفر الطبري PageV01P001.\n"
+            "### | ذكر آدم\nوخلق الله آدم PageV01P015.\n",
+            encoding="utf-8",
+        )
+
+        src4 = self.tmp_path / "src_txt"
+        src4.mkdir()
+        para = "Paragraf panjang untuk uji pemecahan otomatis. " * 20
+        (src4 / "notes.txt").write_text(f"{para}\n\n{para}\n\n{para}", encoding="utf-8")
+
+        books = ingest_sources([src1, src2, src3, src4], split_strategy="auto", max_section_chars=1200)
+        self.assertEqual(len(books), 5)
+        titles = {b.book_title for b in books}
+        self.assertIn("الرسالة", titles)
+        self.assertIn("الموافقات", titles)
+        self.assertIn("Kitab OCR", titles)
+        self.assertIn("Tarikh al-Tabari", titles)
+        self.assertNotIn("Ignore me", titles)
+
+        risalah = next(b for b in books if b.book_title == "الرسالة")
+        self.assertTrue(any("[ج 1 / ص 5]" in c for s in risalah.sections for c in s.citations))
+
+        notes_book = next(b for b in books if b.book_slug.startswith("notes"))
+        self.assertGreaterEqual(len(notes_book.sections), 2)
+        for sec in notes_book.sections:
+            self.assertLessEqual(len(sec.text), 1300)
+
+
 if __name__ == "__main__":
     unittest.main()
