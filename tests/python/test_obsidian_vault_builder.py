@@ -493,5 +493,151 @@ class TestObsidianRender(unittest.TestCase):
             load_existing_vault_for_update(empty)
 
 
+class TestObsidianVaultBuilderRecipe(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_ctx(self, params: Dict[str, Any]):
+        from types import SimpleNamespace
+
+        input_dir = self.tmp_path / "input"
+        output_dir = self.tmp_path / "output"
+        cache_dir = self.tmp_path / "cache"
+        for d in (input_dir, output_dir, cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        saved_cp: Dict[str, Any] = {}
+        progress: List[Any] = []
+
+        def save_cp(data):
+            saved_cp.clear()
+            saved_cp.update(data)
+
+        def rep(pct, msg, level="info"):
+            progress.append((pct, msg, level))
+
+        drive_io = SimpleNamespace(
+            drive_folder_ids={"root": "r", "outputs": "o", "cache": "ca", "corpora": "co"},
+            resolve_and_download_input=MagicMock(),
+            download_folder_recursive=MagicMock(),
+            sync_cache_bundle=MagicMock(),
+        )
+        ctx = SimpleNamespace(
+            job_id="job_obs_test",
+            recipe="obsidian_vault_builder",
+            params=params,
+            input_dir=input_dir,
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            drive_io=drive_io,
+            tokens={},
+            checkpoint={},
+            cache_hf_to_drive=False,
+            save_checkpoint=save_cp,
+            report_progress=rep,
+        )
+        return ctx, saved_cp, progress
+
+    def test_run_new_vault_end_to_end_with_multiple_inputs(self):
+        import numpy as np
+        from unittest.mock import patch
+        import obsidian_vault_builder
+
+        ctx, saved_cp, _ = self._make_ctx(
+            {
+                "vault_name": "Fiqh_Vault",
+                "mode": "new",
+                "additional_drive_inputs": ["outputs/extra_book"],
+                "top_k_links": 3,
+                "min_similarity": 0.5,
+                "export_zip": True,
+                "rtl": True,
+            }
+        )
+        (ctx.input_dir / "book_a.md").write_text("# Kitab A\n\n## Bab 1\nTeks pertama tentang ushul fiqh.\n", encoding="utf-8")
+
+        def fake_extra_dl(ref: str, dst: Path):
+            dst.mkdir(parents=True, exist_ok=True)
+            f = dst / "book_b.md"
+            f.write_text("# Kitab B\n\n## Pasal 1\nTeks kedua tentang ushul fiqh.\n", encoding="utf-8")
+            return [f]
+
+        ctx.drive_io.resolve_and_download_input.side_effect = fake_extra_dl
+
+        def fake_embed(texts: List[str]):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+        with patch("obsidian_vault_builder._build_embed_fn", return_value=fake_embed):
+            obsidian_vault_builder.run(ctx)
+
+        vault_out = ctx.output_dir / "Fiqh_Vault"
+        self.assertTrue((vault_out / "00_Peta_Utama.md").exists())
+        self.assertTrue((vault_out / "00_Peta_Visual.canvas").exists())
+        self.assertTrue((ctx.output_dir / "Fiqh_Vault.zip").exists())
+        self.assertTrue((ctx.output_dir / "SUMMARY_FOR_GEMINI.md").exists())
+        self.assertLessEqual((ctx.output_dir / "SUMMARY_FOR_GEMINI.md").stat().st_size, 65_536)
+        self.assertTrue((ctx.output_dir / "preview_chart.png").exists())
+        self.assertLessEqual((ctx.output_dir / "preview_chart.png").stat().st_size, 1_500_000)
+        self.assertEqual(saved_cp.get("book_count"), 2)
+
+    def test_run_update_mode_downloads_existing_vault_and_merges(self):
+        import numpy as np
+        from unittest.mock import patch
+        import obsidian_vault_builder
+
+        ctx, saved_cp, _ = self._make_ctx(
+            {
+                "vault_name": "Fiqh_Vault_V2",
+                "mode": "update",
+                "existing_vault_drive_id": "fld_old_vault",
+                "export_zip": False,
+            }
+        )
+        (ctx.input_dir / "book_new.md").write_text("# Kitab Baru\n\n## Bab Baru\nPembahasan baru.\n", encoding="utf-8")
+
+        def fake_existing_dl(ref: str, dst: Path, max_files: int = 5000):
+            (dst / "01_Buku" / "kitab_lama").mkdir(parents=True, exist_ok=True)
+            (dst / "03_Catatan_Saya").mkdir(parents=True, exist_ok=True)
+            old_note = dst / "01_Buku" / "kitab_lama" / "kitab_lama_01_Bab_Lama.md"
+            old_note.write_text(
+                '---\ngenerated_by: "colab-hub"\nbook_slug: "kitab_lama"\nbook_title: "Kitab Lama"\nsection_index: 1\nsection_title: "Bab Lama"\nsource_hash: "oldsha"\n---\n\n# Bab Lama\n\nIsi kitab lama.\n',
+                encoding="utf-8",
+            )
+            user_note = dst / "03_Catatan_Saya" / "catatan.md"
+            user_note.write_text("Catatan penting saya.", encoding="utf-8")
+            return [old_note, user_note]
+
+        ctx.drive_io.download_folder_recursive.side_effect = fake_existing_dl
+
+        def fake_embed(texts: List[str]):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+        with patch("obsidian_vault_builder._build_embed_fn", return_value=fake_embed):
+            obsidian_vault_builder.run(ctx)
+
+        vault_out = ctx.output_dir / "Fiqh_Vault_V2"
+        self.assertEqual(saved_cp.get("book_count"), 2)
+        self.assertEqual((vault_out / "03_Catatan_Saya" / "catatan.md").read_text(encoding="utf-8"), "Catatan penting saya.")
+        self.assertFalse((ctx.output_dir / "Fiqh_Vault_V2.zip").exists())
+
+    def test_run_update_mode_fails_fast_on_empty_existing_vault(self):
+        import obsidian_vault_builder
+
+        ctx, _, _ = self._make_ctx(
+            {
+                "mode": "update",
+                "existing_vault_drive_id": "fld_empty",
+            }
+        )
+        ctx.drive_io.download_folder_recursive.side_effect = lambda ref, dst, max_files=5000: (
+            dst.mkdir(parents=True, exist_ok=True) or []
+        )
+        with self.assertRaises(ValueError):
+            obsidian_vault_builder.run(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()
