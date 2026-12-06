@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -40,6 +41,17 @@ def _safe_local_name(raw_name: str, fallback: str) -> str:
         cleaned = cleaned.replace("..", "_")
     cleaned = cleaned.strip(". ")
     if not cleaned or not cleaned.strip("_"):
+        return fallback
+    return cleaned[:180]
+
+
+def _safe_vault_entry_name(raw_name: str, fallback: str) -> str:
+    """Path-traversal-safe Drive entry name that preserves legitimate leading-dot folders like .obsidian."""
+    cleaned = (raw_name or "").replace("/", "_").replace("\\", "_").replace("\x00", "").strip()
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.rstrip(". ")
+    if cleaned in ("", ".", "..") or not cleaned.strip("._"):
         return fallback
     return cleaned[:180]
 
@@ -394,6 +406,95 @@ class DriveIO:
         else:
             safe_target = _safe_local_name(str(target_meta.get("name", "")), str(target_meta["id"]))
             downloaded.append(self.download_file(target_meta["id"], input_dir / safe_target))
+        return downloaded
+
+    def _list_all_children(self, folder_id: str) -> List[Dict[str, Any]]:
+        """List all non-trashed children of a Drive folder across all nextPageToken pages."""
+        items: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+        while True:
+            url = (
+                f"{self.drive_api_base}/files?q={q}"
+                f"&pageSize=100"
+                f"&fields=nextPageToken,files(id,name,mimeType,size)"
+            )
+            if page_token:
+                url += f"&pageToken={urllib.parse.quote(page_token)}"
+            status, _, body = self._drive_request("GET", url)
+            if status != 200:
+                raise RuntimeError(f"Drive list_all_children HTTP {status}: {body[:200]!r}")
+            payload = json.loads(body.decode("utf-8"))
+            items.extend(payload.get("files", []))
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return items
+
+    def download_folder_recursive(
+        self,
+        folder_ref: str,
+        dest_dir: Path,
+        max_files: int = 5000,
+    ) -> List[Path]:
+        """Recursively download a Drive folder (ID, URL, or relative path) at arbitrary depth with pagination."""
+        raw = folder_ref.strip()
+        if not raw:
+            raise ValueError("folder_ref tidak boleh kosong.")
+
+        # Extract folder ID if a drive.google.com URL is provided
+        m_url = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
+        if m_url:
+            raw = m_url.group(1)
+
+        known_areas = ("inbox", "outputs", "cache", "corpora", "models", "custom_modules")
+        parts = [p for p in raw.strip("/").split("/") if p]
+        target_meta: Optional[Dict[str, Any]] = None
+        if len(parts) >= 1 and parts[0] in known_areas:
+            cur_parent = self.drive_folder_ids[parts[0]]
+            if len(parts) == 1:
+                target_meta = {
+                    "id": cur_parent,
+                    "name": parts[0],
+                    "mimeType": "application/vnd.google-apps.folder",
+                }
+            else:
+                for seg in parts[1:]:
+                    matches = self.list_files(cur_parent, name_equals=seg, page_size=1)
+                    if not matches:
+                        raise FileNotFoundError(f"Folder Drive tidak ditemukan: {folder_ref}")
+                    target_meta = matches[0]
+                    cur_parent = target_meta["id"]
+        else:
+            target_meta = self.get_file_meta(raw)
+            if not target_meta or target_meta.get("trashed"):
+                raise FileNotFoundError(f"Folder Drive ID '{folder_ref}' tidak ditemukan.")
+
+        assert target_meta is not None
+        if target_meta.get("mimeType") != "application/vnd.google-apps.folder":
+            raise ValueError(f"Target '{folder_ref}' bukan folder Drive (mimeType={target_meta.get('mimeType')}).")
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        downloaded: List[Path] = []
+        queue: List[Tuple[str, Path]] = [(str(target_meta["id"]), dest_dir)]
+        visited_folders: set[str] = set()
+
+        while queue and len(downloaded) < max_files:
+            fid, cur_dir = queue.pop(0)
+            if fid in visited_folders:
+                continue
+            visited_folders.add(fid)
+            for child in self._list_all_children(fid):
+                if len(downloaded) >= max_files:
+                    break
+                cmime = str(child.get("mimeType", ""))
+                cname = _safe_vault_entry_name(str(child.get("name", "")), str(child["id"]))
+                if cmime == "application/vnd.google-apps.folder":
+                    queue.append((str(child["id"]), cur_dir / cname))
+                elif cmime.startswith("application/vnd.google-apps."):
+                    continue
+                else:
+                    downloaded.append(self.download_file(str(child["id"]), cur_dir / cname))
         return downloaded
 
     # ------------------------------------------------------------------
