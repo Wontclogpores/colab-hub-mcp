@@ -30,9 +30,9 @@ flowchart TB
         TG["Telegram Control Center\nKartu Job Live · /menu Terpisah\nInbox Quick Run · Stop All GPUs"]
     end
 
-    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~78 KiB gzip)"]
-        Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
-        DO["JobOrchestratorDO (SQLite Singleton)\n8 Tabel · recomputeNextAlarm() Deterministik\nMaks 1 Provision/Tick · Token Broker (503/401)"]
+    subgraph CP["Rumah 1: Cloudflare Worker Free Plan ($0/bln, ~79 KiB gzip)"]
+        Router["Edge Router (src/router.ts)\nEdge Auth · Stateless list_capabilities · DO RPC"]
+        DO["JobOrchestratorDO (SQLite Singleton)\nPartial Index · Schema Guard · Batched recomputeNextAlarm()\nMaks 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
     end
 
@@ -109,7 +109,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 96 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 103 test Vitest + dry-run)
 npm ci
 npm run check
 

@@ -1,11 +1,20 @@
 import type { Env } from "./types";
 import { timingSafeEqualStr } from "./utils/crypto";
 import { handleMcpRequest, type McpToolExecutor } from "./mcp/handler";
+import { listCapabilities } from "./recipes/registry";
 import type { McpToolResult } from "./do/orchestrator";
 
-function getOwnerStub(env: Env): DurableObjectStub {
+interface OrchestratorRpcStub extends DurableObjectStub {
+  callMcpTool?: (
+    name: string,
+    args: Record<string, unknown>,
+    origin?: string
+  ) => Promise<McpToolResult>;
+}
+
+function getOwnerStub(env: Env): OrchestratorRpcStub {
   const id = env.ORCHESTRATOR.idFromName("owner");
-  return env.ORCHESTRATOR.get(id);
+  return env.ORCHESTRATOR.get(id) as OrchestratorRpcStub;
 }
 
 async function verifyAdminBearer(req: Request, env: Env): Promise<boolean> {
@@ -39,9 +48,18 @@ export async function handleWorkerFetch(request: Request, env: Env): Promise<Res
         });
       }
     }
-    const stub = getOwnerStub(env);
     const executor: McpToolExecutor = {
       async callMcpTool(name, args): Promise<McpToolResult> {
+        // Pure static metadata — serve directly from stateless Worker without waking DO
+        if (name === "list_capabilities") {
+          const zone = typeof args.zone === "string" ? args.zone : undefined;
+          const recipe = typeof args.recipe === "string" ? args.recipe : undefined;
+          return { isError: false, data: listCapabilities(zone, recipe) };
+        }
+        const stub = getOwnerStub(env);
+        if (typeof stub.callMcpTool === "function") {
+          return stub.callMcpTool(name, args, url.origin);
+        }
         const res = await stub.fetch(`${url.origin}/internal/mcp-tool`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -80,12 +98,36 @@ export async function handleWorkerFetch(request: Request, env: Env): Promise<Res
     return getOwnerStub(env).fetch(request);
   }
 
-  // Forward Telegram webhook, OAuth start/callback, and Colab job hooks directly to the owner DO
+  // Verify Telegram webhook secret at the edge before waking the DO
+  if (url.pathname === "/api/telegram/webhook") {
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+    const secretHdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
+    if (!secretHdr || !(await timingSafeEqualStr(secretHdr, env.TELEGRAM_WEBHOOK_SECRET))) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    return getOwnerStub(env).fetch(request);
+  }
+
+  // Reject missing X-Job-Secret or non-POST Colab hooks at the edge before waking the DO
+  if (/^\/api\/jobs\/[^/]+\/(?:webhook|tokens)$/.test(url.pathname)) {
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+    if (!request.headers.get("X-Job-Secret")) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return getOwnerStub(env).fetch(request);
+  }
+
+  // Forward OAuth start/callback to the owner DO
   if (
-    url.pathname === "/api/telegram/webhook" ||
     url.pathname === "/auth/google" ||
-    url.pathname === "/auth/google/callback" ||
-    /^\/api\/jobs\/[^/]+\/(?:webhook|tokens)$/.test(url.pathname)
+    url.pathname === "/auth/google/callback"
   ) {
     return getOwnerStub(env).fetch(request);
   }

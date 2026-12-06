@@ -337,57 +337,59 @@ async function renderMainMenu(
     `• Google OAuth: ${authTxt}`,
   ];
 
-  const gpuControlRow: InlineButton[] = [];
-  if (liveGpu && liveGpu.locked === 1) {
-    const relTok = createTgAction(deps.sql, {
-      action_type: "release_runtime_confirm",
-      payload: { runtime_name: liveGpu.runtime_name },
-      one_time: true,
-      ttl_ms: 86_400_000,
-      nowMs,
-    });
-    gpuControlRow.push({ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${relTok}` });
-    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Status Kunci GPU", "lock_gpu", nowMs));
-  } else if (liveGpu) {
-    gpuControlRow.push(makeNavBtn(deps.sql, `🔒 Kunci ${gpuButtonLabel(liveGpu.gpu_profile)}`, "lock_gpu", nowMs));
-    const relTok = createTgAction(deps.sql, {
-      action_type: "release_runtime_confirm",
-      payload: { runtime_name: liveGpu.runtime_name },
-      one_time: true,
-      ttl_ms: 86_400_000,
-      nowMs,
-    });
-    gpuControlRow.push({ text: "🔌 Matikan GPU", callback_data: `a:${relTok}` });
-  } else if (lockReq) {
-    const relTok = createTgAction(deps.sql, {
-      action_type: "release_runtime_confirm",
-      payload: { pool: "gpu" },
-      one_time: true,
-      ttl_ms: 86_400_000,
-      nowMs,
-    });
-    gpuControlRow.push(makeNavBtn(deps.sql, "⏳ Cek Status Kunci", "lock_gpu", nowMs));
-    gpuControlRow.push({ text: "❌ Batalkan Kunci", callback_data: `a:${relTok}` });
-  } else {
-    gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Kunci GPU (T4/L4/G4/A100)", "lock_gpu", nowMs));
-  }
+  const keyboard = deps.tx<InlineButton[][]>(() => {
+    const gpuControlRow: InlineButton[] = [];
+    if (liveGpu && liveGpu.locked === 1) {
+      const relTok = createTgAction(deps.sql, {
+        action_type: "release_runtime_confirm",
+        payload: { runtime_name: liveGpu.runtime_name },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      gpuControlRow.push({ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${relTok}` });
+      gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Status Kunci GPU", "lock_gpu", nowMs));
+    } else if (liveGpu) {
+      gpuControlRow.push(makeNavBtn(deps.sql, `🔒 Kunci ${gpuButtonLabel(liveGpu.gpu_profile)}`, "lock_gpu", nowMs));
+      const relTok = createTgAction(deps.sql, {
+        action_type: "release_runtime_confirm",
+        payload: { runtime_name: liveGpu.runtime_name },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      gpuControlRow.push({ text: "🔌 Matikan GPU", callback_data: `a:${relTok}` });
+    } else if (lockReq) {
+      const relTok = createTgAction(deps.sql, {
+        action_type: "release_runtime_confirm",
+        payload: { pool: "gpu" },
+        one_time: true,
+        ttl_ms: 86_400_000,
+        nowMs,
+      });
+      gpuControlRow.push(makeNavBtn(deps.sql, "⏳ Cek Status Kunci", "lock_gpu", nowMs));
+      gpuControlRow.push({ text: "❌ Batalkan Kunci", callback_data: `a:${relTok}` });
+    } else {
+      gpuControlRow.push(makeNavBtn(deps.sql, "🔒 Kunci GPU (T4/L4/G4/A100)", "lock_gpu", nowMs));
+    }
 
-  const keyboard: InlineButton[][] = [
-    gpuControlRow,
-    [
-      makeNavBtn(deps.sql, "📊 Job Aktif & Antrian", "active", nowMs),
-      makeNavBtn(deps.sql, "📥 Inbox Quick Run", "inbox", nowMs),
-    ],
-    [
-      makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
-      makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
-    ],
-    [
-      makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs),
-      makeNavBtn(deps.sql, "🎛️ GPU & Fallback", "gpu", nowMs),
-    ],
-    [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
-  ];
+    return [
+      gpuControlRow,
+      [
+        makeNavBtn(deps.sql, "📊 Job Aktif & Antrian", "active", nowMs),
+        makeNavBtn(deps.sql, "📥 Inbox Quick Run", "inbox", nowMs),
+      ],
+      [
+        makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
+        makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
+      ],
+      [
+        makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs),
+        makeNavBtn(deps.sql, "🎛️ GPU & Fallback", "gpu", nowMs),
+      ],
+      [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
+    ];
+  });
 
   await deps.tg.upsertMenuMessage(textLines.join("\n"), keyboard, { forceNew, nowMs });
 }
@@ -1251,44 +1253,46 @@ async function renderComputePrefs(
     `<i>Tip cepat: ketik <code>/gpu t4</code>, <code>/gpu g4</code>, <code>/gpu t4-hm</code>, <code>/gpu strict</code>, atau <code>/kunci_gpu g4</code>.</i>`
   );
 
-  const cpuRow: InlineButton[] = [
-    makePrefBtn("🤖 Auto", prefs.default_gpu === "auto", { default_gpu: "auto" }),
-    ...(["cpu", "cpu_highram"] as GpuProfile[])
+  const keyboard = deps.tx<InlineButton[][]>(() => {
+    const cpuRow: InlineButton[] = [
+      makePrefBtn("🤖 Auto", prefs.default_gpu === "auto", { default_gpu: "auto" }),
+      ...(["cpu", "cpu_highram"] as GpuProfile[])
+        .filter((g) => availSet.has(g))
+        .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g })),
+    ];
+    const stdGpuRow: InlineButton[] = (["t4", "l4", "g4", "a100"] as GpuProfile[])
       .filter((g) => availSet.has(g))
-      .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g })),
-  ];
-  const stdGpuRow: InlineButton[] = (["t4", "l4", "g4", "a100"] as GpuProfile[])
-    .filter((g) => availSet.has(g))
-    .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g }));
-  const hmGpuRow: InlineButton[] = (["t4_highmem", "l4_highmem", "a100_highmem"] as GpuProfile[])
-    .filter((g) => availSet.has(g))
-    .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g }));
+      .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g }));
+    const hmGpuRow: InlineButton[] = (["t4_highmem", "l4_highmem", "a100_highmem"] as GpuProfile[])
+      .filter((g) => availSet.has(g))
+      .map((g) => makePrefBtn(gpuButtonLabel(g), prefs.default_gpu === g, { default_gpu: g }));
 
-  const keyboard: InlineButton[][] = [
-    cpuRow,
-    ...(stdGpuRow.length > 0 ? [stdGpuRow] : []),
-    ...(hmGpuRow.length > 0 ? [hmGpuRow] : []),
-    [
-      makePrefBtn("⬇️ Smart GPU", prefs.fallback_policy === "smart_gpu", {
-        fallback_policy: "smart_gpu",
-      }),
-      makePrefBtn("🔄 + CPU", prefs.fallback_policy === "step_down_cpu", {
-        fallback_policy: "step_down_cpu",
-      }),
-      makePrefBtn("🔒 Strict", prefs.fallback_policy === "strict", {
-        fallback_policy: "strict",
-      }),
-    ],
-    [
-      makePrefBtn("♻️ Tahan GPU", prefs.retention_mode === "persistent", {
-        retention_mode: "persistent",
-      }),
-      makePrefBtn("⚡ Matikan Tiap Selesai", prefs.retention_mode === "ephemeral", {
-        retention_mode: "ephemeral",
-      }),
-    ],
-    [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
-  ];
+    return [
+      cpuRow,
+      ...(stdGpuRow.length > 0 ? [stdGpuRow] : []),
+      ...(hmGpuRow.length > 0 ? [hmGpuRow] : []),
+      [
+        makePrefBtn("⬇️ Smart GPU", prefs.fallback_policy === "smart_gpu", {
+          fallback_policy: "smart_gpu",
+        }),
+        makePrefBtn("🔄 + CPU", prefs.fallback_policy === "step_down_cpu", {
+          fallback_policy: "step_down_cpu",
+        }),
+        makePrefBtn("🔒 Strict", prefs.fallback_policy === "strict", {
+          fallback_policy: "strict",
+        }),
+      ],
+      [
+        makePrefBtn("♻️ Tahan GPU", prefs.retention_mode === "persistent", {
+          retention_mode: "persistent",
+        }),
+        makePrefBtn("⚡ Matikan Tiap Selesai", prefs.retention_mode === "ephemeral", {
+          retention_mode: "ephemeral",
+        }),
+      ],
+      [makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)],
+    ];
+  });
 
   await deps.tg.upsertMenuMessage(lines.join("\n"), keyboard, { forceNew, nowMs });
 }

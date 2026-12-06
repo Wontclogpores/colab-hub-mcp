@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.5] — 2026-12-06 (Workers CPU, DO SQLite & Edge Routing Optimizations)
+
+### Optimized (Zero UX Change)
+- **Durable Object SQLite Indexing, Schema Guard & Log Trimming (`src/do/schema.ts`):**
+  - Added 3 partial indexes (`idx_jobs_tg_notify`, `idx_jobs_tg_photo`, `idx_jobs_runtime_name`) to eliminate full table scans on `jobs` during every alarm tick, Colab webhook, and pool occupancy check.
+  - Guarded `initSchema()` with `tg_state.schema_version` (`"2"`) so DO cold starts / hibernation wakes execute a single primary-key lookup instead of re-parsing 19 `CREATE TABLE/INDEX IF NOT EXISTS` statements.
+  - Replaced `DELETE ... WHERE id NOT IN (SELECT ... LIMIT 100)` in `appendJobLog()` with an index-backed `id <= (SELECT id ... LIMIT 1 OFFSET 100)` cutoff.
+- **Stateless Edge Filtering & Native DO RPC (`src/router.ts`, `src/do/durable_object.ts`, `src/mcp/handler.ts`):**
+  - Verified `X-Telegram-Bot-Api-Secret-Token` (and HTTP method / presence of `X-Job-Secret` on `/api/jobs/*/(webhook|tokens)`) in the stateless edge router before waking the Durable Object.
+  - Served the static `list_capabilities` MCP tool directly from the stateless Worker without touching the DO, and pre-serialized `MCP_TOOLS_RESULT_JSON` once at module load for `tools/list`.
+  - Added native Workers RPC method `JobOrchestratorDO.callMcpTool()` to avoid internal HTTP `stub.fetch()` Request/Response creation and double JSON serialize/parse roundtrips (retaining `/internal/mcp-tool` HTTP fallback for mocks/compatibility).
+- **Scheduler Query Batching, Alarm Deduplication & Base-URL Write Guard (`src/do/orchestrator.ts`, `src/do/scheduler.ts`, `src/telegram/webhook.ts`):**
+  - Eliminated redundant `INSERT OR REPLACE INTO tg_state` writes in `OrchestratorCore.setBaseUrl()` when `origin` has not changed.
+  - Cached `scheduledAlarmAt` in DO memory (reset at the start of `runAlarmTick()`) to skip redundant `setAlarm()`/`deleteAlarm()` calls when the computed timestamp is unchanged.
+  - Batched `tg_state` lookups in `computeNextAlarmAt()` (6 queries → 1) and `pickNextEligibleJob()` (3 queries → 1).
+  - Wrapped multi-button `createTgAction()` writes in `renderMainMenu()` and `renderComputePrefs()` inside a single `transactionSync()` commit.
+- **Crypto & Observability Tuning (`src/utils/crypto.ts`, `wrangler.jsonc`):**
+  - Reused a module-level `TextEncoder`, cached imported HMAC `CryptoKey`s per isolate, and added `timingSafeEqualFixed()` to compare fixed-length SHA-256/HMAC hex digests without double-hashing (cutting `verifyJobSecret()` from 3 SHA-256 calls to 1).
+  - Set `observability.traces.head_sampling_rate: 0.1` in `wrangler.jsonc` to lower per-request trace span serialization CPU.
+
+---
+
 ## [1.2.4] — 2026-12-06 (GPU Priority Acquisition, Auto-Hunter & Retention Optimizations)
 
 ### Added & Optimized

@@ -20,8 +20,8 @@
 
 ## 2. Daftar Lengkap 10 Anti-Timeout MCP Tools
 
-### 1. `list_capabilities` *(Latensi: `<5 ms`)*
-Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan.
+### 1. `list_capabilities` *(Latensi: `<5 ms`, Stateless Edge)*
+Mengembalikan katalog **14/14 recipe aktif** (6 Wave 1 + 8 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
 - **Parameter:**
   - `zone?: "media" | "docs" | "turats" | "ai"`
   - `recipe?: string`
@@ -108,6 +108,6 @@ Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`,
 | `POST /admin/auth-link` | `Authorization: Bearer <ADMIN_SECRET>` | Menghasilkan & mengirim link Re-Auth Google 1-klik baru ke Telegram. |
 | `GET /auth/google?exp=...&sig=...` | HMAC-SHA256 (TTL 60m) | Memulai alur Google OAuth dengan cookie `__Host-oauth_state` & DB state 10 menit. |
 | `GET /auth/google/callback` | Cookie + atomic DB CSRF `state` | Menukar `code`, memvalidasi `refresh_token` + kedua scope (`colaboratory`, `drive`), mempromosikan job `awaiting_auth` → `queued`. |
-| `POST /api/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `TELEGRAM_CHAT_ID` | Interactive Telegram Control Center (selalu membalas `200 OK` pasca-auth). |
-| `POST /api/jobs/:id/webhook` | `X-Job-Secret` (SHA-256) | Menerima event `started`, `progress`, `heartbeat`, `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
-| `POST /api/jobs/:id/tokens` | `X-Job-Secret` (SHA-256) | Broker token ephemeral Drive (+ `hf_token` strict/oportunistik khusus allowlist 8 resep first-party HF, **bukan** `custom_script` kecuali opt-in, serta opsional `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |
+| `POST /api/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` (diverifikasi di edge sebelum bangunkan DO) + `TELEGRAM_CHAT_ID` | Interactive Telegram Control Center (selalu membalas `200 OK` pasca-auth). |
+| `POST /api/jobs/:id/webhook` | `X-Job-Secret` (cek header di edge + SHA-256 constant-time di DO) | Menerima event `started`, `progress`, `heartbeat`, `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
+| `POST /api/jobs/:id/tokens` | `X-Job-Secret` (cek header di edge + SHA-256 constant-time di DO) | Broker token ephemeral Drive (+ `hf_token` strict/oportunistik khusus allowlist 8 resep first-party HF, **bukan** `custom_script` kecuali opt-in, serta opsional `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |

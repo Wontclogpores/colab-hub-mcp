@@ -16,7 +16,7 @@ import {
   LOCKABLE_GPU_PROFILES,
   profileToPool,
 } from "../types";
-import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualStr } from "../utils/crypto";
+import { randomHex, sha256Hex, signReauthUrl, timingSafeEqualFixed } from "../utils/crypto";
 import { listCapabilities } from "../recipes/registry";
 import { byteLen, validateAndNormalizeSubmission } from "../recipes/validator";
 import {
@@ -166,6 +166,7 @@ export class OrchestratorCore {
   private readonly tg: TelegramClient;
   private baseUrl: string;
   private lastPruneAt: number | null = null;
+  private scheduledAlarmAt: number | null | undefined = undefined;
 
   constructor(
     private readonly env: Env,
@@ -183,14 +184,18 @@ export class OrchestratorCore {
   }
 
   setBaseUrl(origin: string): void {
-    if (origin && origin.startsWith("http")) {
-      this.baseUrl = origin;
-      this.sql.exec(
-        `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('worker_base_url', ?, ?)`,
-        origin,
-        this.nowFn()
-      );
-    }
+    if (!origin || !origin.startsWith("http")) return;
+    if (this.baseUrl === origin) return;
+    this.baseUrl = origin;
+    const existing = this.sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'worker_base_url' LIMIT 1`)
+      .toArray()[0];
+    if (existing?.value === origin) return;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('worker_base_url', ?, ?)`,
+      origin,
+      this.nowFn()
+    );
   }
 
   private getBaseUrl(): string {
@@ -210,11 +215,15 @@ export class OrchestratorCore {
 
   async recomputeNextAlarm(): Promise<number | null> {
     const nextAt = computeNextAlarmAt(this.sql, this.nowFn(), this.getCaps(), this.env);
+    if (nextAt === this.scheduledAlarmAt) {
+      return nextAt;
+    }
     if (nextAt === null) {
       await this.alarm.deleteAlarm();
     } else {
       await this.alarm.setAlarm(nextAt);
     }
+    this.scheduledAlarmAt = nextAt;
     return nextAt;
   }
 
@@ -754,7 +763,7 @@ export class OrchestratorCore {
       .toArray()[0];
     if (!job || !job.job_secret_hash) return null;
     const hash = await sha256Hex(rawSecret);
-    if (!(await timingSafeEqualStr(hash, job.job_secret_hash))) return null;
+    if (!timingSafeEqualFixed(hash, job.job_secret_hash)) return null;
     return job;
   }
 
@@ -1000,6 +1009,8 @@ export class OrchestratorCore {
   // =========================================================================
 
   async runAlarmTick(): Promise<void> {
+    // Cloudflare clears the current alarm upon firing; force recomputeNextAlarm() to write the next schedule
+    this.scheduledAlarmAt = undefined;
     const now = this.nowFn();
     try {
       // STEP 1: Teardown First (max 2 due pending_delete runtimes/jobs when auth_state = 'valid')

@@ -87,6 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_jobs_cleanup ON jobs(runtime_cleanup_state, next_
 CREATE INDEX IF NOT EXISTS idx_jobs_pipeline ON jobs(pipeline_id, stage_index ASC);
 CREATE INDEX IF NOT EXISTS idx_jobs_depends ON jobs(depends_on_job_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_tg_notify ON jobs(next_tg_notify_at) WHERE tg_notify_pending = 1;
+CREATE INDEX IF NOT EXISTS idx_jobs_tg_photo ON jobs(next_tg_photo_at) WHERE tg_photo_pending = 1;
+CREATE INDEX IF NOT EXISTS idx_jobs_runtime_name ON jobs(runtime_name) WHERE runtime_name IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS job_logs (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,8 +155,25 @@ CREATE INDEX IF NOT EXISTS idx_runtime_sessions_acquired
   ON runtime_sessions(acquired_at DESC);
 `;
 
+const SCHEMA_VERSION = "2";
+
 export function initSchema(sql: SqlStorageLike): void {
+  try {
+    const row = sql
+      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'schema_version' LIMIT 1`)
+      .toArray()[0];
+    if (row?.value === SCHEMA_VERSION) {
+      return;
+    }
+  } catch {
+    // Fresh DO database: tg_state table does not exist yet
+  }
   sql.exec(SCHEMA_DDL);
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('schema_version', ?, ?)`,
+    SCHEMA_VERSION,
+    Date.now()
+  );
 }
 
 export function truncateHeadTail(text: string, maxLen: number, headLen = 400): string {
@@ -194,12 +214,12 @@ export function appendJobLog(
   if (level === "error" && !opts?.skipSentry) {
     reportWorkerEvent(truncated, "error", { job_id: jobId, source: "job_log" });
   }
-  // Keep at most 100 latest entries per job
+  // Keep at most 100 latest entries per job using idx_job_logs_job_id without materializing NOT IN list
   sql.exec(
     `DELETE FROM job_logs
      WHERE job_id = ?
-       AND id NOT IN (
-         SELECT id FROM job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 100
+       AND id <= (
+         SELECT id FROM job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1 OFFSET 100
        )`,
     jobId,
     jobId

@@ -7,15 +7,22 @@ import type {
   OAuthTokenRow,
   SqlStorageLike,
 } from "../types";
-import { extractJobFallbackPolicy, getComputePrefs } from "./compute_prefs";
+import {
+  COMPUTE_PREFS_KEY,
+  extractJobFallbackPolicy,
+  getComputePrefs,
+  isValidFallbackPolicy,
+  type FallbackPolicy,
+} from "./compute_prefs";
 import { PARENT_STAGE_READY_SQL } from "./pipeline";
 import {
   findEvictableUnlockedIdleRuntime,
-  getGpuLockRequest,
+  GPU_LOCK_REQUEST_KEY,
   getIdleTtlMs,
   getIdleWarnMs,
   getLockCheckinIntervalMs,
   IDLE_VERIFY_INTERVAL_MS,
+  isLockableGpuProfile,
   pickReusableRuntime,
 } from "./runtime_pool";
 
@@ -101,20 +108,46 @@ export function clearProvisionCooldown(sql: SqlStorageLike): void {
   );
 }
 
-export function getGpuProfileHealth(sql: SqlStorageLike, nowMs = Date.now()): GpuProfileHealthMap {
-  const row = sql
-    .exec<{ value: string }>(
-      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
-      GPU_PROFILE_HEALTH_KEY
+function readTgStateBatch(sql: SqlStorageLike, keys: readonly string[]): Map<string, string> {
+  const placeholders = keys.map(() => "?").join(", ");
+  const rows = sql
+    .exec<{ key: string; value: string }>(
+      `SELECT key, value FROM tg_state WHERE key IN (${placeholders})`,
+      ...keys
     )
-    .toArray()[0];
-  if (!row) return {};
+    .toArray();
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    map.set(r.key, r.value);
+  }
+  return map;
+}
+
+function parseFiniteNum(raw: string | undefined): number {
+  const n = raw !== undefined ? Number(raw) : 0;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseFallbackPolicyFromRaw(raw: string | undefined): FallbackPolicy {
+  if (!raw) return "smart_gpu";
   try {
-    const parsed = JSON.parse(row.value) as GpuProfileHealthMap;
+    const parsed = JSON.parse(raw) as { fallback_policy?: unknown };
+    return isValidFallbackPolicy(parsed.fallback_policy) ? parsed.fallback_policy : "smart_gpu";
+  } catch {
+    return "smart_gpu";
+  }
+}
+
+function parseGpuProfileHealthFromRaw(
+  raw: string | undefined,
+  nowMs: number
+): GpuProfileHealthMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as GpuProfileHealthMap;
     const cleaned: GpuProfileHealthMap = {};
     for (const [k, v] of Object.entries(parsed)) {
       if (!v || typeof v !== "object") continue;
-      // Decay old fail streaks after 15 minutes of no failures
       const decayedStreak =
         nowMs - (v.last_fail_at ?? 0) > PROFILE_HEALTH_DECAY_MS ? 0 : (v.fail_streak ?? 0);
       cleaned[k as GpuProfile] = {
@@ -128,6 +161,41 @@ export function getGpuProfileHealth(sql: SqlStorageLike, nowMs = Date.now()): Gp
   } catch {
     return {};
   }
+}
+
+function parseGpuLockRequestFromRaw(raw: string | undefined): { next_try_at: number } | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      profile?: unknown;
+      request_id?: unknown;
+      requested_at?: unknown;
+      attempts?: unknown;
+      next_try_at?: unknown;
+    };
+    if (
+      isLockableGpuProfile(parsed.profile) &&
+      typeof parsed.request_id === "string" &&
+      typeof parsed.requested_at === "number" &&
+      typeof parsed.attempts === "number" &&
+      typeof parsed.next_try_at === "number"
+    ) {
+      return { next_try_at: parsed.next_try_at };
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+export function getGpuProfileHealth(sql: SqlStorageLike, nowMs = Date.now()): GpuProfileHealthMap {
+  const row = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      GPU_PROFILE_HEALTH_KEY
+    )
+    .toArray()[0];
+  return parseGpuProfileHealthFromRaw(row?.value, nowMs);
 }
 
 function saveGpuProfileHealth(
@@ -318,9 +386,14 @@ export function pickNextEligibleJob(
 ): JobRow | null {
   if (!isGoogleAuthValid(sql)) return null;
   const occ = getPoolOccupancy(sql);
-  const globalPolicy = getComputePrefs(sql).fallback_policy;
-  const globalCooldownUntil = getProvisionCooldownUntil(sql);
-  const profileHealth = getGpuProfileHealth(sql, nowMs);
+  const stateMap = readTgStateBatch(sql, [
+    COMPUTE_PREFS_KEY,
+    PROVISION_COOLDOWN_UNTIL_KEY,
+    GPU_PROFILE_HEALTH_KEY,
+  ]);
+  const globalPolicy = parseFallbackPolicyFromRaw(stateMap.get(COMPUTE_PREFS_KEY));
+  const globalCooldownUntil = parseFiniteNum(stateMap.get(PROVISION_COOLDOWN_UNTIL_KEY));
+  const profileHealth = parseGpuProfileHealthFromRaw(stateMap.get(GPU_PROFILE_HEALTH_KEY), nowMs);
 
   const candidates = sql
     .exec<JobRow>(
@@ -368,8 +441,16 @@ export function computeNextAlarmAt(
 
   const authRow = getAuthRow(sql);
   const authValid = authRow !== null && authRow.auth_state === "valid";
-  const tgRateUntil = getTgRateLimitedUntil(sql);
-  const cooldownUntil = getProvisionCooldownUntil(sql);
+  const stateMap = readTgStateBatch(sql, [
+    "tg_rate_limited_until",
+    PROVISION_COOLDOWN_UNTIL_KEY,
+    GPU_LOCK_REQUEST_KEY,
+    COMPUTE_PREFS_KEY,
+    GPU_PROFILE_HEALTH_KEY,
+    "day6_retry_after",
+  ]);
+  const tgRateUntil = parseFiniteNum(stateMap.get("tg_rate_limited_until"));
+  const cooldownUntil = parseFiniteNum(stateMap.get(PROVISION_COOLDOWN_UNTIL_KEY));
 
   // 1. Pending teardown (only when auth_state = 'valid'; paused when expired to prevent spin loops)
   if (authValid) {
@@ -396,7 +477,7 @@ export function computeNextAlarmAt(
 
   // 2. Pending GPU lock acquisition request & active runtime pool timers
   if (authValid) {
-    const lockReq = getGpuLockRequest(sql);
+    const lockReq = parseGpuLockRequestFromRaw(stateMap.get(GPU_LOCK_REQUEST_KEY));
     if (lockReq) {
       push(Math.max(nowMs + 250, lockReq.next_try_at, cooldownUntil));
     }
@@ -474,8 +555,11 @@ export function computeNextAlarmAt(
   // 5. Eligible queued provisioning (when auth_state = 'valid' and a slot/reusable/evictable runtime exists)
   if (authValid) {
     const occ = getPoolOccupancy(sql);
-    const globalPolicy = getComputePrefs(sql).fallback_policy;
-    const profileHealth = getGpuProfileHealth(sql, nowMs);
+    const globalPolicy = parseFallbackPolicyFromRaw(stateMap.get(COMPUTE_PREFS_KEY));
+    const profileHealth = parseGpuProfileHealthFromRaw(
+      stateMap.get(GPU_PROFILE_HEALTH_KEY),
+      nowMs
+    );
     const queuedReady = sql
       .exec<JobRow>(
         `SELECT j.* FROM jobs j
@@ -521,14 +605,11 @@ export function computeNextAlarmAt(
 
   // 6. Idle-safe proactive Day-6 OAuth reminder (respects retry backoff if TG send failed)
   if (authRow && authRow.auth_state === "valid" && authRow.reauth_warned_at === null) {
-    const day6RetryRow = sql
-      .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'day6_retry_after' LIMIT 1`)
-      .toArray()[0];
-    const retryAfter = day6RetryRow ? Number(day6RetryRow.value) : 0;
+    const retryAfter = parseFiniteNum(stateMap.get("day6_retry_after"));
     push(
       Math.max(
         nowMs + 250,
-        Number.isFinite(retryAfter) ? retryAfter : 0,
+        retryAfter,
         authRow.refresh_token_issued_at + DAY_6_MS
       )
     );

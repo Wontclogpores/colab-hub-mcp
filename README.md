@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~350 KiB raw / ~78 KiB gzip with zero-SDK Sentry envelope reporter) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**212 automated tests:** 103 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~356 KiB raw / ~79 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 14/14 recipes across 4 zones live & runnable** (**212 automated tests:** 103 Vitest + 109 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, opportunistic `HF_TOKEN` allowlist/redaction security matrix, and Batch A/B logic stress tests).
 
 ---
 
@@ -33,8 +33,8 @@ flowchart TB
     end
 
     subgraph CP["Home 1: Control Plane — Cloudflare Workers Free Plan ($0/mo)"]
-        Router["Edge Router (src/router.ts)\nConstant-time Auth · OAuth CSRF"]
-        DO["JobOrchestratorDO (SQLite Singleton)\n8 Tables · Deterministic recomputeNextAlarm()\nMax 1 Provision/Tick · Token Broker (503/401)"]
+        Router["Edge Router (src/router.ts)\nEdge Auth · Stateless list_capabilities · DO RPC"]
+        DO["JobOrchestratorDO (SQLite Singleton)\nIndexed SQLite · Schema Guard · Batched recomputeNextAlarm()\nMax 1 Provision/Tick · Token Broker (503/401)"]
         Router --> DO
     end
 
@@ -67,7 +67,7 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 | Engineering Pillar | What Is Built & Verified | Code Reference |
 | :--- | :--- | :--- |
-| **Anti-Timeout MCP & Pure-SQLite Hooks** | `submit_colab_job` and `control_job` only mutate SQLite DO and schedule `alarm(+250ms)` (`<150 ms`). Terminal webhooks (`completed`/`failed`) from Colab perform **0 outbound subrequests** — Telegram card edits and chart uploads run asynchronously via extracted notification & CU ledger helpers. | [src/do/state.ts](src/do/state.ts), [src/do/notifications.ts](src/do/notifications.ts), [src/do/cu_ledger.ts](src/do/cu_ledger.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
+| **Anti-Timeout MCP, Edge RPC & Pure-SQLite Hooks** | `list_capabilities` and `tools/list` (pre-serialized JSON) run directly at the stateless edge without waking the DO; stateful MCP calls use native Workers DO RPC (`callMcpTool`). `submit_colab_job` and `control_job` only mutate SQLite DO and schedule `alarm(+250ms)` (`<150 ms`). Terminal webhooks (`completed`/`failed`) from Colab perform **0 outbound subrequests**, backed by partial SQLite indexes, batched `tg_state` reads, alarm deduplication, and `schema_version` wake guards. | [src/router.ts](src/router.ts), [src/do/durable_object.ts](src/do/durable_object.ts), [src/do/schema.ts](src/do/schema.ts), [src/do/state.ts](src/do/state.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
 | **Anti-Zombie GPU Teardown & Pool Caps** | Strict FIFO pool limits (`1 GPU` + `2 CPU`) count active + `pending_delete` runtimes and block downstream pipeline stages (`PARENT_STAGE_READY_SQL`) until parent `delete_runtime` finishes cleanly. Guards against post-`await` cancel races (`starting` vs `cancelling`), enforces 3m startup & 10m heartbeat watchdogs + hard kill switch, and logs provision retries into `job_logs`. | [src/do/scheduler.ts](src/do/scheduler.ts), [src/do/pipeline.ts](src/do/pipeline.ts), [src/do/orchestrator.ts](src/do/orchestrator.ts) |
 | **Cost, Calibration & GPU Priority Guards** | High-cost requests (`g4`, `a100`, `a100_highmem`, or `max_runtime_minutes > 120`) require `confirm_high_cost: true`, plus Telegram `/gpu` default hardware & safe step-down fallback (`smart_gpu` with `l4_highmem`/`t4_highmem` pools, `step_down_cpu`, `strict` — never auto-upgrades), **GPU Auto-Hunter (`/kunci_gpu` & `lock_runtime` `"any"` mode)** with per-profile cooldown + adaptive health ordering, **0s Smart Adoption** & 1-click unowned runtime rescue on `412`, **anti-evict GPU reuse**, **10-min Active Kernel Keep-Alive Ping** for locked GPUs, `/cu` + `/setcu <balance>` CU ledger calibration, and cross-layer/external MCP contract tests in CI. | [src/recipes/validator.ts](src/recipes/validator.ts), [src/do/compute_prefs.ts](src/do/compute_prefs.ts), [src/do/scheduler.ts](src/do/scheduler.ts), [src/do/runtime_pool.ts](src/do/runtime_pool.ts), [tests/gpu_acquisition.test.ts](tests/gpu_acquisition.test.ts) |
 | **Mid-Job OAuth Rescue (7-Day Gmail Cycle)** | Personal `@gmail.com` Testing-mode OAuth tokens expire every 7 days. Colab-Hub sends a proactive Day-6 Telegram reminder even when idle, pauses queued jobs in `awaiting_auth`, and returns HTTP `503 google_reauth_required` (vs `401` revocation) so long-running Colab VMs pause up to 15 min for 1-click re-auth instead of losing work. | [src/auth/google.ts](src/auth/google.ts), [runner/drive_io.py](runner/drive_io.py) |
@@ -152,7 +152,7 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 96 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 103 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 

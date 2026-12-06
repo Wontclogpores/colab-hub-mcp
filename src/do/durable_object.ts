@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, SqlStorageLike } from "../types";
 import { captureExceptionViaEnvelope, setDefaultSentryDispatcher } from "../utils/sentry";
 import { initSchema } from "./schema";
-import { OrchestratorCore } from "./orchestrator";
+import { OrchestratorCore, type McpToolResult } from "./orchestrator";
 import type { ColabWebhookPayload } from "./state";
 
 export class JobOrchestratorDO extends DurableObject<Env> {
@@ -26,6 +26,26 @@ export class JobOrchestratorDO extends DurableObject<Env> {
       },
       ""
     );
+  }
+
+  async callMcpTool(
+    name: string,
+    args: Record<string, unknown>,
+    origin?: string
+  ): Promise<McpToolResult> {
+    try {
+      if (origin) {
+        this.core.setBaseUrl(origin);
+      }
+      return await this.core.callMcpTool(name, args ?? {});
+    } catch (err) {
+      this.ctx.waitUntil(
+        captureExceptionViaEnvelope(this.env, err, {
+          tags: { entrypoint: "durable_object_rpc", tool: name },
+        })
+      );
+      throw err;
+    }
   }
 
   override async alarm(): Promise<void> {

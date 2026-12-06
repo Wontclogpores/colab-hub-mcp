@@ -205,6 +205,8 @@ export const MCP_TOOLS = [
   },
 ];
 
+const MCP_TOOLS_RESULT_JSON = JSON.stringify({ tools: MCP_TOOLS });
+
 function jsonRpcOk(id: unknown, result: unknown): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
     status: 200,
@@ -288,7 +290,13 @@ export async function handleMcpRequest(
   }
 
   if (method === "tools/list") {
-    return jsonRpcOk(id, { tools: MCP_TOOLS });
+    return new Response(
+      `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${MCP_TOOLS_RESULT_JSON}}`,
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+      }
+    );
   }
 
   if (method === "tools/call") {
