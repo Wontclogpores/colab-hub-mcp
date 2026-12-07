@@ -1495,7 +1495,27 @@ export class OrchestratorCore {
       if (tail) {
         appendJobLog(this.sql, j.id, "warn", `Watchdog tail: ${tail.slice(-600)}`, now);
       }
-      const timeoutErr = startupSilent
+      // Re-check fresh SQLite state after async probes so an active job that just
+      // reported a heartbeat is never mistakenly marked timed_out.
+      const fresh = this.sql
+        .exec<Pick<JobRow, "status" | "last_heartbeat_at">>(
+          `SELECT status, last_heartbeat_at FROM jobs WHERE id = ? LIMIT 1`,
+          j.id
+        )
+        .toArray()[0];
+      if (!fresh || fresh.status !== "running") {
+        continue;
+      }
+      const stillStartupSilent =
+        fresh.last_heartbeat_at === null && now >= started + STARTUP_GRACE_MS;
+      const stillHbSilent =
+        fresh.last_heartbeat_at !== null &&
+        now >= fresh.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS;
+      if (!stillStartupSilent && !stillHbSilent) {
+        continue;
+      }
+
+      const timeoutErr = stillStartupSilent
         ? "Runner tidak mengirim heartbeat awal dalam 3 menit (crash/bootstrap gagal)"
         : "Runner tidak mengirim heartbeat selama >10 menit (hung/OOM)";
       const rel = releaseRuntimeForJob(this.sql, j, "timed_out", now, timeoutErr);
@@ -1506,12 +1526,15 @@ export class OrchestratorCore {
              runtime_cleanup_state = ?,
              next_cleanup_at = ?,
              tg_notify_pending = 1
-         WHERE id = ? AND status = 'running'`,
+         WHERE id = ? AND status = 'running'
+           AND (last_heartbeat_at IS NULL OR last_heartbeat_at + ? <= ?)`,
         now,
         timeoutErr,
         rel.cleanupState,
         rel.nextCleanupAt,
-        j.id
+        j.id,
+        HEARTBEAT_WATCHDOG_MS,
+        now
       );
       if (upd.rowsWritten > 0) {
         cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);

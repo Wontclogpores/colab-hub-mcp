@@ -467,7 +467,8 @@ export function resumeJobState(
 }
 
 export interface ColabWebhookPayload {
-  event: "started" | "progress" | "heartbeat" | "completed" | "failed";
+  event: "started" | "progress" | "heartbeat" | "checkpoint_yield" | "completed" | "failed";
+  status?: string;
   progress_pct?: number;
   message?: string;
   level?: "info" | "warn" | "error";
@@ -533,11 +534,74 @@ export function applyColabWebhook(
         jobId
       );
 
+      if (job.runtime_name) {
+        sql.exec(
+          `UPDATE active_runtimes
+           SET last_active_at = ?
+           WHERE runtime_name = ? AND current_job_id = ?`,
+          nowMs,
+          job.runtime_name,
+          jobId
+        );
+      }
+
       if (payload.message) {
         appendJobLog(sql, jobId, payload.level ?? "info", payload.message, nowMs);
       } else if (payload.event === "started") {
         appendJobLog(sql, jobId, "info", "Colab runner aktif (started heartbeat diterima)", nowMs);
       }
+      return { accepted: true };
+    }
+
+    if (payload.event === "checkpoint_yield") {
+      // Soft-slice auto-continuation: release runtime back to idle pool (preserving locked GPU)
+      // and re-queue the same job with resume_from_checkpoint = 1.
+      releaseRuntimeForJob(sql, job, "checkpoint_yield", nowMs);
+      const authValid = isGoogleAuthValid(sql);
+      const nextStatus = authValid ? "queued" : "awaiting_auth";
+      const freshReqId = crypto.randomUUID();
+      const pct =
+        typeof payload.progress_pct === "number"
+          ? Math.max(0, Math.min(99, Math.round(payload.progress_pct)))
+          : job.progress_pct;
+      const msg = (
+        payload.message ??
+        (nextStatus === "awaiting_auth"
+          ? "Soft-slice checkpoint tersimpan — menunggu re-auth Google OAuth"
+          : "Soft-slice checkpoint tersimpan — menjadwalkan lanjutan otomatis...")
+      ).slice(0, 500);
+
+      sql.exec(
+        `UPDATE jobs
+         SET status = ?,
+             request_id = ?,
+             job_secret_hash = NULL,
+             resume_from_checkpoint = 1,
+             provision_attempts = 0,
+             provision_started_at = NULL,
+             next_provision_at = ?,
+             runtime_name = NULL,
+             runtime_cleanup_state = 'none',
+             cleanup_attempts = 0,
+             next_cleanup_at = NULL,
+             error_msg = NULL,
+             progress_pct = ?,
+             progress_msg = ?,
+             finished_at = NULL,
+             started_at = NULL,
+             last_heartbeat_at = NULL,
+             tg_notify_pending = 1,
+             tg_notify_attempts = 0,
+             next_tg_notify_at = NULL
+         WHERE id = ?`,
+        nextStatus,
+        freshReqId,
+        nextStatus === "queued" ? nowMs + 2000 : null,
+        pct,
+        msg,
+        jobId
+      );
+      appendJobLog(sql, jobId, "info", `Checkpoint yield: ${msg}`, nowMs);
       return { accepted: true };
     }
 

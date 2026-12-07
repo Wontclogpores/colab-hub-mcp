@@ -140,7 +140,7 @@ def _post_webhook(
         [job_secret, os.environ.get("HF_TOKEN"), *secrets_to_redact],
     )
     data = json.dumps(clean_payload, ensure_ascii=False).encode("utf-8")
-    is_critical = payload.get("event") in ("started", "completed", "failed")
+    is_critical = payload.get("event") in ("started", "completed", "failed", "checkpoint_yield")
     last_err: Optional[Exception] = None
 
     for attempt in range(max_attempts):
@@ -402,11 +402,17 @@ def run_job(
 
     stop_hb = threading.Event()
     revoked_flag = threading.Event()
+    started_mono = time.monotonic()
 
     def _hb_loop() -> None:
         while not stop_hb.wait(heartbeat_interval_sec):
             try:
-                _post_webhook(worker_base_url, job_id, job_secret, {"event": "heartbeat"})
+                _post_webhook(
+                    worker_base_url,
+                    job_id,
+                    job_secret,
+                    {"event": "heartbeat", "status": "running"},
+                )
             except JobRevokedError:
                 revoked_flag.set()
                 # Terminate process group on POSIX before exiting so child CUDA/Python processes don't linger
@@ -418,8 +424,16 @@ def run_job(
                 os._exit(0)
             except Exception:
                 pass
+            # Periodic stdout flush while running so headless Colab kernel/log stream never goes stale
+            try:
+                elapsed_s = int(time.monotonic() - started_mono)
+                sys.stdout.write(f"[colab_runner] heartbeat job={job_id} status=running elapsed={elapsed_s}s\n")
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
 
-    hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+    hb_thread = threading.Thread(target=_hb_loop, name="colab-runner-heartbeat", daemon=True)
     hb_thread.start()
 
     work = Path(work_root)
@@ -487,6 +501,10 @@ def run_job(
             },
             secrets_to_redact=_active_secrets(),
         )
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
 
     try:
         dio.ensure_token(force_refresh=True)
@@ -532,7 +550,32 @@ def run_job(
         )
 
         mod = _load_recipe_module(recipe, Path(recipes_dir))
-        mod.run(ctx)
+        recipe_result = mod.run(ctx)
+
+        if isinstance(recipe_result, dict) and recipe_result.get("checkpoint_yield") is True:
+            yield_msg = str(
+                recipe_result.get("message")
+                or "Soft-slice checkpoint tersimpan — menjadwalkan lanjutan otomatis..."
+            )
+            yield_payload: Dict[str, Any] = {
+                "event": "checkpoint_yield",
+                "message": yield_msg,
+            }
+            if isinstance(recipe_result.get("progress_pct"), (int, float)):
+                yield_payload["progress_pct"] = int(recipe_result["progress_pct"])
+            _post_webhook(
+                worker_base_url,
+                job_id,
+                job_secret,
+                yield_payload,
+                secrets_to_redact=_active_secrets(),
+            )
+            try:
+                sys.stdout.write(f"[colab_runner] checkpoint_yield job={job_id} msg={yield_msg}\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
+            return
 
         _cap_summary_file(output_dir, job_id, recipe)
         report_progress(95, "Mengunggah hasil ke Google Drive...")

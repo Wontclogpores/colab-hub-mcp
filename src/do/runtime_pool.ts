@@ -403,6 +403,7 @@ export function findEvictableUnlockedIdleRuntime(
 
 export type JobReleaseReason =
   | "completed"
+  | "checkpoint_yield"
   | "failed"
   | "cancelled"
   | "timed_out"
@@ -440,12 +441,30 @@ export function releaseRuntimeForJob(
     if (reason === "preempted") {
       return { cleanupState: "deleted", nextCleanupAt: null };
     }
+    if (reason === "checkpoint_yield") {
+      return { cleanupState: "none", nextCleanupAt: null };
+    }
     const delay = reason === "completed" || reason === "failed" ? 2000 : 0;
     return { cleanupState: "pending_delete", nextCleanupAt: nowMs + delay };
   }
 
   // Ownership guard: if a newer job has already claimed this runtime, ignore stale webhook/watchdog
   if (rt.current_job_id !== null && rt.current_job_id !== job.id) {
+    return { cleanupState: "released_to_pool", nextCleanupAt: null };
+  }
+
+  // Soft-slice checkpoint yield: NEVER stop, unlock, or delete the runtime;
+  // immediately return it to 'idle' so the re-queued continuation slice reuses it.
+  if (reason === "checkpoint_yield") {
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'idle', current_job_id = NULL, last_active_at = ?,
+           idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+           drain_until_at = NULL
+       WHERE runtime_name = ?`,
+      nowMs,
+      rt.runtime_name
+    );
     return { cleanupState: "released_to_pool", nextCleanupAt: null };
   }
 

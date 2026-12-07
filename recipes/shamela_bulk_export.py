@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sqlite3
@@ -23,6 +24,8 @@ DEFAULT_CONCURRENCY = 1
 DEFAULT_DELAY_MIN_SEC = 1.0
 DEFAULT_DELAY_MAX_SEC = 1.5
 DEFAULT_MAX_PAGES = 300
+DEFAULT_CHECKPOINT_INTERVAL_PAGES = 50
+DEFAULT_SOFT_SLICE_MINUTES = 45.0
 PROBE_TIMEOUT_SEC = 3.0
 
 
@@ -60,7 +63,11 @@ def _mcp_call(
                     f"Server Shamela MCP mengembalikan respons non-JSON (kemungkinan halaman blokir/HTML): {raw[:160]}"
                 ) from exc
             if isinstance(parsed, dict) and parsed.get("error"):
-                err_msg = parsed["error"].get("message", str(parsed["error"])) if isinstance(parsed["error"], dict) else str(parsed["error"])
+                err_msg = (
+                    parsed["error"].get("message", str(parsed["error"]))
+                    if isinstance(parsed["error"], dict)
+                    else str(parsed["error"])
+                )
                 raise RuntimeError(f"Shamela MCP JSON-RPC error: {err_msg}")
             if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict) and parsed["result"].get("isError"):
                 raise RuntimeError(f"Shamela MCP tool error: {parsed['result']}")
@@ -72,6 +79,185 @@ def _mcp_call(
                 "Fail-fast: gunakan source='openiti' atau source='drive_dump' di Drive:/Colab-Hub/corpora/."
             ) from e
         raise
+
+
+def _record_dedup_key(rec: Dict[str, Any]) -> Tuple[Any, ...]:
+    bid = str(rec.get("book_id", ""))
+    pid = rec.get("page_id")
+    if pid is not None:
+        try:
+            return (bid, "pid", int(pid))
+        except (TypeError, ValueError):
+            pass
+    return (
+        bid,
+        "jp",
+        str(rec.get("juz", 1)),
+        str(rec.get("page", 1)),
+        str(rec.get("text", "")),
+    )
+
+
+def _deduplicate_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen: set[Tuple[Any, ...]] = set()
+    out: List[Dict[str, Any]] = []
+    for rec in records:
+        key = _record_dedup_key(rec)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    return out
+
+
+def _read_partial_jsonl(path: Path) -> List[Dict[str, Any]]:
+    if not path.exists() or not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                rows.append(parsed)
+        except json.JSONDecodeError:
+            continue
+    return _deduplicate_records(rows)
+
+
+def _append_partial_jsonl(path: Path, records: List[Dict[str, Any]]) -> None:
+    if not records:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
+def _upload_partial_file(ctx: Any, partial_path: Path) -> None:
+    if not partial_path.exists():
+        return
+    dio = getattr(ctx, "drive_io", None)
+    if dio is None or not hasattr(dio, "upload_file_resumable"):
+        return
+    folder_ids = getattr(dio, "drive_folder_ids", None) or {}
+    out_id = folder_ids.get("job_output")
+    if not out_id:
+        return
+    uploaded = dio.upload_file_resumable(
+        partial_path,
+        parent_id=out_id,
+        name=partial_path.name,
+        mime_type="application/x-ndjson",
+    )
+    new_id = str(uploaded.get("id", ""))
+    if new_id and hasattr(dio, "list_files") and hasattr(dio, "delete_file"):
+        for old in dio.list_files(out_id, name_equals=partial_path.name, page_size=20):
+            if str(old.get("id", "")) != new_id:
+                dio.delete_file(str(old["id"]))
+
+
+def _download_partial_files(ctx: Any) -> List[Path]:
+    output_dir = Path(ctx.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dio = getattr(ctx, "drive_io", None)
+    if dio is not None and hasattr(dio, "list_files") and hasattr(dio, "download_file"):
+        folder_ids = getattr(dio, "drive_folder_ids", None) or {}
+        out_id = folder_ids.get("job_output")
+        if out_id:
+            seen_names: set[str] = set()
+            for item in dio.list_files(out_id, page_size=200):
+                name = str(item.get("name", ""))
+                if not (name.startswith("partial_") and name.endswith(".jsonl")):
+                    continue
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+                safe_name = Path(name).name
+                dio.download_file(str(item["id"]), output_dir / safe_name)
+    return sorted(output_dir.glob("partial_*.jsonl"))
+
+
+def _load_and_merge_partials(
+    output_dir: Path,
+    preferred_book_order: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    by_book: Dict[str, List[Dict[str, Any]]] = {}
+    for p in sorted(output_dir.glob("partial_*.jsonl")):
+        for rec in _read_partial_jsonl(p):
+            bid = str(rec.get("book_id", p.stem.replace("partial_", "", 1)))
+            by_book.setdefault(bid, []).append(rec)
+
+    ordered_books: List[str] = []
+    if preferred_book_order:
+        for b in preferred_book_order:
+            if b in by_book and b not in ordered_books:
+                ordered_books.append(b)
+    for b in sorted(by_book.keys()):
+        if b not in ordered_books:
+            ordered_books.append(b)
+
+    merged: List[Dict[str, Any]] = []
+    for bid in ordered_books:
+        rows = _deduplicate_records(by_book[bid])
+        if rows and all(isinstance(r.get("page_id"), int) for r in rows):
+            rows.sort(key=lambda r: int(r["page_id"]))
+        merged.extend(rows)
+    return _deduplicate_records(merged)
+
+
+def _write_parquet(records: List[Dict[str, Any]], parquet_path: Path) -> bool:
+    if not records:
+        return False
+    try:
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+        table = pa.Table.from_pylist(records)
+        pq.write_table(table, str(parquet_path))
+        return True
+    except ImportError:
+        pass
+    try:
+        import pandas as pd  # type: ignore[import-not-found]
+
+        pd.DataFrame(records).to_parquet(str(parquet_path), index=False)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_soft_slice_sec(params: Dict[str, Any]) -> Optional[float]:
+    raw = params.get("soft_slice_minutes")
+    if raw is None:
+        return DEFAULT_SOFT_SLICE_MINUTES * 60.0
+    if raw is False:
+        return None
+    try:
+        mins = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SOFT_SLICE_MINUTES * 60.0
+    if mins <= 0:
+        return None
+    return mins * 60.0
+
+
+def _resolve_checkpoint_interval(params: Dict[str, Any]) -> int:
+    raw = params.get("checkpoint_interval_pages")
+    if raw is None:
+        return DEFAULT_CHECKPOINT_INTERVAL_PAGES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_CHECKPOINT_INTERVAL_PAGES
+    return max(1, val)
 
 
 def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict[str, Any]]:
@@ -191,7 +377,13 @@ def _parse_shamela_open_result(
     return page_text, title, juz, page_num, next_page_id
 
 
-def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, Any]]:
+def _extract_from_shamela_mcp(
+    ctx: Any,
+    completed_books: set,
+    resume_book: Optional[str] = None,
+    resume_last_page_id: Optional[int] = None,
+    start_mono: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     mcp_url = ctx.tokens.get("shamela_mcp_url")
     mcp_token = ctx.tokens.get("shamela_mcp_token")
     if not mcp_url:
@@ -219,36 +411,98 @@ def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, 
         if explicit_per_book is not None
         else max(1, max_pages // len(book_ids))
     )
+    checkpoint_interval = _resolve_checkpoint_interval(ctx.params)
+    soft_slice_sec = _resolve_soft_slice_sec(ctx.params)
+    slice_start = start_mono if start_mono is not None else time.monotonic()
 
-    # 3-second fail-fast probe on the first book using live Shamela MCP integer schema
-    first_book_int = book_ids[0]
-    probe_resp = _mcp_call(
+    book_id_strs = [str(b) for b in book_ids]
+    output_dir = Path(ctx.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load existing partial files (restored from Drive on resume) to count prior progress accurately
+    existing_by_book: Dict[str, List[Dict[str, Any]]] = {}
+    for bid in book_id_strs:
+        p = output_dir / f"partial_{bid}.jsonl"
+        if p.exists():
+            existing_by_book[bid] = _read_partial_jsonl(p)
+
+    pages_fetched = sum(len(rows) for rows in existing_by_book.values())
+
+    # Identify first uncompleted book for the 3-second fail-fast probe
+    probe_target: Optional[Tuple[int, int]] = None
+    for bid_int in book_ids:
+        bid_s = str(bid_int)
+        if bid_s in completed_books:
+            continue
+        first_pid = (
+            resume_last_page_id + 1
+            if resume_book == bid_s and resume_last_page_id is not None
+            else start_page
+        )
+        probe_target = (bid_int, first_pid)
+        break
+
+    if probe_target is None:
+        return _load_and_merge_partials(output_dir, preferred_book_order=book_id_strs), None
+
+    # 3-second fail-fast probe on the first active book using live Shamela MCP integer schema
+    probe_resp: Optional[Dict[str, Any]] = _mcp_call(
         mcp_url,
         "shamela_open",
-        {"book_id": first_book_int, "page_id": start_page},
+        {"book_id": probe_target[0], "page_id": probe_target[1]},
         token=mcp_token,
         timeout=PROBE_TIMEOUT_SEC,
     )
-
-    records: List[Dict[str, Any]] = []
-    pages_fetched = 0
 
     for idx, bid_int in enumerate(book_ids):
         bid = str(bid_int)
         if bid in completed_books:
             continue
+        if pages_fetched >= max_pages:
+            break
 
-        book_pages_fetched = 0
-        next_pid: Optional[int] = start_page
+        partial_path = output_dir / f"partial_{bid}.jsonl"
+        existing_rows = existing_by_book.get(bid, [])
+        seen_keys = {_record_dedup_key(r) for r in existing_rows}
+        book_pages_fetched = len(seen_keys)
+
+        if resume_book == bid and resume_last_page_id is not None:
+            next_pid: Optional[int] = resume_last_page_id + 1
+            last_page_id: Optional[int] = resume_last_page_id
+        else:
+            next_pid = start_page
+            last_page_id = None
+
+        pending_buffer: List[Dict[str, Any]] = []
+        pages_since_cp = 0
+
+        def _flush_checkpoint(cur_book: Optional[str], cur_last_pid: Optional[int]) -> Dict[str, Any]:
+            if pending_buffer:
+                _append_partial_jsonl(partial_path, pending_buffer)
+                pending_buffer.clear()
+            if partial_path.exists():
+                _upload_partial_file(ctx, partial_path)
+            cp_state: Dict[str, Any] = {
+                "completed_books": sorted(completed_books),
+                "current_book": cur_book,
+                "last_page_id": cur_last_pid,
+                "pages_fetched": pages_fetched,
+            }
+            ctx.save_checkpoint(cp_state)
+            return cp_state
 
         while next_pid is not None and book_pages_fetched < per_book_cap and pages_fetched < max_pages:
-            if idx == 0 and book_pages_fetched == 0 and next_pid == start_page and probe_resp is not None:
+            if (
+                probe_resp is not None
+                and bid_int == probe_target[0]
+                and next_pid == probe_target[1]
+            ):
                 resp = probe_resp
                 probe_resp = None
             else:
                 backoff = 2.0
                 resp = None
-                for attempt in range(4):
+                for _attempt in range(4):
                     try:
                         resp = _mcp_call(
                             mcp_url,
@@ -267,45 +521,149 @@ def _extract_from_shamela_mcp(ctx: Any, completed_books: set) -> List[Dict[str, 
             if not resp:
                 break
 
-            page_text, title, juz, page_num, nxt = _parse_shamela_open_result(resp, bid, next_pid)
+            fetched_pid = next_pid
+            page_text, title, juz, page_num, nxt = _parse_shamela_open_result(resp, bid, fetched_pid)
             if not page_text:
                 break
-            records.append(
-                {
-                    "book_id": bid,
-                    "title": title,
-                    "author": "",
-                    "juz": juz,
-                    "page": page_num,
-                    "page_id": next_pid,
-                    "text": page_text,
-                }
-            )
-            book_pages_fetched += 1
-            pages_fetched += 1
+
+            rec = {
+                "book_id": bid,
+                "title": title,
+                "author": "",
+                "juz": juz,
+                "page": page_num,
+                "page_id": fetched_pid,
+                "text": page_text,
+            }
+            key = _record_dedup_key(rec)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                pending_buffer.append(rec)
+                book_pages_fetched += 1
+                pages_fetched += 1
+                pages_since_cp += 1
+
+            last_page_id = fetched_pid
             next_pid = nxt
+
+            if pages_since_cp >= checkpoint_interval:
+                _flush_checkpoint(bid, last_page_id)
+                pages_since_cp = 0
+                pct = min(
+                    89,
+                    max(
+                        10,
+                        int(((idx + (book_pages_fetched / max(1, per_book_cap))) / max(1, len(book_ids))) * 85),
+                    ),
+                )
+                ctx.report_progress(
+                    pct,
+                    f"Checkpoint kitab {bid} (last_page_id={last_page_id}, {book_pages_fetched} hal., total {pages_fetched})",
+                )
+
+            has_more_in_book = (
+                next_pid is not None and book_pages_fetched < per_book_cap and pages_fetched < max_pages
+            )
+            has_more_books = (
+                any(str(b) not in completed_books for b in book_ids[idx + 1 :]) and pages_fetched < max_pages
+            )
+            if soft_slice_sec is not None and (time.monotonic() - slice_start) >= soft_slice_sec:
+                if has_more_in_book or has_more_books:
+                    if not has_more_in_book:
+                        completed_books.add(bid)
+                        cp_state = _flush_checkpoint(None, None)
+                    else:
+                        cp_state = _flush_checkpoint(bid, last_page_id)
+                    pct = min(
+                        89,
+                        max(
+                            10,
+                            int(
+                                (
+                                    (len(completed_books) + (0 if not has_more_in_book else book_pages_fetched / max(1, per_book_cap)))
+                                    / max(1, len(book_ids))
+                                )
+                                * 85
+                            ),
+                        ),
+                    )
+                    yield_msg = (
+                        f"Soft-slice {soft_slice_sec / 60:.1f}m tercapai — checkpoint disimpan "
+                        f"({len(completed_books)}/{len(book_ids)} kitab, current_book={cp_state['current_book'] or '-'}, "
+                        f"last_page_id={cp_state['last_page_id']}). Menjadwalkan lanjutan..."
+                    )
+                    return [], {
+                        "checkpoint_yield": True,
+                        "progress_pct": pct,
+                        "message": yield_msg,
+                        "checkpoint": cp_state,
+                    }
+
             # Polite concurrency=1 jittered 1.0–1.5s delay
-            if DEFAULT_DELAY_MAX_SEC > 0 and next_pid is not None and book_pages_fetched < per_book_cap:
+            if (
+                DEFAULT_DELAY_MAX_SEC > 0
+                and next_pid is not None
+                and book_pages_fetched < per_book_cap
+                and pages_fetched < max_pages
+            ):
                 time.sleep(random.uniform(DEFAULT_DELAY_MIN_SEC, DEFAULT_DELAY_MAX_SEC))
 
         completed_books.add(bid)
-        ctx.save_checkpoint({"completed_books": sorted(completed_books), "pages_fetched": pages_fetched})
+        cp_state = _flush_checkpoint(None, None)
         pct = min(90, int(((idx + 1) / max(1, len(book_ids))) * 85))
         ctx.report_progress(pct, f"Selesai tarik kitab {bid} ({book_pages_fetched} halaman, total {pages_fetched})")
 
-    return records
+        has_more_books = (
+            any(str(b) not in completed_books for b in book_ids[idx + 1 :]) and pages_fetched < max_pages
+        )
+        if soft_slice_sec is not None and has_more_books and (time.monotonic() - slice_start) >= soft_slice_sec:
+            yield_msg = (
+                f"Soft-slice {soft_slice_sec / 60:.1f}m tercapai setelah kitab {bid} — "
+                f"checkpoint disimpan ({len(completed_books)}/{len(book_ids)} kitab). Menjadwalkan lanjutan..."
+            )
+            return [], {
+                "checkpoint_yield": True,
+                "progress_pct": pct,
+                "message": yield_msg,
+                "checkpoint": cp_state,
+            }
+
+    return _load_and_merge_partials(output_dir, preferred_book_order=book_id_strs), None
 
 
-def run(ctx: Any) -> None:
+def run(ctx: Any) -> Optional[Dict[str, Any]]:
     source = str(ctx.params.get("source") or "shamela_mcp")
     formats = list(ctx.params.get("formats") or ["jsonl", "markdown"])
     preserve_citations = bool(ctx.params.get("preserve_citations", True))
-    completed_books = set(ctx.checkpoint.get("completed_books") or [])
+
+    checkpoint = dict(getattr(ctx, "checkpoint", None) or {})
+    completed_books = {str(b) for b in (checkpoint.get("completed_books") or [])}
+    raw_cur_book = checkpoint.get("current_book")
+    resume_book = str(raw_cur_book) if raw_cur_book not in (None, "") else None
+    raw_last_pid = checkpoint.get("last_page_id")
+    resume_last_page_id = int(raw_last_pid) if raw_last_pid is not None else None
+    had_prior_checkpoint = bool(completed_books or resume_book)
 
     ctx.report_progress(10, f"Memulai ekstraksi korpus Turats (source={source})...")
-    had_prior_checkpoint = bool(completed_books)
+    if had_prior_checkpoint:
+        restored = _download_partial_files(ctx)
+        if restored:
+            ctx.report_progress(
+                12,
+                f"Resume checkpoint: {len(restored)} berkas partial_*.jsonl dipulihkan "
+                f"(completed={len(completed_books)}, current_book={resume_book or '-'}, last_page_id={resume_last_page_id})",
+            )
+
     if source == "shamela_mcp":
-        records = _extract_from_shamela_mcp(ctx, completed_books)
+        records, yield_signal = _extract_from_shamela_mcp(
+            ctx,
+            completed_books,
+            resume_book=resume_book,
+            resume_last_page_id=resume_last_page_id,
+        )
+        if yield_signal is not None:
+            ctx.report_progress(yield_signal.get("progress_pct"), str(yield_signal.get("message", "")))
+            return yield_signal
     elif source in ("drive_dump", "openiti"):
         has_input_files = any(p.is_file() for p in ctx.input_dir.rglob("*"))
         if not has_input_files:
@@ -314,10 +672,13 @@ def run(ctx: Any) -> None:
                 "Mode 'openiti'/'drive_dump' membaca file lokal dari drive_input (mis. 'corpora/...') "
                 "dan tidak mengunduh otomatis dari GitHub."
             )
-        records = _extract_from_drive_dump(ctx.input_dir, completed_books)
+        new_records = _extract_from_drive_dump(ctx.input_dir, completed_books)
+        prior_records = _load_and_merge_partials(Path(ctx.output_dir)) if had_prior_checkpoint else []
+        records = _deduplicate_records(prior_records + new_records)
     else:
         raise ValueError(f"Source tidak didukung: {source}. Gunakan 'shamela_mcp', 'openiti', atau 'drive_dump'.")
 
+    records = _deduplicate_records(records)
     if not records and not had_prior_checkpoint:
         raise RuntimeError(
             f"Ekstraksi korpus (source='{source}') menghasilkan 0 record. "
@@ -334,6 +695,10 @@ def run(ctx: Any) -> None:
         with jsonl_path.open("w", encoding="utf-8") as f:
             for rec in records:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    parquet_written = False
+    if "parquet" in formats or "jsonl" in formats:
+        parquet_written = _write_parquet(records, ctx.output_dir / "corpus.parquet")
 
     if "markdown" in formats or "obsidian" in formats:
         for bid, rows in by_book.items():
@@ -359,13 +724,21 @@ def run(ctx: Any) -> None:
 
     for bid in by_book:
         completed_books.add(bid)
-    ctx.save_checkpoint({"completed_books": sorted(completed_books), "total_records": len(records)})
+    ctx.save_checkpoint(
+        {
+            "completed_books": sorted(completed_books),
+            "current_book": None,
+            "last_page_id": None,
+            "total_records": len(records),
+        }
+    )
 
     manifest = {
         "source": source,
         "books_exported": sorted(by_book.keys()),
         "total_records": len(records),
         "formats": formats,
+        "parquet_generated": parquet_written,
         "preserve_citations": preserve_citations,
     }
     (ctx.output_dir / "index_manifest.json").write_text(
@@ -381,3 +754,4 @@ def run(ctx: Any) -> None:
         encoding="utf-8",
     )
     ctx.report_progress(90, f"Ekstraksi korpus selesai ({len(records)} halaman).")
+    return None

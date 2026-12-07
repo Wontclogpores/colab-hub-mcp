@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.3.2] — 2026-12-07 (Long-Running Active Heartbeat, Incremental Shamela Checkpointing & Soft-Slice Auto-Continuation)
+
+### Added & Hardened
+- **Active-Job Heartbeat & Watchdog Race Protection (`runner/colab_runner.py`, `src/do/state.ts`, `src/do/orchestrator.ts`):**
+  - Updated `_hb_loop()` daemon thread in `colab_runner.py` to emit `{"event": "heartbeat", "status": "running"}` every 60 seconds while a job is running and perform periodic `stdout`/`stderr` flushes so headless Colab kernel streams never go stale (with zero fake GPU load when idle).
+  - Updated `applyColabWebhook()` to refresh `active_runtimes.last_active_at` alongside `jobs.last_heartbeat_at` on active `started`/`heartbeat`/`progress` events.
+  - Added a post-probe `last_heartbeat_at` re-check and guarded SQL `UPDATE` in `alarmStepWatchdogs()` so an actively reporting job cannot be mistakenly marked `timed_out` during async runtime probes.
+- **True Incremental Checkpointing & Deduplicated Resume (`recipes/shamela_bulk_export.py`, `src/recipes/registry.ts`):**
+  - Added `checkpoint_interval_pages` (default `50`) to flush and upload `partial_<book_id>.jsonl` directly to the Drive `job_output` folder and persist `{"completed_books": [...], "current_book": "...", "last_page_id": N}` to `_checkpoint.json` every 50–100 pages and upon completing each book, with live progress updates.
+  - Updated resume mode to download all `partial_*.jsonl` files from Drive, skip `completed_books`, continue `current_book` from `last_page_id + 1`, and merge all partials at completion into `corpus.jsonl`, `corpus.parquet` (when `pyarrow`/`pandas` is installed), and `book_<id>.md` with zero duplication.
+- **Soft-Slice Auto-Continuation (`recipes/shamela_bulk_export.py`, `runner/colab_runner.py`, `src/do/runtime_pool.ts`, `src/do/state.ts`):**
+  - Added `soft_slice_minutes` (default `45`, set `0` to disable) to `shamela_bulk_export.py`. When elapsed time exceeds the soft slice before all books finish, all buffered records and `_checkpoint.json` are flushed to Drive and the runner emits a critical `checkpoint_yield` webhook before exiting cleanly (exit `0`).
+  - Handled `checkpoint_yield` in `releaseRuntimeForJob()` and `applyColabWebhook()` to return the runtime to `state = 'idle'` **without** unlocking or deleting locked/persistent GPUs, while automatically re-queuing the job (`resume_from_checkpoint = 1`, `next_provision_at = now + 2000`) for seamless continuation.
+- **Tests (`tests/python/test_long_running_checkpoint.py`, `tests/long_running_heartbeat_yield.test.ts`):**
+  - Added 6 unit tests covering incremental Drive partial uploads, cross-slice resume & deduplication, soft-slice `checkpoint_yield`, runner heartbeat stdout flush, DO watchdog `last_heartbeat_at` protection, and locked GPU preservation (**248 automated tests:** 111 Vitest + 137 Python `unittest`).
+
+---
+
 ## [1.3.1] — 2026-12-07 (Runtime Cleanup Guard, User Script Error Isolation & Explicit GPU Profile Protection)
 
 ### Fixed & Hardened

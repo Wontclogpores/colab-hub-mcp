@@ -234,6 +234,8 @@ export const RECIPES: readonly RecipeDefinition[] = [
       start_page: "number (default 1)",
       formats: "('jsonl' | 'parquet' | 'markdown' | 'obsidian' | 'epub')[] (default ['jsonl', 'markdown'])",
       preserve_citations: "boolean (default true)",
+      checkpoint_interval_pages: "number (optional, default 50; flush partial_<book_id>.jsonl + _checkpoint.json every N pages)",
+      soft_slice_minutes: "number (optional, default 45; clean checkpoint_yield auto-continuation limit in minutes, 0 disables)",
     },
     outputs: [
       "corpus.jsonl / .parquet",

@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 14/14 Recipe Aktif)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 15/15 Recipe Aktif)
 
-Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**212 test:** 103 Vitest + 109 Python `unittest` termasuk GPU Auto-Hunter & per-profile cooldown, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`. Dilengkapi **GPU Auto-Hunter (`/kunci_gpu` → 🎯 Buru GPU Apa Saja)**, adopsi 0 detik runtime GPU unowned, *active kernel keep-alive ping* tiap 10 menit, *per-profile cooldown* + *anti-evict reuse*, serta tombol 1-klik hapus runtime nyasar saat HTTP `412`.
+Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**248 test:** 111 Vitest + 137 Python `unittest` termasuk GPU Auto-Hunter & per-profile cooldown, long-running heartbeat/checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`. Dilengkapi **GPU Auto-Hunter (`/kunci_gpu` → 🎯 Buru GPU Apa Saja)**, adopsi 0 detik runtime GPU unowned, *active kernel keep-alive ping* tiap 10 menit, *active-job heartbeat* 60 detik + stdout flush, *soft-slice auto-continuation* (`checkpoint_yield`) tanpa melepas GPU terkunci, *per-profile cooldown* + *anti-evict reuse*, serta tombol 1-klik hapus runtime nyasar saat HTTP `412`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -70,7 +70,7 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 | **Zona 1: Media & Audio** | `download_to_drive` | `cpu` | Unduh cepat `yt-dlp` (default cap 720p H.264/MP4 via `max_height`/`prefer_h264` + `yt_metadata.json` chapters/heatmap/subtitel) & `aria2c` langsung ke Drive. |
 | | `audio_lecture_pipeline` | `t4` / `l4` | `Faster-Whisper large-v3-turbo` (CUDA `float16` / CPU `int8`) + opsional `Demucs`, `Pyannote` (`HF_TOKEN`), `.srt`, Anki `.apkg`. |
 | **Zona 2: Dokumen & OCR** | `ocr_pdf_to_drive` | `t4` / `l4` | `Surya`/`Marker` (PDF Arab/RTL) + `Kraken` (manuskrip — Meja D) + checkpoint per file. |
-| **Zona 3: Riset Arab & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Tarik sopan Shamela MCP (`c=1`, jeda 1,0–1,5s, probe 3s, cap 300 hal) + `openiti` (`-ara1`) / `drive_dump` menjaga `[ج X / ص Y]`. |
+| **Zona 3: Riset Arab & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Tarik sopan Shamela MCP (`c=1`, jeda 1,0–1,5s, probe 3s, cap 300 hal) dengan checkpoint inkremental Drive (`partial_<book_id>.jsonl` + `_checkpoint.json` tiap 50 hal & tiap kitab), resume bebas duplikasi (`corpus.jsonl`, `corpus.parquet`, `book_<id>.md`), soft-slice `checkpoint_yield` (default 45m), plus `openiti` (`-ara1`) / `drive_dump` menjaga `[ج X / ص Y]`. |
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
@@ -110,11 +110,11 @@ Seluruh **14 recipe** (6 Wave 1 + 8 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 109 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 111 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (132 test: runner + reporting + 15 recipe + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
+# 2. Jalankan pengujian Python (137 test: runner + reporting + 15 recipe + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)
