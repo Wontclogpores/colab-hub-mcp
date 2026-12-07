@@ -287,6 +287,34 @@ function makeInboxNavBtn(
   return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
 }
 
+function formatRuntimeTelemetryBadge(rt: {
+  vram_used_mb?: number | null;
+  vram_total_mb?: number | null;
+  ram_used_gb?: number | null;
+  ram_total_gb?: number | null;
+  tmp_free_gb?: number | null;
+}): string {
+  const parts: string[] = [];
+  if (
+    typeof rt.vram_used_mb === "number" &&
+    typeof rt.vram_total_mb === "number" &&
+    rt.vram_total_mb > 0
+  ) {
+    parts.push(`VRAM ${(rt.vram_used_mb / 1024).toFixed(1)}/${(rt.vram_total_mb / 1024).toFixed(1)} GB`);
+  }
+  if (
+    typeof rt.ram_used_gb === "number" &&
+    typeof rt.ram_total_gb === "number" &&
+    rt.ram_total_gb > 0
+  ) {
+    parts.push(`RAM ${rt.ram_used_gb.toFixed(1)}/${rt.ram_total_gb.toFixed(1)} GB`);
+  }
+  if (typeof rt.tmp_free_gb === "number") {
+    parts.push(`/tmp ${rt.tmp_free_gb.toFixed(1)} GB`);
+  }
+  return parts.length > 0 ? ` — ${parts.join(" · ")}` : "";
+}
+
 function formatActiveRuntimesLines(sql: SqlStorageLike, nowMs: number): string[] {
   const lines: string[] = [];
   const lockReq = getGpuLockRequest(sql);
@@ -305,15 +333,16 @@ function formatActiveRuntimesLines(sql: SqlStorageLike, nowMs: number): string[]
     const dur = formatDuration(rt.acquired_at, nowMs);
     const cu = estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, nowMs, nowMs).toFixed(2);
     const gpuName = gpuButtonLabel(rt.gpu_profile);
+    const telBadge = formatRuntimeTelemetryBadge(rt);
     if (rt.state === "pending_delete") {
       lines.push(`• 🔌 <b>${gpuName}</b> sedang dimatikan... (~${cu} CU)`);
     } else if (rt.locked === 1) {
       const statusText = rt.state === "busy" ? "sedang dipakai kerja" : "siap dipakai";
-      lines.push(`• 🔒 <b>GPU ${gpuName} Terkunci</b> (${statusText}) • Nyala ${dur} (~${cu} CU)`);
+      lines.push(`• 🔒 <b>GPU ${gpuName} Terkunci</b> (${statusText}) • Nyala ${dur} (~${cu} CU)${telBadge}`);
     } else if (rt.state === "busy") {
-      lines.push(`• ⚙️ <b>${gpuName}</b> sedang dipakai kerja • Nyala ${dur} (~${cu} CU)`);
+      lines.push(`• ⚙️ <b>${gpuName}</b> sedang dipakai kerja • Nyala ${dur} (~${cu} CU)${telBadge}`);
     } else {
-      lines.push(`• 🟢 <b>${gpuName} Stand-by</b> (siap pakai) • Nyala ${dur} (~${cu} CU)`);
+      lines.push(`• 🟢 <b>${gpuName} Stand-by</b> (siap pakai) • Nyala ${dur} (~${cu} CU)${telBadge}`);
     }
   }
   return lines;

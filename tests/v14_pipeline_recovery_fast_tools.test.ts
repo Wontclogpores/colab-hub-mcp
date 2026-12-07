@@ -21,6 +21,7 @@ import {
   registerActiveRuntime,
 } from "../src/do/runtime_pool";
 import { validateAndNormalizeSubmission } from "../src/recipes/validator";
+import { TelegramClient } from "../src/telegram/client";
 import type { Env, JobRow } from "../src/types";
 
 const BASE_NOW = 1_760_000_000_000;
@@ -778,6 +779,137 @@ describe("v1.4 Pipeline Recovery, Fan-In, Telemetry & Fast Tools", () => {
       });
       expect(res.isError).toBe(true);
       expect(String((res.data as { error: string }).error)).toContain("16 KB");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Telegram Card Telemetry & Dependency Display
+  // -------------------------------------------------------------------------
+  describe("7. Telegram Card Telemetry & Dependency Display", () => {
+    it("renders runtime telemetry on running job card and depends_on_job_id on queued card", () => {
+      const tg = new TelegramClient(env, store.sql);
+      registerActiveRuntime(store.sql, {
+        runtime_name: "runtimes/l4_tg",
+        gpu_profile: "l4",
+        pool: "gpu",
+        state: "busy",
+        current_job_id: "job_run_tg",
+        retention_mode: "persistent",
+        locked: 1,
+        nowMs: now - 60_000,
+      });
+      store.sql.exec(
+        `UPDATE active_runtimes
+         SET vram_used_mb = 15360, vram_total_mb = 23040, ram_used_gb = 18.4, ram_total_gb = 53.0, tmp_free_gb = 82.1, last_telemetry_at = ?
+         WHERE runtime_name = 'runtimes/l4_tg'`,
+        now
+      );
+
+      const runningCard = tg.renderJobCard(
+        {
+          id: "job_run_tg",
+          pipeline_id: null,
+          stage_index: 0,
+          depends_on_job_id: null,
+          name: "Video Job",
+          recipe: "video_multimodal_intel",
+          gpu_profile: "l4",
+          pool: "gpu",
+          request_id: "req_1",
+          provision_attempts: 1,
+          provision_started_at: now - 60_000,
+          next_provision_at: null,
+          runtime_name: "runtimes/l4_tg",
+          runtime_cleanup_state: "active",
+          cleanup_attempts: 0,
+          next_cleanup_at: null,
+          status: "running",
+          progress_pct: 45,
+          progress_msg: "Analyzing keyframes",
+          params_json: "{}",
+          needs_hf_token: 0,
+          needs_shamela_creds: 0,
+          resume_from_checkpoint: 0,
+          drive_input: null,
+          drive_output_folder: "Colab-Hub/outputs/x",
+          drive_output_folder_id: null,
+          drive_output_url: null,
+          summary_file_id: null,
+          preview_chart_file_id: null,
+          result_files_json: null,
+          error_msg: null,
+          job_secret_hash: null,
+          max_runtime_sec: 5400,
+          telegram_message_id: null,
+          last_tg_edit_at: null,
+          tg_notify_pending: 0,
+          tg_notify_attempts: 0,
+          next_tg_notify_at: null,
+          tg_photo_pending: 0,
+          tg_photo_attempts: 0,
+          next_tg_photo_at: null,
+          created_at: now - 60_000,
+          started_at: now - 55_000,
+          last_heartbeat_at: now,
+          finished_at: null,
+        },
+        now
+      );
+      expect(runningCard.text).toContain("VRAM 15.0/22.5 GB");
+      expect(runningCard.text).toContain("RAM 18.4/53.0 GB");
+      expect(runningCard.text).toContain("/tmp 82.1 GB");
+
+      const queuedCard = tg.renderJobCard(
+        {
+          id: "job_q_tg",
+          pipeline_id: null,
+          stage_index: 0,
+          depends_on_job_id: "job_parent_abc",
+          name: "Chained Merge",
+          recipe: "merge_corpora",
+          gpu_profile: "cpu",
+          pool: "cpu",
+          request_id: "req_2",
+          provision_attempts: 0,
+          provision_started_at: null,
+          next_provision_at: null,
+          runtime_name: null,
+          runtime_cleanup_state: "none",
+          cleanup_attempts: 0,
+          next_cleanup_at: null,
+          status: "queued",
+          progress_pct: null,
+          progress_msg: "Menunggu job parent",
+          params_json: "{}",
+          needs_hf_token: 0,
+          needs_shamela_creds: 0,
+          resume_from_checkpoint: 0,
+          drive_input: null,
+          drive_output_folder: "Colab-Hub/outputs/y",
+          drive_output_folder_id: null,
+          drive_output_url: null,
+          summary_file_id: null,
+          preview_chart_file_id: null,
+          result_files_json: null,
+          error_msg: null,
+          job_secret_hash: null,
+          max_runtime_sec: 5400,
+          telegram_message_id: null,
+          last_tg_edit_at: null,
+          tg_notify_pending: 0,
+          tg_notify_attempts: 0,
+          next_tg_notify_at: null,
+          tg_photo_pending: 0,
+          tg_photo_attempts: 0,
+          next_tg_photo_at: null,
+          created_at: now,
+          started_at: null,
+          last_heartbeat_at: null,
+          finished_at: null,
+        },
+        now
+      );
+      expect(queuedCard.text).toContain("Menunggu: <code>job_parent_abc</code>");
     });
   });
 });

@@ -259,7 +259,7 @@ export class TelegramClient {
     return this.sendReply(text, keyboard, { plainTextFallback: true, nowMs });
   }
 
-  private renderJobCard(job: JobRow, nowMs: number): { text: string; keyboard: InlineButton[][] } {
+  renderJobCard(job: JobRow, nowMs: number): { text: string; keyboard: InlineButton[][] } {
     const safeName = escapeHtml(job.name);
     const safeRecipe = escapeHtml(job.recipe);
     const safeProgress = escapeHtml(job.progress_msg ?? "-");
@@ -411,10 +411,44 @@ export class TelegramClient {
     };
     const icon = iconMap[job.status] ?? "⚙️";
     const pctStr = typeof job.progress_pct === "number" ? ` [${job.progress_pct}%]` : "";
+    let extraNote = "";
+    if (job.status === "queued" && job.depends_on_job_id) {
+      extraNote += `\n• Menunggu: <code>${escapeHtml(job.depends_on_job_id)}</code>`;
+    }
+    if (job.status === "running" && job.runtime_name) {
+      const activeRt = getActiveRuntimeByName(this.sql, job.runtime_name);
+      if (activeRt) {
+        const telParts: string[] = [];
+        if (
+          typeof activeRt.vram_used_mb === "number" &&
+          typeof activeRt.vram_total_mb === "number" &&
+          activeRt.vram_total_mb > 0
+        ) {
+          telParts.push(
+            `VRAM ${(activeRt.vram_used_mb / 1024).toFixed(1)}/${(activeRt.vram_total_mb / 1024).toFixed(1)} GB`
+          );
+        }
+        if (
+          typeof activeRt.ram_used_gb === "number" &&
+          typeof activeRt.ram_total_gb === "number" &&
+          activeRt.ram_total_gb > 0
+        ) {
+          telParts.push(
+            `RAM ${activeRt.ram_used_gb.toFixed(1)}/${activeRt.ram_total_gb.toFixed(1)} GB`
+          );
+        }
+        if (typeof activeRt.tmp_free_gb === "number") {
+          telParts.push(`/tmp ${activeRt.tmp_free_gb.toFixed(1)} GB`);
+        }
+        if (telParts.length > 0) {
+          extraNote += `\n• Kesehatan: ${telParts.join(" · ")}`;
+        }
+      }
+    }
     const text =
       `${icon}${pctStr} <b>${safeName}</b>\n` +
       `• ID: <code>${job.id}</code> | Recipe: <code>${safeRecipe}</code> | GPU: <b>${gpuUpper}</b>\n` +
-      `• Status: ${safeProgress} | Durasi: ${dur}`;
+      `• Status: ${safeProgress} | Durasi: ${dur}${extraNote}`;
 
     const row1: InlineButton[] = [
       makeJobBtn("🔄 Refresh", "refresh"),
