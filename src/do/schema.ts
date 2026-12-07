@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   needs_shamela_creds    INTEGER NOT NULL DEFAULT 0,
   resume_from_checkpoint INTEGER NOT NULL DEFAULT 0,
   drive_input            TEXT,
+  drive_inputs_json      TEXT,
   drive_output_folder    TEXT NOT NULL,
   drive_output_folder_id TEXT,
   drive_output_url       TEXT,
@@ -134,7 +135,13 @@ CREATE TABLE IF NOT EXISTS active_runtimes (
   checkin_deadline_at INTEGER,
   drain_until_at      INTEGER,
   cleanup_attempts    INTEGER NOT NULL DEFAULT 0,
-  next_cleanup_at     INTEGER
+  next_cleanup_at     INTEGER,
+  vram_used_mb        INTEGER,
+  vram_total_mb       INTEGER,
+  ram_used_gb         REAL,
+  ram_total_gb        REAL,
+  tmp_free_gb         REAL,
+  last_telemetry_at   INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_active_runtimes_state
@@ -155,7 +162,17 @@ CREATE INDEX IF NOT EXISTS idx_runtime_sessions_acquired
   ON runtime_sessions(acquired_at DESC);
 `;
 
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
+
+const V3_MIGRATIONS: readonly string[] = [
+  `ALTER TABLE jobs ADD COLUMN drive_inputs_json TEXT`,
+  `ALTER TABLE active_runtimes ADD COLUMN vram_used_mb INTEGER`,
+  `ALTER TABLE active_runtimes ADD COLUMN vram_total_mb INTEGER`,
+  `ALTER TABLE active_runtimes ADD COLUMN ram_used_gb REAL`,
+  `ALTER TABLE active_runtimes ADD COLUMN ram_total_gb REAL`,
+  `ALTER TABLE active_runtimes ADD COLUMN tmp_free_gb REAL`,
+  `ALTER TABLE active_runtimes ADD COLUMN last_telemetry_at INTEGER`,
+];
 
 export function initSchema(sql: SqlStorageLike): void {
   try {
@@ -169,6 +186,13 @@ export function initSchema(sql: SqlStorageLike): void {
     // Fresh DO database: tg_state table does not exist yet
   }
   sql.exec(SCHEMA_DDL);
+  for (const ddl of V3_MIGRATIONS) {
+    try {
+      sql.exec(ddl);
+    } catch {
+      // Column already exists on fresh DB or re-run migration
+    }
+  }
   sql.exec(
     `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('schema_version', ?, ?)`,
     SCHEMA_VERSION,

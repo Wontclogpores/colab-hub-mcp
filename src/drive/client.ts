@@ -334,6 +334,80 @@ export class DriveClient {
     }
   }
 
+  async findFileInFolder(
+    accessToken: string,
+    folderId: string,
+    filename: string,
+    timeoutMs?: number
+  ): Promise<DriveFileItem | null> {
+    const escaped = filename.replace(/'/g, "\\'");
+    const q = `'${folderId}' in parents and name = '${escaped}' and trashed = false`;
+    const url =
+      `${DRIVE_API}/files?q=${encodeURIComponent(q)}` +
+      `&pageSize=1&fields=files(id,name,mimeType,size,modifiedTime,webViewLink)`;
+    const controller = timeoutMs ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      const res = await this.fetchImpl(url, {
+        headers: this.authHeaders(accessToken),
+        signal: controller?.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Drive lookup HTTP ${res.status}`);
+      }
+      const data = await safeJson<{ files?: DriveFileItem[] }>(res);
+      return data?.files?.[0] ?? null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async readDriveFileSlice(
+    accessToken: string,
+    fileId: string,
+    opts: { offsetBytes?: number; maxBytes?: number; timeoutMs?: number } = {}
+  ): Promise<{ bytes: Uint8Array; totalBytes: number | null }> {
+    const offset = Math.max(0, Math.floor(opts.offsetBytes ?? 0));
+    const maxBytes = Math.max(1, Math.min(65_536, Math.floor(opts.maxBytes ?? 32_768)));
+    const end = offset + maxBytes - 1;
+    const controller = opts.timeoutMs ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs) : undefined;
+    try {
+      const res = await this.fetchImpl(
+        `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
+        {
+          headers: this.authHeaders(accessToken, {
+            Range: `bytes=${offset}-${end}`,
+          }),
+          signal: controller?.signal,
+        }
+      );
+      const contentRange = res.headers.get("Content-Range");
+      let totalBytes: number | null = null;
+      if (contentRange) {
+        const m = contentRange.match(/\/(\d+)$/);
+        if (m?.[1]) totalBytes = Number(m[1]);
+      }
+      if (res.status === 416) {
+        return { bytes: new Uint8Array(0), totalBytes };
+      }
+      if (!res.ok && res.status !== 206) {
+        throw new Error(`Drive read HTTP ${res.status}`);
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (res.status === 200) {
+        const cl = res.headers.get("Content-Length");
+        totalBytes = cl && Number.isFinite(Number(cl)) ? Number(cl) : buf.byteLength;
+        const sliced = buf.subarray(offset, offset + maxBytes);
+        return { bytes: sliced, totalBytes };
+      }
+      const sliced = buf.byteLength > maxBytes ? buf.subarray(0, maxBytes) : buf;
+      return { bytes: sliced, totalBytes };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async readDriveFileRange(
     accessToken: string,
     fileId: string,

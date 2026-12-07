@@ -1,26 +1,67 @@
 import type {
   JobRow,
+  PreemptRecoveryMode,
   ResultFileMeta,
+  RuntimeTelemetry,
   SqlStorageLike,
   TgActionRow,
   TgActionType,
   TxRunner,
 } from "../types";
-import { isTerminalStatus, profileToPool } from "../types";
+import { formatGpuProfileLabel, isTerminalStatus, profileToPool } from "../types";
 import { randomBase62 } from "../utils/crypto";
 import { computeStageNeedsHfToken, type StageSubmitInput } from "../recipes/validator";
 import { cascadeBlockedByFailure, unblockDownstreamStages } from "./pipeline";
-import { clearGpuLockRequest, releaseRuntimeForJob } from "./runtime_pool";
+import {
+  clearGpuLockRequest,
+  getActiveRuntimeByName,
+  isLockableGpuProfile,
+  releaseRuntimeForJob,
+  requestGpuLockState,
+} from "./runtime_pool";
 import { appendJobLog, truncateHeadTail } from "./schema";
 import { isGoogleAuthValid } from "./scheduler";
+import { extractJobFallbackPolicy, getComputePrefs } from "./compute_prefs";
 
 export { cascadeBlockedByFailure };
 export type { StageSubmitInput };
 
+export const MAX_PREEMPT_RECOVERIES = 3;
+
 export interface SubmissionInput extends Partial<StageSubmitInput> {
   name: string;
+  depends_on_job_id?: string | null;
   stages?: StageSubmitInput[];
   default_max_runtime_minutes?: number;
+}
+
+export function validateDependsOnJobId(
+  sql: SqlStorageLike,
+  dependsOnJobId: string
+): { ok: true; parent: JobRow } | { ok: false; error: string } {
+  const trimmed = dependsOnJobId.trim();
+  if (!trimmed) {
+    return { ok: false, error: "depends_on_job_id harus berupa string job_id yang valid." };
+  }
+  const parent = sql
+    .exec<JobRow>(`SELECT * FROM jobs WHERE id = ? LIMIT 1`, trimmed)
+    .toArray()[0];
+  if (!parent) {
+    return { ok: false, error: `Parent job '${trimmed}' tidak ditemukan.` };
+  }
+  if (
+    parent.status === "failed" ||
+    parent.status === "cancelled" ||
+    parent.status === "timed_out" ||
+    parent.status === "cancelling" ||
+    parent.status === "blocked_by_failure"
+  ) {
+    return {
+      ok: false,
+      error: `Parent job '${trimmed}' berstatus '${parent.status}' — tidak dapat dijadikan dependency.`,
+    };
+  }
+  return { ok: true, parent };
 }
 
 export interface SubmissionResult {
@@ -68,6 +109,7 @@ export function enqueueSubmission(
             needs_hf_token: input.needs_hf_token,
             needs_shamela_creds: input.needs_shamela_creds,
             drive_input: input.drive_input,
+            drive_inputs: input.drive_inputs,
             output_subpath: input.output_subpath,
             max_runtime_minutes: input.max_runtime_minutes,
           },
@@ -89,7 +131,7 @@ export function enqueueSubmission(
     }
 
     const inserted: JobRow[] = [];
-    let prevJobId: string | null = null;
+    let prevJobId: string | null = input.depends_on_job_id?.trim() || null;
     const datePrefix = formatDatePrefix(nowMs);
 
     for (let i = 0; i < stages.length; i++) {
@@ -122,6 +164,8 @@ export function enqueueSubmission(
           : i > 0
             ? "$PREV_OUTPUT"
             : null;
+      const driveInputsJson =
+        s.drive_inputs && s.drive_inputs.length > 0 ? JSON.stringify(s.drive_inputs) : null;
 
       const outputFolder = s.output_subpath
         ? `Colab-Hub/outputs/${s.output_subpath.replace(/^\/+|\/+$/g, "")}`
@@ -133,16 +177,18 @@ export function enqueueSubmission(
           ? "Menunggu koneksi / re-auth Google OAuth"
           : i > 0
             ? `Menunggu tahap ${i} selesai`
-            : "Dalam antrian";
+            : prevJobId
+              ? `Menunggu job parent (${prevJobId}) selesai`
+              : "Dalam antrian";
 
       sql.exec(
         `INSERT INTO jobs (
           id, pipeline_id, stage_index, depends_on_job_id, name, recipe, gpu_profile, pool,
           request_id, provision_attempts, runtime_cleanup_state, status, progress_msg,
           params_json, needs_hf_token, needs_shamela_creds, resume_from_checkpoint,
-          drive_input, drive_output_folder, job_secret_hash, max_runtime_sec,
+          drive_input, drive_inputs_json, drive_output_folder, job_secret_hash, max_runtime_sec,
           tg_notify_pending, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'none', ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?, 1, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'none', ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, 1, ?)`,
         jobId,
         pipelineId,
         i,
@@ -158,6 +204,7 @@ export function enqueueSubmission(
         needsHf,
         needsShamela,
         driveInput,
+        driveInputsJson,
         outputFolder,
         clampMaxRuntimeSec(s.max_runtime_minutes, defaultMin),
         nowMs + i
@@ -258,7 +305,7 @@ export function cancelJobState(
     }
     // If already 'cancelling', leave as 'cancelling' (idempotent)
 
-    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
+    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index, jobId);
     appendJobLog(sql, jobId, "warn", "Pembatalan diminta oleh pengguna", nowMs);
     const updated = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
     return { ok: true, job: updated };
@@ -346,7 +393,7 @@ export function stopAllJobsState(
 
       cancelled++;
       appendJobLog(sql, current.id, "warn", "Dihentikan via STOP ALL GPUs", nowMs);
-      blockedDownstream += cascadeBlockedByFailure(sql, current.pipeline_id, current.stage_index);
+      blockedDownstream += cascadeBlockedByFailure(sql, current.pipeline_id, current.stage_index, current.id);
     }
 
     // Also mark ALL remaining pooled active/idle/locked/draining runtimes for immediate teardown
@@ -458,7 +505,7 @@ export function resumeJobState(
       jobId
     );
 
-    const unblocked = unblockDownstreamStages(sql, job.pipeline_id, job.stage_index);
+    const unblocked = unblockDownstreamStages(sql, job.pipeline_id, job.stage_index, jobId);
 
     appendJobLog(sql, jobId, "info", "Job di-resume dari checkpoint Drive", nowMs);
     const updated = sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
@@ -482,6 +529,168 @@ export interface ColabWebhookPayload {
   result_files?: ResultFileMeta[];
   drive_output_folder_id?: string;
   drive_output_url?: string;
+  telemetry?: RuntimeTelemetry;
+}
+
+function finiteNumOrNull(v: unknown, roundInt = false): number | null {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+  return roundInt ? Math.round(v) : Math.round(v * 100) / 100;
+}
+
+export function resolveEffectivePreemptRecovery(
+  sql: SqlStorageLike,
+  job: Pick<JobRow, "params_json" | "runtime_name">
+): PreemptRecoveryMode {
+  let params: Record<string, unknown> = {};
+  try {
+    params = JSON.parse(job.params_json) as Record<string, unknown>;
+  } catch {
+    params = {};
+  }
+  if (params._preempt_recovery === "none") return "none";
+  if (params._preempt_recovery === "rehunt_strict") return "rehunt_strict";
+
+  const rt = job.runtime_name ? getActiveRuntimeByName(sql, job.runtime_name) : null;
+  if (rt && rt.locked === 1) {
+    const prefs = getComputePrefs(sql);
+    const policy = extractJobFallbackPolicy(job.params_json, prefs.fallback_policy);
+    if (policy === "strict") {
+      return "rehunt_strict";
+    }
+  }
+  return "none";
+}
+
+export interface PreemptRecoveryResult {
+  recovered: boolean;
+  attempt?: number;
+  max_attempts: number;
+  limit_reached?: boolean;
+  hunt_activated?: boolean;
+}
+
+export function handlePreemptedRunningJob(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  job: JobRow,
+  nowMs = Date.now()
+): PreemptRecoveryResult {
+  return tx(() => {
+    const mode = resolveEffectivePreemptRecovery(sql, job);
+    let params: Record<string, unknown> = {};
+    try {
+      params = JSON.parse(job.params_json) as Record<string, unknown>;
+    } catch {
+      params = {};
+    }
+    const prevCount =
+      typeof params._preempt_recovery_count === "number" &&
+      Number.isFinite(params._preempt_recovery_count) &&
+      params._preempt_recovery_count >= 0
+        ? Math.floor(params._preempt_recovery_count)
+        : 0;
+
+    if (mode === "rehunt_strict" && prevCount < MAX_PREEMPT_RECOVERIES) {
+      const nextCount = prevCount + 1;
+      params._preempt_recovery_count = nextCount;
+      releaseRuntimeForJob(sql, job, "preempted", nowMs);
+
+      const authValid = isGoogleAuthValid(sql);
+      const nextStatus = authValid ? "queued" : "awaiting_auth";
+      const freshReqId = crypto.randomUUID();
+      const gpuLabel = formatGpuProfileLabel(job.gpu_profile);
+      const progressMsg =
+        nextStatus === "awaiting_auth"
+          ? `Runtime preempted — menunggu re-auth untuk Auto-Rehunt ${gpuLabel} (#${nextCount}/${MAX_PREEMPT_RECOVERIES})`
+          : `Runtime preempted — Auto-Rehunt ${gpuLabel} (#${nextCount}/${MAX_PREEMPT_RECOVERIES}) & resume dari checkpoint...`;
+
+      const upd = sql.exec(
+        `UPDATE jobs
+         SET status = ?,
+             request_id = ?,
+             job_secret_hash = NULL,
+             resume_from_checkpoint = 1,
+             params_json = ?,
+             provision_attempts = 0,
+             provision_started_at = NULL,
+             next_provision_at = ?,
+             runtime_name = NULL,
+             runtime_cleanup_state = 'none',
+             cleanup_attempts = 0,
+             next_cleanup_at = NULL,
+             error_msg = NULL,
+             progress_msg = ?,
+             finished_at = NULL,
+             started_at = NULL,
+             last_heartbeat_at = NULL,
+             tg_notify_pending = 1,
+             tg_notify_attempts = 0,
+             next_tg_notify_at = NULL
+         WHERE id = ? AND status = 'running'`,
+        nextStatus,
+        freshReqId,
+        JSON.stringify(params),
+        nextStatus === "queued" ? nowMs + 5000 : null,
+        progressMsg,
+        job.id
+      );
+
+      if (upd.rowsWritten === 0) {
+        return { recovered: false, max_attempts: MAX_PREEMPT_RECOVERIES };
+      }
+
+      let huntActivated = false;
+      if (isLockableGpuProfile(job.gpu_profile)) {
+        // Strict single-profile Auto-Hunter (60m), never downgrading to T4/CPU
+        const lockOutcome = requestGpuLockState(sql, (fn) => fn(), job.gpu_profile, nowMs, {
+          any_gpu: false,
+          hunt_minutes: 60,
+        });
+        huntActivated = lockOutcome.kind === "acquiring" || lockOutcome.kind === "locked_existing";
+      }
+
+      appendJobLog(
+        sql,
+        job.id,
+        "warn",
+        `Runtime ${job.runtime_name ?? "(unknown)"} preempted — auto-recovery #${nextCount}/${MAX_PREEMPT_RECOVERIES}: re-queue dengan resume_from_checkpoint=1 & Auto-Hunter ${gpuLabel} (strict, 60m)`,
+        nowMs
+      );
+      return {
+        recovered: true,
+        attempt: nextCount,
+        max_attempts: MAX_PREEMPT_RECOVERIES,
+        hunt_activated: huntActivated,
+      };
+    }
+
+    const limitReached = mode === "rehunt_strict" && prevCount >= MAX_PREEMPT_RECOVERIES;
+    const errMsg = limitReached
+      ? `Colab runtime preempted / terputus (batas auto-recovery ${MAX_PREEMPT_RECOVERIES}/${MAX_PREEMPT_RECOVERIES} tercapai)`
+      : "Colab runtime preempted / terputus";
+    const rel = releaseRuntimeForJob(sql, job, "preempted", nowMs);
+    const upd = sql.exec(
+      `UPDATE jobs
+       SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
+           error_msg = ?,
+           runtime_cleanup_state = ?, next_cleanup_at = ?, tg_notify_pending = 1
+       WHERE id = ? AND status = 'running'`,
+      nowMs,
+      errMsg,
+      rel.cleanupState,
+      rel.nextCleanupAt,
+      job.id
+    );
+    if (upd.rowsWritten > 0) {
+      cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index, job.id);
+      appendJobLog(sql, job.id, "error", errMsg, nowMs);
+    }
+    return {
+      recovered: false,
+      limit_reached: limitReached,
+      max_attempts: MAX_PREEMPT_RECOVERIES,
+    };
+  });
 }
 
 function isUserScriptFailurePayload(payload: ColabWebhookPayload, errText: string): boolean {
@@ -535,14 +744,46 @@ export function applyColabWebhook(
       );
 
       if (job.runtime_name) {
-        sql.exec(
-          `UPDATE active_runtimes
-           SET last_active_at = ?
-           WHERE runtime_name = ? AND current_job_id = ?`,
-          nowMs,
-          job.runtime_name,
-          jobId
-        );
+        const tel =
+          payload.telemetry && typeof payload.telemetry === "object"
+            ? payload.telemetry
+            : null;
+        if (tel) {
+          const vramUsed = finiteNumOrNull(tel.vram_used_mb, true);
+          const vramTotal = finiteNumOrNull(tel.vram_total_mb, true);
+          const ramUsed = finiteNumOrNull(tel.ram_used_gb, false);
+          const ramTotal = finiteNumOrNull(tel.ram_total_gb, false);
+          const tmpFree = finiteNumOrNull(tel.tmp_free_gb, false);
+          sql.exec(
+            `UPDATE active_runtimes
+             SET last_active_at = ?,
+                 vram_used_mb = COALESCE(?, vram_used_mb),
+                 vram_total_mb = COALESCE(?, vram_total_mb),
+                 ram_used_gb = COALESCE(?, ram_used_gb),
+                 ram_total_gb = COALESCE(?, ram_total_gb),
+                 tmp_free_gb = COALESCE(?, tmp_free_gb),
+                 last_telemetry_at = ?
+             WHERE runtime_name = ? AND current_job_id = ?`,
+            nowMs,
+            vramUsed,
+            vramTotal,
+            ramUsed,
+            ramTotal,
+            tmpFree,
+            nowMs,
+            job.runtime_name,
+            jobId
+          );
+        } else {
+          sql.exec(
+            `UPDATE active_runtimes
+             SET last_active_at = ?
+             WHERE runtime_name = ? AND current_job_id = ?`,
+            nowMs,
+            job.runtime_name,
+            jobId
+          );
+        }
       }
 
       if (payload.message) {
@@ -683,7 +924,7 @@ export function applyColabWebhook(
       rel.nextCleanupAt,
       jobId
     );
-    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
+    cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index, jobId);
     appendJobLog(
       sql,
       jobId,

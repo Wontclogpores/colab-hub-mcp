@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.4.0] — 2026-12-07 (Cross-Pipeline Chaining, Multi-Stage Fan-In `merge_corpora`, Strict Preemption Auto-Recovery, Runtime Telemetry & Fast MCP Tools)
+
+### Added
+- **Cross-Pipeline Chaining (`src/mcp/handler.ts`, `src/recipes/validator.ts`, `src/do/state.ts`, `src/do/pipeline.ts`, `src/do/scheduler.ts`, `src/do/orchestrator.ts`):**
+  - Added optional root `depends_on_job_id` parameter to `submit_colab_job` (for both single jobs and `stages[0]`), validated against existing non-failed/non-cancelled parent jobs.
+  - Extended `cascadeBlockedByFailure()` and `unblockDownstreamStages()` to propagate recursively across pipeline boundaries via `depends_on_job_id`, while preserving `PARENT_STAGE_READY_SQL` gating and strict pool caps (`1 GPU` + `2 CPU`).
+- **Multi-Stage Fan-In (`drive_inputs` / `$STAGE_N` / `$JOB:<id>`) + New Recipe #16 `merge_corpora` (`src/do/schema.ts`, `src/do/pipeline.ts`, `src/recipes/registry.ts`, `src/recipes/validator.ts`, `runner/drive_io.py`, `runner/colab_runner.py`, `recipes/merge_corpora.py`):**
+  - Added schema v3 migration (`jobs.drive_inputs_json`) and `drive_inputs?: string[]` (up to 20 items) supporting Drive IDs/URLs, `$STAGE_0`..`$STAGE_4`, and `$JOB:<job_id>` resolved via `resolveStageDriveInputs()` before provisioning and downloaded into collision-free `source_XX/` subdirectories.
+  - Added `recipes/merge_corpora.py` (Zone `turats`, default `cpu`, all GPU profiles including `l4`) to deterministically deduplicate `corpus.jsonl` / `partial_*.jsonl` by `(book_id, page_id)` preserving book & page order and export `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, and `SUMMARY_FOR_GEMINI.md`.
+- **Preemption Auto-Reacquire & Auto-Resume (`preempt_recovery: "rehunt_strict"`) (`src/do/state.ts`, `src/do/orchestrator.ts`, `src/recipes/validator.ts`, `src/mcp/handler.ts`):**
+  - Added `preempt_recovery?: "none" | "rehunt_strict"` (automatically defaulting to `"rehunt_strict"` when runtime is `locked: true` and `fallback_policy: "strict"`).
+  - Updated `alarmStepWatchdogs()` preemption handling to clean dead runtime rows, re-queue the job with `resume_from_checkpoint = 1`, activate 60-minute strict single-profile Auto-Hunter (no T4/CPU downgrade), and notify Telegram (capped at 3 recoveries per job).
+- **Runtime Health Telemetry on Active Heartbeat (`runner/colab_runner.py`, `src/do/schema.ts`, `src/do/state.ts`, `src/do/orchestrator.ts`, `src/types.ts`):**
+  - Added schema v3 nullable columns (`vram_used_mb`, `vram_total_mb`, `ram_used_gb`, `ram_total_gb`, `tmp_free_gb`, `last_telemetry_at`) on `active_runtimes`.
+  - Added non-blocking `collect_runtime_telemetry()` (timeout ≤ 2s via `nvidia-smi`, `/proc/meminfo`, and `shutil.disk_usage('/tmp')`) sent on 60s heartbeats, persisted in pure SQLite (`0` outbound subrequests) in `applyColabWebhook()`, and surfaced in `get_job_status`.
+- **New MCP Tool `read_drive_artifact` (`src/mcp/handler.ts`, `src/do/orchestrator.ts`, `src/drive/client.ts`):**
+  - Reads text/JSON/JSONL/CSV/Markdown job artifacts via Drive API `Range` header (`offset_bytes`, `max_bytes` default 32 KB / max 64 KB), rejects pure binary files (by extension/MIME or NUL-byte heuristic), and returns `truncated`, `total_bytes`, and `next_offset`.
+- **New MCP Tool `run_quick_cell` (`src/mcp/handler.ts`, `src/do/orchestrator.ts`):**
+  - Executes lightweight Python snippets (≤ 16 KB, `timeout_sec` default 20s / max 45s) strictly on `idle` runtimes in `active_runtimes` (rejects `busy` runtimes), isolates execution in a clean-env subprocess, scrubs token patterns from `stdout`/`stderr`, and updates `active_runtimes.last_active_at` to reset `idle_sec`.
+- **Tests (`tests/v14_pipeline_recovery_fast_tools.test.ts`, `tests/python/test_merge_corpora.py`):**
+  - Expanded automated test suite to **266 tests** (124 Vitest + 142 Python `unittest`).
+
+---
+
 ## [1.3.2] — 2026-12-07 (Long-Running Active Heartbeat, Incremental Shamela Checkpointing & Soft-Slice Auto-Continuation)
 
 ### Added & Hardened

@@ -417,6 +417,22 @@ class DriveIO:
             downloaded.append(self.download_file(target_meta["id"], input_dir / safe_target))
         return downloaded
 
+    def resolve_and_download_inputs(
+        self,
+        drive_inputs: List[str],
+        input_dir: Path,
+    ) -> List[Path]:
+        """Download multiple Drive inputs into isolated source_XX/ subdirectories to prevent filename collisions."""
+        downloaded: List[Path] = []
+        for idx, raw_ref in enumerate(drive_inputs):
+            ref = str(raw_ref).strip()
+            if not ref:
+                continue
+            sub_dir = input_dir / f"source_{idx + 1:02d}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            downloaded.extend(self.resolve_and_download_input(ref, sub_dir))
+        return downloaded
+
     def _list_all_children(self, folder_id: str) -> List[Dict[str, Any]]:
         """List all non-trashed children of a Drive folder across all nextPageToken pages."""
         items: List[Dict[str, Any]] = []

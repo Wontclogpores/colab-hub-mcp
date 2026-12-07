@@ -18,10 +18,10 @@
 
 ---
 
-## 2. Daftar Lengkap 10 Anti-Timeout MCP Tools
+## 2. Daftar Lengkap 12 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`, Stateless Edge)*
-Mengembalikan katalog **15/15 recipe aktif** (6 Wave 1 + 9 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
+Mengembalikan katalog **16/16 recipe aktif** (6 Wave 1 + 10 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
 - **Parameter:**
   - `zone?: "media" | "docs" | "turats" | "ai"`
   - `recipe?: string`
@@ -43,14 +43,17 @@ Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = fals
 Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
-  - `recipe: string` — salah satu dari 15 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `obsidian_vault_builder`, `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
+  - `recipe: string` — salah satu dari 16 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `merge_corpora`, `obsidian_vault_builder`, `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
   - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"`
   - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/T4-HM/CPU atau `scene_vlm`/`hybrid` ke CPU)
   - `retention_mode?: "persistent" | "ephemeral"` — override mode tahan GPU per job (`persistent` membiarkan runtime idle di pool; `ephemeral` langsung mematikan runtime setelah job selesai)
+  - `preempt_recovery?: "none" | "rehunt_strict"` — kebijakan auto-recovery saat runtime preempted; `"rehunt_strict"` membersihkan runtime mati, menjadwalkan ulang job dengan `resume_from_checkpoint = 1`, dan mengaktifkan Auto-Hunter 60 menit untuk profil GPU persis sama tanpa downgrade (maks 3 kali recovery). Otomatis default `"rehunt_strict"` bila runtime berstatus `locked: true` dan `fallback_policy: "strict"`.
+  - `depends_on_job_id?: string` — *cross-pipeline chaining*: menunjuk ke `job_id` valid dari pipeline lain atau job tunggal (divalidasi ada dan bukan terminal `failed`/`cancelled`/`timed_out`). Berlaku pada single job maupun `stages[0]`.
   - `recipe_params?: object` (mis. `cache_upload_large: true` pada `video_multimodal_intel` untuk override batas auto-upload cache 2,5 GB di GPU)
   - `custom_code?: string` — wajib jika `recipe = "custom_script"` (maks **64 KB**)
   - `needs_hf_token?: boolean` — otomatis `true` untuk model gated (`diarize: true` di `audio_lecture_pipeline`/`video_multimodal_intel`, fail-fast bila `HF_TOKEN` kosong); untuk resep first-party HF non-gated, token broker menginjeksi `HF_TOKEN` secara oportunistik bila tersedia (**tidak pernah** untuk `custom_script` tanpa opt-in eksplisit)
-  - `drive_input?: string` — Drive ID, URL `drive.google.com`, atau path relatif (`"inbox/file.pdf"`)
+  - `drive_input?: string` — Drive ID, URL `drive.google.com`, path relatif (`"inbox/file.pdf"`), atau token `$PREV_OUTPUT` / `$STAGE_N` / `$JOB:<job_id>`
+  - `drive_inputs?: string[]` — *multi-stage fan-in* (maks **20** item): daftar Drive folder/file ID, URL Drive, token `$STAGE_0`..`$STAGE_4` (dalam pipeline sama), atau `$JOB:<job_id>` (lintas pipeline) yang otomatis di-resolve ke `drive_output_folder_id` sebelum provisioning dan diunduh ke subdirektori terpisah (`source_01/`, `source_02/`, ...)
   - `output_subpath?: string` — subfolder kustom di bawah `Colab-Hub/outputs/` (mendukung nested path seperti `"turats/run1"`)
   - `max_runtime_minutes?: number` — dibatasi `5..360`, default `90`
   - `confirm_high_cost?: boolean` — wajib `true` jika memakai `g4` / `a100` / `a100_highmem` atau `max_runtime_minutes > 120` (jika belum, mengembalikan `isError: false` dengan `requires_confirmation: true`)
@@ -59,7 +62,7 @@ Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, ma
 - **Batas Payload:** `custom_code <= 64 KB`, `params_json <= 80 KB`, `stages.length <= 5`.
 
 ### 5. `get_job_status` *(Latensi: `<10 ms`)*
-Membaca status job/pipeline dari SQLite lokal DO (selalu menyembunyikan isi `custom_code` agar respons tidak membengkak). Jika parameter kosong, mengembalikan 10 job terakhir beserta utilisasi pool (`gpu` & `cpu`).
+Membaca status job/pipeline dari SQLite lokal DO (selalu menyembunyikan isi `custom_code` agar respons tidak membengkak). Jika parameter kosong, mengembalikan 10 job terakhir beserta utilisasi pool (`gpu` & `cpu`) dan daftar `active_runtimes` lengkap dengan **telemetri kesehatan runtime** (`vram_used_mb`, `vram_total_mb`, `ram_used_gb`, `ram_total_gb`, `tmp_free_gb`, `last_telemetry_at`).
 - **Parameter:**
   - `job_id?: string`
   - `pipeline_id?: string`
@@ -76,7 +79,23 @@ Membaca `SUMMARY_FOR_GEMINI.md` langsung via `jobs.summary_file_id` menggunakan 
 - **Parameter:**
   - `job_id: string` *(wajib)*
 
-### 8. `control_job` *(Latensi: **`<100 ms`**)*
+### 8. `read_drive_artifact` *(Latensi: `~400 ms`)*
+Membaca file artifak teks/JSON/JSONL/CSV/Markdown (seperti `analysis.json`, `index_manifest.json`, `profile.json`) dari folder output Drive milik suatu job menggunakan Drive API `Range` header. Menolak file biner murni (berdasarkan ekstensi/MIME maupun deteksi NUL byte) dengan pesan jelas, dan mengembalikan `truncated`, `total_bytes`, serta `next_offset` untuk paginasi.
+- **Parameter:**
+  - `job_id: string` *(wajib)*
+  - `filename?: string` — nama file di folder output job (wajib bila `file_id` tidak diberikan)
+  - `file_id?: string` — ID file Drive langsung (opsional, menimpa pencarian `filename`)
+  - `offset_bytes?: number` — offset awal byte (default `0`)
+  - `max_bytes?: number` — jumlah byte yang dibaca (default `32768`, maks `65536`)
+
+### 9. `run_quick_cell` *(Latensi: `1–45 dtk`)*
+Menjalankan cuplikan Python ringan (maks **16 KB**) secara langsung pada runtime aktif di `active_runtimes` yang berstatus `state === 'idle'` (otomatis menolak runtime `busy` agar tidak menabrak job berjalan). Dieksekusi melalui wrapper Python dengan environment bersih tanpa membocorkan secret Worker/HF, menyensor pola token (`hf_*`, `ya29.*`, `ghp_*`, `Bearer`, `X-Job-Secret`) dari `stdout`/`stderr`, dan memperbarui `active_runtimes.last_active_at` sehingga `idle_sec` ter-reset.
+- **Parameter:**
+  - `code: string` *(wajib, maks 16 KB)*
+  - `runtime_name?: string` — nama runtime idle spesifik (kosongkan untuk memilih runtime idle yang tersedia)
+  - `timeout_sec?: number` — batas waktu eksekusi dalam detik (default `20`, maks `45`)
+
+### 10. `control_job` *(Latensi: **`<100 ms`**)*
 Kontrol terpadu untuk pembatalan dan pelanjutan dari checkpoint:
 - **Parameter:**
   - `job_id: string` *(wajib)*
@@ -84,14 +103,14 @@ Kontrol terpadu untuk pembatalan dan pelanjutan dari checkpoint:
 - **Perilaku `cancel`:** Membatalkan job (`queued`/`awaiting_auth`/`blocked_by_failure` → langsung `cancelled`; `running` → `cancelled` + `pending_delete` + revokasi `job_secret_hash`; in-flight `starting` → `cancelling`), menandai tahap lanjutan menjadi `blocked_by_failure`, dan menjadwalkan teardown asinkron. Idempoten jika dipanggil lebih dari sekali.
 - **Perilaku `resume`:** Menolak jika parent stage belum `completed` (`parent_not_completed`) atau teardown runtime lama masih berjalan (`cleanup_in_progress`). Mengatur `resume_from_checkpoint = 1`, mempertahankan `drive_output_folder_id` lama agar runner membaca `_checkpoint.json`, dan membuka kembali tahap `blocked_by_failure` ke `queued`.
 
-### 9. `release_runtime` *(Latensi: `<50 ms`)*
+### 11. `release_runtime` *(Latensi: `<50 ms`)*
 Membuka kunci dan mematikan runtime Colab aktif/idle pada pool persisten untuk menghentikan pemakaian Compute Units (CU).
 - **Parameter:**
   - `runtime_name?: string` — ID runtime spesifik (mis. `runtimes/r-...`). Kosongkan untuk mematikan semua runtime pada `pool` target.
   - `pool?: "gpu" | "cpu" | "all"` (default `"gpu"`)
   - `force?: boolean` (default `false`; jika `true`, membatalkan job yang sedang berjalan sebelum mematikan runtime)
 
-### 10. `lock_runtime` *(Latensi: `<100 ms`)*
+### 12. `lock_runtime` *(Latensi: `<100 ms`)*
 Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`, `l4_highmem`, `g4`, `a100`, atau `a100_highmem`) untuk pemakaian ulang langsung tanpa auto-teardown setelah job selesai. Mendukung mode **Auto-Hunter** di background (polling berkala dengan backoff sopan 45d–3m, adopsi 0 detik untuk runtime GPU unowned yang cocok, dan active kernel keep-alive ping tiap 10 menit). Permintaan profil tunggal tetap bersifat ketat (*strict*): tidak pernah diam-diam menurunkan profil GPU.
 - **Parameter:**
   - `gpu_profile: "any" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"` *(wajib)* — pilih `"any"` untuk langsung memburu GPU pertama yang tersedia (`l4` → `l4_highmem` → `t4_highmem` → `t4`) dengan pengurutan kesehatan profil adaptif.

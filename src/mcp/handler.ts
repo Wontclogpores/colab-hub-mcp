@@ -63,10 +63,28 @@ export const MCP_TOOLS = [
         gpu_profile: { type: "string", enum: [...GPU_PROFILES] },
         fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
         retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
+        preempt_recovery: {
+          type: "string",
+          enum: ["none", "rehunt_strict"],
+          description:
+            "Preemption auto-recovery mode. 'rehunt_strict' re-queues with resume_from_checkpoint=1 and activates 60m strict Auto-Hunter for the exact same GPU profile (max 3 recoveries). Defaults to 'rehunt_strict' automatically when runtime is locked and fallback_policy is 'strict'.",
+        },
+        depends_on_job_id: {
+          type: "string",
+          description:
+            "Optional parent job_id from another pipeline or standalone job to wait on before starting (cross-pipeline chaining).",
+        },
         recipe_params: { type: "object" },
         custom_code: { type: "string" },
         needs_hf_token: { type: "boolean" },
         drive_input: { type: "string" },
+        drive_inputs: {
+          type: "array",
+          maxItems: 20,
+          items: { type: "string" },
+          description:
+            "Optional list of up to 20 Drive folder/file IDs, Drive URLs, $STAGE_0..$STAGE_4 tokens (same pipeline), or $JOB:<job_id> tokens (cross-pipeline) for fan-in merging.",
+        },
         output_subpath: { type: "string" },
         max_runtime_minutes: { type: "number" },
         confirm_high_cost: { type: "boolean" },
@@ -82,10 +100,16 @@ export const MCP_TOOLS = [
               gpu_profile: { type: "string", enum: [...GPU_PROFILES] },
               fallback_policy: { type: "string", enum: ["smart_gpu", "step_down_cpu", "strict"] },
               retention_mode: { type: "string", enum: ["persistent", "ephemeral"] },
+              preempt_recovery: { type: "string", enum: ["none", "rehunt_strict"] },
               params: { type: "object" },
               custom_code: { type: "string" },
               needs_hf_token: { type: "boolean" },
               drive_input: { type: "string" },
+              drive_inputs: {
+                type: "array",
+                maxItems: 20,
+                items: { type: "string" },
+              },
               output_subpath: { type: "string" },
               max_runtime_minutes: { type: "number" },
             },
@@ -146,6 +170,62 @@ export const MCP_TOOLS = [
       required: ["job_id"],
       properties: {
         job_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "read_drive_artifact",
+    description:
+      "Reads a text/JSON/JSONL/CSV/Markdown artifact (e.g. analysis.json, index_manifest.json, profile.json) from a job's Drive output folder using HTTP Range slicing. Rejects pure binary files and returns truncated, total_bytes, and next_offset.",
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string" },
+        filename: {
+          type: "string",
+          description: "Filename inside the job's Drive output folder (required if file_id is omitted).",
+        },
+        file_id: {
+          type: "string",
+          description: "Optional direct Google Drive file ID (overrides filename lookup).",
+        },
+        offset_bytes: {
+          type: "number",
+          minimum: 0,
+          default: 0,
+        },
+        max_bytes: {
+          type: "number",
+          minimum: 1,
+          maximum: 65536,
+          default: 32768,
+        },
+      },
+    },
+  },
+  {
+    name: "run_quick_cell",
+    description:
+      "Executes a short Python snippet (<=16 KB) directly on an idle active Colab runtime with a clean environment (no Worker/HF secrets leaked), scrubs token patterns from stdout/stderr, and resets idle_sec. Rejects busy runtimes.",
+    inputSchema: {
+      type: "object",
+      required: ["code"],
+      properties: {
+        code: {
+          type: "string",
+          description: "Python code to execute (max 16 KB).",
+        },
+        runtime_name: {
+          type: "string",
+          description: "Optional specific idle runtime name. Omit to use an available idle runtime.",
+        },
+        timeout_sec: {
+          type: "number",
+          minimum: 1,
+          maximum: 45,
+          default: 20,
+        },
       },
     },
   },

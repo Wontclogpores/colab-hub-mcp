@@ -36,6 +36,10 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
   > "Jalankan `shamela_bulk_export` di CPU (`source: 'shamela_mcp'`, `book_ids: ['1234']`, `max_pages: 200`, format `jsonl` dan `obsidian`, `preserve_citations: true`)."
 - **Ekstrak korpus raksasa OpenITI / Dump Drive tanpa membebani server Shamela:**
   > "Jalankan `shamela_bulk_export` dengan `source: 'openiti'` membaca folder `corpora/openiti_nahwu` dan ekspor ke `jsonl` + vault Obsidian."
+- **Fan-In & Penggabungan Banyak Korpus (`merge_corpora` + `drive_inputs`):**
+  > "Gabungkan hasil dari beberapa tahap (`drive_inputs: ['$STAGE_0', '$STAGE_1']`) atau lintas pipeline (`$JOB:<job_id>`) memakai `merge_corpora` agar terdeduplikasi deterministik berdasarkan `(book_id, page_id)` dan menghasilkan `corpus.jsonl`, `corpus.parquet`, `book_<id>.md`, dan `index_manifest.json`."
+- **Cross-Pipeline Chaining & Fast Inspection (`depends_on_job_id`, `read_drive_artifact`, `run_quick_cell`):**
+  > "Submit pipeline lanjutan dengan `depends_on_job_id: 'job_parent_123'`, lalu baca artifak JSON secara bertahap lewat `read_drive_artifact` (Range header) atau jalankan inspeksi Python cepat pada GPU idle lewat `run_quick_cell`."
 
 ### Zona 4 — Eksperimen Bebas (`custom_script`) & Modul Pribadi
 - **Menjalankan skrip Python/GPU ad-hoc:**

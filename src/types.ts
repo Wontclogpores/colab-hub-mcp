@@ -36,6 +36,16 @@ export type JobStatus =
 
 export type RuntimeRetentionMode = "persistent" | "ephemeral";
 
+export type PreemptRecoveryMode = "none" | "rehunt_strict";
+
+export interface RuntimeTelemetry {
+  vram_used_mb?: number | null;
+  vram_total_mb?: number | null;
+  ram_used_gb?: number | null;
+  ram_total_gb?: number | null;
+  tmp_free_gb?: number | null;
+}
+
 export type ActiveRuntimeState =
   | "idle"
   | "busy"
@@ -175,6 +185,7 @@ export interface JobRow {
   needs_shamela_creds: number;
   resume_from_checkpoint: number;
   drive_input: string | null;
+  drive_inputs_json?: string | null;
   drive_output_folder: string;
   drive_output_folder_id: string | null;
   drive_output_url: string | null;
@@ -232,6 +243,12 @@ export interface ActiveRuntimeRow {
   drain_until_at: number | null;
   cleanup_attempts: number;
   next_cleanup_at: number | null;
+  vram_used_mb?: number | null;
+  vram_total_mb?: number | null;
+  ram_used_gb?: number | null;
+  ram_total_gb?: number | null;
+  tmp_free_gb?: number | null;
+  last_telemetry_at?: number | null;
 }
 
 export interface RuntimeSessionRow {

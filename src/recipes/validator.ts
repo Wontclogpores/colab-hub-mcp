@@ -22,6 +22,7 @@ import { getRecipe } from "./registry";
 export const MAX_CUSTOM_CODE_BYTES = 65_536;
 export const MAX_PARAMS_JSON_BYTES = 81_920;
 export const MAX_PIPELINE_STAGES = 5;
+export const MAX_DRIVE_INPUTS = 20;
 export const HIGH_COST_RUNTIME_MINUTES = 120;
 
 export interface StageSubmitInput {
@@ -33,6 +34,7 @@ export interface StageSubmitInput {
   needs_hf_token?: boolean;
   needs_shamela_creds?: boolean;
   drive_input?: string | null;
+  drive_inputs?: string[];
   output_subpath?: string;
   max_runtime_minutes?: number;
 }
@@ -60,7 +62,13 @@ export function computeStageNeedsHfToken(input: {
 }
 
 export type SubmissionValidationResult =
-  | { ok: true; jobName: string; defaultMaxRuntimeMinutes: number; stages: StageSubmitInput[] }
+  | {
+      ok: true;
+      jobName: string;
+      defaultMaxRuntimeMinutes: number;
+      dependsOnJobId: string | null;
+      stages: StageSubmitInput[];
+    }
   | { ok: false; isError: false; requiresConfirmation: true; message: string }
   | { ok: false; isError: true; error: string };
 
@@ -83,6 +91,22 @@ export function validateAndNormalizeSubmission(
   const normalizedStages: StageSubmitInput[] = [];
   const jobName = typeof args.name === "string" && args.name.trim() ? args.name.trim() : "Colab Job";
 
+  const rawDependsOn =
+    args.depends_on_job_id !== undefined
+      ? args.depends_on_job_id
+      : rawStages?.[0]?.depends_on_job_id;
+  let dependsOnJobId: string | null = null;
+  if (rawDependsOn !== undefined && rawDependsOn !== null) {
+    if (typeof rawDependsOn !== "string" || !rawDependsOn.trim()) {
+      return {
+        ok: false,
+        isError: true,
+        error: "depends_on_job_id harus berupa string job_id yang valid.",
+      };
+    }
+    dependsOnJobId = rawDependsOn.trim();
+  }
+
   const inputsToValidate: Array<Record<string, unknown>> = rawStages
     ? rawStages
     : [
@@ -91,10 +115,13 @@ export function validateAndNormalizeSubmission(
           recipe: args.recipe,
           gpu_profile: args.gpu_profile,
           fallback_policy: args.fallback_policy,
+          retention_mode: args.retention_mode,
+          preempt_recovery: args.preempt_recovery,
           params: args.recipe_params ?? args.params,
           custom_code: args.custom_code,
           needs_hf_token: args.needs_hf_token,
           drive_input: args.drive_input,
+          drive_inputs: args.drive_inputs,
           output_subpath: args.output_subpath,
           max_runtime_minutes: args.max_runtime_minutes,
         },
@@ -164,6 +191,77 @@ export function validateAndNormalizeSubmission(
       };
     }
 
+    const rawPreemptRecovery = s.preempt_recovery ?? args.preempt_recovery;
+    if (
+      rawPreemptRecovery !== undefined &&
+      rawPreemptRecovery !== null &&
+      rawPreemptRecovery !== "none" &&
+      rawPreemptRecovery !== "rehunt_strict"
+    ) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: preempt_recovery '${String(rawPreemptRecovery)}' tidak valid. Pilihan: none, rehunt_strict.`,
+      };
+    }
+
+    let normalizedDriveInputs: string[] | undefined;
+    if (s.drive_inputs !== undefined && s.drive_inputs !== null) {
+      if (
+        !Array.isArray(s.drive_inputs) ||
+        s.drive_inputs.length === 0 ||
+        s.drive_inputs.length > MAX_DRIVE_INPUTS ||
+        s.drive_inputs.some((x) => typeof x !== "string" || !x.trim())
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: drive_inputs harus berupa array berisi 1-${MAX_DRIVE_INPUTS} string non-kosong.`,
+        };
+      }
+      normalizedDriveInputs = s.drive_inputs.map((x) => (x as string).trim());
+      for (const ref of normalizedDriveInputs) {
+        const stageTok = ref.match(/^\$STAGE_(\d+)$/);
+        if (stageTok) {
+          const idx = Number(stageTok[1]);
+          if (!rawStages || idx >= i || idx >= MAX_PIPELINE_STAGES) {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: token '${ref}' hanya boleh merujuk ke stage sebelumnya dalam pipeline yang sama.`,
+            };
+          }
+        } else if (ref.startsWith("$JOB:") && !ref.slice("$JOB:".length).trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: token '$JOB:' memerlukan job_id setelah titik dua.`,
+          };
+        }
+      }
+    }
+
+    if (typeof s.drive_input === "string") {
+      const trimmedIn = s.drive_input.trim();
+      const stageTok = trimmedIn.match(/^\$STAGE_(\d+)$/);
+      if (stageTok) {
+        const idx = Number(stageTok[1]);
+        if (!rawStages || idx >= i || idx >= MAX_PIPELINE_STAGES) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: drive_input token '${trimmedIn}' hanya boleh merujuk ke stage sebelumnya dalam pipeline yang sama.`,
+          };
+        }
+      } else if (trimmedIn.startsWith("$JOB:") && !trimmedIn.slice("$JOB:".length).trim()) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: drive_input token '$JOB:' memerlukan job_id setelah titik dua.`,
+        };
+      }
+    }
+
     const baseParams =
       s.params && typeof s.params === "object" && !Array.isArray(s.params)
         ? (s.params as Record<string, unknown>)
@@ -177,6 +275,9 @@ export function validateAndNormalizeSubmission(
     }
     if (rawRetention !== undefined && rawRetention !== null) {
       params._retention_mode = rawRetention;
+    }
+    if (rawPreemptRecovery !== undefined && rawPreemptRecovery !== null) {
+      params._preempt_recovery = rawPreemptRecovery;
     }
     const customCode =
       typeof s.custom_code === "string"
@@ -462,6 +563,7 @@ export function validateAndNormalizeSubmission(
           : s.drive_input === null
             ? null
             : undefined,
+      drive_inputs: normalizedDriveInputs,
       output_subpath: typeof s.output_subpath === "string" ? s.output_subpath : undefined,
       max_runtime_minutes: maxMin,
     });
@@ -482,6 +584,7 @@ export function validateAndNormalizeSubmission(
     ok: true,
     jobName,
     defaultMaxRuntimeMinutes: defaultMin,
+    dependsOnJobId,
     stages: normalizedStages,
   };
 }

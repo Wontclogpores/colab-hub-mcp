@@ -42,8 +42,11 @@ describe("crypto utilities", () => {
 describe("4-Zone recipe registry", () => {
   it("lists all 15 recipes across 4 zones with all 15/15 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(15);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(15);
+    expect(all.recipes).toHaveLength(16);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(16);
+    expect(getRecipe("merge_corpora")?.runnable).toBe(true);
+    expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
+    expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
     expect(getRecipe("obsidian_vault_builder")?.runnable).toBe(true);
     expect(getRecipe("data_crunch")?.runnable).toBe(true);
     expect(getRecipe("publish_document")?.runnable).toBe(true);
@@ -71,7 +74,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(4);
+    expect(listCapabilities("turats").recipes.length).toBe(5);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 

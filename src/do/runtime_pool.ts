@@ -291,19 +291,30 @@ export function closeRuntimeSession(
 // =========================================================================
 
 function hasWaitingDownstreamGpuStage(sql: SqlStorageLike, job: JobRow): boolean {
-  if (!job.pipeline_id) return false;
-  const count = sql
+  if (job.pipeline_id) {
+    const count = sql
+      .exec<{ c: number }>(
+        `SELECT COUNT(*) as c FROM jobs
+         WHERE pipeline_id = ?
+           AND stage_index > ?
+           AND pool = 'gpu'
+           AND status IN ('queued', 'awaiting_auth')`,
+        job.pipeline_id,
+        job.stage_index
+      )
+      .one().c;
+    if (count > 0) return true;
+  }
+  const crossCount = sql
     .exec<{ c: number }>(
       `SELECT COUNT(*) as c FROM jobs
-       WHERE pipeline_id = ?
-         AND stage_index > ?
+       WHERE depends_on_job_id = ?
          AND pool = 'gpu'
          AND status IN ('queued', 'awaiting_auth')`,
-      job.pipeline_id,
-      job.stage_index
+      job.id
     )
     .one().c;
-  return count > 0;
+  return crossCount > 0;
 }
 
 export function isRuntimeCompatibleForJob(

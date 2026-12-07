@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 15/15 Recipe Aktif)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 16/16 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**248 test:** 111 Vitest + 137 Python `unittest` termasuk GPU Auto-Hunter & per-profile cooldown, long-running heartbeat/checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`. Dilengkapi **GPU Auto-Hunter (`/kunci_gpu` → 🎯 Buru GPU Apa Saja)**, adopsi 0 detik runtime GPU unowned, *active kernel keep-alive ping* tiap 10 menit, *active-job heartbeat* 60 detik + stdout flush, *soft-slice auto-continuation* (`checkpoint_yield`) tanpa melepas GPU terkunci, *per-profile cooldown* + *anti-evict reuse*, serta tombol 1-klik hapus runtime nyasar saat HTTP `412`.
+Seluruh **16 recipe** (6 Wave 1 + 10 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**266 test:** 124 Vitest + 142 Python `unittest` termasuk cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -74,7 +74,7 @@ Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/rec
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (9 Recipe)
+### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, Fan-In Korpus, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (10 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -83,7 +83,8 @@ Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/rec
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Gabung banyak sumber (OCR PDF, Shamela, OpenITI, Markdown) jadi 1 Vault Obsidian siap pakai dengan peta makna GPU (`BAAI/bge-m3`), tautan lintas-buku `[[wikilink]]`, `02_Peta_Tema/`, JSON Canvas (`00_Peta_Visual.canvas`), pengaturan Arab RTL `.obsidian/`, arsip `.zip`, dan mode `update` snapshot aman tanpa menyentuh catatan pribadi. |
-| **Zona 3: 3 Meja Lab Arab** | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
+| **Zona 3: 3 Meja Lab Arab & Korpus** | `merge_corpora` | `cpu` (semua GPU incl. `l4`) | Penggabung fan-in banyak folder korpus (`drive_input` + `drive_inputs` via `$STAGE_N` / `$JOB:<id>`): deduplikasi deterministik `(book_id, page_id)`, ekspor `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, dan `SUMMARY_FOR_GEMINI.md`. |
+| | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
 | | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik dengan sanitizer OCR/Markdown, Poetry Gate (`input_mode`), kalibrasi `confidence`, & PDF Arab HarfBuzz (`fpdf2`) + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani* (termasuk profil univariat & *rolling Delta* otomatis untuk dokumen tunggal). |
 | **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
@@ -99,8 +100,8 @@ Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/rec
 | **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, allowlist oportunistik `HF_TOKEN`, redaksi log, batas payload, dan pelaporan kerentanan. |
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
-| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 10 MCP tool, profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
-| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 15 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
+| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 12 MCP tool, profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
+| **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 16 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |
 | **[Wave 2 Implementation Plan](docs/superpowers/plans/2026-12-01-colab-hub-wave2.md)** | Rencana implementasi TDD bertahap Wave 2 (`2A → 2B → 2C`). |
@@ -110,11 +111,11 @@ Seluruh **15 recipe** (6 Wave 1 + 9 Wave 2) di [src/recipes/registry.ts](src/rec
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 111 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 124 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (137 test: runner + reporting + 15 recipe + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
+# 2. Jalankan pengujian Python (142 test: runner + reporting + 16 recipe + merge_corpora + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

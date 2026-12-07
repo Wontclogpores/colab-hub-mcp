@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~356 KiB raw / ~79 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 15/15 recipes across 4 zones live & runnable** (**242 automated tests:** 109 Vitest + 133 Python `unittest` including TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, locked/persistent runtime cleanup & explicit-profile guards, opportunistic `HF_TOKEN` allowlist/redaction security matrix, Obsidian Vault Builder multi-source/update suites, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~408 KiB raw / ~90 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 16/16 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**266 automated tests:** 124 Vitest + 142 Python `unittest` including cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
 
 ---
 
@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 15 Live Recipes Across 4 Zones
+## Capabilities: All 16 Live Recipes Across 4 Zones
 
-All **15 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 9 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **16 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 10 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,7 +91,7 @@ All **15 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (9 Recipes)
+### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Corpus Fan-In Merger, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (10 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -100,7 +100,8 @@ All **15 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Multi-source Obsidian Vault builder combining OCR PDF Markdown, Shamela JSONL, OpenITI `-ara1`, and plain text into one unified vault with GPU `BAAI/bge-m3` cross-book `[[wikilinks]]`, topic hubs (`02_Peta_Tema/`), JSON Canvas v1.0 (`00_Peta_Visual.canvas`), Arabic RTL `.obsidian/` config, optional `.zip`, and safe non-destructive `update` snapshots. |
-| **Zone 3: Arabic Lab Benches** | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
+| **Zone 3: Arabic Lab Benches** | `merge_corpora` | `cpu` (any GPU incl. `l4`) | Fan-in merger for multiple Shamela/OpenITI/corpus folders (`drive_input` + `drive_inputs` via `$STAGE_N` / `$JOB:<id>`): deterministically deduplicates `(book_id, page_id)` preserving order and exports `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, and `SUMMARY_FOR_GEMINI.md`. |
+| | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
 | | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine with OCR/Markdown sanitizer, Poetry Gate (`input_mode`), calibrated confidence, & HarfBuzz Arabic PDF (`fpdf2`) + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta (with single-doc univariate & intra-doc rolling Delta fallback). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
@@ -139,7 +140,7 @@ sequenceDiagram
 | **[SECURITY.md](SECURITY.md)** | Threat model, secret isolation controls, opportunistic `HF_TOKEN` allowlist, log redaction, CSRF/auth invariants, and vulnerability reporting. |
 | **[docs/SETUP.md](docs/SETUP.md)** *(ID)* | End-to-end deployment guide (GitHub, Google Cloud OAuth + Colab/Drive APIs, BotFather, `wrangler secret put`, `wrangler deploy`, 1-click Telegram setup, Gemini Chat URL). |
 | **[docs/USAGE.md](docs/USAGE.md)** *(ID)* | Daily workflows, Gemini Chat prompts by Zone, CPU→GPU multi-stage pipelines, Telegram `/menu` & `/inbox` Quick Run, checkpoint resume, and 7-day OAuth cycle. |
-| **[docs/MCP_API.md](docs/MCP_API.md)** *(ID)* | Complete reference for all 10 anti-timeout MCP tools, Streamable HTTP JSON-RPC 2.0 compliance, HighMem GPU profiles, and Worker HTTP/webhook routes. |
+| **[docs/MCP_API.md](docs/MCP_API.md)** *(ID)* | Complete reference for all 12 anti-timeout MCP tools, Streamable HTTP JSON-RPC 2.0 compliance, HighMem GPU profiles, and Worker HTTP/webhook routes. |
 | **[docs/RECIPES.md](docs/RECIPES.md)** *(ID)* | Developer guide for `RecipeContext`, detached runner lifecycle, atomic `.tar.zst` Drive caching, adding Wave 2 recipes, and third-party runtime license notes. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Archived architectural specification post-adversarial audit (8-table DO SQLite schema, state machine, anti-zombie defenses, Free Plan budget). |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Wave 2 architectural spec covering all 7 recipes, shared reporting/DriveIO enablers, and Builder Check engineering decisions. |
@@ -153,11 +154,11 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 103 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 124 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 
-# 2. Run the Python runner, all 14 recipe tests, Shamela MCP contracts, and Batch A/B stress suite (109 tests)
+# 2. Run the Python runner, all 16 recipe tests, merge_corpora, Shamela MCP contracts, and Batch A/B stress suite (142 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

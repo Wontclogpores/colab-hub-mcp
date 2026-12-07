@@ -33,12 +33,13 @@ import { estimateRuntimeCu } from "./cu_ledger";
 import { appendJobLog, pruneStorage } from "./schema";
 import { reportWorkerError, reportWorkerEvent } from "../utils/sentry";
 import { runTelegramAndRemindersStep } from "./notifications";
-import { getPipelineStages, resolveStageDriveInput } from "./pipeline";
+import { getPipelineStages, resolveStageDriveInput, resolveStageDriveInputs } from "./pipeline";
 import {
   adoptExistingRuntime,
   clearGpuLockRequest,
   closeRuntimeSession,
   findEvictableUnlockedIdleRuntime,
+  getActiveRuntimeByName,
   getGpuLockRequest,
   getIdleTtlMs,
   getIdleWarnMs,
@@ -82,7 +83,9 @@ import {
   cascadeBlockedByFailure,
   createTgAction,
   enqueueSubmission,
+  handlePreemptedRunningJob,
   resumeJobState,
+  validateDependsOnJobId,
   type ColabWebhookPayload,
 } from "./state";
 import {
@@ -108,6 +111,121 @@ export interface McpToolResult {
 
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
 export const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const MAX_QUICK_CELL_BYTES = 16_384;
+const QUICK_CELL_SENTINEL = "__COLAB_HUB_QUICK_CELL_JSON__:";
+const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".ico",
+  ".tif",
+  ".tiff",
+  ".pdf",
+  ".zip",
+  ".gz",
+  ".zst",
+  ".tar",
+  ".7z",
+  ".rar",
+  ".mp3",
+  ".mp4",
+  ".wav",
+  ".m4a",
+  ".ogg",
+  ".flac",
+  ".opus",
+  ".mkv",
+  ".webm",
+  ".avi",
+  ".mov",
+  ".parquet",
+  ".apkg",
+  ".epub",
+  ".bin",
+  ".pt",
+  ".pth",
+  ".safetensors",
+  ".onnx",
+  ".faiss",
+  ".index",
+  ".sqlite",
+  ".db",
+  ".bok",
+  ".docx",
+  ".xlsx",
+  ".pptx",
+  ".exe",
+  ".so",
+  ".dll",
+  ".pyc",
+]);
+
+function isBinaryArtifactMeta(name: string, mimeType: string): boolean {
+  const lowerMime = (mimeType || "").toLowerCase();
+  if (
+    lowerMime.startsWith("image/") ||
+    lowerMime.startsWith("audio/") ||
+    lowerMime.startsWith("video/") ||
+    lowerMime === "application/pdf" ||
+    lowerMime === "application/zip" ||
+    lowerMime === "application/gzip" ||
+    lowerMime === "application/x-tar" ||
+    lowerMime === "application/x-7z-compressed" ||
+    lowerMime.startsWith("application/vnd.google-apps.")
+  ) {
+    return true;
+  }
+  const lowerName = (name || "").toLowerCase();
+  const dot = lowerName.lastIndexOf(".");
+  if (dot >= 0 && BINARY_EXTENSIONS.has(lowerName.slice(dot))) {
+    return true;
+  }
+  return false;
+}
+
+function hasBinaryNullBytes(bytes: Uint8Array): boolean {
+  const checkLen = Math.min(bytes.byteLength, 8192);
+  for (let i = 0; i < checkLen; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function encodeUtf8Base64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function buildQuickCellPythonWrapper(code: string, timeoutSec: number): string {
+  const codeB64 = encodeUtf8Base64(code);
+  const lines = [
+    "import base64, json, os, subprocess, sys",
+    `_CODE = base64.b64decode("${codeB64}").decode("utf-8", errors="replace")`,
+    "_BLOCKED_EXACT = {'HF_TOKEN','HUGGING_FACE_HUB_TOKEN','SHAMELA_MCP_TOKEN','SHAMELA_MCP_URL','GITHUB_TOKEN','GH_TOKEN','GOOGLE_CLIENT_SECRET','ADMIN_SECRET','TELEGRAM_BOT_TOKEN','MCP_PATH_SECRET','SENTRY_DSN','SENTRY_COLAB_DSN','JOB_SECRET','COLAB_HUB_JOB_SECRET'}",
+    "_CLEAN_ENV = {k: v for k, v in os.environ.items() if k.upper() not in _BLOCKED_EXACT and not any(tok in k.upper() for tok in ('TOKEN','SECRET','PASSWORD','API_KEY','CREDENTIAL'))}",
+    "_RES = {'exit_code': 0, 'stdout': '', 'stderr': '', 'timed_out': False}",
+    "try:",
+    `    _p = subprocess.run([sys.executable, '-c', _CODE], env=_CLEAN_ENV, capture_output=True, text=True, timeout=${timeoutSec})`,
+    "    _RES['exit_code'] = int(_p.returncode)",
+    "    _RES['stdout'] = _p.stdout",
+    "    _RES['stderr'] = _p.stderr",
+    "except subprocess.TimeoutExpired as _te:",
+    "    _RES['exit_code'] = 124",
+    "    _RES['timed_out'] = True",
+    "    _RES['stdout'] = (_te.stdout.decode('utf-8', errors='replace') if isinstance(_te.stdout, bytes) else (_te.stdout or ''))",
+    "    _RES['stderr'] = (_te.stderr.decode('utf-8', errors='replace') if isinstance(_te.stderr, bytes) else (_te.stderr or ''))",
+    `print("${QUICK_CELL_SENTINEL}" + json.dumps(_RES, ensure_ascii=False))`,
+  ];
+  return lines.join("\n");
+}
 const VALID_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
   "queued",
   "awaiting_auth",
@@ -399,6 +517,12 @@ export class OrchestratorCore {
             ? Math.max(0, Math.round((now - rt.last_active_at) / 1000))
             : 0,
         estimated_cu: estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, now, now),
+        vram_used_mb: rt.vram_used_mb ?? null,
+        vram_total_mb: rt.vram_total_mb ?? null,
+        ram_used_gb: rt.ram_used_gb ?? null,
+        ram_total_gb: rt.ram_total_gb ?? null,
+        tmp_free_gb: rt.tmp_free_gb ?? null,
+        last_telemetry_at: rt.last_telemetry_at ?? null,
       }));
       return {
         isError: false,
@@ -498,6 +622,14 @@ export class OrchestratorCore {
         reportWorkerError(err, { tool: "get_job_result", job_id: jobId });
         return { isError: true, data: { error: `Gagal membaca summary dari Drive: ${String(err)}` } };
       }
+    }
+
+    if (name === "read_drive_artifact") {
+      return this.handleReadDriveArtifact(args, now);
+    }
+
+    if (name === "run_quick_cell") {
+      return this.handleRunQuickCell(args, now);
     }
 
     if (name === "control_job") {
@@ -696,6 +828,15 @@ export class OrchestratorCore {
       progress_msg: job.progress_msg,
       params: safeParams,
       drive_input: job.drive_input,
+      drive_inputs: (() => {
+        if (!job.drive_inputs_json) return [];
+        try {
+          const arr = JSON.parse(job.drive_inputs_json);
+          return Array.isArray(arr) ? arr : [];
+        } catch {
+          return [];
+        }
+      })(),
       drive_output_folder: job.drive_output_folder,
       drive_output_url: job.drive_output_url,
       result_files: job.result_files_json ? JSON.parse(job.result_files_json) : [],
@@ -730,11 +871,19 @@ export class OrchestratorCore {
       };
     }
 
+    if (validated.dependsOnJobId) {
+      const depCheck = validateDependsOnJobId(this.sql, validated.dependsOnJobId);
+      if (!depCheck.ok) {
+        return { isError: true, data: { error: depCheck.error } };
+      }
+    }
+
     const res = enqueueSubmission(
       this.sql,
       this.tx,
       {
         name: validated.jobName,
+        depends_on_job_id: validated.dependsOnJobId,
         stages: validated.stages,
         default_max_runtime_minutes: validated.defaultMaxRuntimeMinutes,
       },
@@ -757,12 +906,383 @@ export class OrchestratorCore {
         jobs: res.jobs.map((j) => ({
           job_id: j.id,
           stage_index: j.stage_index,
+          depends_on_job_id: j.depends_on_job_id,
           name: j.name,
           recipe: j.recipe,
           gpu_profile: j.gpu_profile,
           status: j.status,
           drive_output_folder: j.drive_output_folder,
         })),
+      },
+    };
+  }
+
+  private async handleReadDriveArtifact(
+    args: Record<string, unknown>,
+    now: number
+  ): Promise<McpToolResult> {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) {
+      return { isError: true, data: { error: "Parameter job_id wajib diisi." } };
+    }
+    const job = this.sql
+      .exec<JobRow>(`SELECT * FROM jobs WHERE id = ? LIMIT 1`, jobId)
+      .toArray()[0];
+    if (!job) {
+      return { isError: true, data: { error: `Job ${jobId} tidak ditemukan.` } };
+    }
+
+    const filename = typeof args.filename === "string" ? args.filename.trim() : "";
+    const explicitFileId = typeof args.file_id === "string" ? args.file_id.trim() : "";
+    if (!filename && !explicitFileId) {
+      return {
+        isError: true,
+        data: { error: "Salah satu dari filename atau file_id wajib diisi." },
+      };
+    }
+
+    const rawOffset =
+      typeof args.offset_bytes === "number" && Number.isFinite(args.offset_bytes)
+        ? args.offset_bytes
+        : 0;
+    if (rawOffset < 0) {
+      return { isError: true, data: { error: "offset_bytes harus >= 0." } };
+    }
+    const offsetBytes = Math.floor(rawOffset);
+
+    const rawMax =
+      typeof args.max_bytes === "number" && Number.isFinite(args.max_bytes)
+        ? args.max_bytes
+        : 32_768;
+    const maxBytes = Math.max(1, Math.min(65_536, Math.floor(rawMax)));
+
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+    if (!tok.ok) {
+      return { isError: true, data: { error: tok.message } };
+    }
+
+    try {
+      let targetFileId = explicitFileId;
+      let matchedName = filename;
+      let matchedMime = "";
+      let matchedSize: number | null = null;
+
+      if (!targetFileId && job.result_files_json) {
+        try {
+          const rf = JSON.parse(job.result_files_json) as Array<{
+            name?: string;
+            drive_id?: string;
+            size_bytes?: number;
+          }>;
+          const hit = rf.find((f) => f.name === filename && typeof f.drive_id === "string");
+          if (hit?.drive_id) {
+            targetFileId = hit.drive_id;
+            if (typeof hit.size_bytes === "number" && Number.isFinite(hit.size_bytes)) {
+              matchedSize = hit.size_bytes;
+            }
+          }
+        } catch {
+          // fallback to Drive folder lookup
+        }
+      }
+
+      if (!targetFileId) {
+        if (!job.drive_output_folder_id) {
+          return {
+            isError: true,
+            data: {
+              error: `Job ${jobId} belum memiliki folder output Drive (drive_output_folder_id kosong).`,
+            },
+          };
+        }
+        const found = await this.drive.findFileInFolder(
+          tok.accessToken,
+          job.drive_output_folder_id,
+          filename,
+          8000
+        );
+        if (!found) {
+          return {
+            isError: true,
+            data: {
+              error: `File '${filename}' tidak ditemukan di folder output job ${jobId}.`,
+            },
+          };
+        }
+        targetFileId = found.id;
+        matchedName = found.name;
+        matchedMime = found.mimeType;
+        if (found.size && Number.isFinite(Number(found.size))) {
+          matchedSize = Number(found.size);
+        }
+      }
+
+      if (!matchedMime || !matchedName) {
+        const meta = await this.drive.getDriveFileMeta(tok.accessToken, targetFileId);
+        if (!meta || meta.trashed) {
+          return {
+            isError: true,
+            data: { error: `File '${filename || targetFileId}' tidak ditemukan atau sudah dihapus di Drive.` },
+          };
+        }
+        matchedName = matchedName || meta.name;
+        matchedMime = matchedMime || meta.mimeType;
+        if (matchedSize === null && meta.size && Number.isFinite(Number(meta.size))) {
+          matchedSize = Number(meta.size);
+        }
+      }
+
+      if (isBinaryArtifactMeta(matchedName, matchedMime)) {
+        return {
+          isError: true,
+          data: {
+            error: `File '${matchedName}' (${matchedMime || "binary"}) adalah file biner dan tidak dapat dibaca sebagai teks oleh read_drive_artifact.`,
+            file_id: targetFileId,
+            filename: matchedName,
+            mime_type: matchedMime,
+          },
+        };
+      }
+
+      const slice = await this.drive.readDriveFileSlice(tok.accessToken, targetFileId, {
+        offsetBytes,
+        maxBytes,
+        timeoutMs: 8000,
+      });
+
+      if (hasBinaryNullBytes(slice.bytes)) {
+        return {
+          isError: true,
+          data: {
+            error: `File '${matchedName}' terdeteksi berisi data biner (NUL bytes) dan ditolak oleh read_drive_artifact.`,
+            file_id: targetFileId,
+            filename: matchedName,
+            mime_type: matchedMime,
+          },
+        };
+      }
+
+      const content = new TextDecoder("utf-8").decode(slice.bytes);
+      const bytesRead = slice.bytes.byteLength;
+      const totalBytes = slice.totalBytes ?? matchedSize ?? offsetBytes + bytesRead;
+      const nextOffsetRaw = offsetBytes + bytesRead;
+      const truncated = nextOffsetRaw < totalBytes;
+
+      return {
+        isError: false,
+        data: {
+          job_id: jobId,
+          file_id: targetFileId,
+          filename: matchedName,
+          mime_type: matchedMime || "text/plain",
+          offset_bytes: offsetBytes,
+          bytes_read: bytesRead,
+          total_bytes: totalBytes,
+          truncated,
+          next_offset: truncated ? nextOffsetRaw : null,
+          content,
+        },
+      };
+    } catch (err) {
+      reportWorkerError(err, { tool: "read_drive_artifact", job_id: jobId });
+      return {
+        isError: true,
+        data: { error: `Gagal membaca artifak dari Drive: ${String(err)}` },
+      };
+    }
+  }
+
+  private async handleRunQuickCell(
+    args: Record<string, unknown>,
+    now: number
+  ): Promise<McpToolResult> {
+    const code = typeof args.code === "string" ? args.code : "";
+    if (!code.trim()) {
+      return { isError: true, data: { error: "Parameter code wajib diisi." } };
+    }
+    const codeBytes = byteLen(code);
+    if (codeBytes > MAX_QUICK_CELL_BYTES) {
+      return {
+        isError: true,
+        data: {
+          error: `Ukuran code melebihi batas 16 KB (${codeBytes} B > ${MAX_QUICK_CELL_BYTES} B).`,
+        },
+      };
+    }
+
+    const rawTimeout =
+      typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
+        ? args.timeout_sec
+        : 20;
+    const timeoutSec = Math.max(1, Math.min(45, Math.floor(rawTimeout)));
+
+    const requestedRuntime =
+      typeof args.runtime_name === "string" && args.runtime_name.trim()
+        ? args.runtime_name.trim()
+        : null;
+
+    let targetRt: ActiveRuntimeRow | null = null;
+    if (requestedRuntime) {
+      targetRt = getActiveRuntimeByName(this.sql, requestedRuntime);
+      if (!targetRt) {
+        return {
+          isError: true,
+          data: { error: `Runtime '${requestedRuntime}' tidak ditemukan di active_runtimes.` },
+        };
+      }
+      if (targetRt.state !== "idle") {
+        return {
+          isError: true,
+          data: {
+            error: `Runtime '${targetRt.runtime_name}' sedang berstatus '${targetRt.state}'${targetRt.current_job_id ? ` (job ${targetRt.current_job_id})` : ""}. run_quick_cell hanya diizinkan pada runtime idle.`,
+            runtime_name: targetRt.runtime_name,
+            state: targetRt.state,
+            current_job_id: targetRt.current_job_id,
+          },
+        };
+      }
+    } else {
+      const idleRows = this.sql
+        .exec<ActiveRuntimeRow>(
+          `SELECT * FROM active_runtimes
+           WHERE state = 'idle'
+           ORDER BY locked DESC, CASE WHEN pool = 'gpu' THEN 0 ELSE 1 END, last_active_at DESC
+           LIMIT 1`
+        )
+        .toArray();
+      targetRt = idleRows[0] ?? null;
+      if (!targetRt) {
+        const busyRow = this.sql
+          .exec<ActiveRuntimeRow>(
+            `SELECT * FROM active_runtimes WHERE state = 'busy' ORDER BY last_active_at DESC LIMIT 1`
+          )
+          .toArray()[0];
+        if (busyRow) {
+          return {
+            isError: true,
+            data: {
+              error: `Tidak ada runtime idle — runtime aktif '${busyRow.runtime_name}' sedang busy (job ${busyRow.current_job_id ?? "-"}). Tunggu job selesai agar tidak menabrak eksekusi berjalan.`,
+              runtime_name: busyRow.runtime_name,
+              state: busyRow.state,
+              current_job_id: busyRow.current_job_id,
+            },
+          };
+        }
+        return {
+          isError: true,
+          data: { error: "Tidak ada runtime idle di active_runtimes. Kunci atau jalankan runtime terlebih dahulu." },
+        };
+      }
+    }
+
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+    if (!tok.ok) {
+      return { isError: true, data: { error: tok.message } };
+    }
+
+    const wrapper = buildQuickCellPythonWrapper(code, timeoutSec);
+    const execRes = await this.colab.executeCode(
+      tok.accessToken,
+      targetRt.runtime_name,
+      wrapper,
+      (timeoutSec + 5) * 1000
+    );
+
+    const secretsToScrub = [
+      this.env.HF_TOKEN,
+      this.env.SHAMELA_MCP_TOKEN,
+      this.env.GITHUB_TOKEN,
+      this.env.ADMIN_SECRET,
+      this.env.TELEGRAM_BOT_TOKEN,
+      this.env.MCP_PATH_SECRET,
+      this.env.GOOGLE_CLIENT_SECRET,
+      tok.accessToken,
+    ];
+
+    if (!execRes.ok) {
+      const errMsg = redactSensitiveTokens(execRes.error ?? "executeCode gagal", secretsToScrub);
+      return {
+        isError: true,
+        data: {
+          runtime_name: targetRt.runtime_name,
+          error: errMsg,
+          not_found: Boolean(execRes.notFound),
+          timed_out: Boolean(execRes.timedOut),
+        },
+      };
+    }
+
+    const doneNow = this.nowFn();
+    this.sql.exec(
+      `UPDATE active_runtimes
+       SET last_active_at = ?, idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL
+       WHERE runtime_name = ? AND state = 'idle'`,
+      doneNow,
+      targetRt.runtime_name
+    );
+    await this.recomputeNextAlarm();
+
+    const rawOut = execRes.output ?? "";
+    let unwrappedOut = rawOut;
+    try {
+      const maybeObj = JSON.parse(rawOut) as Record<string, unknown>;
+      if (maybeObj && typeof maybeObj === "object") {
+        if (typeof maybeObj.stdout === "string") {
+          unwrappedOut = maybeObj.stdout;
+        } else if (typeof maybeObj.text === "string") {
+          unwrappedOut = maybeObj.text;
+        } else if (typeof maybeObj.output === "string") {
+          unwrappedOut = maybeObj.output;
+        } else if (Array.isArray(maybeObj.outputs)) {
+          const texts = maybeObj.outputs
+            .map((o) =>
+              o && typeof o === "object" && typeof (o as Record<string, unknown>).text === "string"
+                ? String((o as Record<string, unknown>).text)
+                : ""
+            )
+            .filter(Boolean);
+          if (texts.length > 0) unwrappedOut = texts.join("\n");
+        }
+      }
+    } catch {
+      // rawOut is already plain text
+    }
+
+    let stdout = unwrappedOut;
+    let stderr = "";
+    let exitCode = 0;
+    let timedOut = false;
+
+    const sentinelIdx = unwrappedOut.lastIndexOf(QUICK_CELL_SENTINEL);
+    if (sentinelIdx >= 0) {
+      const jsonPart = unwrappedOut.slice(sentinelIdx + QUICK_CELL_SENTINEL.length).trim();
+      const firstLine = jsonPart.split(/\r?\n/, 1)[0] ?? jsonPart;
+      try {
+        const parsed = JSON.parse(firstLine) as {
+          exit_code?: number;
+          stdout?: string;
+          stderr?: string;
+          timed_out?: boolean;
+        };
+        exitCode = typeof parsed.exit_code === "number" ? parsed.exit_code : 0;
+        stdout = typeof parsed.stdout === "string" ? parsed.stdout : "";
+        stderr = typeof parsed.stderr === "string" ? parsed.stderr : "";
+        timedOut = parsed.timed_out === true;
+      } catch {
+        // Fallback to raw output
+      }
+    }
+
+    return {
+      isError: false,
+      data: {
+        runtime_name: targetRt.runtime_name,
+        gpu_profile: targetRt.gpu_profile,
+        exit_code: exitCode,
+        timed_out: timedOut,
+        stdout: redactSensitiveTokens(stdout, secretsToScrub),
+        stderr: redactSensitiveTokens(stderr, secretsToScrub),
+        last_active_at: doneNow,
       },
     };
   }
@@ -1360,7 +1880,7 @@ export class OrchestratorCore {
           rel.nextCleanupAt,
           j.id
         );
-        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
       } else if (j.provision_attempts < 3) {
         this.sql.exec(
           `UPDATE jobs
@@ -1379,7 +1899,7 @@ export class OrchestratorCore {
           now,
           j.id
         );
-        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
         const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
         if (tok.ok && probes < 2) {
           probes++;
@@ -1457,7 +1977,7 @@ export class OrchestratorCore {
           rel.nextCleanupAt,
           j.id
         );
-        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
         appendJobLog(this.sql, j.id, "error", "Job dihentikan oleh hard timeout watchdog", now);
         continue;
       }
@@ -1472,20 +1992,13 @@ export class OrchestratorCore {
 
       const listed = await this.colab.listRuntimes(tok.accessToken);
       if (listed.ok && j.runtime_name && !listed.runtimes.includes(j.runtime_name)) {
-        const rel = releaseRuntimeForJob(this.sql, j, "preempted", now);
-        const upd = this.sql.exec(
-          `UPDATE jobs
-           SET status = 'failed', finished_at = ?, job_secret_hash = NULL,
-               error_msg = 'Colab runtime preempted / terputus',
-               runtime_cleanup_state = ?, next_cleanup_at = ?, tg_notify_pending = 1
-           WHERE id = ? AND status = 'running'`,
-          now,
-          rel.cleanupState,
-          rel.nextCleanupAt,
-          j.id
-        );
-        if (upd.rowsWritten > 0) {
-          cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        const rec = handlePreemptedRunningJob(this.sql, this.tx, j, now);
+        if (rec.recovered) {
+          await this.tg.sendReply(
+            `♻️ <b>Preempted — Auto-Recovery #${rec.attempt}/${rec.max_attempts}</b>\n• Job: <code>${escapeHtml(j.id)}</code> (${escapeHtml(j.name)})\n• GPU: <b>${escapeHtml(formatGpuProfileLabel(j.gpu_profile))}</b> (strict, tanpa downgrade)\n• Aksi: Auto-Hunter 60m aktif &amp; lanjut dari checkpoint otomatis.`,
+            undefined,
+            { nowMs: now }
+          );
         }
         continue;
       }
@@ -1537,7 +2050,7 @@ export class OrchestratorCore {
         now
       );
       if (upd.rowsWritten > 0) {
-        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index);
+        cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
       }
     }
 
@@ -2219,8 +2732,9 @@ export class OrchestratorCore {
       return;
     }
 
-    // Resolve $PREV_OUTPUT or drive.google.com URL before provisioning
+    // Resolve $PREV_OUTPUT / $STAGE_N / $JOB:<id> or drive.google.com URL before provisioning
     const resolvedInput = resolveStageDriveInput(this.sql, job);
+    const resolvedInputs = resolveStageDriveInputs(this.sql, job);
 
     let parsedParams: Record<string, unknown> = {};
     try {
@@ -2242,6 +2756,7 @@ export class OrchestratorCore {
           recipe: job.recipe,
           params: parsedParams,
           drive_input: resolvedInput,
+          ...(resolvedInputs.length > 0 ? { drive_inputs: resolvedInputs } : {}),
           drive_folder_ids: {
             ...folders,
             job_output: outFolderId,
@@ -2387,7 +2902,7 @@ export class OrchestratorCore {
           job.id
         );
         if (failExec.rowsWritten > 0) {
-          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index, job.id);
           appendJobLog(this.sql, job.id, "error", detail.slice(0, 1000), now);
         }
         return;
@@ -2463,7 +2978,7 @@ export class OrchestratorCore {
         job.id
       );
       appendJobLog(this.sql, job.id, "error", errMsg.slice(0, 500), now);
-      cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+      cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index, job.id);
       return;
     }
 
@@ -2609,7 +3124,7 @@ export class OrchestratorCore {
             now
           );
           if (failedUpd.rowsWritten > 0) {
-            cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+            cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index, job.id);
           }
         }
       } else if (created.retryable && nextAttempt < maxRetriesOnCurrent) {
@@ -2667,7 +3182,7 @@ export class OrchestratorCore {
           now
         );
         if (failedUpd.rowsWritten > 0) {
-          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+          cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index, job.id);
         }
       }
       return;
@@ -2798,7 +3313,7 @@ export class OrchestratorCore {
         job.id
       );
       if (failExec.rowsWritten > 0) {
-        cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index);
+        cascadeBlockedByFailure(this.sql, job.pipeline_id, job.stage_index, job.id);
         appendJobLog(this.sql, job.id, "error", detail.slice(0, 1000), now);
       }
       return;

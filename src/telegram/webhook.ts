@@ -111,6 +111,7 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   publish_document: "📖 Cetak PDF Rapi",
   data_crunch: "📊 Olah Data Tabel",
   shamela_bulk_export: "📚 Ambil Kitab",
+  merge_corpora: "📚 Gabung Korpus",
   lab_morphology_semantics: "🔍 Teliti Kata Arab",
   lab_acoustic_phonetics: "🔊 Ukur Suara Arab",
   lab_arudh_stylometry: "✍️ Cek Syair Arab",

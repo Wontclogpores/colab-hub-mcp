@@ -366,6 +366,68 @@ def _ensure_disk_headroom(work: Path, current_job_dir: Path, cache_dir: Path) ->
                 break
 
 
+def collect_runtime_telemetry(
+    work_root: str = "/tmp",
+    include_gpu: bool = True,
+    timeout_sec: float = 2.0,
+) -> Dict[str, Any]:
+    """Collect lightweight, non-blocking runtime health metrics (timeout <= 2s)."""
+    metrics: Dict[str, Any] = {}
+
+    # 1. GPU VRAM via nvidia-smi (if available)
+    if include_gpu and shutil.which("nvidia-smi") is not None:
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=min(2.0, max(0.1, float(timeout_sec))),
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                first_line = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in first_line.split(",")]
+                if len(parts) >= 2:
+                    metrics["vram_used_mb"] = int(float(parts[0]))
+                    metrics["vram_total_mb"] = int(float(parts[1]))
+        except Exception:
+            pass
+
+    # 2. System RAM via /proc/meminfo (Linux/Colab)
+    try:
+        meminfo_path = Path("/proc/meminfo")
+        if meminfo_path.exists():
+            mem_kb: Dict[str, int] = {}
+            for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" not in line:
+                    continue
+                k, rest = line.split(":", 1)
+                toks = rest.strip().split()
+                if toks and toks[0].isdigit():
+                    mem_kb[k.strip()] = int(toks[0])
+            total_kb = mem_kb.get("MemTotal")
+            avail_kb = mem_kb.get("MemAvailable", mem_kb.get("MemFree"))
+            if total_kb and total_kb > 0 and avail_kb is not None:
+                used_kb = max(0, total_kb - avail_kb)
+                metrics["ram_used_gb"] = round(used_kb / (1024.0 * 1024.0), 2)
+                metrics["ram_total_gb"] = round(total_kb / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+
+    # 3. Free disk space on work_root (/tmp)
+    try:
+        usage = shutil.disk_usage(work_root)
+        metrics["tmp_free_gb"] = round(usage.free / (1024.0**3), 2)
+    except Exception:
+        pass
+
+    return metrics
+
+
 def run_job(
     config_path: str = "/tmp/job_config.json",
     recipes_dir: str = "/tmp/colab_hub/recipes",
@@ -388,6 +450,12 @@ def run_job(
     recipe = str(cfg["recipe"])
     params = dict(cfg.get("params") or {})
     drive_input = cfg.get("drive_input")
+    raw_drive_inputs = cfg.get("drive_inputs")
+    drive_inputs = (
+        [str(x).strip() for x in raw_drive_inputs if isinstance(x, str) and str(x).strip()]
+        if isinstance(raw_drive_inputs, list)
+        else []
+    )
     folder_ids = dict(cfg["drive_folder_ids"])
     resume = bool(cfg.get("resume_from_checkpoint", False))
     cache_hf = bool(cfg.get("cache_hf_to_drive", True))
@@ -407,11 +475,18 @@ def run_job(
     def _hb_loop() -> None:
         while not stop_hb.wait(heartbeat_interval_sec):
             try:
+                hb_payload: Dict[str, Any] = {"event": "heartbeat", "status": "running"}
+                telemetry = collect_runtime_telemetry(
+                    work_root,
+                    include_gpu=(heartbeat_interval_sec >= 1.0),
+                )
+                if telemetry:
+                    hb_payload["telemetry"] = telemetry
                 _post_webhook(
                     worker_base_url,
                     job_id,
                     job_secret,
-                    {"event": "heartbeat", "status": "running"},
+                    hb_payload,
                 )
             except JobRevokedError:
                 revoked_flag.set()
@@ -531,6 +606,10 @@ def run_job(
         if drive_input:
             report_progress(5, f"Mengunduh input dari Drive ({drive_input})...")
             dio.resolve_and_download_input(str(drive_input), input_dir)
+
+        if drive_inputs:
+            report_progress(7, f"Mengunduh {len(drive_inputs)} fan-in inputs dari Drive...")
+            dio.resolve_and_download_inputs(drive_inputs, input_dir)
 
         checkpoint = dio.load_checkpoint() if resume else {}
 

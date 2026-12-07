@@ -247,6 +247,8 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
       "get_job_status",
       "get_job_logs",
       "read_job_summary",
+      "read_drive_artifact",
+      "run_quick_cell",
       "control_job",
       "release_runtime",
       "lock_runtime",

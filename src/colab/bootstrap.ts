@@ -16,6 +16,7 @@ export interface BootstrapConfig {
   recipe: string;
   params: Record<string, unknown>;
   drive_input: string | null;
+  drive_inputs?: string[];
   drive_folder_ids: BootstrapDriveFolders;
   resume_from_checkpoint: boolean;
   max_runtime_sec: number;
