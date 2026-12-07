@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from drive_io import DriveIO, JobRevokedError
 from reporting import truncate_utf8_bytes
@@ -236,6 +236,42 @@ def _format_failure_error(exc: BaseException, tb_text: str, max_chars: int = 600
     else:
         combined = exc_line
     return _truncate_head_tail(combined, max_chars, head_chars=600)
+
+
+_EXIT_CODE_RE = re.compile(r"\bexit(?:\s+code)?\s+(-?\d+)\b", re.IGNORECASE)
+_USER_SCRIPT_EXC_TYPES = (
+    SyntaxError,
+    NameError,
+    TypeError,
+    KeyError,
+    IndexError,
+    ValueError,
+    AttributeError,
+    ZeroDivisionError,
+    ImportError,
+    ModuleNotFoundError,
+    AssertionError,
+    FileNotFoundError,
+)
+
+
+def _classify_failure(exc: BaseException) -> Tuple[str, Optional[int]]:
+    """Separate user/recipe script errors (exit_code != 0) from infrastructure failures."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "user_script_error", int(exc.returncode)
+    if isinstance(exc, SystemExit):
+        if isinstance(exc.code, int) and exc.code != 0:
+            return "user_script_error", exc.code
+        if exc.code not in (None, 0):
+            return "user_script_error", 1
+    match = _EXIT_CODE_RE.search(str(exc))
+    if match:
+        rc = int(match.group(1))
+        if rc != 0:
+            return "user_script_error", rc
+    if isinstance(exc, _USER_SCRIPT_EXC_TYPES):
+        return "user_script_error", 1
+    return "infra_error", None
 
 
 def _read_job_log_tail(work: Path, safe_job_id: str, max_lines: int = 200) -> str:
@@ -528,7 +564,11 @@ def run_job(
         )
     except JobRevokedError:
         return
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and exc.code in (None, 0):
+            return
+        failure_kind, exit_code = _classify_failure(exc)
+        is_user_script_error = failure_kind == "user_script_error"
         if sentry_mod is not None:
             try:
                 sentry_mod.capture_exception(exc)
@@ -549,6 +589,8 @@ def run_job(
                 err_log_body = (
                     f"job_id: {job_id}\n"
                     f"recipe: {recipe}\n"
+                    f"failure_kind: {failure_kind}\n"
+                    f"exit_code: {exit_code if exit_code is not None else 'n/a'}\n"
                     f"error: {type(exc).__name__}: {exc}\n\n"
                     f"=== TRACEBACK ===\n{tb_text.strip()}\n\n"
                     f"=== JOB LOG TAIL (last 200 lines) ===\n{log_tail or '(unavailable)'}\n"
@@ -572,12 +614,23 @@ def run_job(
                     except Exception:
                         pass
 
+        # Mark job failed immediately; user script errors (exit_code != 0) MUST NOT trigger auto-resume.
+        failed_payload: Dict[str, Any] = {
+            "event": "failed",
+            "error": err_text,
+            "failure_kind": failure_kind,
+            "retryable": not is_user_script_error,
+            "auto_resume": False,
+        }
+        if exit_code is not None:
+            failed_payload["exit_code"] = exit_code
+
         try:
             _post_webhook(
                 worker_base_url,
                 job_id,
                 job_secret,
-                {"event": "failed", "error": err_text},
+                failed_payload,
                 secrets_to_redact=secrets,
             )
         except Exception as wh_err:

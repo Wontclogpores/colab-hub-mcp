@@ -169,6 +169,9 @@ export function validateAndNormalizeSubmission(
         ? (s.params as Record<string, unknown>)
         : {};
     const params: Record<string, unknown> = { ...baseParams };
+    if (explicitGpu !== null) {
+      params._explicit_gpu_profile = true;
+    }
     if (rawFallback !== undefined && rawFallback !== null) {
       params._fallback_policy = rawFallback;
     }

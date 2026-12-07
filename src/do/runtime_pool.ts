@@ -218,7 +218,7 @@ export function getLiveGpuRuntime(sql: SqlStorageLike): ActiveRuntimeRow | null 
     sql
       .exec<ActiveRuntimeRow>(
         `SELECT * FROM active_runtimes
-         WHERE pool = 'gpu' AND state IN ('idle', 'busy', 'draining')
+         WHERE pool = 'gpu' AND state IN ('idle', 'busy', 'busy_probe', 'draining')
          ORDER BY locked DESC, acquired_at ASC
          LIMIT 1`
       )
@@ -363,7 +363,7 @@ export function pickReusableRuntime(
     .exec<ActiveRuntimeRow>(
       `SELECT * FROM active_runtimes
        WHERE state = 'idle'
-          OR (state = 'draining' AND COALESCE(drain_until_at, 0) <= ?)
+          OR (state IN ('draining', 'busy_probe') AND COALESCE(drain_until_at, 0) <= ?)
        ORDER BY locked DESC,
                 CASE WHEN gpu_profile = ? THEN 0 ELSE 1 END,
                 last_active_at DESC`,
@@ -388,7 +388,7 @@ export function findEvictableUnlockedIdleRuntime(
     sql
       .exec<ActiveRuntimeRow>(
         `SELECT * FROM active_runtimes
-         WHERE pool = ? AND locked = 0 AND state IN ('idle', 'draining')
+         WHERE pool = ? AND locked = 0 AND state IN ('idle', 'draining', 'busy_probe')
          ORDER BY last_active_at ASC
          LIMIT 1`,
         pool
@@ -417,12 +417,18 @@ export function isFatalUnhealthyError(errMsg?: string | null): boolean {
   );
 }
 
+export interface ReleaseRuntimeForJobOptions {
+  isTimeout?: boolean;
+  isUserScriptError?: boolean;
+}
+
 export function releaseRuntimeForJob(
   sql: SqlStorageLike,
   job: Pick<JobRow, "id" | "runtime_name">,
   reason: JobReleaseReason,
   nowMs: number,
-  errorMsg?: string | null
+  errorMsg?: string | null,
+  opts?: ReleaseRuntimeForJobOptions
 ): { cleanupState: CleanupState; nextCleanupAt: number | null } {
   if (!job.runtime_name) {
     return { cleanupState: "none", nextCleanupAt: null };
@@ -467,15 +473,16 @@ export function releaseRuntimeForJob(
     return { cleanupState: "pending_delete", nextCleanupAt: nowMs };
   }
 
+  // Hard guard: NEVER auto-delete locked runtimes, and NEVER auto-delete persistent
+  // runtimes on execute_code/bootstrap errors, timeouts, or user script failures.
+  // Locked VMs may only be deleted via explicit release_runtime(force=true) / stop_all.
+  const isProtected = rt.locked === 1 || rt.retention_mode === "persistent";
   const shouldDelete =
-    (rt.retention_mode === "ephemeral" && rt.locked === 0) ||
+    !isProtected ||
     (rt.locked === 0 &&
-      (reason === "timed_out" ||
-        reason === "bootstrap_failed" ||
-        (reason === "failed" && isFatalUnhealthyError(errorMsg)))) ||
-    (rt.locked === 1 &&
-      reason === "bootstrap_failed" &&
-      Boolean(errorMsg && errorMsg.includes("execute_code gagal")));
+      reason === "failed" &&
+      !opts?.isUserScriptError &&
+      isFatalUnhealthyError(errorMsg));
 
   if (shouldDelete) {
     const delay = reason === "completed" || reason === "failed" ? 2000 : 0;
@@ -498,6 +505,10 @@ export function releaseRuntimeForJob(
     return { cleanupState: "pending_delete", nextCleanupAt };
   }
 
+  const isExecTimeout =
+    opts?.isTimeout === true ||
+    (reason === "bootstrap_failed" && Boolean(errorMsg && /timed?\s*out/i.test(errorMsg)));
+
   if (reason === "completed") {
     sql.exec(
       `UPDATE active_runtimes
@@ -506,6 +517,17 @@ export function releaseRuntimeForJob(
            drain_until_at = NULL
        WHERE runtime_name = ?`,
       nowMs,
+      rt.runtime_name
+    );
+  } else if (isExecTimeout) {
+    sql.exec(
+      `UPDATE active_runtimes
+       SET state = 'busy_probe', current_job_id = NULL, last_active_at = ?,
+           idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
+           drain_until_at = ?
+       WHERE runtime_name = ?`,
+      nowMs,
+      nowMs + DRAIN_GRACE_MS,
       rt.runtime_name
     );
   } else {
@@ -673,7 +695,8 @@ export interface ReleasedRuntimeSummary {
 export type ReleaseRuntimesResult =
   | {
       ok: false;
-      busyRuntime: ActiveRuntimeRow;
+      busyRuntime?: ActiveRuntimeRow;
+      lockedRuntime?: ActiveRuntimeRow;
       cancelledLockProfile: LockableGpuProfile | null;
     }
   | {
@@ -689,6 +712,7 @@ export function releaseRuntimesState(
     runtime_name?: string;
     pool?: "gpu" | "cpu" | "all";
     force?: boolean;
+    requireForceForLocked?: boolean;
     reason: string;
     cancelBusyJob: (jobId: string) => void;
   },
@@ -710,7 +734,7 @@ export function releaseRuntimesState(
       targets = sql
         .exec<ActiveRuntimeRow>(
           `SELECT * FROM active_runtimes
-           WHERE runtime_name = ? AND state IN ('idle', 'busy', 'draining')`,
+           WHERE runtime_name = ? AND state IN ('idle', 'busy', 'busy_probe', 'draining')`,
           opts.runtime_name
         )
         .toArray();
@@ -718,7 +742,7 @@ export function releaseRuntimesState(
       targets = sql
         .exec<ActiveRuntimeRow>(
           `SELECT * FROM active_runtimes
-           WHERE state IN ('idle', 'busy', 'draining')
+           WHERE state IN ('idle', 'busy', 'busy_probe', 'draining')
            ORDER BY acquired_at ASC`
         )
         .toArray();
@@ -726,7 +750,7 @@ export function releaseRuntimesState(
       targets = sql
         .exec<ActiveRuntimeRow>(
           `SELECT * FROM active_runtimes
-           WHERE pool = ? AND state IN ('idle', 'busy', 'draining')
+           WHERE pool = ? AND state IN ('idle', 'busy', 'busy_probe', 'draining')
            ORDER BY acquired_at ASC`,
           pool
         )
@@ -736,6 +760,11 @@ export function releaseRuntimesState(
     const busy = targets.find((rt) => rt.state === "busy");
     if (busy && opts.force !== true) {
       return { ok: false, busyRuntime: busy, cancelledLockProfile };
+    }
+
+    const locked = targets.find((rt) => rt.locked === 1);
+    if (locked && opts.requireForceForLocked === true && opts.force !== true) {
+      return { ok: false, lockedRuntime: locked, cancelledLockProfile };
     }
 
     const released: ReleasedRuntimeSummary[] = [];

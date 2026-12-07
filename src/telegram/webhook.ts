@@ -293,7 +293,13 @@ function formatActiveRuntimesLines(sql: SqlStorageLike, nowMs: number): string[]
     lines.push(`• ⏳ <b>Sedang menyalakan GPU ${gpuButtonLabel(lockReq.profile)}</b> untuk dikunci...`);
   }
 
-  const runtimes = listActiveRuntimes(sql, ["idle", "busy", "draining", "pending_delete"]);
+  const runtimes = listActiveRuntimes(sql, [
+    "idle",
+    "busy",
+    "busy_probe",
+    "draining",
+    "pending_delete",
+  ]);
   for (const rt of runtimes) {
     const dur = formatDuration(rt.acquired_at, nowMs);
     const cu = estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, nowMs, nowMs).toFixed(2);
@@ -646,7 +652,7 @@ async function handleReleaseRuntimeRequest(
   );
 
   if (!rel.ok) {
-    const rt = rel.busyRuntime;
+    const rt = (rel.busyRuntime ?? rel.lockedRuntime)!;
     const afterJobTok = createTgAction(deps.sql, {
       action_type: "release_runtime_confirm",
       payload: { runtime_name: rt.runtime_name, mode: "after_job" },

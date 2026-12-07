@@ -812,4 +812,150 @@ describe("Persistent Runtime Pool, Manual Teardown, Watchdog & Kunci GPU", () =>
     expect(deleteCalls).toBe(2);
     expect(listActiveRuntimes(store.sql)).toHaveLength(0);
   });
+
+  it("8. NEVER auto-deletes locked or persistent runtime on execute_code timeout/error; marks busy_probe -> idle and requires force=true for locked release_runtime", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+
+    // Provision and lock an L4 runtime
+    const sub1 = await core.callMcpTool("submit_colab_job", {
+      name: "WarmLock",
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "l4",
+    });
+    const j1Id = (sub1.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    const sec1 = extractSecretFromBootstrap(fetchCalls, 1);
+    await core.handleColabWebhook(j1Id, sec1, { event: "completed" });
+    await core.callMcpTool("lock_runtime", { gpu_profile: "l4" });
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.locked).toBe(1);
+
+    // Simulate execute_code timeout on reused locked runtime
+    executeCodeOverride = () => {
+      throw new DOMException("The operation was aborted", "AbortError");
+    };
+    const sub2 = await core.callMcpTool("submit_colab_job", {
+      name: "ExecTimeoutLocked",
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "l4",
+    });
+    const j2Id = (sub2.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+
+    const j2After = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, j2Id).one();
+    expect(j2After.status).toBe("failed");
+    expect(j2After.runtime_cleanup_state).toBe("released_to_pool");
+
+    const rtAfterTimeout = getActiveRuntimeByName(store.sql, "runtimes/rt_1")!;
+    expect(rtAfterTimeout.state).toBe("busy_probe");
+    expect(rtAfterTimeout.locked).toBe(1);
+    expect(rtAfterTimeout.current_job_id).toBeNull();
+
+    // Advance past grace period -> promotes back to idle with ZERO delete_runtime calls
+    executeCodeOverride = null;
+    now += 6_000;
+    await core.runAlarmTick();
+    expect(deleteCalls).toBe(0);
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.state).toBe("idle");
+
+    // MCP release_runtime without force=true MUST reject on locked idle runtime
+    const relNoForce = await core.callMcpTool("release_runtime", { pool: "gpu" });
+    expect(relNoForce.isError).toBe(true);
+    expect(deleteCalls).toBe(0);
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.locked).toBe(1);
+
+    // MCP release_runtime with force=true explicitly deletes the locked runtime
+    const relForce = await core.callMcpTool("release_runtime", { pool: "gpu", force: true });
+    expect(relForce.isError).toBe(false);
+    now += 300;
+    await core.runAlarmTick();
+    expect(deleteCalls).toBe(1);
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")).toBeNull();
+  });
+
+  it("9. separates user script errors (exit 1) from infra failures: marks failed without auto-resume and preserves persistent/locked VM", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+
+    const sub = await core.callMcpTool("submit_colab_job", {
+      name: "BadUserScript",
+      recipe: "custom_script",
+      gpu_profile: "t4",
+      custom_code: "import sys; sys.exit(1)",
+    });
+    const jId = (sub.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    await core.callMcpTool("lock_runtime", { gpu_profile: "t4" });
+    const execCountBefore = fetchCalls.filter((c) => c.body?.includes("execute_code")).length;
+
+    const sec = extractSecretFromBootstrap(fetchCalls, 1);
+    await core.handleColabWebhook(jId, sec, {
+      event: "failed",
+      error: "custom_script exit 1:\nZeroDivisionError: division by zero",
+      failure_kind: "user_script_error",
+      exit_code: 1,
+      retryable: false,
+      auto_resume: false,
+    });
+
+    const jobRow = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jId).one();
+    expect(jobRow.status).toBe("failed");
+    expect(jobRow.resume_from_checkpoint).toBe(0);
+    expect(jobRow.next_provision_at).toBeNull();
+    expect(jobRow.runtime_cleanup_state).toBe("released_to_pool");
+
+    // Next alarm tick must NOT auto-resume or fire a second execute_code or delete the locked VM
+    now += 6_000;
+    await core.runAlarmTick();
+    const execCountAfter = fetchCalls.filter((c) => c.body?.includes("execute_code")).length;
+    expect(execCountAfter).toBe(execCountBefore);
+    expect(deleteCalls).toBe(0);
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.state).toBe("idle");
+  });
+
+  it("10. honors explicit gpu_profile (t4_highmem) and lost locked profile without silent downgrade to t4 unless fallback_policy explicitly allows it", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+
+    // Only standard T4 and CPU available; t4_highmem is NOT available
+    eligibleSpecs = [
+      { eligible: true, key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_STANDARD" } },
+      { eligible: true, key: { variant: "VARIANT_GPU", accelerator: "T4", shape: "SHAPE_STANDARD" } },
+    ];
+
+    // Case A: Explicit gpu_profile: "t4_highmem" WITHOUT fallback_policy -> must NOT silently downgrade to t4
+    const subStrict = await core.callMcpTool("submit_colab_job", {
+      name: "ExplicitHighMem",
+      recipe: "custom_script",
+      gpu_profile: "t4_highmem",
+      custom_code: "print('hi')",
+    });
+    const jStrictId = (subStrict.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+
+    const jStrict = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jStrictId).one();
+    expect(jStrict.status).toBe("failed");
+    expect(jStrict.gpu_profile).toBe("t4_highmem");
+    expect(createCalls).toBe(0);
+
+    // Case B: Explicit gpu_profile: "t4_highmem" WITH explicit fallback_policy: "smart_gpu" -> step-down to t4 IS permitted
+    const subFallback = await core.callMcpTool("submit_colab_job", {
+      name: "ExplicitAllowFallback",
+      recipe: "custom_script",
+      gpu_profile: "t4_highmem",
+      fallback_policy: "smart_gpu",
+      custom_code: "print('hi')",
+    });
+    const jFbId = (subFallback.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+
+    const jFb = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jFbId).one();
+    expect(jFb.status).toBe("queued");
+    expect(jFb.gpu_profile).toBe("t4");
+  });
 });

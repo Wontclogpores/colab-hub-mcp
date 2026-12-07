@@ -314,8 +314,11 @@ export function getNextFallbackProfile(
 }
 
 /**
- * Extracts per-job `_fallback_policy` from `jobs.params_json` if explicitly set,
- * otherwise returns the global Telegram fallback policy.
+ * Extracts per-job `_fallback_policy` from `jobs.params_json` if explicitly set.
+ * When the user explicitly specified `gpu_profile` (`_explicit_gpu_profile === true`)
+ * without an explicit `fallback_policy`, returns `"strict"` so we NEVER silently
+ * downgrade to a lower GPU tier (e.g. `t4_highmem` -> `t4`).
+ * Otherwise returns the global Telegram fallback policy.
  */
 export function extractJobFallbackPolicy(
   paramsJson: string,
@@ -325,6 +328,9 @@ export function extractJobFallbackPolicy(
     const parsed = JSON.parse(paramsJson) as Record<string, unknown>;
     if (isValidFallbackPolicy(parsed._fallback_policy)) {
       return parsed._fallback_policy;
+    }
+    if (parsed._explicit_gpu_profile === true) {
+      return "strict";
     }
   } catch {
     // fallback to global policy

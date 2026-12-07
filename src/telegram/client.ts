@@ -301,7 +301,10 @@ export class TelegramClient {
           ? getActiveRuntimeByName(this.sql, job.runtime_name)
           : null;
       const keepAlive =
-        retainedRt && (retainedRt.state === "idle" || retainedRt.state === "draining")
+        retainedRt &&
+        (retainedRt.state === "idle" ||
+          retainedRt.state === "draining" ||
+          retainedRt.state === "busy_probe")
           ? retainedRt
           : null;
       const keepNote = keepAlive
@@ -358,7 +361,10 @@ export class TelegramClient {
           ? getActiveRuntimeByName(this.sql, job.runtime_name)
           : null;
       const keepAlive =
-        retainedRt && (retainedRt.state === "idle" || retainedRt.state === "draining")
+        retainedRt &&
+        (retainedRt.state === "idle" ||
+          retainedRt.state === "draining" ||
+          retainedRt.state === "busy_probe")
           ? retainedRt
           : null;
       const keepNote = keepAlive

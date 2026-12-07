@@ -39,6 +39,7 @@ export type RuntimeRetentionMode = "persistent" | "ephemeral";
 export type ActiveRuntimeState =
   | "idle"
   | "busy"
+  | "busy_probe"
   | "draining"
   | "pending_delete"
   | "leaked_alerted";

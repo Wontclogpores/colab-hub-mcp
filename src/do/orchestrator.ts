@@ -27,6 +27,7 @@ import {
   getComputePrefs,
   getFallbackExhaustedHint,
   getNextFallbackProfile,
+  isValidFallbackPolicy,
 } from "./compute_prefs";
 import { estimateRuntimeCu } from "./cu_ledger";
 import { appendJobLog, pruneStorage } from "./schema";
@@ -381,6 +382,7 @@ export class OrchestratorCore {
       const activeRuntimes = listActiveRuntimes(this.sql, [
         "idle",
         "busy",
+        "busy_probe",
         "draining",
         "pending_delete",
       ]).map((rt) => ({
@@ -393,7 +395,7 @@ export class OrchestratorCore {
         current_job_id: rt.current_job_id,
         uptime_sec: Math.max(0, Math.round((now - rt.acquired_at) / 1000)),
         idle_sec:
-          rt.state === "idle" || rt.state === "draining"
+          rt.state === "idle" || rt.state === "draining" || rt.state === "busy_probe"
             ? Math.max(0, Math.round((now - rt.last_active_at) / 1000))
             : 0,
         estimated_cu: estimateRuntimeCu(rt.gpu_profile, rt.acquired_at, now, now),
@@ -549,6 +551,7 @@ export class OrchestratorCore {
           runtime_name: runtimeName || undefined,
           pool,
           force,
+          requireForceForLocked: true,
           reason: "manual_release",
           cancelBusyJob: (jId) => {
             cancelJobState(this.sql, this.tx, jId, now, { forceDeleteRuntime: true });
@@ -558,12 +561,23 @@ export class OrchestratorCore {
       );
 
       if (!rel.ok) {
+        if (rel.lockedRuntime) {
+          return {
+            isError: true,
+            data: {
+              error: `Runtime ${rel.lockedRuntime.runtime_name} sedang terkunci (locked: true). Penghapusan runtime terkunci hanya diizinkan dengan release_runtime(force: true).`,
+              runtime_name: rel.lockedRuntime.runtime_name,
+              locked: true,
+            },
+          };
+        }
+        const busyRt = rel.busyRuntime!;
         return {
           isError: true,
           data: {
-            error: `Runtime ${rel.busyRuntime.runtime_name} sedang menjalankan job ${rel.busyRuntime.current_job_id}. Batalkan job dulu atau kirim force: true.`,
-            runtime_name: rel.busyRuntime.runtime_name,
-            current_job_id: rel.busyRuntime.current_job_id,
+            error: `Runtime ${busyRt.runtime_name} sedang menjalankan job ${busyRt.current_job_id}. Batalkan job dulu atau kirim force: true.`,
+            runtime_name: busyRt.runtime_name,
+            current_job_id: busyRt.current_job_id,
           },
         };
       }
@@ -1119,6 +1133,16 @@ export class OrchestratorCore {
     }
 
     for (const rt of dueRuntimes) {
+      // Defense-in-depth: never invoke Colab delete_runtime on a locked runtime
+      if (rt.locked === 1) {
+        this.sql.exec(
+          `UPDATE active_runtimes
+           SET state = 'idle', next_cleanup_at = NULL, drain_until_at = NULL
+           WHERE runtime_name = ?`,
+          rt.runtime_name
+        );
+        continue;
+      }
       const res = await this.colab.deleteRuntime(tok.accessToken, rt.runtime_name);
       if (res === "deleted") {
         this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, rt.runtime_name);
@@ -1257,7 +1281,7 @@ export class OrchestratorCore {
     const trackedPool = this.sql
       .exec<{ runtime_name: string }>(
         `SELECT runtime_name FROM active_runtimes
-         WHERE state IN ('idle', 'busy', 'draining', 'pending_delete')`
+         WHERE state IN ('idle', 'busy', 'busy_probe', 'draining', 'pending_delete')`
       )
       .toArray()
       .map((r) => r.runtime_name);
@@ -1494,11 +1518,11 @@ export class OrchestratorCore {
       }
     }
 
-    // 4. Promote draining pooled runtimes to idle after grace period
+    // 4. Promote draining / busy_probe pooled runtimes to idle after grace period
     this.sql.exec(
       `UPDATE active_runtimes
        SET state = 'idle', drain_until_at = NULL
-       WHERE state = 'draining' AND COALESCE(drain_until_at, 0) <= ?`,
+       WHERE state IN ('draining', 'busy_probe') AND COALESCE(drain_until_at, 0) <= ?`,
       now
     );
 
@@ -2107,7 +2131,24 @@ export class OrchestratorCore {
     if (!job) return;
 
     const prefs = getComputePrefs(this.sql);
-    const fallbackPolicy = extractJobFallbackPolicy(job.params_json, prefs.fallback_policy);
+    let fallbackPolicy = extractJobFallbackPolicy(job.params_json, prefs.fallback_policy);
+    const lockReq = getGpuLockRequest(this.sql);
+    const liveLocked = getLiveGpuRuntime(this.sql);
+    const hasExplicitFallback = (() => {
+      try {
+        const p = JSON.parse(job.params_json) as Record<string, unknown>;
+        return isValidFallbackPolicy(p._fallback_policy);
+      } catch {
+        return false;
+      }
+    })();
+    if (
+      !hasExplicitFallback &&
+      ((lockReq && !lockReq.any_gpu && lockReq.profile === job.gpu_profile) ||
+        (liveLocked && liveLocked.locked === 1 && liveLocked.gpu_profile === job.gpu_profile))
+    ) {
+      fallbackPolicy = "strict";
+    }
     const retentionMode = extractJobRetentionMode(
       job.params_json,
       job.gpu_profile,
@@ -2225,7 +2266,7 @@ export class OrchestratorCore {
                idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL,
                drain_until_at = NULL
            WHERE runtime_name = ?
-             AND (state = 'idle' OR (state = 'draining' AND COALESCE(drain_until_at, 0) <= ?))`,
+             AND (state = 'idle' OR (state IN ('draining', 'busy_probe') AND COALESCE(drain_until_at, 0) <= ?))`,
           job.id,
           now,
           reusable.runtime_name,
@@ -2267,16 +2308,24 @@ export class OrchestratorCore {
       );
 
       if (!execRes.ok && execRes.notFound) {
-        // Preempted while idle: drop stale runtime row and re-queue job for fresh VM creation
+        // Preempted while idle: drop stale runtime row and re-queue job for fresh VM creation.
+        // If the lost runtime was locked and the user did not explicitly permit downgrade,
+        // pin _explicit_gpu_profile so Branch B honors the profile instead of silently stepping down.
+        const requeueParams =
+          reusable.locked === 1 && !isValidFallbackPolicy(parsedParams._fallback_policy)
+            ? JSON.stringify({ ...parsedParams, _explicit_gpu_profile: true })
+            : job.params_json;
         this.sql.exec(`DELETE FROM active_runtimes WHERE runtime_name = ?`, reusable.runtime_name);
         closeRuntimeSession(this.sql, reusable.runtime_name, "preempted_on_reuse", now);
         this.sql.exec(
           `UPDATE jobs
            SET status = 'queued', runtime_name = NULL, runtime_cleanup_state = 'none',
                job_secret_hash = NULL, next_provision_at = ?,
+               params_json = ?,
                progress_msg = 'GPU lama terputus, menyiapkan yang baru...'
            WHERE id = ? AND status = 'starting'`,
           now + 1000,
+          requeueParams,
           job.id
         );
         appendJobLog(
@@ -2299,7 +2348,8 @@ export class OrchestratorCore {
           { id: job.id, runtime_name: reusable.runtime_name },
           "bootstrap_failed",
           now,
-          detail
+          detail,
+          { isTimeout: execRes.timedOut === true }
         );
         const failExec = this.sql.exec(
           `UPDATE jobs
@@ -2709,7 +2759,8 @@ export class OrchestratorCore {
         { id: job.id, runtime_name: runtimeName },
         "bootstrap_failed",
         now,
-        detail
+        detail,
+        { isTimeout: execRes.timedOut === true }
       );
       const failExec = this.sql.exec(
         `UPDATE jobs

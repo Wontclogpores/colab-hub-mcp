@@ -528,6 +528,56 @@ class TestColabRunner(unittest.TestCase):
         self.assertIn("=== TRACEBACK ===", body)
         self.assertNotIn("hf_SecretErr99999", body)
 
+    def test_user_script_nonzero_exit_marks_failed_without_auto_resume(self):
+        recipe_dir = Path(self.tmp.name) / "recipes_user_err"
+        recipe_dir.mkdir()
+        (recipe_dir / "custom_script.py").write_text(
+            "def run(ctx):\n"
+            "    raise RuntimeError('custom_script exit 1:\\nValueError: bad user input')\n",
+            encoding="utf-8",
+        )
+        work_root = Path(self.tmp.name) / "work_user_err"
+        cfg_path = Path(self.tmp.name) / "cfg_user_err.json"
+        cfg_path.write_text(
+            json.dumps({
+                "job_id": "job_user_exit1",
+                "job_secret": "sec_123",
+                "worker_base_url": self.base_url,
+                "recipe": "custom_script",
+                "params": {"custom_code": "raise ValueError('bad user input')"},
+                "drive_input": None,
+                "drive_folder_ids": {
+                    "root": "f_root",
+                    "inbox": "f_inbox",
+                    "outputs": "f_out",
+                    "cache": "f_cache",
+                    "corpora": "f_corp",
+                    "models": "f_mod",
+                    "custom_modules": "f_cmod",
+                    "job_output": "f_job",
+                },
+                "resume_from_checkpoint": False,
+                "max_runtime_sec": 300,
+                "cache_hf_to_drive": False,
+                "recipe_repo_raw_url": "",
+            }),
+            encoding="utf-8",
+        )
+
+        colab_runner.run_job(
+            config_path=str(cfg_path),
+            recipes_dir=str(recipe_dir),
+            work_root=str(work_root),
+            drive_api_base=f"{self.base_url}/drive/v3",
+            drive_upload_base=f"{self.base_url}/upload/drive/v3",
+        )
+
+        failed_wh = next(w for w in self.state.webhooks if w["event"] == "failed")
+        self.assertEqual(failed_wh.get("failure_kind"), "user_script_error")
+        self.assertEqual(failed_wh.get("exit_code"), 1)
+        self.assertIs(failed_wh.get("retryable"), False)
+        self.assertIs(failed_wh.get("auto_resume"), False)
+
 
 if __name__ == "__main__":
     unittest.main()

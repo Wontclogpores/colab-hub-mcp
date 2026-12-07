@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.3.1] — 2026-12-07 (Runtime Cleanup Guard, User Script Error Isolation & Explicit GPU Profile Protection)
+
+### Fixed & Hardened
+- **Zero Auto-Delete on Locked / Persistent Runtimes (`src/types.ts`, `src/do/runtime_pool.ts`, `src/do/orchestrator.ts`, `src/do/scheduler.ts`, `src/telegram/client.ts`, `src/telegram/webhook.ts`):**
+  - Removed automatic Colab `delete_runtime` teardown on `execute_code` / bootstrap errors and timeouts when `runtime.locked === true` or `runtime.retention_mode === "persistent"`.
+  - Added the `busy_probe` runtime pool state so `execute_code` timeouts return the VM to the pool (`runtime_cleanup_state = "released_to_pool"`, `state = "busy_probe"`) and promote back to `idle` after the grace window without deleting the VM.
+  - Added a defense-in-depth `rt.locked === 1` guard in `alarmStepTeardown()` and enforced `requireForceForLocked` on MCP `release_runtime`, so locked VMs can only be deleted via explicit `release_runtime(force=true)`.
+- **User Script Error vs. Infrastructure Failure Separation (`runner/colab_runner.py`, `src/do/state.ts`):**
+  - Added `_classify_failure()` in `colab_runner.py` and caught `(Exception, SystemExit)` so non-zero recipe/user script exits (`exit 1`, `CalledProcessError`, Python runtime exceptions) immediately emit a `failed` webhook with `failure_kind: "user_script_error"`, `exit_code`, `retryable: False`, and `auto_resume: False`.
+  - Updated `applyColabWebhook()` to clear `resume_from_checkpoint = 0` and `next_provision_at = NULL` on failed jobs and treat user script errors as non-fatal to the underlying persistent/locked VM.
+- **Explicit GPU Profile & Lost Locked Runtime Protection (`src/recipes/validator.ts`, `src/do/compute_prefs.ts`, `src/do/orchestrator.ts`):**
+  - Recorded `_explicit_gpu_profile: true` whenever `gpu_profile` is explicitly specified on submission (or when a locked runtime is preempted on reuse).
+  - Updated `extractJobFallbackPolicy()` and `alarmStepProvisionOne()` to default explicit or locked GPU profiles (e.g. `t4_highmem`) to `"strict"` instead of silently stepping down to a lower tier (`t4`), unless `fallback_policy` is explicitly provided to allow step-down.
+- **Tests (`tests/persistent_runtime.test.ts`, `tests/python/test_colab_runner.py`):**
+  - Added 4 regression tests covering locked/persistent `execute_code` timeout protection, `release_runtime(force=true)` enforcement, user-script `exit 1` isolation without auto-resume, and explicit `t4_highmem` no-silent-downgrade guarantees (**242 automated tests:** 109 Vitest + 133 Python `unittest`).
+
+---
+
 ## [1.3.0] — 2026-12-06 (Obsidian Vault Builder — Multi-Source Semantic Knowledge Vaults)
 
 ### Added

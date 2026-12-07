@@ -472,11 +472,22 @@ export interface ColabWebhookPayload {
   message?: string;
   level?: "info" | "warn" | "error";
   error?: string;
+  failure_kind?: "user_script_error" | "infra_error";
+  exit_code?: number | null;
+  retryable?: boolean;
+  auto_resume?: boolean;
   summary_file_id?: string | null;
   preview_chart_file_id?: string | null;
   result_files?: ResultFileMeta[];
   drive_output_folder_id?: string;
   drive_output_url?: string;
+}
+
+function isUserScriptFailurePayload(payload: ColabWebhookPayload, errText: string): boolean {
+  if (payload.failure_kind === "user_script_error") return true;
+  if (typeof payload.exit_code === "number" && payload.exit_code !== 0) return true;
+  if (payload.retryable === false) return true;
+  return /\b(?:custom_script\s+exit|CalledProcessError\s*\(exit)\s+-?[1-9]\d*/i.test(errText);
 }
 
 export function applyColabWebhook(
@@ -578,7 +589,10 @@ export function applyColabWebhook(
       8000,
       500
     );
-    const rel = releaseRuntimeForJob(sql, job, "failed", nowMs, errText);
+    const isUserScriptError = isUserScriptFailurePayload(payload, errText);
+    const rel = releaseRuntimeForJob(sql, job, "failed", nowMs, errText, {
+      isUserScriptError,
+    });
     sql.exec(
       `UPDATE jobs
        SET status = 'failed',
@@ -587,6 +601,8 @@ export function applyColabWebhook(
            finished_at = ?,
            last_heartbeat_at = ?,
            job_secret_hash = NULL,
+           resume_from_checkpoint = 0,
+           next_provision_at = NULL,
            summary_file_id = COALESCE(?, summary_file_id),
            runtime_cleanup_state = ?,
            next_cleanup_at = ?,
@@ -604,7 +620,16 @@ export function applyColabWebhook(
       jobId
     );
     cascadeBlockedByFailure(sql, job.pipeline_id, job.stage_index);
-    appendJobLog(sql, jobId, "error", errText, nowMs, { skipSentry: true });
+    appendJobLog(
+      sql,
+      jobId,
+      "error",
+      isUserScriptError
+        ? `[user_script_error${typeof payload.exit_code === "number" ? ` exit=${payload.exit_code}` : ""}] ${errText}`
+        : errText,
+      nowMs,
+      { skipSentry: true }
+    );
     return { accepted: true };
   });
 }

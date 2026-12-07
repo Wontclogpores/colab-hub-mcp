@@ -311,11 +311,11 @@ export function getPoolOccupancy(sql: SqlStorageLike): { gpu: number; cpu: numbe
   let gpu = 0;
   let cpu = 0;
 
-  // 1. Pooled active runtimes (idle, busy, draining, pending_delete)
+  // 1. Pooled active runtimes (idle, busy, busy_probe, draining, pending_delete)
   const pooledRows = sql
     .exec<{ pool: string; c: number }>(
       `SELECT pool, COUNT(*) as c FROM active_runtimes
-       WHERE state IN ('idle', 'busy', 'draining', 'pending_delete')
+       WHERE state IN ('idle', 'busy', 'busy_probe', 'draining', 'pending_delete')
        GROUP BY pool`
     )
     .toArray();
@@ -484,7 +484,7 @@ export function computeNextAlarmAt(
 
     const drainingRows = sql
       .exec<{ drain_until_at: number | null }>(
-        `SELECT drain_until_at FROM active_runtimes WHERE state = 'draining'`
+        `SELECT drain_until_at FROM active_runtimes WHERE state IN ('draining', 'busy_probe')`
       )
       .toArray();
     for (const r of drainingRows) {
