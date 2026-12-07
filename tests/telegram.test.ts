@@ -1362,10 +1362,15 @@ describe("Interactive Telegram Control Center", () => {
     const turatsMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
     const txt = String(turatsMsg.body.text ?? "");
     expect(txt).toContain("Lab Turats");
+    expect(txt).toContain("11 Recipe");
     expect(txt).toContain("query_semantic_index");
     expect(txt).toContain("lab_tashkil_pipeline");
     expect(txt).toContain("lab_text_alignment");
     expect(txt).toContain("lab_turats_network");
+    expect(txt).toContain("lab_diachronic_lexicon");
+    expect(txt).toContain("Meja E");
+    expect(txt).toContain("lab_nahwu_syntax_profiler");
+    expect(txt).toContain("Meja G");
   });
 
   it("supports multi-selection of files in /inbox and sequential multi-action pipelines", async () => {

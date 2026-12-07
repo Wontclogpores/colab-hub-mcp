@@ -606,17 +606,68 @@ async function renderTuratsLabPanel(
   nowMs: number
 ): Promise<void> {
   const turatsRecipes = RECIPES.filter((r) => r.zone === "turats" && r.runnable);
-  const lines: string[] = [
-    `📚 <b>Lab Turats & Riset Arab (Zone 3)</b>`,
-    `<i>Pilih korpus (.jsonl / folder kitab) lewat Inbox Quick Run, atau jalankan query via MCP.</i>`,
-    ``,
+  const byName = new Map(turatsRecipes.map((r) => [r.name, r]));
+  const corpusGroup = [
+    "shamela_bulk_export",
+    "merge_corpora",
+    "lab_tashkil_pipeline",
+    "query_semantic_index",
   ];
-  for (const r of turatsRecipes) {
+  const researchGroup = [
+    "lab_morphology_semantics",
+    "lab_acoustic_phonetics",
+    "lab_arudh_stylometry",
+    "lab_diachronic_lexicon",
+    "lab_nahwu_syntax_profiler",
+    "lab_text_alignment",
+    "lab_turats_network",
+  ];
+  const mejaTags: Record<string, string> = {
+    lab_morphology_semantics: "Meja A",
+    lab_acoustic_phonetics: "Meja B",
+    lab_arudh_stylometry: "Meja C",
+    lab_diachronic_lexicon: "Meja E",
+    lab_nahwu_syntax_profiler: "Meja G",
+  };
+  const renderLine = (r: (typeof turatsRecipes)[number]): string => {
     const label = quickRunTaskLabel(r.name);
     const gpu = gpuButtonLabel(r.default_gpu_profile);
     const modeTag = r.quick_runnable === false ? "MCP / Parameter" : "Quick Run";
-    lines.push(`• <b>${escapeHtml(label)}</b> (<code>${escapeHtml(r.name)}</code>) — ${gpu} · <i>${modeTag}</i>`);
+    const meja = mejaTags[r.name] ? `[${mejaTags[r.name]}] ` : "";
+    return `• ${meja}<b>${escapeHtml(label)}</b> (<code>${escapeHtml(r.name)}</code>) — ${gpu} · <i>${modeTag}</i>`;
+  };
+
+  const lines: string[] = [
+    `📚 <b>Lab Turats & Riset Arab (Zone 3 — ${turatsRecipes.length} Recipe)</b>`,
+    `<i>Pilih korpus (.jsonl / folder kitab) lewat Inbox Quick Run, atau jalankan recipe berparameter via MCP.</i>`,
+    ``,
+    `<b>🗂️ Korpus, Tashkil & Pencarian</b>`,
+  ];
+  const shown = new Set<string>();
+  for (const name of corpusGroup) {
+    const r = byName.get(name);
+    if (r) {
+      lines.push(renderLine(r));
+      shown.add(name);
+    }
   }
+  lines.push(``, `<b>🔬 Meja Riset Linguistik & Filologi</b>`);
+  for (const name of researchGroup) {
+    const r = byName.get(name);
+    if (r) {
+      lines.push(renderLine(r));
+      shown.add(name);
+    }
+  }
+  for (const r of turatsRecipes) {
+    if (!shown.has(r.name)) {
+      lines.push(renderLine(r));
+    }
+  }
+  lines.push(
+    ``,
+    `<i>Tip: Meja E (<code>target_terms</code>) & <code>query_semantic_index</code> (<code>queries</code>) dipicu lewat MCP; Meja G & lainnya tersedia langsung di Inbox Quick Run.</i>`
+  );
   const keyboard: InlineButton[][] = [
     [makeNavBtn(deps.sql, "📥 Pilih Korpus di Inbox", "inbox", nowMs)],
     [

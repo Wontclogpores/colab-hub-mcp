@@ -453,6 +453,61 @@ export const RECIPES: readonly RecipeDefinition[] = [
     ],
     requires_hf_token_when: "needs_hf_token === true",
   },
+  {
+    name: "lab_diachronic_lexicon",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
+    description:
+      "Meja E (Induksi Makna & Pergeseran Semantik): Token-level CAMeLBERT-CA contextual embeddings (last-4-layer mean), UMAP + HDBSCAN word sense induction, JSD & Cosine Drift across groups, and Awwal Isti'mal citations.",
+    params_schema: {
+      target_terms: "string[] (required, 1-30 Arabic roots/lemmas, e.g. ['عشق', 'حبب', 'هوى'])",
+      group_by: "'century' | 'book' | 'region' (default 'book')",
+      model_name: "string (default 'CAMeL-Lab/bert-base-arabic-camelbert-ca')",
+      min_cluster_size: "number (2-200, default 5)",
+      max_occurrences_per_term: "number (1-10000, default 1500)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "sense_clusters.parquet",
+      "drift_metrics.json",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
+  {
+    name: "lab_nahwu_syntax_profiler",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
+    description:
+      "Meja G (Profil Sintaksis & Uji Kaidah Nahwu): Batched Stanza Arabic UD (PADT) profiler for Jumlah Fi'liyyah vs Ismiyyah ratio, Mean Dependency Distance (MDD), tree depth, UD relation distribution, Taqdim wa Ta'khir, and cited Syart/Hal/Istithna constructions.",
+    params_schema: {
+      max_sentences_per_book: "number (1-50000, default 3000)",
+      group_by: "'book' | 'author' | 'century' (default 'book')",
+      extract_constructions: "('syart' | 'hal' | 'istithna' | 'taqdim')[] (default all 4)",
+      batch_size: "number (optional VRAM-aware batch size, 0=auto, 1-512)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "syntax_profile.parquet",
+      "constructions.jsonl",
+      "syntax_summary.json",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 4: AI Training & Open Experimentation
   {

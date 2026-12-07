@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.6.0] — 2026-12-07 (Zone 3 Turats Meja E & Meja G: Diachronic Word Sense Induction & Nahwu UD Syntax Profiler)
+
+### Added
+- **Meja E — `lab_diachronic_lexicon` (`recipes/lab_diachronic_lexicon.py`):**
+  - Token-level contextual embedding extraction (mean of last 4 transformer hidden layers) with `CAMeL-Lab/bert-base-arabic-camelbert-ca` reusing `lab_meja_a_hf` and `camel_data_bert` Drive caches from `lab_morphology_semantics.py`.
+  - Arabic root/lemma morphological matcher, `UMAP` 2D reduction (with deterministic PCA/SVD fallback), `HDBSCAN` word sense induction (with safe small-sample / all-noise fallback), inter-group base-2 **Jensen-Shannon Divergence (JSD)** & **Cosine Drift** (`group_by: "century" | "book" | "region"`), and chronological ***awwal isti'mal*** recording with `[ج / ص]` citations.
+  - Exports `sense_clusters.parquet`, `drift_metrics.json`, RTL-safe UMAP + JSD `preview_chart.png`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Meja G — `lab_nahwu_syntax_profiler` (`recipes/lab_nahwu_syntax_profiler.py`):**
+  - VRAM-aware batched `Stanza` Arabic UD (`padt`, Drive cache `stanza_ar_padt`) profiler computing per-group (`book` / `author` / `century`) *jumlah fi'liyyah* vs *jumlah ismiyyah* ratio, **Mean Dependency Distance (MDD)**, cycle-safe syntactic tree depth, UD relation distribution (`nsubj`, `obj`, `obl`, `advcl`, `acl`), *taqdim wa ta'khir* frequency (`obj_before_verb`, `obl_before_verb`, `khabar_before_mubtada`), and cited construction extraction (`syart`, `hal`, `istithna`, `taqdim`).
+  - Exports `syntax_profile.parquet`, `constructions.jsonl`, `syntax_summary.json`, comparative `preview_chart.png`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Contracts, HF Allowlist, Telegram `/turats` UI & Docs (`src/recipes/registry.ts`, `src/recipes/validator.ts`, `src/do/orchestrator.ts`, `src/telegram/webhook.ts`, `docs/RECIPES.md`, `README.md`, `README.id.md`):**
+  - Registered both recipes (total **22/22** runnable recipes, **11** Zone `turats`), added strict parameter validation, added them to `OPPORTUNISTIC_HF_TOKEN_RECIPES`, and upgraded Telegram `/turats` Lab Turats panel into grouped sections (**Korpus, Tashkil & Pencarian** + **Meja Riset Linguistik & Filologi** with `[Meja A/B/C/E/G]` tags & Quick Run labels `🧭 Geser Makna Arab`, `📐 Profil Nahwu UD`).
+- **Tests (`tests/python/test_turats_meja_eg.py`, `tests/crypto_registry.test.ts`, `tests/telegram.test.ts`):**
+  - Added unit tests for JSD & Cosine Drift math, small-sample clustering fallback, MDD, tree depth, *jumlah fi'liyyah*/*ismiyyah* classification, construction detectors, mocked end-to-end runs, and Telegram `/turats` Meja E/G UI rendering (**282 automated tests:** 129 Vitest + 153 Python `unittest`).
+
+---
+
 ## [1.5.0] — 2026-12-07 (Zone 3 Turats Batch A: Semantic Index Query, Mass Neural Tashkil, Intertextuality Alignment, Entity/Isnad Network & Telegram `/turats` Menu)
 
 ### Added

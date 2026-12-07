@@ -42,15 +42,18 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 20 recipes across 4 zones with all 20/20 recipes runnable", () => {
+  it("lists all 22 recipes across 4 zones with all 22/22 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(20);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(20);
+    expect(all.recipes).toHaveLength(22);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(22);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
     expect(getRecipe("lab_text_alignment")?.runnable).toBe(true);
     expect(getRecipe("lab_turats_network")?.runnable).toBe(true);
+    expect(getRecipe("lab_diachronic_lexicon")?.runnable).toBe(true);
+    expect(getRecipe("lab_diachronic_lexicon")?.quick_runnable).toBe(false);
+    expect(getRecipe("lab_nahwu_syntax_profiler")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
     expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
@@ -81,7 +84,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(9);
+    expect(listCapabilities("turats").recipes.length).toBe(11);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 
@@ -132,6 +135,7 @@ describe("4-Zone recipe registry", () => {
       "bootstrap_hub",
       "video_multimodal_intel",
       "query_semantic_index",
+      "lab_diachronic_lexicon",
     ]) {
       expect(getRecipe(name)?.quick_runnable).toBe(false);
     }
@@ -170,11 +174,49 @@ describe("4-Zone recipe registry", () => {
     );
     expect(badNet.ok).toBe(false);
 
+    const badMejaE = validateAndNormalizeSubmission(
+      { recipe: "lab_diachronic_lexicon", params: { target_terms: [] } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badMejaE.ok).toBe(false);
+
+    const badMejaEGroup = validateAndNormalizeSubmission(
+      { recipe: "lab_diachronic_lexicon", params: { target_terms: ["عشق"], group_by: "author" } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badMejaEGroup.ok).toBe(false);
+
+    const okMejaE = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_diachronic_lexicon",
+        params: { target_terms: ["عشق", "حبب", "هوى"], group_by: "century", min_cluster_size: 5 },
+      },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(okMejaE.ok).toBe(true);
+
+    const badMejaG = validateAndNormalizeSubmission(
+      { recipe: "lab_nahwu_syntax_profiler", params: { extract_constructions: ["invalid_rule"] } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badMejaG.ok).toBe(false);
+
+    const okMejaG = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_nahwu_syntax_profiler",
+        params: { max_sentences_per_book: 2000, group_by: "author", extract_constructions: ["syart", "taqdim"] },
+      },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(okMejaG.ok).toBe(true);
+
     for (const name of [
       "query_semantic_index",
       "lab_tashkil_pipeline",
       "lab_text_alignment",
       "lab_turats_network",
+      "lab_diachronic_lexicon",
+      "lab_nahwu_syntax_profiler",
     ]) {
       expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has(name)).toBe(true);
       expect(shouldInjectHfTokenForJob({ recipe: name, needs_hf_token: 0 })).toBe(true);

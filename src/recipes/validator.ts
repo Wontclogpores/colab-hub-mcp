@@ -728,6 +728,121 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "lab_diachronic_lexicon") {
+      if (
+        !Array.isArray(params.target_terms) ||
+        params.target_terms.length === 0 ||
+        params.target_terms.length > 30 ||
+        params.target_terms.some((t) => typeof t !== "string" || !t.trim())
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: lab_diachronic_lexicon memerlukan target_terms berupa array 1-30 akar/lema non-kosong.`,
+        };
+      }
+      if (params.group_by !== undefined && params.group_by !== null) {
+        if (!["century", "book", "region"].includes(String(params.group_by))) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: group_by lab_diachronic_lexicon tidak valid ('${String(params.group_by)}'). Pilihan: century, book, region.`,
+          };
+        }
+      }
+      if (params.model_name !== undefined && params.model_name !== null) {
+        if (typeof params.model_name !== "string" || !params.model_name.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: model_name harus berupa string non-kosong.`,
+          };
+        }
+      }
+      if (params.min_cluster_size !== undefined && params.min_cluster_size !== null) {
+        if (
+          typeof params.min_cluster_size !== "number" ||
+          !Number.isInteger(params.min_cluster_size) ||
+          params.min_cluster_size < 2 ||
+          params.min_cluster_size > 200
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_cluster_size harus bilangan bulat antara 2 dan 200.`,
+          };
+        }
+      }
+      if (params.max_occurrences_per_term !== undefined && params.max_occurrences_per_term !== null) {
+        if (
+          typeof params.max_occurrences_per_term !== "number" ||
+          !Number.isInteger(params.max_occurrences_per_term) ||
+          params.max_occurrences_per_term < 1 ||
+          params.max_occurrences_per_term > 10_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_occurrences_per_term harus bilangan bulat antara 1 dan 10000.`,
+          };
+        }
+      }
+    }
+
+    if (recipeName === "lab_nahwu_syntax_profiler") {
+      if (params.max_sentences_per_book !== undefined && params.max_sentences_per_book !== null) {
+        if (
+          typeof params.max_sentences_per_book !== "number" ||
+          !Number.isInteger(params.max_sentences_per_book) ||
+          params.max_sentences_per_book < 1 ||
+          params.max_sentences_per_book > 50_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_sentences_per_book harus bilangan bulat antara 1 dan 50000.`,
+          };
+        }
+      }
+      if (params.group_by !== undefined && params.group_by !== null) {
+        if (!["book", "author", "century"].includes(String(params.group_by))) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: group_by lab_nahwu_syntax_profiler tidak valid ('${String(params.group_by)}'). Pilihan: book, author, century.`,
+          };
+        }
+      }
+      if (params.extract_constructions !== undefined && params.extract_constructions !== null) {
+        const validConstructions = ["syart", "hal", "istithna", "taqdim"];
+        if (
+          !Array.isArray(params.extract_constructions) ||
+          params.extract_constructions.length === 0 ||
+          params.extract_constructions.some((c) => typeof c !== "string" || !validConstructions.includes(c))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: extract_constructions harus array non-kosong dari: syart, hal, istithna, taqdim.`,
+          };
+        }
+      }
+      if (params.batch_size !== undefined && params.batch_size !== null) {
+        if (
+          typeof params.batch_size !== "number" ||
+          !Number.isInteger(params.batch_size) ||
+          params.batch_size < 0 ||
+          params.batch_size > 512
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: batch_size harus bilangan bulat antara 0 (auto) dan 512.`,
+          };
+        }
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );
