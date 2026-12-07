@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.5.0] — 2026-12-07 (Zone 3 Turats Batch A: Semantic Index Query, Mass Neural Tashkil, Intertextuality Alignment, Entity/Isnad Network & Telegram `/turats` Menu)
+
+### Added
+- **4 New Zone 3 (`turats`) Recipes (Isolated `uv` venv + `.tar.zst` Drive Cache Reuse):**
+  - `query_semantic_index` (`recipes/query_semantic_index.py`): Fast dense retrieval & cross-encoder reranking (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` cached via `bge_reranker_v2_m3_hf`) over `semantic.index` (FAISS) or Obsidian `.colab_hub/embeddings.npz` + `results.parquet`/`corpus.jsonl`, exporting `query_results.json`, `query_results.md` with verbatim Arabic `[الكتاب، ج / ص]` citations & `group_by_book`, and `SUMMARY_FOR_GEMINI.md`.
+  - `lab_tashkil_pipeline` (`recipes/lab_tashkil_pipeline.py`): Mass neural Arabic diacritization (`catt` / `camel_tashkeel` / `auto`) over `corpus.jsonl` & `book_*.md` with VRAM-aware `batch_size`, word-level `preserve_existing_harakat`, incremental Drive checkpoints every 50 pages (`partial_tashkil.jsonl`), and `soft_slice_minutes` `checkpoint_yield` resume, exporting `corpus_diacritized.jsonl`, `corpus_diacritized.parquet`, `tashkil_stats.json`, and `SUMMARY_FOR_GEMINI.md`.
+  - `lab_text_alignment` (`recipes/lab_text_alignment.py`): 2-stage intertextuality (*Tanaṣṣuṣ* & *Muqābalah*) detection combining Arabic normalization + MinHash/LSH n-gram shingling (verbatim quotes & repeated poetry verses) and GPU `BAAI/bge-m3` dense cosine similarity (cross-book paraphrases), exporting `alignments.parquet`, `alignments.json`, RTL-safe matrix `preview_chart.png`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+  - `lab_turats_network` (`recipes/lab_turats_network.py`): Classical Arabic `PERSON`, `LOC` (e.g. قرطبة، بغداد، دمشق، نيسابور), and isnad (`أنشدني`, `حدثني`, `أخبرني`, `قال`) network builder via CAMeLBERT NER + kunyah/nasab normalization + `networkx` (PageRank, Betweenness Centrality, community detection), exporting `network.graphml`, `entities.parquet`, `obsidian_entity_notes/` (`[[wikilinks]]`), `preview_chart.png`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Contract Sync, HF Allowlist & Telegram UX (`src/recipes/registry.ts`, `src/recipes/validator.ts`, `src/do/orchestrator.ts`, `src/telegram/webhook.ts`, `src/telegram/client.ts`):**
+  - Registered all 4 recipes (total **20/20** runnable recipes, **9** Zone `turats`), added strict parameter validation, and added them to `OPPORTUNISTIC_HF_TOKEN_RECIPES` while preserving `custom_script` isolation.
+  - Added Telegram Quick Run labels (`✨ Harakati Kitab`, `🔗 Cek Intertekstual`, `🕸️ Jejaring Tokoh`, `🔎 Cari Makna Kitab`), a dedicated **📚 Lab Turats (Zone 3)** panel on the Main Menu, and the `/turats` bot command.
+- **Tests (`tests/python/test_turats_batch_a.py`, `tests/crypto_registry.test.ts`, `tests/telegram.test.ts`):**
+  - Expanded automated test suite to **274 tests** (127 Vitest + 147 Python `unittest`) with mocked models and zero heavy CI downloads.
+
+---
+
 ## [1.4.0] — 2026-12-07 (Cross-Pipeline Chaining, Multi-Stage Fan-In `merge_corpora`, Strict Preemption Auto-Recovery, Runtime Telemetry & Fast MCP Tools)
 
 ### Added

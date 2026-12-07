@@ -587,6 +587,7 @@ export class TelegramClient {
         { command: "cu", description: "Cek estimasi saldo & riwayat kuota Colab" },
         { command: "setcu", description: "Catat saldo kuota Colab awal (mis. /setcu 95.5)" },
         { command: "inbox", description: "Jalankan cepat file dari Drive:/Colab-Hub/inbox" },
+        { command: "turats", description: "Buka katalog & panduan cepat Lab Turats (Zone 3)" },
         { command: "stopall", description: "Darurat: matikan semua GPU & antrian" },
         { command: "auth", description: "Cek koneksi Google & tautan login ulang" },
       ],

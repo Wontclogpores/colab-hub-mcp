@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~408 KiB raw / ~90 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 16/16 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**266 automated tests:** 124 Vitest + 142 Python `unittest` including cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~422 KiB raw / ~93 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 20/20 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**274 automated tests:** 127 Vitest + 147 Python `unittest` including Zone 3 Turats Batch A, cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
 
 ---
 
@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 16 Live Recipes Across 4 Zones
+## Capabilities: All 20 Live Recipes Across 4 Zones
 
-All **16 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 10 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **20 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 14 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,7 +91,7 @@ All **16 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Corpus Fan-In Merger, 3 Linguistic Lab Benches, Restoration & Fine-Tuning (10 Recipes)
+### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (14 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -104,6 +104,10 @@ All **16 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
 | | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine with OCR/Markdown sanitizer, Poetry Gate (`input_mode`), calibrated confidence, & HarfBuzz Arabic PDF (`fpdf2`) + optional `ByT5` neural scansion (`drive:<model>` or HF) + *huruf ma'ani* Burrows' Delta (with single-doc univariate & intra-doc rolling Delta fallback). |
+| | `query_semantic_index` | `t4` (`cpu`–`g4`) | Fast dense retrieval & cross-encoder reranking (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3`) over FAISS `semantic.index` or Obsidian `embeddings.npz` with verbatim Arabic `[الكتاب، ج / ص]` citations (`query_results.json`, `query_results.md`). |
+| | `lab_tashkil_pipeline` | `t4` (`l4`–`a100`) | Mass neural Arabic diacritization (`catt` / `camel_tashkeel` / `auto`) with VRAM-aware batching, `preserve_existing_harakat`, incremental Drive checkpoints every 50 pages, and `soft_slice_minutes` auto-continuation (`corpus_diacritized.jsonl`/`.parquet`, `tashkil_stats.json`). |
+| | `lab_text_alignment` | `t4` (`l4`–`g4`) | 2-stage intertextuality (*Tanaṣṣuṣ* & *Muqābalah*) detection via Arabic normalization + MinHash/LSH n-gram shingling and GPU `BAAI/bge-m3` cosine similarity (`alignments.parquet`/`.json`, RTL matrix `preview_chart.png`, `report.pdf`). |
+| | `lab_turats_network` | `t4` (`l4`–`g4`) | Classical Arabic `PERSON`/`LOC`/isnad (`أنشدني`, `حدثني`, `أخبرني`, `قال`) network builder via CAMeLBERT NER + kunyah/nasab normalization + `networkx` (PageRank, Betweenness, communities) with `network.graphml`, `entities.parquet`, and `obsidian_entity_notes/` (`[[wikilinks]]`). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---
@@ -158,7 +162,7 @@ sequenceDiagram
 npm ci
 npm run check
 
-# 2. Run the Python runner, all 16 recipe tests, merge_corpora, Shamela MCP contracts, and Batch A/B stress suite (142 tests)
+# 2. Run the Python runner, all 20 recipe tests, Turats Batch A, merge_corpora, Shamela MCP contracts, and Batch A/B stress suite (147 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

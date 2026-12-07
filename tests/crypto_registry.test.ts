@@ -11,6 +11,8 @@ import {
   getRecipe,
   inferRecipeFromFilename,
 } from "../src/recipes/registry";
+import { validateAndNormalizeSubmission } from "../src/recipes/validator";
+import { OPPORTUNISTIC_HF_TOKEN_RECIPES, shouldInjectHfTokenForJob } from "../src/do/orchestrator";
 
 describe("crypto utilities", () => {
   it("compares equal and different-length strings in constant time without throwing", async () => {
@@ -40,10 +42,15 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 15 recipes across 4 zones with all 15/15 recipes runnable", () => {
+  it("lists all 20 recipes across 4 zones with all 20/20 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(16);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(16);
+    expect(all.recipes).toHaveLength(20);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(20);
+    expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
+    expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
+    expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
+    expect(getRecipe("lab_text_alignment")?.runnable).toBe(true);
+    expect(getRecipe("lab_turats_network")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
     expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
@@ -74,7 +81,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(5);
+    expect(listCapabilities("turats").recipes.length).toBe(9);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 
@@ -124,10 +131,55 @@ describe("4-Zone recipe registry", () => {
       "finetune_model",
       "bootstrap_hub",
       "video_multimodal_intel",
+      "query_semantic_index",
     ]) {
       expect(getRecipe(name)?.quick_runnable).toBe(false);
     }
     expect(getRecipe("ocr_pdf_to_drive")?.quick_runnable).not.toBe(false);
     expect(getRecipe("data_crunch")?.quick_runnable).not.toBe(false);
+  });
+
+  it("validates Turats Batch A params and keeps HF allowlist isolated from custom_script", () => {
+    const badQuery = validateAndNormalizeSubmission(
+      { recipe: "query_semantic_index", params: { queries: [] } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badQuery.ok).toBe(false);
+
+    const okQuery = validateAndNormalizeSubmission(
+      { recipe: "query_semantic_index", params: { queries: ["البلاغة"], top_k: 10, use_reranker: true } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(okQuery.ok).toBe(true);
+
+    const badTashkil = validateAndNormalizeSubmission(
+      { recipe: "lab_tashkil_pipeline", params: { engine: "invalid_engine" } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badTashkil.ok).toBe(false);
+
+    const badAlign = validateAndNormalizeSubmission(
+      { recipe: "lab_text_alignment", params: { min_ngram_jaccard: 1.5 } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badAlign.ok).toBe(false);
+
+    const badNet = validateAndNormalizeSubmission(
+      { recipe: "lab_turats_network", params: { min_edge_weight: 0 } },
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
+    );
+    expect(badNet.ok).toBe(false);
+
+    for (const name of [
+      "query_semantic_index",
+      "lab_tashkil_pipeline",
+      "lab_text_alignment",
+      "lab_turats_network",
+    ]) {
+      expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has(name)).toBe(true);
+      expect(shouldInjectHfTokenForJob({ recipe: name, needs_hf_token: 0 })).toBe(true);
+    }
+    expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has("custom_script")).toBe(false);
+    expect(shouldInjectHfTokenForJob({ recipe: "custom_script", needs_hf_token: 0 })).toBe(false);
   });
 });

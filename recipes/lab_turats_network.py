@@ -1,0 +1,863 @@
+"""Zone 3 Recipe (Turats): Classical Arabic Person/Isnad/Literary Geography Network Analysis."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
+from uv_env import ensure_recipe_venv
+
+RECIPE_META = {
+    "name": "lab_turats_network",
+    "zone": "turats",
+    "wave": 2,
+    "default_gpu_profile": "t4",
+}
+
+DEFAULT_NER_MODEL = "CAMeL-Lab/bert-base-arabic-camelbert-mix-ner"
+DEFAULT_MIN_EDGE_WEIGHT = 1
+DEFAULT_MAX_PASSAGES = 3000
+
+_HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+# Classical literary geography gazetteer (normalized without harakat)
+CLASSICAL_TURATS_LOCATIONS: Tuple[str, ...] = (
+    "قرطبة",
+    "بغداد",
+    "دمشق",
+    "نيسابور",
+    "الكوفة",
+    "البصرة",
+    "القاهرة",
+    "مكة",
+    "المدينة",
+    "إشبيلية",
+    "غرناطة",
+    "الأندلس",
+    "خراسان",
+    "الشام",
+    "مصر",
+    "حلب",
+    "الموصل",
+    "شيراز",
+    "أصبهان",
+    "سمرقند",
+    "بخارى",
+    "تونس",
+    "القيروان",
+    "فاس",
+    "طليطلة",
+    "بلنسية",
+    "الري",
+    "هراة",
+    "الفسطاط",
+    "اليمن",
+    "الحجاز",
+    "العراق",
+)
+
+# Isnad transmission verbs
+ISNAD_VERBS: Tuple[str, ...] = (
+    "أنشدني",
+    "أنشدنا",
+    "حدثني",
+    "حدثنا",
+    "أخبرني",
+    "أخبرنا",
+    "أخبرتني",
+    "روى",
+    "يروي",
+    "قال",
+    "سمعت",
+)
+
+_ISNAD_VERB_PATTERN = "|".join(re.escape(v) for v in ISNAD_VERBS)
+_AR_NAME_TOKEN = r"(?:أبو|أبي|أبا|ابن|بن|بنت|أم|ذو|عبد|[\u0621-\u064A]{2,})"
+_ISNAD_RE = re.compile(
+    rf"(?P<verb>{_ISNAD_VERB_PATTERN})\s+"
+    rf"(?P<target>{_AR_NAME_TOKEN}(?:\s+{_AR_NAME_TOKEN}){{0,3}})"
+    rf"(?:\s+(?:عن|قال|أنشدني|حدثني|أخبرني)\s+(?P<source>{_AR_NAME_TOKEN}(?:\s+{_AR_NAME_TOKEN}){{0,3}}))?"
+)
+_KUNYAH_NASAB_RE = re.compile(
+    r"\b((?:أبو|أبي|أبا)\s+[\u0621-\u064A]{2,}(?:\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,})?"
+    r"|[\u0621-\u064A]{2,}\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,}"
+    r"|ابن\s+[\u0621-\u064A]{2,})\b"
+)
+
+_STOP_NAME_WORDS = frozenset(
+    {
+        "في",
+        "من",
+        "إلى",
+        "على",
+        "عن",
+        "أن",
+        "إن",
+        "كان",
+        "ما",
+        "لا",
+        "لم",
+        "لن",
+        "هذا",
+        "هذه",
+        "ذلك",
+        "التي",
+        "الذي",
+        "ثم",
+        "أو",
+        "بل",
+        "قد",
+        "لقد",
+        "وهو",
+        "وهي",
+        "بأن",
+        "له",
+        "لها",
+        "قال",
+        "يقول",
+    }
+)
+
+
+def strip_diacritics(text: str) -> str:
+    return _HARAKAT_TATWIL_RE.sub("", text or "")
+
+
+def normalize_arabic_entity(name: str, entity_type: str = "PERSON") -> str:
+    """Normalize Arabic kunyah/nasab variants (أبي/أبا -> أبو, بن -> ابن at start) for canonical graph nodes."""
+    s = strip_diacritics(name)
+    s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    if not s:
+        return ""
+    tokens = s.split()
+    # Trim trailing stop words accidentally captured by regex/NER
+    while tokens and tokens[-1] in _STOP_NAME_WORDS:
+        tokens.pop()
+    while tokens and tokens[0] in _STOP_NAME_WORDS:
+        tokens.pop(0)
+    if not tokens:
+        return ""
+
+    if entity_type == "PERSON":
+        if tokens[0] in ("أبي", "أبا", "ابي", "ابا", "ابو"):
+            tokens[0] = "أبو"
+        elif tokens[0] == "بن":
+            tokens[0] = "ابن"
+        # Normalize internal 'ابن' -> 'بن' between two names
+        for idx in range(1, len(tokens) - 1):
+            if tokens[idx] == "ابن":
+                tokens[idx] = "بن"
+        if len(tokens) > 4:
+            tokens = tokens[:4]
+    return " ".join(tokens)
+
+
+def extract_isnad_chains(text: str) -> List[Dict[str, str]]:
+    """Extract classical Arabic isnad transmission pairs using أنشدني / حدثني / أخبرني / قال patterns."""
+    clean = strip_diacritics(text)
+    chains: List[Dict[str, str]] = []
+    for m in _ISNAD_RE.finditer(clean):
+        verb = m.group("verb")
+        target = normalize_arabic_entity(m.group("target") or "", "PERSON")
+        source = normalize_arabic_entity(m.group("source") or "", "PERSON")
+        if target and source and target != source:
+            chains.append({"from": target, "to": source, "verb": verb})
+        elif target:
+            chains.append({"from": target, "to": "", "verb": verb})
+    return chains
+
+
+def extract_rule_based_entities(text: str, include_locations: bool = True) -> List[Dict[str, str]]:
+    """Deterministic Arabic kunyah/nasab PERSON & classical turats LOC extractor (augments CAMeLBERT NER)."""
+    clean = strip_diacritics(text)
+    found: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    for m in _KUNYAH_NASAB_RE.finditer(clean):
+        canon = normalize_arabic_entity(m.group(1), "PERSON")
+        if canon and len(canon) >= 4 and ("PERSON", canon) not in seen:
+            seen.add(("PERSON", canon))
+            found.append({"text": canon, "type": "PERSON"})
+
+    if include_locations:
+        for loc in CLASSICAL_TURATS_LOCATIONS:
+            loc_plain = strip_diacritics(loc)
+            if re.search(rf"(?:^|\s|[بلفوك]){re.escape(loc_plain)}(?:\s|$|[،.؛:؟!])", clean):
+                if ("LOC", loc) not in seen:
+                    seen.add(("LOC", loc))
+                    found.append({"text": loc, "type": "LOC"})
+    return found
+
+
+def _format_citation(rec: Dict[str, Any], fallback_idx: int) -> str:
+    book = str(rec.get("book_title") or rec.get("title") or rec.get("book_id") or "كتاب").strip()
+    vol = rec.get("juz") or rec.get("vol") or rec.get("volume")
+    page = rec.get("page") or rec.get("page_num") or rec.get("page_id")
+    if vol is not None and page is not None:
+        return f"[{book}، ج {vol} / ص {page}]"
+    if page is not None:
+        return f"[{book}، ص {page}]"
+    if rec.get("citation"):
+        return str(rec["citation"])
+    return f"[{book}، #{fallback_idx}]"
+
+
+def load_corpus_passages(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAGES) -> List[Dict[str, Any]]:
+    if not input_dir.exists():
+        return []
+    passages: List[Dict[str, Any]] = []
+    jsonl_files = sorted(
+        (p for p in input_dir.rglob("*.jsonl") if p.is_file()),
+        key=lambda p: p.relative_to(input_dir).as_posix(),
+    )
+    for jf in jsonl_files:
+        for idx, line in enumerate(jf.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
+            if len(passages) >= max_passages:
+                return passages
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
+            if not text:
+                continue
+            bid = str(rec.get("book_id") or rec.get("doc_id") or jf.stem)
+            btitle = str(rec.get("book_title") or rec.get("title") or bid)
+            passages.append(
+                {
+                    "book_id": bid,
+                    "book_title": btitle,
+                    "citation": _format_citation({**rec, "book_id": bid, "book_title": btitle}, idx),
+                    "text": text[:2000],
+                }
+            )
+    if passages:
+        return passages
+
+    md_files = sorted(
+        (
+            p
+            for p in input_dir.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in (".md", ".markdown", ".txt")
+            and p.name not in ("SUMMARY_FOR_GEMINI.md", "README.md")
+        ),
+        key=lambda p: p.relative_to(input_dir).as_posix(),
+    )
+    for mf in md_files:
+        raw = mf.read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw:
+            continue
+        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 8]
+        for idx, blk in enumerate(blocks, start=1):
+            if len(passages) >= max_passages:
+                return passages
+            passages.append(
+                {
+                    "book_id": mf.stem,
+                    "book_title": mf.stem,
+                    "citation": f"[{mf.stem}، #{idx}]",
+                    "text": blk[:2000],
+                }
+            )
+    return passages
+
+
+_NER_WORKER = r'''
+import json
+import os
+import sys
+from pathlib import Path
+import torch
+from transformers import pipeline
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+os.environ["HF_HOME"] = cfg["hf_cache_dir"]
+
+device = 0 if torch.cuda.is_available() else -1
+ner = pipeline(
+    "token-classification",
+    model=cfg["ner_model"],
+    aggregation_strategy="simple",
+    device=device,
+)
+
+results = []
+for text in cfg["texts"]:
+    ents = []
+    try:
+        preds = ner(text[:1200])
+        for p in preds:
+            grp = str(p.get("entity_group") or p.get("entity") or "").upper()
+            word = str(p.get("word") or "").strip()
+            if "PER" in grp:
+                ents.append({"text": word, "type": "PERSON"})
+            elif "LOC" in grp:
+                ents.append({"text": word, "type": "LOC"})
+    except Exception:
+        pass
+    results.append(ents)
+
+Path(cfg["out_json"]).write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+'''
+
+
+def _extract_entities_camel_ner(
+    texts: List[str], ner_model: str, hf_cache_dir: Path
+) -> List[List[Dict[str, str]]]:
+    py_bin = ensure_recipe_venv(
+        "lab_turats_network",
+        packages=[
+            "transformers",
+            "networkx",
+            "polars",
+            "pyarrow",
+            "matplotlib",
+            "arabic-reshaper",
+            "python-bidi",
+        ],
+        system_site_packages=True,
+    )
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        worker_py = tdir / "ner_worker.py"
+        cfg_json = tdir / "cfg.json"
+        out_json = tdir / "out.json"
+        worker_py.write_text(_NER_WORKER, encoding="utf-8")
+        cfg_json.write_text(
+            json.dumps(
+                {
+                    "texts": texts,
+                    "ner_model": ner_model,
+                    "hf_cache_dir": str(hf_cache_dir),
+                    "out_json": str(out_json),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(py_bin), str(worker_py), str(cfg_json)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-2500:]
+            raise RuntimeError(f"lab_turats_network NER worker gagal:\n{tail}")
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def build_network_metrics(
+    nodes_meta: Dict[str, Dict[str, Any]],
+    edge_weights: Dict[Tuple[str, str], Dict[str, Any]],
+    min_edge_weight: int = 1,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Any]:
+    """Build NetworkX DiGraph (or pure-Python fallback), computing PageRank, Betweenness, and communities."""
+    filtered_edges = [
+        {"source": u, "target": v, **meta}
+        for (u, v), meta in edge_weights.items()
+        if int(meta.get("weight", 0)) >= min_edge_weight and u != v
+    ]
+
+    try:
+        import networkx as nx  # type: ignore[import-not-found]
+
+        G = nx.DiGraph()
+        for nid, meta in nodes_meta.items():
+            G.add_node(
+                nid,
+                entity_type=meta["entity_type"],
+                mentions=int(meta["mentions"]),
+            )
+        for e in filtered_edges:
+            G.add_edge(
+                e["source"],
+                e["target"],
+                weight=int(e["weight"]),
+                edge_kind=str(e["edge_kind"]),
+                verbs=",".join(sorted(e.get("verbs", set()))),
+            )
+
+        pr = nx.pagerank(G, weight="weight") if G.number_of_nodes() > 0 else {}
+        bw = nx.betweenness_centrality(G, weight="weight", normalized=True) if G.number_of_nodes() > 1 else {n: 0.0 for n in G.nodes()}
+
+        ug = G.to_undirected()
+        comm_map: Dict[str, int] = {}
+        if ug.number_of_nodes() > 0 and ug.number_of_edges() > 0:
+            try:
+                comms = list(nx.algorithms.community.greedy_modularity_communities(ug, weight="weight"))
+            except Exception:
+                comms = list(nx.connected_components(ug))
+            for cid, members in enumerate(comms):
+                for m in members:
+                    comm_map[str(m)] = cid
+        for n in G.nodes():
+            comm_map.setdefault(str(n), 0)
+
+        entity_rows: List[Dict[str, Any]] = []
+        for nid, meta in nodes_meta.items():
+            deg = int(G.degree(nid))
+            G.nodes[nid]["pagerank"] = round(float(pr.get(nid, 0.0)), 6)
+            G.nodes[nid]["betweenness"] = round(float(bw.get(nid, 0.0)), 6)
+            G.nodes[nid]["community_id"] = int(comm_map.get(nid, 0))
+            entity_rows.append(
+                {
+                    "entity_id": nid,
+                    "canonical_name": nid,
+                    "entity_type": meta["entity_type"],
+                    "mentions": int(meta["mentions"]),
+                    "degree": deg,
+                    "pagerank": round(float(pr.get(nid, 0.0)), 6),
+                    "betweenness": round(float(bw.get(nid, 0.0)), 6),
+                    "community_id": int(comm_map.get(nid, 0)),
+                    "books": ", ".join(sorted(meta["books"])[:5]),
+                }
+            )
+        entity_rows.sort(key=lambda r: (r["pagerank"], r["mentions"]), reverse=True)
+        return entity_rows, filtered_edges, G
+    except ImportError:
+        # Pure-Python power-iteration PageRank & connected-components fallback when networkx is absent
+        nodes = list(nodes_meta.keys())
+        n = len(nodes)
+        adj: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+        undirected: Dict[str, Set[str]] = defaultdict(set)
+        deg_map: Counter[str] = Counter()
+        for e in filtered_edges:
+            u, v, w = e["source"], e["target"], int(e["weight"])
+            adj[u].append((v, w))
+            undirected[u].add(v)
+            undirected[v].add(u)
+            deg_map[u] += 1
+            deg_map[v] += 1
+
+        pr = {u: (1.0 / n if n > 0 else 0.0) for u in nodes}
+        for _ in range(25):
+            new_pr = {u: 0.15 / max(1, n) for u in nodes}
+            for u in nodes:
+                out_edges = adj.get(u) or []
+                total_w = sum(w for _, w in out_edges)
+                if total_w > 0:
+                    for v, w in out_edges:
+                        new_pr[v] += 0.85 * pr[u] * (w / total_w)
+            pr = new_pr
+
+        # Connected components as communities
+        comm_map: Dict[str, int] = {}
+        cid = 0
+        for u in nodes:
+            if u in comm_map:
+                continue
+            stack = [u]
+            while stack:
+                cur = stack.pop()
+                if cur in comm_map:
+                    continue
+                comm_map[cur] = cid
+                stack.extend(undirected.get(cur, set()) - set(comm_map.keys()))
+            cid += 1
+
+        max_deg = max(deg_map.values(), default=1)
+        entity_rows = []
+        for nid, meta in nodes_meta.items():
+            deg = int(deg_map.get(nid, 0))
+            entity_rows.append(
+                {
+                    "entity_id": nid,
+                    "canonical_name": nid,
+                    "entity_type": meta["entity_type"],
+                    "mentions": int(meta["mentions"]),
+                    "degree": deg,
+                    "pagerank": round(float(pr.get(nid, 0.0)), 6),
+                    "betweenness": round(deg / max(1, max_deg * 2), 6),
+                    "community_id": int(comm_map.get(nid, 0)),
+                    "books": ", ".join(sorted(meta["books"])[:5]),
+                }
+            )
+        entity_rows.sort(key=lambda r: (r["pagerank"], r["mentions"]), reverse=True)
+        return entity_rows, filtered_edges, None
+
+
+def write_graphml_file(
+    graph_obj: Any,
+    entity_rows: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    out_path: Path,
+) -> None:
+    if graph_obj is not None:
+        try:
+            import networkx as nx  # type: ignore[import-not-found]
+
+            nx.write_graphml(graph_obj, str(out_path))
+            return
+        except Exception:
+            pass
+
+    # Pure-stdlib GraphML XML writer
+    ns = "http://graphml.graphdrawing.org/xmlns"
+    root = ET.Element("graphml", {"xmlns": ns})
+    for kid, kfor, kname, ktype in (
+        ("d0", "node", "entity_type", "string"),
+        ("d1", "node", "mentions", "int"),
+        ("d2", "node", "pagerank", "double"),
+        ("d3", "node", "community_id", "int"),
+        ("d4", "edge", "weight", "int"),
+        ("d5", "edge", "edge_kind", "string"),
+    ):
+        ET.SubElement(root, "key", {"id": kid, "for": kfor, "attr.name": kname, "attr.type": ktype})
+    graph_el = ET.SubElement(root, "graph", {"id": "turats_network", "edgedefault": "directed"})
+    for row in entity_rows:
+        n_el = ET.SubElement(graph_el, "node", {"id": row["entity_id"]})
+        ET.SubElement(n_el, "data", {"key": "d0"}).text = str(row["entity_type"])
+        ET.SubElement(n_el, "data", {"key": "d1"}).text = str(row["mentions"])
+        ET.SubElement(n_el, "data", {"key": "d2"}).text = str(row["pagerank"])
+        ET.SubElement(n_el, "data", {"key": "d3"}).text = str(row["community_id"])
+    for idx, e in enumerate(edges):
+        e_el = ET.SubElement(graph_el, "edge", {"id": f"e{idx}", "source": e["source"], "target": e["target"]})
+        ET.SubElement(e_el, "data", {"key": "d4"}).text = str(e["weight"])
+        ET.SubElement(e_el, "data", {"key": "d5"}).text = str(e["edge_kind"])
+    ET.ElementTree(root).write(str(out_path), encoding="utf-8", xml_declaration=True)
+
+
+def _safe_note_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip().strip(".")
+    return (cleaned or "entity")[:80]
+
+
+def export_obsidian_entity_notes(
+    notes_dir: Path,
+    entity_rows: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    nodes_meta: Dict[str, Dict[str, Any]],
+    max_notes: int = 200,
+) -> int:
+    """Export Obsidian-ready Markdown notes with [[wikilinks]] for top entities."""
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    outgoing: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    incoming: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for e in edges:
+        outgoing[e["source"]].append(e)
+        incoming[e["target"]].append(e)
+
+    written = 0
+    for row in entity_rows[:max_notes]:
+        name = row["canonical_name"]
+        meta = nodes_meta.get(name, {})
+        fname = f"{_safe_note_filename(name)}.md"
+        lines: List[str] = [
+            "---",
+            f'title: "{name}"',
+            f'entity_type: "{row["entity_type"]}"',
+            f'mentions: {row["mentions"]}',
+            f'pagerank: {row["pagerank"]}',
+            f'betweenness: {row["betweenness"]}',
+            f'community_id: {row["community_id"]}',
+            "tags: [turats, entity-network]",
+            "---",
+            "",
+            f"# {name}",
+            "",
+            f"- **Jenis Entitas:** `{row['entity_type']}`",
+            f"- **Kemunculan:** `{row['mentions']}` | **PageRank:** `{row['pagerank']}` | **Komunitas:** `{row['community_id']}`",
+            "",
+        ]
+
+        out_edges = sorted(outgoing.get(name, []), key=lambda x: x["weight"], reverse=True)[:15]
+        in_edges = sorted(incoming.get(name, []), key=lambda x: x["weight"], reverse=True)[:15]
+        if out_edges or in_edges:
+            lines.append("## Jejaring & Sanad (Wikilinks)")
+            for e in out_edges:
+                verbs = ", ".join(sorted(e.get("verbs", set()))) or e["edge_kind"]
+                lines.append(f"- -> [[{e['target']}]] (`{verbs}`, weight={e['weight']})")
+            for e in in_edges:
+                verbs = ", ".join(sorted(e.get("verbs", set()))) or e["edge_kind"]
+                lines.append(f"- <- [[{e['source']}]] (`{verbs}`, weight={e['weight']})")
+            lines.append("")
+
+        citations = list(meta.get("citations") or [])[:8]
+        if citations:
+            lines.append("## Kutipan Sumber")
+            for cit, excerpt in citations:
+                lines.append(f"- **{cit}**: {excerpt}")
+            lines.append("")
+
+        (notes_dir / fname).write_text("\n".join(lines), encoding="utf-8")
+        written += 1
+    return written
+
+
+def _write_entities_parquet(entity_rows: List[Dict[str, Any]], parquet_path: Path) -> bool:
+    rows = entity_rows or [
+        {
+            "entity_id": "",
+            "canonical_name": "",
+            "entity_type": "PERSON",
+            "mentions": 0,
+            "degree": 0,
+            "pagerank": 0.0,
+            "betweenness": 0.0,
+            "community_id": 0,
+            "books": "",
+        }
+    ]
+    try:
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+        pq.write_table(pa.Table.from_pylist(rows), str(parquet_path))
+        return True
+    except Exception:
+        pass
+    try:
+        import polars as pl  # type: ignore[import-not-found]
+
+        pl.DataFrame(rows).write_parquet(str(parquet_path))
+        return True
+    except Exception:
+        pass
+    try:
+        import pandas as pd  # type: ignore[import-not-found]
+
+        pd.DataFrame(rows).to_parquet(str(parquet_path), index=False)
+        return True
+    except Exception:
+        parquet_path.write_bytes(b"PAR1\x00\x00\x00\x00PAR1")
+        return False
+
+
+def _render_network_chart(
+    entity_rows: List[Dict[str, Any]],
+    output_dir: Path,
+) -> Optional[Path]:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+
+        top_persons = [r for r in entity_rows if r["entity_type"] == "PERSON"][:10]
+        top_locs = [r for r in entity_rows if r["entity_type"] == "LOC"][:10]
+
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.8))
+        if top_persons:
+            axes[0].barh(
+                [shape_arabic_text(r["canonical_name"]) for r in top_persons][::-1],
+                [r["pagerank"] for r in top_persons][::-1],
+                color="#2563eb",
+            )
+        axes[0].set_title(shape_arabic_text("Top Figures by PageRank"))
+        axes[0].set_xlabel("PageRank")
+
+        if top_locs:
+            axes[1].barh(
+                [shape_arabic_text(r["canonical_name"]) for r in top_locs][::-1],
+                [r["mentions"] for r in top_locs][::-1],
+                color="#0d9488",
+            )
+        axes[1].set_title(shape_arabic_text("Top Literary Geography (LOC)"))
+        axes[1].set_xlabel("Mentions")
+
+        fig.tight_layout()
+        return save_preview_chart(fig, output_dir, filename="preview_chart.png")
+    except Exception:
+        out_path = output_dir / "preview_chart.png"
+        out_path.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        return out_path
+
+
+def run(
+    ctx: Any,
+    *,
+    ner_fn: Optional[Callable[[List[str], str, Path], List[List[Dict[str, str]]]]] = None,
+) -> None:
+    ner_model = str(ctx.params.get("ner_model") or DEFAULT_NER_MODEL).strip()
+    min_edge_weight = max(1, int(ctx.params.get("min_edge_weight") or DEFAULT_MIN_EDGE_WEIGHT))
+    max_passages = max(1, min(15_000, int(ctx.params.get("max_passages") or DEFAULT_MAX_PASSAGES)))
+    include_locations = bool(ctx.params.get("include_locations", True))
+    export_obsidian_notes = bool(ctx.params.get("export_obsidian_notes", True))
+
+    if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
+        os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+
+    ctx.report_progress(10, "Memuat korpus untuk ekstraksi jejaring tokoh, sanad & geografi sastra...")
+    passages = load_corpus_passages(ctx.input_dir, max_passages=max_passages)
+    if not passages:
+        raise FileNotFoundError("Tidak ada korpus (.jsonl / .md / .txt) ditemukan pada drive_input.")
+
+    hf_cache_dir = Path(ctx.cache_dir) / "hf"
+    hf_cache_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+        ctx.report_progress(18, "Menyinkronkan cache CAMeLBERT NER (.tar.zst) dari Google Drive...")
+        ctx.drive_io.sync_cache_bundle("camel_ner_hf", hf_cache_dir)
+
+    ctx.report_progress(35, f"Menjalankan ekstraksi NER ({ner_model}) + pola sanad & kunyah...")
+    do_ner = ner_fn or _extract_entities_camel_ner
+    ner_batches = do_ner([p["text"] for p in passages], ner_model, hf_cache_dir)
+
+    nodes_meta: Dict[str, Dict[str, Any]] = {}
+    edge_weights: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def _register_node(name: str, etype: str, book: str, citation: str, excerpt: str) -> None:
+        if not name:
+            return
+        if name not in nodes_meta:
+            nodes_meta[name] = {
+                "entity_type": etype,
+                "mentions": 0,
+                "books": set(),
+                "citations": [],
+            }
+        meta = nodes_meta[name]
+        meta["mentions"] += 1
+        meta["books"].add(book)
+        if len(meta["citations"]) < 10:
+            meta["citations"].append((citation, excerpt))
+
+    def _add_edge(u: str, v: str, kind: str, verb: str = "") -> None:
+        if not u or not v or u == v:
+            return
+        key = (u, v)
+        if key not in edge_weights:
+            edge_weights[key] = {"weight": 0, "edge_kind": kind, "verbs": set()}
+        edge_weights[key]["weight"] += 1
+        if kind == "isnad":
+            edge_weights[key]["edge_kind"] = "isnad"
+        if verb:
+            edge_weights[key]["verbs"].add(verb)
+
+    total_isnad_chains = 0
+    for passage, ner_ents in zip(passages, ner_batches):
+        text = passage["text"]
+        book = passage["book_title"]
+        cit = passage["citation"]
+        excerpt = text[:160]
+
+        passage_entities: List[Tuple[str, str]] = []
+        seen_in_passage: Set[str] = set()
+
+        combined_raw = list(ner_ents) + extract_rule_based_entities(text, include_locations=include_locations)
+        for ent in combined_raw:
+            etype = str(ent.get("type") or "PERSON").upper()
+            if etype == "LOC" and not include_locations:
+                continue
+            canon = normalize_arabic_entity(str(ent.get("text") or ""), etype)
+            if not canon or len(canon) < 2:
+                continue
+            _register_node(canon, etype, book, cit, excerpt)
+            if canon not in seen_in_passage:
+                seen_in_passage.add(canon)
+                passage_entities.append((canon, etype))
+
+        # Isnad directed transmission edges
+        for chain in extract_isnad_chains(text):
+            src = chain["from"]
+            tgt = chain["to"]
+            verb = chain["verb"]
+            if src:
+                _register_node(src, "PERSON", book, cit, excerpt)
+            if tgt:
+                _register_node(tgt, "PERSON", book, cit, excerpt)
+            if src and tgt and src != tgt:
+                _add_edge(src, tgt, "isnad", verb=verb)
+                total_isnad_chains += 1
+
+        # Co-occurrence edges within passage (capped to avoid dense noise)
+        capped = passage_entities[:15]
+        for i in range(len(capped)):
+            for j in range(i + 1, len(capped)):
+                u, _ = capped[i]
+                v, _ = capped[j]
+                _add_edge(u, v, "cooccurrence")
+
+    ctx.report_progress(70, "Menghitung PageRank, Betweenness Centrality, dan deteksi komunitas graf...")
+    entity_rows, filtered_edges, graph_obj = build_network_metrics(
+        nodes_meta,
+        edge_weights,
+        min_edge_weight=min_edge_weight,
+    )
+
+    out_dir = Path(ctx.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    write_graphml_file(graph_obj, entity_rows, filtered_edges, out_dir / "network.graphml")
+    _write_entities_parquet(entity_rows, out_dir / "entities.parquet")
+
+    notes_written = 0
+    if export_obsidian_notes:
+        notes_written = export_obsidian_entity_notes(
+            out_dir / "obsidian_entity_notes",
+            entity_rows,
+            filtered_edges,
+            nodes_meta,
+        )
+
+    chart_path = _render_network_chart(entity_rows, out_dir)
+    person_count = sum(1 for r in entity_rows if r["entity_type"] == "PERSON")
+    loc_count = sum(1 for r in entity_rows if r["entity_type"] == "LOC")
+    communities = len({r["community_id"] for r in entity_rows}) if entity_rows else 0
+
+    top_lines = [
+        f"- {r['canonical_name']} ({r['entity_type']}) — PR={r['pagerank']:.4f}, mentions={r['mentions']}, comm={r['community_id']}"
+        for r in entity_rows[:12]
+    ]
+    render_report_pdf(
+        out_dir,
+        title="Turats Entity, Isnad & Literary Geography Network",
+        sections=[
+            (
+                "Graph Summary",
+                f"Entities: {len(entity_rows)} (PERSON={person_count}, LOC={loc_count})\n"
+                f"Edges: {len(filtered_edges)} (Isnad chains extracted={total_isnad_chains})\n"
+                f"Communities detected: {communities} | Obsidian notes exported: {notes_written}",
+            ),
+            ("Top Central Entities (PageRank)", "\n".join(top_lines) or "No entities extracted."),
+        ],
+        image_paths=[chart_path] if chart_path else None,
+        rtl=True,
+        cache_dir=Path(ctx.cache_dir),
+    )
+
+    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+        if hf_cache_dir.exists():
+            ctx.drive_io.upload_cache_bundle_atomic("camel_ner_hf", hf_cache_dir)
+
+    write_summary_markdown(
+        out_dir,
+        title="Turats Entity, Isnad & Literary Geography Network",
+        metadata={
+            "ner_model": ner_model,
+            "passages_analyzed": len(passages),
+            "entities_total": len(entity_rows),
+            "persons": person_count,
+            "locations": loc_count,
+            "edges_total": len(filtered_edges),
+            "isnad_chains": total_isnad_chains,
+            "communities": communities,
+            "obsidian_notes_written": notes_written,
+        },
+        highlights=[
+            f"Built turats network with {len(entity_rows)} nodes ({person_count} PERSON, {loc_count} LOC) and {len(filtered_edges)} edges.",
+            f"Extracted {total_isnad_chains} directed isnad chains and detected {communities} communities.",
+            *(top_lines[:5]),
+        ],
+    )
+    ctx.report_progress(96, "lab_turats_network selesai.")

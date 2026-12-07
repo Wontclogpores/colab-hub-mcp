@@ -1324,4 +1324,47 @@ describe("Interactive Telegram Control Center", () => {
       rtl: true,
     });
   });
+
+  it("renders Zone 3 Turats Lab panel via /turats and exposes it from main menu", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      nowMs: BASE_NOW,
+    };
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 2, chat: { id: 998877 }, text: "/menu" } }),
+      }),
+      env,
+      deps
+    );
+    const menuMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const menuButtons = (menuMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    expect(menuButtons.some((b) => b.text.includes("Lab Turats"))).toBe(true);
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 3, chat: { id: 998877 }, text: "/turats" } }),
+      }),
+      env,
+      deps
+    );
+    const turatsMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const txt = String(turatsMsg.body.text ?? "");
+    expect(txt).toContain("Lab Turats");
+    expect(txt).toContain("query_semantic_index");
+    expect(txt).toContain("lab_tashkil_pipeline");
+    expect(txt).toContain("lab_text_alignment");
+    expect(txt).toContain("lab_turats_network");
+  });
 });

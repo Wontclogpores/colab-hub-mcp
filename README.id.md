@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 16/16 Recipe Aktif, 12 MCP Tools)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 20/20 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **16 recipe** (6 Wave 1 + 10 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**266 test:** 124 Vitest + 142 Python `unittest` termasuk cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **20 recipe** (6 Wave 1 + 14 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**274 test:** 127 Vitest + 147 Python `unittest` termasuk Zone 3 Turats Batch A, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -74,7 +74,7 @@ Seluruh **16 recipe** (6 Wave 1 + 10 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, Fan-In Korpus, 3 Meja Lab Linguistik, Restorasi & Fine-Tuning (10 Recipe)
+### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (14 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -87,6 +87,10 @@ Seluruh **16 recipe** (6 Wave 1 + 10 Wave 2) di [src/recipes/registry.ts](src/re
 | | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
 | | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik dengan sanitizer OCR/Markdown, Poetry Gate (`input_mode`), kalibrasi `confidence`, & PDF Arab HarfBuzz (`fpdf2`) + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani* (termasuk profil univariat & *rolling Delta* otomatis untuk dokumen tunggal). |
+| | `query_semantic_index` | `t4` (`cpu`–`g4`) | Pencarian makna cepat & reranking (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3`) atas `semantic.index` (FAISS) atau `embeddings.npz` Obsidian dengan kutipan Arab verbatim `[الكتاب، ج / ص]` (`query_results.json`, `query_results.md`). |
+| | `lab_tashkil_pipeline` | `t4` (`l4`–`a100`) | Pengharakatan neural massal (`catt` / `camel_tashkeel` / `auto`) dengan `batch_size` sadar VRAM, `preserve_existing_harakat`, checkpoint inkremental Drive tiap 50 halaman, & `soft_slice_minutes` auto-resume (`corpus_diacritized.jsonl`/`.parquet`, `tashkil_stats.json`). |
+| | `lab_text_alignment` | `t4` (`l4`–`g4`) | Deteksi intertekstualitas (*Tanaṣṣuṣ* & *Muqābalah*) 2 tahap: normalisasi Arab + MinHash/LSH n-gram shingling (kutipan verbatim/syair) & cosine similarity `BAAI/bge-m3` lintas kitab (`alignments.parquet`/`.json`, matriks RTL `preview_chart.png`, `report.pdf`). |
+| | `lab_turats_network` | `t4` (`l4`–`g4`) | Jejaring tokoh (`PERSON`), geografi sastra (`LOC`), & sanad (`أنشدني`, `حدثني`, `أخبرني`, `قال`) via CAMeLBERT NER + normalisasi kunyah/nasab + `networkx` (PageRank, Betweenness, komunitas) dengan `network.graphml`, `entities.parquet`, & `obsidian_entity_notes/` (`[[wikilinks]]`). |
 | **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---
@@ -111,11 +115,11 @@ Seluruh **16 recipe** (6 Wave 1 + 10 Wave 2) di [src/recipes/registry.ts](src/re
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 124 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 127 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (142 test: runner + reporting + 16 recipe + merge_corpora + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
+# 2. Jalankan pengujian Python (147 test: runner + reporting + 20 recipe + Turats Batch A + merge_corpora + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

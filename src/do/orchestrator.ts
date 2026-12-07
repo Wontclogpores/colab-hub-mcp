@@ -252,6 +252,10 @@ export const OPPORTUNISTIC_HF_TOKEN_RECIPES: ReadonlySet<string> = new Set([
   "lab_morphology_semantics",
   "lab_acoustic_phonetics",
   "lab_arudh_stylometry",
+  "query_semantic_index",
+  "lab_tashkil_pipeline",
+  "lab_text_alignment",
+  "lab_turats_network",
   "finetune_model",
   "bootstrap_hub",
 ]);

@@ -517,6 +517,217 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "query_semantic_index") {
+      if (
+        !Array.isArray(params.queries) ||
+        params.queries.length < 1 ||
+        params.queries.length > 30 ||
+        params.queries.some((q) => typeof q !== "string" || !q.trim())
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: query_semantic_index memerlukan parameter queries berupa array 1-30 string non-kosong.`,
+        };
+      }
+      if (params.top_k !== undefined && params.top_k !== null) {
+        if (
+          typeof params.top_k !== "number" ||
+          !Number.isInteger(params.top_k) ||
+          params.top_k < 1 ||
+          params.top_k > 100
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: top_k harus bilangan bulat antara 1 dan 100.`,
+          };
+        }
+      }
+      if (params.use_reranker !== undefined && params.use_reranker !== null && typeof params.use_reranker !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: use_reranker harus berupa boolean.`,
+        };
+      }
+      if (params.group_by_book !== undefined && params.group_by_book !== null && typeof params.group_by_book !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: group_by_book harus berupa boolean.`,
+        };
+      }
+    }
+
+    if (recipeName === "lab_tashkil_pipeline") {
+      if (params.engine !== undefined && params.engine !== null) {
+        if (!["catt", "camel_tashkeel", "auto"].includes(String(params.engine))) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: engine lab_tashkil_pipeline tidak valid ('${String(params.engine)}'). Pilihan: catt, camel_tashkeel, auto.`,
+          };
+        }
+      }
+      if (params.batch_size !== undefined && params.batch_size !== null) {
+        if (
+          typeof params.batch_size !== "number" ||
+          !Number.isInteger(params.batch_size) ||
+          params.batch_size < 0 ||
+          params.batch_size > 256
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: batch_size harus bilangan bulat antara 0 (auto) dan 256.`,
+          };
+        }
+      }
+      if (
+        params.preserve_existing_harakat !== undefined &&
+        params.preserve_existing_harakat !== null &&
+        typeof params.preserve_existing_harakat !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: preserve_existing_harakat harus berupa boolean.`,
+        };
+      }
+      if (params.max_pages !== undefined && params.max_pages !== null) {
+        if (typeof params.max_pages !== "number" || !Number.isInteger(params.max_pages) || params.max_pages < 1) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_pages harus bilangan bulat >= 1.`,
+          };
+        }
+      }
+      if (params.checkpoint_interval_pages !== undefined && params.checkpoint_interval_pages !== null) {
+        if (
+          typeof params.checkpoint_interval_pages !== "number" ||
+          !Number.isInteger(params.checkpoint_interval_pages) ||
+          params.checkpoint_interval_pages < 1
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: checkpoint_interval_pages harus bilangan bulat >= 1.`,
+          };
+        }
+      }
+      if (params.soft_slice_minutes !== undefined && params.soft_slice_minutes !== null && params.soft_slice_minutes !== false) {
+        if (typeof params.soft_slice_minutes !== "number" || !Number.isFinite(params.soft_slice_minutes) || params.soft_slice_minutes < 0) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: soft_slice_minutes harus berupa angka >= 0 atau false.`,
+          };
+        }
+      }
+    }
+
+    if (recipeName === "lab_text_alignment") {
+      if (params.min_ngram_jaccard !== undefined && params.min_ngram_jaccard !== null) {
+        if (
+          typeof params.min_ngram_jaccard !== "number" ||
+          !Number.isFinite(params.min_ngram_jaccard) ||
+          params.min_ngram_jaccard < 0 ||
+          params.min_ngram_jaccard > 1
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_ngram_jaccard harus berupa angka antara 0.0 dan 1.0.`,
+          };
+        }
+      }
+      if (params.min_semantic_sim !== undefined && params.min_semantic_sim !== null) {
+        if (
+          typeof params.min_semantic_sim !== "number" ||
+          !Number.isFinite(params.min_semantic_sim) ||
+          params.min_semantic_sim < 0 ||
+          params.min_semantic_sim > 1
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_semantic_sim harus berupa angka antara 0.0 dan 1.0.`,
+          };
+        }
+      }
+      if (params.cross_book_only !== undefined && params.cross_book_only !== null && typeof params.cross_book_only !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: cross_book_only harus berupa boolean.`,
+        };
+      }
+      if (params.max_pairs !== undefined && params.max_pairs !== null) {
+        if (
+          typeof params.max_pairs !== "number" ||
+          !Number.isInteger(params.max_pairs) ||
+          params.max_pairs < 1 ||
+          params.max_pairs > 10_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_pairs harus bilangan bulat antara 1 dan 10000.`,
+          };
+        }
+      }
+    }
+
+    if (recipeName === "lab_turats_network") {
+      if (params.min_edge_weight !== undefined && params.min_edge_weight !== null) {
+        if (
+          typeof params.min_edge_weight !== "number" ||
+          !Number.isInteger(params.min_edge_weight) ||
+          params.min_edge_weight < 1
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_edge_weight harus bilangan bulat >= 1.`,
+          };
+        }
+      }
+      if (params.max_passages !== undefined && params.max_passages !== null) {
+        if (
+          typeof params.max_passages !== "number" ||
+          !Number.isInteger(params.max_passages) ||
+          params.max_passages < 1 ||
+          params.max_passages > 15_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_passages harus bilangan bulat antara 1 dan 15000.`,
+          };
+        }
+      }
+      if (params.include_locations !== undefined && params.include_locations !== null && typeof params.include_locations !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: include_locations harus berupa boolean.`,
+        };
+      }
+      if (
+        params.export_obsidian_notes !== undefined &&
+        params.export_obsidian_notes !== null &&
+        typeof params.export_obsidian_notes !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: export_obsidian_notes harus berupa boolean.`,
+        };
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );

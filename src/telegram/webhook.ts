@@ -115,6 +115,10 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   lab_morphology_semantics: "🔍 Teliti Kata Arab",
   lab_acoustic_phonetics: "🔊 Ukur Suara Arab",
   lab_arudh_stylometry: "✍️ Cek Syair Arab",
+  query_semantic_index: "🔎 Cari Makna Kitab",
+  lab_tashkil_pipeline: "✨ Harakati Kitab",
+  lab_text_alignment: "🔗 Cek Intertekstual",
+  lab_turats_network: "🕸️ Jejaring Tokoh",
 };
 
 export function quickRunTaskLabel(recipe: string): string {
@@ -417,18 +421,48 @@ async function renderMainMenu(
         makeNavBtn(deps.sql, "📥 Inbox Quick Run", "inbox", nowMs),
       ],
       [
+        makeNavBtn(deps.sql, "📚 Lab Turats (Zone 3)", "turats", nowMs),
         makeNavBtn(deps.sql, "🕒 Riwayat Terakhir", "history", nowMs),
-        makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
       ],
       [
         makeNavBtn(deps.sql, "💳 Saldo & Riwayat CU", "cu", nowMs),
         makeNavBtn(deps.sql, "🎛️ GPU & Fallback", "gpu", nowMs),
       ],
-      [makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs)],
+      [
+        makeNavBtn(deps.sql, "🔑 Status OAuth", "auth", nowMs),
+        makeNavBtn(deps.sql, "🚨 STOP ALL GPUs", "stopall", nowMs),
+      ],
     ];
   });
 
   await deps.tg.upsertMenuMessage(textLines.join("\n"), keyboard, { forceNew, nowMs });
+}
+
+async function renderTuratsLabPanel(
+  deps: TelegramWebhookDeps,
+  forceNew: boolean,
+  nowMs: number
+): Promise<void> {
+  const turatsRecipes = RECIPES.filter((r) => r.zone === "turats" && r.runnable);
+  const lines: string[] = [
+    `📚 <b>Lab Turats & Riset Arab (Zone 3)</b>`,
+    `<i>Pilih korpus (.jsonl / folder kitab) lewat Inbox Quick Run, atau jalankan query via MCP.</i>`,
+    ``,
+  ];
+  for (const r of turatsRecipes) {
+    const label = quickRunTaskLabel(r.name);
+    const gpu = gpuButtonLabel(r.default_gpu_profile);
+    const modeTag = r.quick_runnable === false ? "MCP / Parameter" : "Quick Run";
+    lines.push(`• <b>${escapeHtml(label)}</b> (<code>${escapeHtml(r.name)}</code>) — ${gpu} · <i>${modeTag}</i>`);
+  }
+  const keyboard: InlineButton[][] = [
+    [makeNavBtn(deps.sql, "📥 Pilih Korpus di Inbox", "inbox", nowMs)],
+    [
+      makeNavBtn(deps.sql, "📊 Job Aktif", "active", nowMs),
+      makeNavBtn(deps.sql, "🏠 Menu Utama", "main", nowMs),
+    ],
+  ];
+  await deps.tg.upsertMenuMessage(lines.join("\n"), keyboard, { forceNew, nowMs });
 }
 
 async function renderLockGpuPanel(
@@ -1500,6 +1534,8 @@ export async function handleTelegramWebhook(
         }
       } else if (cmd === "/cu") {
         await renderCuDashboard(deps, true, nowMs);
+      } else if (cmd === "/turats") {
+        await renderTuratsLabPanel(deps, true, nowMs);
       } else if (cmd === "/setcu") {
         const rawArg = (parts[1] ?? "").replace(",", ".");
         const parsed = rawArg ? Number(rawArg) : Number.NaN;
@@ -1838,6 +1874,7 @@ export async function handleTelegramWebhook(
         );
         if (view === "active") await renderActiveJobs(deps, false, nowMs);
         else if (view === "inbox") await renderInboxList(deps, false, nowMs, trail, page);
+        else if (view === "turats") await renderTuratsLabPanel(deps, false, nowMs);
         else if (view === "history") await renderHistory(deps, false, nowMs);
         else if (view === "cu") await renderCuDashboard(deps, false, nowMs);
         else if (view === "gpu") await renderComputePrefs(deps, false, nowMs);
