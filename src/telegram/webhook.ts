@@ -119,6 +119,8 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   lab_tashkil_pipeline: "✨ Harakati Kitab",
   lab_text_alignment: "🔗 Cek Intertekstual",
   lab_turats_network: "🕸️ Jejaring Tokoh",
+  lab_diachronic_lexicon: "🧭 Geser Makna Arab",
+  lab_nahwu_syntax_profiler: "📐 Profil Nahwu UD",
 };
 
 export function quickRunTaskLabel(recipe: string): string {
@@ -227,6 +229,166 @@ function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const INBOX_PAGE_SIZE = 10;
+const INBOX_MAX_MULTI_SELECT = 20;
+
+export interface QuickRunFileItem {
+  file_id: string;
+  name: string;
+  mime_type?: string;
+}
+
+interface InboxSelectState {
+  active: boolean;
+  selected: QuickRunFileItem[];
+}
+
+function parseQuickRunFiles(raw: unknown): QuickRunFileItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: QuickRunFileItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= INBOX_MAX_MULTI_SELECT) break;
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { file_id?: unknown; id?: unknown; name?: unknown; mime_type?: unknown };
+    const fid =
+      typeof rec.file_id === "string"
+        ? rec.file_id.trim()
+        : typeof rec.id === "string"
+          ? rec.id.trim()
+          : "";
+    const name = typeof rec.name === "string" ? rec.name : "";
+    if (!fid || !name || seen.has(fid)) continue;
+    seen.add(fid);
+    out.push({
+      file_id: fid,
+      name,
+      mime_type: typeof rec.mime_type === "string" ? rec.mime_type : undefined,
+    });
+  }
+  return out;
+}
+
+function parseRecipeList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function resolveQuickRunFiles(payload: {
+  file_id?: unknown;
+  name?: unknown;
+  mime_type?: unknown;
+  files?: unknown;
+}): QuickRunFileItem[] {
+  const parsed = parseQuickRunFiles(payload.files);
+  if (parsed.length > 0) return parsed;
+  const fid = typeof payload.file_id === "string" ? payload.file_id.trim() : "";
+  const name = typeof payload.name === "string" ? payload.name : "";
+  if (!fid) return [];
+  return [
+    {
+      file_id: fid,
+      name: name || fid,
+      mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
+    },
+  ];
+}
+
+function resolveQuickRunRecipes(payload: { recipe?: unknown; recipes?: unknown }): string[] {
+  const parsed = parseRecipeList(payload.recipes);
+  if (parsed !== undefined) return parsed;
+  if (typeof payload.recipe === "string" && payload.recipe.trim()) {
+    return [payload.recipe.trim()];
+  }
+  return [];
+}
+
+function formatQuickRunTargetSummary(files: QuickRunFileItem[]): {
+  label: string;
+  valueHtml: string;
+} {
+  if (files.length <= 1) {
+    const f = files[0];
+    const kind = f?.mime_type === FOLDER_MIME ? "Folder" : "File";
+    return {
+      label: kind,
+      valueHtml: `<code>${escapeHtml(truncateLabel(f?.name ?? "-", 120))}</code>`,
+    };
+  }
+  const previewNames = files
+    .slice(0, 3)
+    .map((f) => `<code>${escapeHtml(truncateLabel(f.name, 36))}</code>`)
+    .join(", ");
+  const moreSuffix = files.length > 3 ? ` +${files.length - 3} lainnya` : "";
+  return {
+    label: "Target",
+    valueHtml: `<b>${files.length} item</b> (${previewNames}${moreSuffix})`,
+  };
+}
+
+function deriveQuickRunTargetName(files: QuickRunFileItem[]): string {
+  if (files.length === 0) return "Quick Run";
+  if (files.length === 1) return files[0]!.name;
+  const first = files[0]!.name.replace(/\.[^.]+$/, "").trim() || files[0]!.name;
+  return `${truncateLabel(first, 32)} +${files.length - 1} item`;
+}
+
+function buildQuickRunStageParams(
+  recipe: string,
+  derivedVaultName: string
+): Record<string, unknown> {
+  if (recipe === "shamela_bulk_export") {
+    return { source: "drive_dump" };
+  }
+  if (recipe === "obsidian_vault_builder") {
+    return {
+      vault_name: derivedVaultName,
+      mode: "new",
+      export_zip: true,
+      rtl: true,
+    };
+  }
+  return {};
+}
+
+function inferMultiFileDefaultRecipe(files: QuickRunFileItem[]): {
+  recipe: string;
+  gpu_profile: GpuProfile;
+} {
+  if (files.length === 0) return { recipe: "ocr_pdf_to_drive", gpu_profile: "t4" };
+  if (files.length === 1) {
+    return inferRecipeFromFilename(files[0]!.name, files[0]!.mime_type ?? "");
+  }
+  const allFolders = files.every((f) => f.mime_type === FOLDER_MIME);
+  if (allFolders) {
+    return { recipe: "merge_corpora", gpu_profile: "cpu" };
+  }
+  return inferRecipeFromFilename(files[0]!.name, files[0]!.mime_type ?? "");
+}
+
+function makeInboxSelectBtn(
+  sql: SqlStorageLike,
+  label: string,
+  payload: Record<string, unknown>,
+  nowMs: number
+): InlineButton {
+  const tok = createTgAction(sql, {
+    action_type: "inbox_select",
+    payload,
+    one_time: false,
+    ttl_ms: 3_600_000,
+    nowMs,
+  });
+  return { text: truncateLabel(label, 48), callback_data: `a:${tok}` };
+}
 
 function parseInboxTrail(raw: unknown): InboxTrailEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -862,7 +1024,10 @@ interface QuickRunPayload {
   file_id: string;
   name: string;
   mime_type?: string;
+  files?: QuickRunFileItem[];
   recipe: string;
+  recipes?: string[];
+  multi_action?: boolean;
   gpu_profile: GpuProfile;
   gpu_overridden?: boolean;
   inbox_trail?: InboxTrailEntry[];
@@ -874,7 +1039,8 @@ async function renderInboxList(
   forceNew: boolean,
   nowMs: number,
   trail: InboxTrailEntry[] = [],
-  page = 0
+  page = 0,
+  selectState?: InboxSelectState
 ): Promise<void> {
   if (!deps.listInboxFiles) {
     await deps.tg.upsertMenuMessage(
@@ -887,6 +1053,9 @@ async function renderInboxList(
 
   const currentFolder = trail.length > 0 ? trail[trail.length - 1]! : null;
   const pathLabel = formatInboxPath(trail);
+  const selectActive = selectState?.active === true;
+  const selectedItems = selectActive ? parseQuickRunFiles(selectState?.selected) : [];
+  const selectedIdSet = new Set(selectedItems.map((s) => s.file_id));
 
   let files: DriveFileItem[];
   try {
@@ -928,7 +1097,11 @@ async function renderInboxList(
       safePage * INBOX_PAGE_SIZE,
       (safePage + 1) * INBOX_PAGE_SIZE
     );
-    text += `\nPilih folder untuk dibuka atau file untuk dijalankan cepat:`;
+    if (selectActive) {
+      text += `\n☑️ <b>Mode Pilih Banyak</b> — tap file/folder untuk pilih/batal (<b>${selectedItems.length}/${INBOX_MAX_MULTI_SELECT}</b> dipilih):`;
+    } else {
+      text += `\nPilih folder untuk dibuka atau file untuk dijalankan cepat:`;
+    }
     if (totalPages > 1) {
       text += `\n<i>Halaman ${safePage + 1}/${totalPages} • ${sorted.length} item</i>`;
     }
@@ -937,7 +1110,25 @@ async function renderInboxList(
     const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
     for (const f of pageItems) {
       const isFolder = f.mimeType === FOLDER_MIME;
-      if (isFolder) {
+      if (selectActive) {
+        const isPicked = selectedIdSet.has(f.id);
+        const icon = isFolder ? "📁" : "📄";
+        const mark = isPicked ? "☑️" : "⬜";
+        keyboard.push([
+          makeInboxSelectBtn(
+            deps.sql,
+            `${mark} ${icon} ${f.name}`,
+            {
+              op: "toggle",
+              item: { file_id: f.id, name: f.name, mime_type: f.mimeType },
+              trail,
+              page: safePage,
+              selected: selectedItems,
+            },
+            nowMs
+          ),
+        ]);
+      } else if (isFolder) {
         keyboard.push([
           makeInboxNavBtn(
             deps.sql,
@@ -974,35 +1165,139 @@ async function renderInboxList(
     if (totalPages > 1) {
       const pageRow: InlineButton[] = [];
       if (safePage > 0) {
-        pageRow.push(makeInboxNavBtn(deps.sql, "⬅️ Sebelumnya", trail, safePage - 1, nowMs));
+        pageRow.push(
+          selectActive
+            ? makeInboxSelectBtn(
+                deps.sql,
+                "⬅️ Sebelumnya",
+                { op: "page", trail, page: safePage - 1, selected: selectedItems },
+                nowMs
+              )
+            : makeInboxNavBtn(deps.sql, "⬅️ Sebelumnya", trail, safePage - 1, nowMs)
+        );
       }
       if (safePage + 1 < totalPages) {
-        pageRow.push(makeInboxNavBtn(deps.sql, "Berikutnya ➡️", trail, safePage + 1, nowMs));
+        pageRow.push(
+          selectActive
+            ? makeInboxSelectBtn(
+                deps.sql,
+                "Berikutnya ➡️",
+                { op: "page", trail, page: safePage + 1, selected: selectedItems },
+                nowMs
+              )
+            : makeInboxNavBtn(deps.sql, "Berikutnya ➡️", trail, safePage + 1, nowMs)
+        );
       }
       if (pageRow.length > 0) keyboard.push(pageRow);
     }
 
-    if (currentFolder) {
-      const inferred = inferRecipeFromFilename(currentFolder.name, FOLDER_MIME);
-      const initialGpu =
-        liveGpuStatus?.profile ??
-        (prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile);
-      const runFolderTok = createTgAction(deps.sql, {
-        action_type: "quick_run_preview",
-        payload: {
-          file_id: currentFolder.id,
-          name: currentFolder.name,
-          mime_type: FOLDER_MIME,
-          recipe: inferred.recipe,
-          gpu_profile: initialGpu,
-          inbox_trail: trail,
-          inbox_page: safePage,
-        },
-        one_time: false,
-        ttl_ms: 3_600_000,
-        nowMs,
-      });
-      keyboard.push([{ text: "⚡ Jalankan Folder Ini", callback_data: `a:${runFolderTok}` }]);
+    if (selectActive) {
+      if (selectedItems.length > 0) {
+        const inferred = inferMultiFileDefaultRecipe(selectedItems);
+        const initialGpu =
+          liveGpuStatus?.profile ??
+          (prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile);
+        const first = selectedItems[0]!;
+        const proceedTok = createTgAction(deps.sql, {
+          action_type: "quick_run_preview",
+          payload: {
+            file_id: first.file_id,
+            name: deriveQuickRunTargetName(selectedItems),
+            mime_type: selectedItems.length === 1 ? first.mime_type : undefined,
+            files: selectedItems,
+            recipe: inferred.recipe,
+            recipes: [inferred.recipe],
+            gpu_profile: initialGpu,
+            inbox_trail: trail,
+            inbox_page: safePage,
+          },
+          one_time: false,
+          ttl_ms: 3_600_000,
+          nowMs,
+        });
+        keyboard.push([
+          {
+            text: `⚡ Lanjut Pilih Aksi (${selectedItems.length} item)`,
+            callback_data: `a:${proceedTok}`,
+          },
+        ]);
+      }
+
+      const pageSelectItems: QuickRunFileItem[] = pageItems.map((f) => ({
+        file_id: f.id,
+        name: f.name,
+        mime_type: f.mimeType,
+      }));
+      const allOnPageSelected =
+        pageSelectItems.length > 0 && pageSelectItems.every((it) => selectedIdSet.has(it.file_id));
+      const selectControlRow: InlineButton[] = [];
+      if (!allOnPageSelected) {
+        selectControlRow.push(
+          makeInboxSelectBtn(
+            deps.sql,
+            "☑️ Pilih Halaman",
+            {
+              op: "select_page",
+              page_items: pageSelectItems,
+              trail,
+              page: safePage,
+              selected: selectedItems,
+            },
+            nowMs
+          )
+        );
+      }
+      if (selectedItems.length > 0) {
+        selectControlRow.push(
+          makeInboxSelectBtn(
+            deps.sql,
+            "🧹 Kosongkan",
+            { op: "clear", trail, page: safePage, selected: [] },
+            nowMs
+          )
+        );
+      }
+      selectControlRow.push(
+        makeInboxSelectBtn(
+          deps.sql,
+          "❌ Batal Pilih",
+          { op: "exit", trail, page: safePage, selected: [] },
+          nowMs
+        )
+      );
+      keyboard.push(selectControlRow);
+    } else {
+      const actionRow: InlineButton[] = [
+        makeInboxSelectBtn(
+          deps.sql,
+          "☑️ Pilih Banyak",
+          { op: "enter", trail, page: safePage, selected: [] },
+          nowMs
+        ),
+      ];
+      if (currentFolder) {
+        const inferred = inferRecipeFromFilename(currentFolder.name, FOLDER_MIME);
+        const initialGpu =
+          liveGpuStatus?.profile ??
+          (prefs.default_gpu !== "auto" ? prefs.default_gpu : inferred.gpu_profile);
+        const runFolderTok = createTgAction(deps.sql, {
+          action_type: "quick_run_preview",
+          payload: {
+            file_id: currentFolder.id,
+            name: currentFolder.name,
+            mime_type: FOLDER_MIME,
+            recipe: inferred.recipe,
+            gpu_profile: initialGpu,
+            inbox_trail: trail,
+            inbox_page: safePage,
+          },
+          one_time: false,
+          ttl_ms: 3_600_000,
+          nowMs,
+        });
+        actionRow.push({ text: "⚡ Jalankan Folder Ini", callback_data: `a:${runFolderTok}` });
+      }
+      keyboard.push(actionRow);
     }
   }
 
@@ -1024,32 +1319,76 @@ async function renderQuickRunPreview(
   nowMs: number
 ): Promise<void> {
   const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
-  const effectivePayload: QuickRunPayload = liveGpuStatus
-    ? { ...payload, gpu_profile: liveGpuStatus.profile, gpu_overridden: false }
-    : payload;
+  const selectedFiles = resolveQuickRunFiles(payload);
+  const multiAction = payload.multi_action === true;
+  const selectedRecipes = resolveQuickRunRecipes(payload);
+  const primaryRecipe = selectedRecipes[0] ?? payload.recipe;
 
-  const def = getRecipe(effectivePayload.recipe);
-  const runnable = Boolean(def?.runnable);
-  const taskLabel = quickRunTaskLabel(effectivePayload.recipe);
-  const wave2Notice = !runnable
-    ? `\n⚠️ <b>Tugas belum aktif:</b> <code>${escapeHtml(effectivePayload.recipe)}</code> belum aktif. Pilih tugas lain di bawah.\n`
-    : "";
-  const gpuLabel = gpuButtonLabel(effectivePayload.gpu_profile);
+  const effectivePayload: QuickRunPayload = {
+    ...payload,
+    file_id: selectedFiles[0]?.file_id ?? payload.file_id,
+    name: selectedFiles.length > 1 ? deriveQuickRunTargetName(selectedFiles) : (selectedFiles[0]?.name ?? payload.name),
+    mime_type: selectedFiles.length === 1 ? selectedFiles[0]?.mime_type : undefined,
+    files: selectedFiles.length > 1 ? selectedFiles : undefined,
+    recipe: primaryRecipe,
+    recipes: multiAction ? selectedRecipes : selectedRecipes.length > 0 ? [primaryRecipe] : [],
+    multi_action: multiAction,
+    gpu_profile: liveGpuStatus ? liveGpuStatus.profile : payload.gpu_profile,
+    gpu_overridden: liveGpuStatus ? false : payload.gpu_overridden === true,
+  };
+
+  const activeRecipes = multiAction
+    ? selectedRecipes
+    : primaryRecipe
+      ? [primaryRecipe]
+      : [];
+  const invalidRecipes = activeRecipes.filter((r) => !getRecipe(r)?.runnable);
+  const runnable = activeRecipes.length > 0 && invalidRecipes.length === 0;
+
+  const wave2Notice =
+    invalidRecipes.length > 0
+      ? `\n⚠️ <b>Tugas belum aktif:</b> <code>${escapeHtml(invalidRecipes.join(", "))}</code> belum aktif. Pilih tugas lain di bawah.\n`
+      : activeRecipes.length === 0
+        ? `\n⚠️ <b>Belum ada aksi dipilih.</b> Tap minimal 1 aksi di bawah.\n`
+        : "";
+
+  const stageGpus: GpuProfile[] = activeRecipes.map((r) =>
+    liveGpuStatus
+      ? liveGpuStatus.profile
+      : effectivePayload.gpu_overridden
+        ? effectivePayload.gpu_profile
+        : multiAction && activeRecipes.length > 1
+          ? (getRecipe(r)?.default_gpu_profile ?? effectivePayload.gpu_profile)
+          : effectivePayload.gpu_profile
+  );
+  const gpuLabel =
+    multiAction && activeRecipes.length > 1 && !liveGpuStatus && !effectivePayload.gpu_overridden
+      ? stageGpus.map((g) => gpuButtonLabel(g)).join(" → ")
+      : gpuButtonLabel(effectivePayload.gpu_profile);
   const liveGpuHint = liveGpuStatus
     ? liveGpuStatus.source === "running"
       ? " <i>(pakai yang sudah menyala)</i>"
       : " <i>(pakai yang sedang dinyalakan)</i>"
     : "";
+  const highCostProfiles = Array.from(new Set(stageGpus.filter((g) => isHighCostGpuProfile(g))));
   const highCostBanner =
-    isHighCostGpuProfile(effectivePayload.gpu_profile)
-      ? `\n⚠️ <b>HIGH COST (${gpuLabel}):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
+    highCostProfiles.length > 0
+      ? `\n⚠️ <b>HIGH COST (${highCostProfiles.map((g) => gpuButtonLabel(g)).join(", ")}):</b> Memakai Compute Units tinggi — pastikan benar-benar diperlukan!\n`
       : "";
-  const targetKind = effectivePayload.mime_type === FOLDER_MIME ? "Folder" : "File";
+
+  const targetSummary = formatQuickRunTargetSummary(selectedFiles);
+  const taskLine = multiAction
+    ? activeRecipes.length > 0
+      ? `• Urutan Aksi (${activeRecipes.length}): <b>${activeRecipes
+          .map((r, i) => `${i + 1}. ${escapeHtml(quickRunTaskLabel(r))}`)
+          .join(" → ")}</b>\n<i>Tap tombol aksi untuk tambah/hapus dari urutan.</i>`
+      : `• Urutan Aksi: <i>(kosong — tap aksi di bawah)</i>`
+    : `• Tugas: <b>${escapeHtml(quickRunTaskLabel(primaryRecipe))}</b>`;
 
   const text =
     `⚡ <b>Pilih Tugas &amp; Jalankan</b>\n` +
-    `• ${targetKind}: <code>${escapeHtml(truncateLabel(effectivePayload.name, 120))}</code>\n` +
-    `• Tugas: <b>${escapeHtml(taskLabel)}</b>\n` +
+    `• ${targetSummary.label}: ${targetSummary.valueHtml}\n` +
+    `${taskLine}\n` +
     `• GPU: <b>${gpuLabel}</b>${liveGpuHint}` +
     wave2Notice +
     highCostBanner;
@@ -1058,28 +1397,64 @@ async function renderQuickRunPreview(
   const taskButtons: InlineButton[] = quickRecipes.map((r) => {
     const tok = createTgAction(deps.sql, {
       action_type: "quick_run_config",
-      payload: { ...effectivePayload, set_recipe: r },
+      payload: multiAction
+        ? { ...effectivePayload, toggle_recipe: r }
+        : { ...effectivePayload, set_recipe: r },
       one_time: false,
       ttl_ms: 900_000,
       nowMs,
     });
     const label = quickRunTaskLabel(r);
+    if (multiAction) {
+      const idx = activeRecipes.indexOf(r);
+      const btnText = idx >= 0 ? `${idx + 1}. ${label}` : label;
+      return { text: truncateLabel(btnText, 24), callback_data: `a:${tok}` };
+    }
     return {
-      text: truncateLabel(r === effectivePayload.recipe ? `✓ ${label}` : label, 24),
+      text: truncateLabel(r === primaryRecipe ? `✓ ${label}` : label, 24),
       callback_data: `a:${tok}`,
     };
   });
   const keyboard: InlineButton[][] = chunkButtons(taskButtons, 2);
 
+  const toggleMultiTok = createTgAction(deps.sql, {
+    action_type: "quick_run_config",
+    payload: { ...effectivePayload, toggle_multi_action: true },
+    one_time: false,
+    ttl_ms: 900_000,
+    nowMs,
+  });
+  const multiRow: InlineButton[] = [
+    {
+      text: multiAction ? "🔗 Multi-Aksi Berurutan: ON" : "🔗 Multi-Aksi Berurutan: OFF",
+      callback_data: `a:${toggleMultiTok}`,
+    },
+  ];
+  if (multiAction && activeRecipes.length > 0) {
+    const clearRecipesTok = createTgAction(deps.sql, {
+      action_type: "quick_run_config",
+      payload: { ...effectivePayload, clear_recipes: true },
+      one_time: false,
+      ttl_ms: 900_000,
+      nowMs,
+    });
+    multiRow.push({ text: "🧹 Reset Aksi", callback_data: `a:${clearRecipesTok}` });
+  }
+  keyboard.push(multiRow);
+
   if (runnable) {
     const confirmTok = createTgAction(deps.sql, {
       action_type: "quick_run_confirm",
-      payload: { ...effectivePayload },
+      payload: { ...effectivePayload, recipes: activeRecipes },
       one_time: true,
       ttl_ms: 900_000,
       nowMs,
     });
-    keyboard.push([{ text: "✅ Konfirmasi Jalankan", callback_data: `a:${confirmTok}` }]);
+    const confirmLabel =
+      activeRecipes.length > 1
+        ? `✅ Konfirmasi Jalankan (${activeRecipes.length} Aksi Berurutan)`
+        : "✅ Konfirmasi Jalankan";
+    keyboard.push([{ text: confirmLabel, callback_data: `a:${confirmTok}` }]);
   }
   const backTrail = effectivePayload.inbox_trail ?? [];
   const backPage = effectivePayload.inbox_page ?? 0;
@@ -1116,11 +1491,17 @@ async function renderQuickRunConfig(
     return;
   }
 
-  const targetKind = payload.mime_type === FOLDER_MIME ? "Folder" : "File";
+  const selectedFiles = resolveQuickRunFiles(payload);
+  const selectedRecipes = resolveQuickRunRecipes(payload);
+  const targetSummary = formatQuickRunTargetSummary(selectedFiles);
+  const taskSummary =
+    selectedRecipes.length > 1
+      ? selectedRecipes.map((r, i) => `${i + 1}. ${escapeHtml(quickRunTaskLabel(r))}`).join(" → ")
+      : escapeHtml(quickRunTaskLabel(selectedRecipes[0] ?? payload.recipe));
   const text =
     `⚙️ <b>Pilih GPU untuk Quick Run</b>\n` +
-    `• ${targetKind}: <code>${escapeHtml(payload.name)}</code>\n` +
-    `• Tugas: <b>${escapeHtml(quickRunTaskLabel(payload.recipe))}</b> • GPU: <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
+    `• ${targetSummary.label}: ${targetSummary.valueHtml}\n` +
+    `• Tugas: <b>${taskSummary}</b> • GPU: <b>${gpuButtonLabel(payload.gpu_profile)}</b>`;
 
   const availSet = await resolveUiProfileSet(deps);
   const rawGpuGroups: GpuProfile[][] = [
@@ -1598,74 +1979,126 @@ export async function handleTelegramWebhook(
           );
           if (!consumed) return { kind: "duplicate" as const };
           const p = JSON.parse(consumed.payload_json) as {
-            file_id: string;
-            name: string;
+            file_id?: string;
+            name?: string;
             mime_type?: string;
-            recipe: string;
+            files?: QuickRunFileItem[];
+            recipe?: string;
+            recipes?: string[];
+            multi_action?: boolean;
             gpu_profile: GpuProfile;
+            gpu_overridden?: boolean;
           };
-          const def = getRecipe(p.recipe);
-          if (!def || !def.runnable) {
-            return { kind: "not_runnable" as const, recipe: p.recipe };
+          const selectedFiles = resolveQuickRunFiles(p);
+          if (selectedFiles.length === 0) {
+            return { kind: "not_runnable" as const, recipe: "(tidak ada file)" };
           }
+          const selectedRecipes = resolveQuickRunRecipes(p);
+          if (selectedRecipes.length === 0) {
+            return { kind: "not_runnable" as const, recipe: "(tidak ada aksi)" };
+          }
+          for (const r of selectedRecipes) {
+            const def = getRecipe(r);
+            if (!def || !def.runnable) {
+              return { kind: "not_runnable" as const, recipe: r };
+            }
+          }
+
           const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
-          const effectiveGpu = liveGpuStatus?.profile ?? p.gpu_profile;
-          const isPdfToObsidian =
-            p.recipe === "obsidian_vault_builder" &&
-            p.mime_type !== FOLDER_MIME &&
-            p.name.toLowerCase().endsWith(".pdf");
-          const derivedVaultName = p.name.replace(/\.[^.]+$/, "").trim() || "ColabHub_Vault";
+          const allPdfFiles =
+            selectedFiles.length > 0 &&
+            selectedFiles.every(
+              (f) => f.mime_type !== FOLDER_MIME && f.name.toLowerCase().endsWith(".pdf")
+            );
+          const isAutoPdfToObsidian =
+            selectedRecipes.length === 1 &&
+            selectedRecipes[0] === "obsidian_vault_builder" &&
+            allPdfFiles;
+          const effectiveRecipes = isAutoPdfToObsidian
+            ? ["ocr_pdf_to_drive", "obsidian_vault_builder"]
+            : selectedRecipes;
+
+          const targetName =
+            selectedFiles.length === 1
+              ? selectedFiles[0]!.name
+              : deriveQuickRunTargetName(selectedFiles);
+          const derivedVaultName =
+            (selectedFiles[0]!.name.replace(/\.[^.]+$/, "").trim() || "ColabHub_Vault");
           const defaultMin = Number(env.DEFAULT_MAX_RUNTIME_MINUTES) || 90;
+
+          const firstStageInput =
+            selectedFiles.length === 1
+              ? { drive_input: selectedFiles[0]!.file_id }
+              : { drive_inputs: selectedFiles.map((f) => f.file_id) };
+
+          if (effectiveRecipes.length === 1) {
+            const r = effectiveRecipes[0]!;
+            const effectiveGpu = liveGpuStatus?.profile ?? p.gpu_profile;
+            const sub = enqueueSubmission(
+              deps.sql,
+              deps.tx,
+              {
+                name: targetName,
+                recipe: r,
+                gpu_profile: effectiveGpu,
+                ...firstStageInput,
+                params: buildQuickRunStageParams(r, derivedVaultName),
+                default_max_runtime_minutes: defaultMin,
+              },
+              nowMs
+            );
+            return {
+              kind: "ok" as const,
+              result: sub,
+              selectedFiles,
+              effectiveRecipes,
+              isAutoPdfToObsidian: false,
+            };
+          }
+
+          const stages = effectiveRecipes.map((r, idx) => {
+            const stageGpu =
+              liveGpuStatus?.profile ??
+              (p.gpu_overridden || isAutoPdfToObsidian
+                ? p.gpu_profile
+                : (getRecipe(r)?.default_gpu_profile ?? p.gpu_profile));
+            const cleanTask =
+              quickRunTaskLabel(r).replace(/^[^\p{L}\p{N}]+/u, "").trim() || r;
+            const stageName = isAutoPdfToObsidian
+              ? idx === 0
+                ? `${targetName} (OCR)`
+                : `${derivedVaultName} (Vault Obsidian)`
+              : `${targetName} (${idx + 1}/${effectiveRecipes.length}: ${cleanTask})`;
+            return {
+              name: stageName,
+              recipe: r,
+              gpu_profile: stageGpu,
+              ...(idx === 0 ? firstStageInput : { drive_input: "$PREV_OUTPUT" }),
+              params: buildQuickRunStageParams(r, derivedVaultName),
+            };
+          });
+
+          const pipelineName = isAutoPdfToObsidian
+            ? `${derivedVaultName} → Vault Obsidian`
+            : `${targetName} (${effectiveRecipes.length} Aksi Berurutan)`;
+
           const sub = enqueueSubmission(
             deps.sql,
             deps.tx,
-            isPdfToObsidian
-              ? {
-                  name: `${derivedVaultName} → Vault Obsidian`,
-                  stages: [
-                    {
-                      name: `${p.name} (OCR)`,
-                      recipe: "ocr_pdf_to_drive",
-                      gpu_profile: effectiveGpu,
-                      drive_input: p.file_id,
-                      params: {},
-                    },
-                    {
-                      name: `${derivedVaultName} (Vault Obsidian)`,
-                      recipe: "obsidian_vault_builder",
-                      gpu_profile: effectiveGpu,
-                      drive_input: "$PREV_OUTPUT",
-                      params: {
-                        vault_name: derivedVaultName,
-                        mode: "new",
-                        export_zip: true,
-                        rtl: true,
-                      },
-                    },
-                  ],
-                  default_max_runtime_minutes: defaultMin,
-                }
-              : {
-                  name: p.name,
-                  recipe: p.recipe,
-                  gpu_profile: effectiveGpu,
-                  drive_input: p.file_id,
-                  params:
-                    p.recipe === "shamela_bulk_export"
-                      ? { source: "drive_dump" }
-                      : p.recipe === "obsidian_vault_builder"
-                        ? {
-                            vault_name: derivedVaultName,
-                            mode: "new",
-                            export_zip: true,
-                            rtl: true,
-                          }
-                        : {},
-                  default_max_runtime_minutes: defaultMin,
-                },
+            {
+              name: pipelineName,
+              stages,
+              default_max_runtime_minutes: defaultMin,
+            },
             nowMs
           );
-          return { kind: "ok" as const, result: sub };
+          return {
+            kind: "ok" as const,
+            result: sub,
+            selectedFiles,
+            effectiveRecipes,
+            isAutoPdfToObsidian,
+          };
         });
 
         if (outcome.kind === "duplicate") {
@@ -1682,14 +2115,28 @@ export async function handleTelegramWebhook(
         }
 
         await deps.scheduleAlarm();
-        await deps.tg.answerCallbackQuery(cq.id, "Job masuk antrian!");
+        await deps.tg.answerCallbackQuery(
+          cq.id,
+          outcome.result.jobs.length > 1
+            ? `Pipeline ${outcome.result.jobs.length} tahap masuk antrian!`
+            : "Job masuk antrian!"
+        );
         const j = outcome.result.jobs[0]!;
+        const targetSummary = formatQuickRunTargetSummary(outcome.selectedFiles);
         const pipelineNote =
           outcome.result.jobs.length > 1
-            ? `\n• Alur: <b>Pipeline ${outcome.result.jobs.length} tahap</b> (OCR PDF → Vault Obsidian)`
+            ? outcome.isAutoPdfToObsidian
+              ? `\n• Alur: <b>Pipeline ${outcome.result.jobs.length} tahap</b> (OCR PDF → Vault Obsidian)`
+              : `\n• Alur: <b>Pipeline ${outcome.result.jobs.length} tahap berurutan</b> (${outcome.effectiveRecipes
+                  .map((r, i) => `${i + 1}. ${escapeHtml(quickRunTaskLabel(r))}`)
+                  .join(" → ")})`
             : "";
+        const machineSummary =
+          outcome.result.jobs.length > 1
+            ? Array.from(new Set(outcome.result.jobs.map((job) => gpuButtonLabel(job.gpu_profile)))).join(" → ")
+            : gpuButtonLabel(j.gpu_profile);
         await deps.tg.upsertMenuMessage(
-          `✅ <b>Quick Run Dimulai!</b>\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Tugas: <b>${escapeHtml(quickRunTaskLabel(j.recipe))}</b>${pipelineNote}\n• Mesin: <b>${gpuButtonLabel(j.gpu_profile)}</b>\n• Status: <code>${j.status}</code>`,
+          `✅ <b>Quick Run Dimulai!</b>\n• ${targetSummary.label}: ${targetSummary.valueHtml}\n• Job: <b>${escapeHtml(truncateLabel(j.name, 120))}</b> (<code>${j.id}</code>)\n• Tugas: <b>${escapeHtml(quickRunTaskLabel(j.recipe))}</b>${pipelineNote}\n• Mesin: <b>${machineSummary}</b>\n• Status: <code>${j.status}</code>`,
           [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]],
           { forceNew: false, nowMs }
         );
@@ -1906,19 +2353,87 @@ export async function handleTelegramWebhook(
         return new Response("OK", { status: 200 });
       }
 
+      if (peek.action_type === "inbox_select") {
+        const op = String(payload.op ?? "enter");
+        const trail = parseInboxTrail(payload.trail);
+        const page = parsePageIndex(payload.page);
+        let selected = parseQuickRunFiles(payload.selected);
+        let toast: string | undefined;
+
+        if (op === "exit") {
+          await deps.tg.answerCallbackQuery(cq.id, "Mode pilih banyak ditutup.");
+          await renderInboxList(deps, false, nowMs, trail, page);
+          return new Response("OK", { status: 200 });
+        }
+
+        if (op === "enter") {
+          toast = "Mode pilih banyak aktif.";
+        } else if (op === "clear") {
+          selected = [];
+          toast = "Pilihan dikosongkan.";
+        } else if (op === "toggle") {
+          const items = parseQuickRunFiles([payload.item]);
+          const item = items[0];
+          if (item) {
+            const exists = selected.some((s) => s.file_id === item.file_id);
+            if (exists) {
+              selected = selected.filter((s) => s.file_id !== item.file_id);
+              toast = `Dihapus (${selected.length} dipilih)`;
+            } else if (selected.length >= INBOX_MAX_MULTI_SELECT) {
+              toast = `Maksimal ${INBOX_MAX_MULTI_SELECT} item dipilih.`;
+            } else {
+              selected = [...selected, item];
+              toast = `Dipilih (${selected.length} item)`;
+            }
+          }
+        } else if (op === "select_page") {
+          const pageItems = parseQuickRunFiles(payload.page_items);
+          const seen = new Set(selected.map((s) => s.file_id));
+          const merged = [...selected];
+          let capped = false;
+          for (const it of pageItems) {
+            if (seen.has(it.file_id)) continue;
+            if (merged.length >= INBOX_MAX_MULTI_SELECT) {
+              capped = true;
+              break;
+            }
+            seen.add(it.file_id);
+            merged.push(it);
+          }
+          selected = merged;
+          toast = capped
+            ? `Dipilih ${selected.length} item (batas maks ${INBOX_MAX_MULTI_SELECT}).`
+            : `${selected.length} item dipilih.`;
+        } else if (op === "page") {
+          toast = `Halaman ${page + 1}...`;
+        }
+
+        await deps.tg.answerCallbackQuery(cq.id, toast);
+        await renderInboxList(deps, false, nowMs, trail, page, {
+          active: true,
+          selected,
+        });
+        return new Response("OK", { status: 200 });
+      }
+
       if (peek.action_type === "quick_run_preview") {
         await deps.tg.answerCallbackQuery(cq.id);
         const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
         const fallbackGpu = isValidGpuProfile(String(payload.gpu_profile))
           ? (String(payload.gpu_profile) as GpuProfile)
           : "t4";
+        const files = resolveQuickRunFiles(payload);
+        const recipes = resolveQuickRunRecipes(payload);
         await renderQuickRunPreview(
           deps,
           {
-            file_id: String(payload.file_id),
-            name: String(payload.name),
-            mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
-            recipe: String(payload.recipe),
+            file_id: files[0]?.file_id ?? String(payload.file_id),
+            name: files.length > 1 ? deriveQuickRunTargetName(files) : (files[0]?.name ?? String(payload.name)),
+            mime_type: files.length === 1 ? files[0]?.mime_type : undefined,
+            files: files.length > 1 ? files : undefined,
+            recipe: recipes[0] ?? String(payload.recipe),
+            recipes: recipes.length > 0 ? recipes : undefined,
+            multi_action: payload.multi_action === true,
             gpu_profile: liveGpuStatus?.profile ?? fallbackGpu,
             gpu_overridden: liveGpuStatus ? false : payload.gpu_overridden === true,
             inbox_trail: parseInboxTrail(payload.inbox_trail),
@@ -1930,10 +2445,48 @@ export async function handleTelegramWebhook(
       }
 
       if (peek.action_type === "quick_run_config") {
-        await deps.tg.answerCallbackQuery(cq.id);
         const liveGpuStatus = resolveLiveGpuStatus(deps.sql);
-        const updatedRecipe =
-          typeof payload.set_recipe === "string" ? payload.set_recipe : String(payload.recipe);
+        const files = resolveQuickRunFiles(payload);
+        const prevMultiAction = payload.multi_action === true;
+        const prevRecipes = resolveQuickRunRecipes(payload);
+        const hasToggleMulti = payload.toggle_multi_action === true;
+        const hasClearRecipes = payload.clear_recipes === true;
+        const hasToggleRecipe = typeof payload.toggle_recipe === "string" && payload.toggle_recipe.trim().length > 0;
+        const hasSetRecipe = typeof payload.set_recipe === "string" && payload.set_recipe.trim().length > 0;
+
+        let nextMultiAction = hasToggleMulti ? !prevMultiAction : prevMultiAction;
+        let nextRecipes = [...prevRecipes];
+        let toast: string | undefined;
+
+        if (hasToggleMulti) {
+          if (nextMultiAction) {
+            nextRecipes = prevRecipes.length > 0 ? prevRecipes : [String(payload.recipe)];
+            toast = "Mode multi-aksi berurutan aktif.";
+          } else {
+            const first = prevRecipes[0] ?? String(payload.recipe);
+            nextRecipes = first ? [first] : [];
+            toast = "Mode aksi tunggal aktif.";
+          }
+        } else if (hasClearRecipes) {
+          nextRecipes = [];
+          toast = "Urutan aksi dikosongkan.";
+        } else if (hasToggleRecipe) {
+          const targetRecipe = String(payload.toggle_recipe).trim();
+          nextMultiAction = true;
+          if (nextRecipes.includes(targetRecipe)) {
+            nextRecipes = nextRecipes.filter((r) => r !== targetRecipe);
+            toast = `Aksi dihapus (${nextRecipes.length} tersisa)`;
+          } else {
+            nextRecipes = [...nextRecipes, targetRecipe];
+            toast = `Aksi #${nextRecipes.length} ditambahkan`;
+          }
+        } else if (hasSetRecipe) {
+          nextRecipes = [String(payload.set_recipe).trim()];
+        }
+
+        await deps.tg.answerCallbackQuery(cq.id, toast);
+
+        const updatedRecipe = nextRecipes[0] ?? String(payload.recipe);
         const hasExplicitSetGpu =
           typeof payload.set_gpu === "string" && isValidGpuProfile(payload.set_gpu);
         const gpuOverridden = liveGpuStatus
@@ -1948,22 +2501,32 @@ export async function handleTelegramWebhook(
           ? liveGpuStatus.profile
           : hasExplicitSetGpu
             ? (payload.set_gpu as GpuProfile)
-            : typeof payload.set_recipe === "string" && !gpuOverridden
+            : (hasSetRecipe || hasToggleRecipe) && !gpuOverridden && updatedRecipe
               ? (getRecipe(updatedRecipe)?.default_gpu_profile ?? fallbackGpu)
               : fallbackGpu;
 
         const nextPayload: QuickRunPayload = {
-          file_id: String(payload.file_id),
-          name: String(payload.name),
-          mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
+          file_id: files[0]?.file_id ?? String(payload.file_id),
+          name: files.length > 1 ? deriveQuickRunTargetName(files) : (files[0]?.name ?? String(payload.name)),
+          mime_type: files.length === 1 ? files[0]?.mime_type : undefined,
+          files: files.length > 1 ? files : undefined,
           recipe: updatedRecipe,
+          recipes: nextRecipes,
+          multi_action: nextMultiAction,
           gpu_profile: updatedGpu,
           gpu_overridden: gpuOverridden,
           inbox_trail: parseInboxTrail(payload.inbox_trail),
           inbox_page: parsePageIndex(payload.inbox_page),
         };
 
-        if (liveGpuStatus || payload.set_gpu || payload.set_recipe) {
+        if (
+          liveGpuStatus ||
+          payload.set_gpu ||
+          hasSetRecipe ||
+          hasToggleRecipe ||
+          hasToggleMulti ||
+          hasClearRecipes
+        ) {
           await renderQuickRunPreview(deps, nextPayload, nowMs);
         } else {
           await renderQuickRunConfig(deps, nextPayload, nowMs);

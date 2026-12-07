@@ -69,6 +69,7 @@ export type RecipeZone = "media" | "docs" | "turats" | "ai";
 export type TgActionType =
   | "menu_nav"
   | "job_action"
+  | "inbox_select"
   | "quick_run_preview"
   | "quick_run_config"
   | "quick_run_confirm"

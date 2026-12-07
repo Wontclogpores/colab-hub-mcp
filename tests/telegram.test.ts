@@ -1367,4 +1367,223 @@ describe("Interactive Telegram Control Center", () => {
     expect(txt).toContain("lab_text_alignment");
     expect(txt).toContain("lab_turats_network");
   });
+
+  it("supports multi-selection of files in /inbox and sequential multi-action pipelines", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const allFiles: DriveFileItem[] = Array.from({ length: 12 }, (_, idx) => ({
+      id: `pdf_${idx + 1}`,
+      name: `Kitab_${String(idx + 1).padStart(2, "0")}.pdf`,
+      mimeType: "application/pdf",
+    }));
+    let alarmCount = 0;
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {
+        alarmCount++;
+      },
+      listInboxFiles: async () => allFiles,
+      nowMs: BASE_NOW + 1000,
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    };
+
+    // 1. Open /inbox -> click Pilih Banyak
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const inboxMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const enterMultiBtn = (inboxMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Pilih Banyak"));
+    expect(enterMultiBtn?.callback_data).toBeTruthy();
+
+    // 2. Select Kitab_01.pdf on page 1, navigate to page 2, select Kitab_11.pdf -> selection persists across pages
+    const multiPage1 = await sendCb(enterMultiBtn!.callback_data!, "cq_enter_multi");
+    expect(String(multiPage1.body.text)).toContain("Mode Pilih Banyak");
+    const k1Btn = (multiPage1.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Kitab_01.pdf"));
+    const afterPick1 = await sendCb(k1Btn!.callback_data!, "cq_pick_k1");
+    const nextBtn = (afterPick1.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Berikutnya"));
+    expect(nextBtn?.callback_data).toBeTruthy();
+
+    const multiPage2 = await sendCb(nextBtn!.callback_data!, "cq_multi_p2");
+    expect(String(multiPage2.body.text)).toContain("1/20");
+    const k11Btn = (multiPage2.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Kitab_11.pdf"));
+    const afterPick2 = await sendCb(k11Btn!.callback_data!, "cq_pick_k11");
+    expect(String(afterPick2.body.text)).toContain("2/20");
+
+    // 3. Proceed to Quick Run preview with 2 selected files
+    const proceedBtn = (afterPick2.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Lanjut Pilih Aksi (2 item)"));
+    expect(proceedBtn?.callback_data).toBeTruthy();
+    const previewMsg = await sendCb(proceedBtn!.callback_data!, "cq_proceed_multi");
+    expect(String(previewMsg.body.text)).toContain("Target: <b>2 item</b>");
+    expect(String(previewMsg.body.text)).toContain("Kitab_01.pdf");
+    expect(String(previewMsg.body.text)).toContain("Kitab_11.pdf");
+
+    // 4. Enable Multi-Aksi Berurutan -> add Harakati Kitab -> add Buat Vault Obsidian
+    const toggleMultiActionBtn = (previewMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Multi-Aksi Berurutan: OFF"));
+    expect(toggleMultiActionBtn?.callback_data).toBeTruthy();
+    const multiActionOn = await sendCb(toggleMultiActionBtn!.callback_data!, "cq_multi_action_on");
+    expect(String(multiActionOn.body.text)).toContain("Urutan Aksi (1)");
+
+    const tashkilBtn = (multiActionOn.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Harakati Kitab"));
+    const afterAdd2 = await sendCb(tashkilBtn!.callback_data!, "cq_add_tashkil");
+
+    const vaultBtn = (afterAdd2.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Buat Vault Obsidian"));
+    const afterAdd3 = await sendCb(vaultBtn!.callback_data!, "cq_add_vault");
+    expect(String(afterAdd3.body.text)).toContain("Urutan Aksi (3)");
+    expect(String(afterAdd3.body.text)).toContain("1. 📄 Salin Teks PDF");
+    expect(String(afterAdd3.body.text)).toContain("2. ✨ Harakati Kitab");
+    expect(String(afterAdd3.body.text)).toContain("3. 🗺️ Buat Vault Obsidian");
+
+    // 5. Confirm -> enqueues 3-stage sequential pipeline with drive_inputs on stage 0 and $PREV_OUTPUT on stages 1..2
+    const confirmBtn = (afterAdd3.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Konfirmasi Jalankan (3 Aksi Berurutan)"));
+    expect(confirmBtn?.callback_data).toBeTruthy();
+    const confirmMsg = await sendCb(confirmBtn!.callback_data!, "cq_confirm_multi_seq");
+    expect(String(confirmMsg.body.text)).toContain("Pipeline 3 tahap berurutan");
+    expect(alarmCount).toBe(1);
+
+    const jobs = store.sql.exec<JobRow>(`SELECT * FROM jobs ORDER BY stage_index ASC`).toArray();
+    expect(jobs).toHaveLength(3);
+    expect(jobs[0]!.pipeline_id).toBeTruthy();
+    expect(jobs[1]!.pipeline_id).toBe(jobs[0]!.pipeline_id);
+    expect(jobs[2]!.pipeline_id).toBe(jobs[0]!.pipeline_id);
+
+    expect(jobs[0]!.recipe).toBe("ocr_pdf_to_drive");
+    expect(jobs[0]!.drive_input).toBeNull();
+    expect(JSON.parse(jobs[0]!.drive_inputs_json!)).toEqual(["pdf_1", "pdf_11"]);
+    expect(jobs[0]!.depends_on_job_id).toBeNull();
+
+    expect(jobs[1]!.recipe).toBe("lab_tashkil_pipeline");
+    expect(jobs[1]!.drive_input).toBe("$PREV_OUTPUT");
+    expect(jobs[1]!.depends_on_job_id).toBe(jobs[0]!.id);
+
+    expect(jobs[2]!.recipe).toBe("obsidian_vault_builder");
+    expect(jobs[2]!.drive_input).toBe("$PREV_OUTPUT");
+    expect(jobs[2]!.depends_on_job_id).toBe(jobs[1]!.id);
+  });
+
+  it("supports Reset Aksi in multi-action mode and Batal Pilih in inbox multi-select", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {},
+      listInboxFiles: async () => [
+        { id: "f_a", name: "a.md", mimeType: "text/markdown" },
+        { id: "f_b", name: "b.md", mimeType: "text/markdown" },
+      ],
+      nowMs: BASE_NOW + 2000,
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "editMessageText" || c.method === "sendMessage").pop()!;
+    };
+
+    await handleTelegramWebhook(
+      new Request("https://hub.workers.dev/api/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+        body: JSON.stringify({ message: { message_id: 1, chat: { id: 998877 }, text: "/inbox" } }),
+      }),
+      env,
+      deps
+    );
+    const inboxMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
+    const enterBtn = (inboxMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Pilih Banyak"));
+    const multiMsg = await sendCb(enterBtn!.callback_data!, "cq_enter");
+
+    // Select entire page
+    const selectPageBtn = (multiMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Pilih Halaman"));
+    const pageSelected = await sendCb(selectPageBtn!.callback_data!, "cq_sel_page");
+    expect(String(pageSelected.body.text)).toContain("2/20");
+
+    // Cancel multi-select -> returns to normal browse mode
+    const cancelBtn = (pageSelected.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Batal Pilih"));
+    const normalMsg = await sendCb(cancelBtn!.callback_data!, "cq_exit_multi");
+    expect(String(normalMsg.body.text)).not.toContain("Mode Pilih Banyak");
+
+    // Open single file -> enable multi-action -> Reset Aksi hides confirm button
+    const fileBtn = (normalMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("a.md"));
+    const prevMsg = await sendCb(fileBtn!.callback_data!, "cq_open_a");
+    const toggleBtn = (prevMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Multi-Aksi Berurutan: OFF"));
+    const onMsg = await sendCb(toggleBtn!.callback_data!, "cq_on_a");
+    const resetBtn = (onMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Reset Aksi"));
+    const emptyMsg = await sendCb(resetBtn!.callback_data!, "cq_reset_a");
+    expect(String(emptyMsg.body.text)).toContain("Belum ada aksi dipilih");
+    const emptyBtns = (emptyMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    expect(emptyBtns.some((b) => b.text.includes("Konfirmasi Jalankan"))).toBe(false);
+  });
 });
