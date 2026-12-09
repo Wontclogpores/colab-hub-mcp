@@ -672,7 +672,7 @@ async function renderTuratsLabPanel(
   }
   lines.push(
     ``,
-    `<i>Tip: Meja E (<code>target_terms</code>) & <code>query_semantic_index</code> (<code>queries</code>) dipicu lewat MCP; Meja G & lainnya tersedia langsung di Inbox Quick Run.</i>`
+    `<i>Tip: Meja E (<code>target_terms</code>), Meja K (<code>task_preset</code>), & <code>query_semantic_index</code> (<code>queries</code>) dipicu lewat MCP; Meja F, Meja G & lainnya tersedia langsung di Inbox Quick Run.</i>`
   );
   const keyboard: InlineButton[][] = [
     [makeNavBtn(deps.sql, "📥 Pilih Korpus di Inbox", "inbox", nowMs)],
