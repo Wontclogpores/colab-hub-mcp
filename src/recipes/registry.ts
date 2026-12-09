@@ -381,7 +381,8 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "Mass neural Arabic diacritization (CATT / CAMeLBERT-Tashkeel) over corpus.jsonl / book_*.md with harakat preservation, incremental Drive checkpoints per 50 pages, and soft-slice yield.",
     params_schema: {
-      engine: "'catt' | 'camel_tashkeel' | 'auto' (default 'auto')",
+      engine: "'catt' | 'camel_tashkeel' | 'auto' (default 'auto' — uses CAMeLBERT-MSA camel_tashkeel unless catt_model_id is provided)",
+      catt_model_id: "string (optional HF repo ID or local path for custom CATT token-classification model)",
       batch_size: "number (optional VRAM-aware batch size, 1-256)",
       preserve_existing_harakat: "boolean (default true)",
       max_pages: "number (optional page cap)",
