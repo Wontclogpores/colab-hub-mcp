@@ -128,8 +128,21 @@ def main(cfg_path: str) -> None:
         try:
             from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
 
-            emit({"progress_pct": 58, "message": "Fase 3: Memuat CAMeLBERT-CA Tashkeel disambiguator..."})
-            disambig = BERTUnfactoredDisambiguator.pretrained("ca")
+            emit({"progress_pct": 58, "message": "Fase 3: Memuat CAMeLBERT-MSA Tashkeel disambiguator..."})
+            try:
+                disambig = BERTUnfactoredDisambiguator.pretrained("msa")
+            except Exception:
+                import shutil
+                import subprocess
+
+                camel_bin = Path(sys.executable).parent / "camel_data"
+                if not camel_bin.exists():
+                    found = shutil.which("camel_data")
+                    camel_bin = Path(found) if found else None
+                for pkg in ("disambig-bert-unfactored-msa", "morphology-db-msa-r13"):
+                    cmd = [str(camel_bin), "-i", pkg] if camel_bin else [sys.executable, "-m", "camel_tools.cli.camel_data", "-i", pkg]
+                    subprocess.run(cmd, check=True)
+                disambig = BERTUnfactoredDisambiguator.pretrained("msa")
 
             def _diacritize_camel(txt: str) -> str:
                 out_lines = []
@@ -151,21 +164,25 @@ def main(cfg_path: str) -> None:
         except Exception:
             pass
 
-        try:
-            from transformers import pipeline
+        catt_model = os.environ.get("TASHKIL_CATT_MODEL_ID", "").strip()
+        if catt_model:
+            try:
+                from transformers import pipeline
 
-            emit({"progress_pct": 58, "message": "Fase 3: Memuat fallback Arabic Tashkeel (CATT)..."})
-            pipe = pipeline("text2text-generation", model="abjadai/catt-eo", device=0 if has_cuda else -1)
-            return lambda txt: pipe(txt[:512])[0].get("generated_text", txt)
-        except Exception:
-            emit(
-                {
-                    "progress_pct": 58,
-                    "message": "Fase 3: Model Tashkeel tidak tersedia di env ini — melanjutkan dengan teks OCR asli.",
-                    "level": "warn",
-                }
-            )
-            return None
+                emit({"progress_pct": 58, "message": "Fase 3: Memuat fallback Arabic Tashkeel (CATT)..."})
+                pipe = pipeline("text2text-generation", model=catt_model, device=0 if has_cuda else -1)
+                return lambda txt: pipe(txt[:512])[0].get("generated_text", txt)
+            except Exception:
+                pass
+
+        emit(
+            {
+                "progress_pct": 58,
+                "message": "Fase 3: Model Tashkeel tidak tersedia di env ini — melanjutkan dengan teks OCR asli.",
+                "level": "warn",
+            }
+        )
+        return None
 
     def load_qwen_vl():
         if not has_cuda:

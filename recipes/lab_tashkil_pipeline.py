@@ -288,6 +288,8 @@ def _write_parquet(records: List[Dict[str, Any]], parquet_path: Path) -> bool:
 _TASHKIL_WORKER = r'''
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -298,13 +300,19 @@ os.environ["CAMELTOOLS_DATA"] = cfg["camel_cache_dir"]
 texts = cfg["texts"]
 engine = cfg["engine"]
 batch_size = int(cfg["batch_size"])
+catt_model_id = (cfg.get("catt_model_id") or "").strip()
 
 
 def _run_catt(items):
     import torch
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    model_id = "abjadai/catt-eo-base"
+    if not catt_model_id:
+        raise RuntimeError(
+            "Model CATT tidak tersedia di Hugging Face secara default (abjadai/catt-eo-base tidak ada). "
+            "Set parameter catt_model_id ke repo HF / path lokal yang valid, atau gunakan engine='camel_tashkeel' / 'auto'."
+        )
+    model_id = catt_model_id
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tok = AutoTokenizer.from_pretrained(model_id)
     mdl = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
@@ -329,11 +337,25 @@ def _run_catt(items):
     return out
 
 
+def _ensure_camel_data():
+    camel_data_bin = Path(sys.executable).parent / "camel_data"
+    if not camel_data_bin.exists():
+        found = shutil.which("camel_data")
+        camel_data_bin = Path(found) if found else None
+    for pkg in ("disambig-bert-unfactored-msa", "morphology-db-msa-r13"):
+        cmd = [str(camel_data_bin), "-i", pkg] if camel_data_bin else [sys.executable, "-m", "camel_tools.cli.camel_data", "-i", pkg]
+        subprocess.run(cmd, check=True, env=os.environ.copy())
+
+
 def _run_camel(items):
     from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
     from camel_tools.tokenizers.word import simple_word_tokenize
 
-    disambig = BERTUnfactoredDisambiguator.pretrained("ca")
+    try:
+        disambig = BERTUnfactoredDisambiguator.pretrained("msa")
+    except Exception:
+        _ensure_camel_data()
+        disambig = BERTUnfactoredDisambiguator.pretrained("msa")
     out = []
     for text in items:
         words = simple_word_tokenize(text)
@@ -354,10 +376,14 @@ def _run_camel(items):
 
 resolved_engine = engine
 if engine == "auto":
-    try:
-        results = _run_catt(texts)
-        resolved_engine = "catt"
-    except Exception:
+    if catt_model_id:
+        try:
+            results = _run_catt(texts)
+            resolved_engine = "catt"
+        except Exception:
+            results = _run_camel(texts)
+            resolved_engine = "camel_tashkeel"
+    else:
         results = _run_camel(texts)
         resolved_engine = "camel_tashkeel"
 elif engine == "catt":
@@ -377,6 +403,7 @@ def _diacritize_batch(
     engine: str,
     batch_size: int,
     cache_dir: Path,
+    catt_model_id: str = "",
 ) -> Tuple[List[str], str]:
     """Run neural diacritization in an isolated uv venv without modifying the base Colab venv."""
     pkgs = ["transformers", "camel-tools", "polars", "pyarrow"]
@@ -398,6 +425,7 @@ def _diacritize_batch(
                     "texts": texts,
                     "engine": engine,
                     "batch_size": batch_size,
+                    "catt_model_id": catt_model_id,
                     "hf_cache_dir": str(hf_cache),
                     "camel_cache_dir": str(camel_cache),
                     "out_json": str(out_json),
@@ -484,7 +512,10 @@ def run(
         if key not in done_keys:
             pending.append((key, rec))
 
-    do_diacritize = diacritize_fn or _diacritize_batch
+    catt_model_id = str(ctx.params.get("catt_model_id") or "").strip()
+    do_diacritize = diacritize_fn or (
+        lambda items, eng, bs, cdir: _diacritize_batch(items, eng, bs, cdir, catt_model_id=catt_model_id)
+    )
     slice_start = time.monotonic()
     newly_processed_buffer: List[Dict[str, Any]] = []
     engine_used = engine
