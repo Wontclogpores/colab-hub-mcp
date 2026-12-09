@@ -1,0 +1,8 @@
+# Pinned isolated vLLM constraints (/tmp/venv_vllm) for Meja K (lab_vllm_linguistic_miner)
+# and Meja F (lab_balaghah_rhetoric) neural Majaz stage.
+# Built with system_site_packages=False so vLLM's torch/transformers stack never conflicts
+# with the primary Colab environment or /tmp/venv_omni.
+vllm>=0.6.6,<0.11.0
+pydantic>=2.7.0,<3.0.0
+huggingface_hub>=0.26.0,<1.0.0
+jsonschema>=4.20.0,<5.0.0

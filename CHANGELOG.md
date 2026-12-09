@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.7.0] — 2026-12-09 (Zone 3 Turats Meja K & Meja F: Isolated vLLM Linguistic Miner & Hybrid Balaghah/Badi' Rhetoric Lab)
+
+### Added
+- **Isolated vLLM Venv, Constraints & Worker (`recipes/constraints/vllm.txt`, `runner/workers/vllm_batch_worker.py`, `runner/uv_env.py`, `recipes/bootstrap_hub.py`, `src/colab/bootstrap.ts`):**
+  - Added isolated `/tmp/venv_vllm` provisioning via `ensure_vllm_venv()` (`system_site_packages=False`) with atomic `.tar.zst` Drive cache support (`warm_caches: ["vllm_env"]` in `bootstrap_hub.py`).
+  - Built `runner/workers/vllm_batch_worker.py` supporting guided/structured JSON schema decoding, automatic GPU VRAM tier detection (L4 24GB -> `Qwen/Qwen2.5-14B-Instruct-AWQ`, A100 40/80GB -> `Qwen/Qwen2.5-32B-Instruct-AWQ`, T4 16GB -> `Qwen/Qwen2.5-7B-Instruct-AWQ`), and 50-page incremental Drive checkpointing via `@@COLAB_HUB_EVENT`.
+- **Meja K — `lab_vllm_linguistic_miner` (`recipes/lab_vllm_linguistic_miner.py`):**
+  - Structured batch extractor for `ilal_nahwiyyah`, `syawahid_syiriyyah`, `speech_acts`, and validated `custom_schema` presets with optional `custom_instruction` and `max_pages`.
+  - Exports `extractions.jsonl`, `extractions.parquet`, `miner_stats.json`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Meja F — `lab_balaghah_rhetoric` (`recipes/lab_balaghah_rhetoric.py`):**
+  - Hybrid 2-layer engine: (a) deterministic-phonological *saj'* density, *jinas tamm/naqis/qalb*, *tibaq (ijab/salb) & muqabalah* (classical Arabic antonym lexicon + semantic axis projection), and *matbu'* vs *masnu'* stylistic scores; (b) optional neural *majaz* stage (`enable_majaz_llm`) invoking `/tmp/venv_vllm` for *isti'arah*, *tasybih*, and *kinayah*.
+  - Exports `rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, 2-panel heatmap & *matbu'*/*masnu'* `preview_chart.png`, `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Contracts, HF Allowlist & Tests (`src/recipes/registry.ts`, `src/recipes/validator.ts`, `src/do/orchestrator.ts`, `tests/python/test_turats_vllm_balaghah.py`):**
+  - Registered both recipes, added strict validator rules, added both to `OPPORTUNISTIC_HF_TOKEN_RECIPES`, and added comprehensive Python unit tests covering classical Arabic *saj'*, *jinas*, *tibaq/muqabalah*, JSON schema validation, and mocked `uv_env` + `vllm_batch_worker` subprocess execution.
+
+---
+
 ## [1.6.0] — 2026-12-07 (Zone 3 Turats Meja E & Meja G: Diachronic Word Sense Induction & Nahwu UD Syntax Profiler)
 
 ### Added

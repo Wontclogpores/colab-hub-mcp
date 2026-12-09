@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~447 KiB raw / ~98 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 22/22 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**282 automated tests:** 129 Vitest + 153 Python `unittest` including Zone 3 Turats Batch A + Meja E/G, cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~457 KiB raw / ~100 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 24/24 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**293 automated tests:** 129 Vitest + 164 Python `unittest` including Zone 3 Turats Batch A + Meja E/F/G/K, isolated `/tmp/venv_vllm` structured JSON worker, cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
 
 ---
 
@@ -78,7 +78,7 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ## Capabilities: All 20 Live Recipes Across 4 Zones
 
-All **22 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 16 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **24 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 18 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -110,6 +110,8 @@ All **22 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `lab_turats_network` | `t4` (`l4`–`g4`) | Classical Arabic `PERSON`/`LOC`/isnad (`أنشدني`, `حدثني`, `أخبرني`, `قال`) network builder via CAMeLBERT NER + kunyah/nasab normalization + `networkx` (PageRank, Betweenness, communities) with `network.graphml`, `entities.parquet`, and `obsidian_entity_notes/` (`[[wikilinks]]`). |
 | | `lab_diachronic_lexicon` | `t4` (`l4`–`g4`) | **Meja E (Word Sense Induction & Semantic Drift):** Token-level `CAMeLBERT-CA` hidden states (last-4-layer mean), UMAP + HDBSCAN sense clustering, inter-group JSD & Cosine Drift (`century`/`book`/`region`), and *awwal isti'mal* `[ج / ص]` citations (`sense_clusters.parquet`, `drift_metrics.json`, RTL UMAP+JSD `preview_chart.png`, `report.pdf`). |
 | | `lab_nahwu_syntax_profiler` | `t4` (`l4`–`g4`) | **Meja G (Nahwu Syntax Profiler):** Batched VRAM-aware `Stanza` Arabic UD (`padt`) profiler for *Jumlah Fi'liyyah* vs *Ismiyyah* ratio, MDD & tree depth, UD relation distribution (`nsubj`/`obj`/`obl`/`advcl`/`acl`), *Taqdim wa Ta'khir*, and cited *Syart*/*Hal*/*Istithna* constructions (`syntax_profile.parquet`, `constructions.jsonl`, `syntax_summary.json`, `preview_chart.png`, `report.pdf`). |
+| | `lab_vllm_linguistic_miner` | `l4` (`l4`–`a100`) | **Meja K (vLLM Linguistic Miner):** Isolated `/tmp/venv_vllm` structured-JSON batch extractor for *'Ilal Nahwiyyah*, *Syawahid Syi'riyyah*, *Speech Acts* (*Khabar/Insya'*), or custom JSON schemas with VRAM-aware Qwen2.5 14B/32B AWQ selection and 50-page incremental Drive checkpoints (`extractions.jsonl`, `extractions.parquet`, `miner_stats.json`, `report.pdf`). |
+| | `lab_balaghah_rhetoric` | `l4` (`cpu`–`a100`) | **Meja F (Balaghah, Badi' & Majaz Lab):** Hybrid 2-layer engine — deterministic-phonological *Saj'* density, *Jinas Tamm/Naqis/Qalb*, *Tibaq/Muqabalah*, and *Matbu'* vs *Masnu'* index + optional `/tmp/venv_vllm` neural *Isti'arah*/*Tasybih*/*Kinayah* annotator (`rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, heatmap `preview_chart.png`, `report.pdf`). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

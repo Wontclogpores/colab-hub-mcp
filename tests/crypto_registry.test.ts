@@ -42,10 +42,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 22 recipes across 4 zones with all 22/22 recipes runnable", () => {
+  it("lists all 24 recipes across 4 zones with all 24/24 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(22);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(22);
+    expect(all.recipes).toHaveLength(24);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(24);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
@@ -54,6 +54,9 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("lab_diachronic_lexicon")?.runnable).toBe(true);
     expect(getRecipe("lab_diachronic_lexicon")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_nahwu_syntax_profiler")?.runnable).toBe(true);
+    expect(getRecipe("lab_vllm_linguistic_miner")?.runnable).toBe(true);
+    expect(getRecipe("lab_vllm_linguistic_miner")?.quick_runnable).toBe(false);
+    expect(getRecipe("lab_balaghah_rhetoric")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
     expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
@@ -84,7 +87,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(11);
+    expect(listCapabilities("turats").recipes.length).toBe(13);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 

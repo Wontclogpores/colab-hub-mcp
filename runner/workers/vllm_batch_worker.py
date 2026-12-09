@@ -1,0 +1,471 @@
+"""Isolated batch vLLM structured-JSON worker (/tmp/venv_vllm) for Turats Meja K & Meja F.
+
+Runs inside an isolated uv venv (`/tmp/venv_vllm`) created via `runner/uv_env.py` with
+`recipes/constraints/vllm.txt` so vLLM's torch/transformers pins never conflict with the
+main Colab runtime.
+
+Protocol:
+    python runner/workers/vllm_batch_worker.py <config.json>
+
+Emits newline-delimited `@@COLAB_HUB_EVENT {...}` messages on stdout for real-time
+progress heartbeats and incremental 50-page Drive checkpoint persistence by the parent recipe.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+CHECKPOINT_EVERY_PAGES = 50
+DEFAULT_L4_MODEL_ID = "Qwen/Qwen2.5-14B-Instruct-AWQ"
+DEFAULT_A100_MODEL_ID = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+DEFAULT_T4_MODEL_ID = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+
+VLLM_VENV_PACKAGES: Tuple[str, ...] = (
+    "vllm",
+    "pydantic",
+    "huggingface_hub",
+    "jsonschema",
+)
+
+
+def emit(obj: Dict[str, Any]) -> None:
+    """Emit a structured event line consumed by the parent recipe's heartbeat reader."""
+    print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def detect_gpu_vram_gb() -> float:
+    """Detect total GPU VRAM in GiB via torch.cuda or nvidia-smi fallback (returns 0.0 on CPU)."""
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            return round(float(props.total_memory) / (1024.0 ** 3), 2)
+    except Exception:
+        pass
+
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first_line = res.stdout.strip().splitlines()[0].strip()
+            mib = float(first_line)
+            if mib > 0:
+                return round(mib / 1024.0, 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def infer_quantization_from_model_id(model_id: str) -> Optional[str]:
+    """Infer vLLM quantization backend from Hugging Face model identifier."""
+    low = (model_id or "").lower()
+    if "awq" in low:
+        return "awq_marlin"
+    if "gptq" in low:
+        return "gptq_marlin"
+    if "fp8" in low:
+        return "fp8"
+    return None
+
+
+def select_vllm_model_profile(
+    vram_gb: float,
+    requested_model_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Select VRAM-appropriate model ID and vLLM engine settings.
+
+    Tier policy:
+    - A100 80GB (>= 70 GiB): Qwen2.5-32B-Instruct-AWQ, max_model_len=8192, bfloat16
+    - A100 40GB (>= 38 GiB): Qwen2.5-32B-Instruct-AWQ, max_model_len=4096, bfloat16
+    - L4 24GB   (>= 20 GiB): Qwen2.5-14B-Instruct-AWQ, max_model_len=4096, bfloat16
+    - T4 16GB   (>= 12 GiB): Qwen2.5-7B-Instruct-AWQ,  max_model_len=3072, float16 (Turing sm_75)
+    - Low/CPU   (< 12 GiB):  Qwen2.5-7B-Instruct-AWQ,  max_model_len=2048, float16
+    """
+    req = (requested_model_id or "").strip()
+    if vram_gb >= 70.0:
+        tier = "a100_80gb"
+        default_model = DEFAULT_A100_MODEL_ID
+        max_model_len = 8192
+        gpu_util = 0.90
+        dtype = "bfloat16"
+        max_num_seqs = 64
+    elif vram_gb >= 38.0:
+        tier = "a100_40gb"
+        default_model = DEFAULT_A100_MODEL_ID
+        max_model_len = 4096
+        gpu_util = 0.92
+        dtype = "bfloat16"
+        max_num_seqs = 32
+    elif vram_gb >= 20.0:
+        tier = "l4_24gb"
+        default_model = DEFAULT_L4_MODEL_ID
+        max_model_len = 4096
+        gpu_util = 0.90
+        dtype = "bfloat16"
+        max_num_seqs = 24
+    elif vram_gb >= 12.0:
+        tier = "t4_16gb"
+        default_model = DEFAULT_T4_MODEL_ID
+        max_model_len = 3072
+        gpu_util = 0.88
+        dtype = "half"
+        max_num_seqs = 12
+    else:
+        tier = "low_vram"
+        default_model = DEFAULT_T4_MODEL_ID
+        max_model_len = 2048
+        gpu_util = 0.85
+        dtype = "half"
+        max_num_seqs = 8
+
+    model_id = req or default_model
+    quantization = infer_quantization_from_model_id(model_id)
+    if tier == "t4_16gb" and quantization == "awq_marlin":
+        # Turing (sm_75) lacks Marlin kernels; fall back to standard awq kernel
+        quantization = "awq"
+
+    return {
+        "tier": tier,
+        "vram_gb": round(float(vram_gb), 2),
+        "model_id": model_id,
+        "quantization": quantization,
+        "dtype": dtype,
+        "max_model_len": max_model_len,
+        "gpu_memory_utilization": gpu_util,
+        "max_num_seqs": max_num_seqs,
+        "enforce_eager": tier in ("t4_16gb", "low_vram"),
+    }
+
+
+def build_chat_prompt(
+    system_prompt: str,
+    user_content: str,
+    tokenizer: Any = None,
+) -> str:
+    """Format system + user messages with tokenizer chat template when available."""
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            )
+        except Exception:
+            pass
+    return (
+        f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
+        f"<|im_start|>user\n{user_content}<|im_end|>\n"
+        f"<|im_start|>assistant\n"
+    )
+
+
+def _fallback_validate_schema(instance: Any, schema: Dict[str, Any], path: str = "$") -> Optional[str]:
+    """Lightweight recursive JSON Schema validator (type, required, enum, properties, items) when jsonschema is absent."""
+    expected_type = schema.get("type")
+    if expected_type == "object":
+        if not isinstance(instance, dict):
+            return f"{path}: expected object"
+        for req_key in schema.get("required") or []:
+            if req_key not in instance:
+                return f"{path}: missing required key '{req_key}'"
+        props = schema.get("properties") or {}
+        for k, subschema in props.items():
+            if k in instance and isinstance(subschema, dict):
+                err = _fallback_validate_schema(instance[k], subschema, f"{path}.{k}")
+                if err:
+                    return err
+    elif expected_type == "array":
+        if not isinstance(instance, list):
+            return f"{path}: expected array"
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(instance):
+                err = _fallback_validate_schema(item, item_schema, f"{path}[{idx}]")
+                if err:
+                    return err
+    elif expected_type == "string":
+        if not isinstance(instance, str):
+            return f"{path}: expected string"
+    elif expected_type == "boolean":
+        if not isinstance(instance, bool):
+            return f"{path}: expected boolean"
+    elif expected_type == "number":
+        if not isinstance(instance, (int, float)) or isinstance(instance, bool):
+            return f"{path}: expected number"
+
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list) and instance not in enum_vals:
+        return f"{path}: value {instance!r} not in enum {enum_vals}"
+    return None
+
+
+def parse_and_validate_json_output(
+    raw_text: str,
+    json_schema: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Extract JSON object from LLM response and optionally validate against JSON Schema."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None, "empty_output"
+
+    # Strip optional markdown code fences
+    fence_match = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", text)
+    candidate = fence_match.group(1) if fence_match else text
+    if not candidate.startswith("{"):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end > start:
+            candidate = candidate[start : end + 1]
+
+    try:
+        parsed = json.loads(candidate)
+    except Exception as exc:
+        return None, f"json_decode_error: {exc}"
+
+    if not isinstance(parsed, dict):
+        return None, f"expected_object_got_{type(parsed).__name__}"
+
+    if json_schema:
+        try:
+            import jsonschema  # type: ignore[import-not-found]
+
+            jsonschema.validate(instance=parsed, schema=json_schema)
+        except ImportError:
+            err = _fallback_validate_schema(parsed, json_schema)
+            if err:
+                return parsed, f"schema_validation_error: {err}"
+        except Exception as exc:
+            return parsed, f"schema_validation_error: {str(exc)[:240]}"
+
+    return parsed, None
+
+
+def _build_sampling_params(
+    json_schema: Optional[Dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+) -> Any:
+    """Build vLLM SamplingParams with guided/structured JSON decoding across vLLM 0.6–0.10."""
+    from vllm import SamplingParams  # type: ignore[import-not-found]
+
+    kwargs: Dict[str, Any] = {
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+    }
+    if json_schema:
+        try:
+            from vllm.sampling_params import GuidedDecodingParams  # type: ignore[import-not-found]
+
+            kwargs["guided_decoding"] = GuidedDecodingParams(json=json_schema)
+        except Exception:
+            try:
+                from vllm.sampling_params import StructuredOutputsParams  # type: ignore[import-not-found]
+
+                kwargs["structured_outputs"] = StructuredOutputsParams(json=json_schema)
+            except Exception:
+                # Fallback: rely on prompt + post-parse validation
+                pass
+    return SamplingParams(**kwargs)
+
+
+def load_completed_page_ids(output_jsonl: Path) -> set[str]:
+    """Read already-processed page_ids from an existing JSONL checkpoint file."""
+    done: set[str] = set()
+    if not output_jsonl.exists():
+        return done
+    with output_jsonl.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                pid = obj.get("page_id")
+                if pid is not None:
+                    done.add(str(pid))
+            except Exception:
+                continue
+    return done
+
+
+def _chunk_sequence(items: Sequence[Dict[str, Any]], chunk_size: int) -> List[List[Dict[str, Any]]]:
+    step = max(1, int(chunk_size))
+    return [list(items[i : i + step]) for i in range(0, len(items), step)]
+
+
+def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute vLLM guided-JSON batch inference with incremental 50-page checkpoints."""
+    pages_path = Path(cfg["pages_path"])
+    output_jsonl = Path(cfg["output_jsonl"])
+    checkpoint_state_path = Path(cfg.get("checkpoint_state_path") or (output_jsonl.parent / "vllm_checkpoint.json"))
+    output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+    pages: List[Dict[str, Any]] = json.loads(pages_path.read_text(encoding="utf-8"))
+    json_schema: Optional[Dict[str, Any]] = cfg.get("json_schema")
+    system_prompt: str = str(cfg.get("system_prompt") or "You are an expert Classical Arabic scholar. Return valid JSON.")
+    user_prompt_template: str = str(cfg.get("user_prompt_template") or "{text}")
+    checkpoint_every: int = max(1, int(cfg.get("checkpoint_every") or CHECKPOINT_EVERY_PAGES))
+    temperature: float = float(cfg.get("temperature", 0.0))
+    max_tokens: int = max(64, int(cfg.get("max_tokens", 1024)))
+    requested_model_id: Optional[str] = cfg.get("model_id")
+
+    vram_gb = float(cfg["vram_gb_override"]) if cfg.get("vram_gb_override") is not None else detect_gpu_vram_gb()
+    profile = select_vllm_model_profile(vram_gb=vram_gb, requested_model_id=requested_model_id)
+
+    completed_ids = load_completed_page_ids(output_jsonl)
+    pending_pages = [p for p in pages if str(p.get("page_id", "")) not in completed_ids]
+
+    emit(
+        {
+            "type": "init",
+            "profile": profile,
+            "total_pages": len(pages),
+            "already_completed": len(completed_ids),
+            "pending_pages": len(pending_pages),
+            "checkpoint_every": checkpoint_every,
+        }
+    )
+
+    if not pending_pages:
+        summary = {
+            "status": "completed",
+            "profile": profile,
+            "total_pages": len(pages),
+            "processed_now": 0,
+            "valid_json_count": len(completed_ids),
+            "invalid_json_count": 0,
+        }
+        checkpoint_state_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        emit({"type": "done", **summary})
+        return summary
+
+    if cfg.get("hf_home"):
+        os.environ["HF_HOME"] = str(cfg["hf_home"])
+    if cfg.get("hf_token"):
+        os.environ["HF_TOKEN"] = str(cfg["hf_token"])
+
+    from vllm import LLM  # type: ignore[import-not-found]
+
+    llm_kwargs: Dict[str, Any] = {
+        "model": profile["model_id"],
+        "dtype": profile["dtype"],
+        "max_model_len": profile["max_model_len"],
+        "gpu_memory_utilization": profile["gpu_memory_utilization"],
+        "max_num_seqs": profile["max_num_seqs"],
+        "trust_remote_code": True,
+        "enforce_eager": profile["enforce_eager"],
+    }
+    if profile["quantization"]:
+        llm_kwargs["quantization"] = profile["quantization"]
+
+    emit({"type": "loading_model", "model_id": profile["model_id"], "tier": profile["tier"], "vram_gb": profile["vram_gb"]})
+    llm = LLM(**llm_kwargs)
+    tokenizer = llm.get_tokenizer() if hasattr(llm, "get_tokenizer") else None
+    sampling_params = _build_sampling_params(json_schema=json_schema, temperature=temperature, max_tokens=max_tokens)
+
+    total_pages = len(pages)
+    processed_now = 0
+    valid_json_count = 0
+    invalid_json_count = 0
+
+    chunks = _chunk_sequence(pending_pages, checkpoint_every)
+    for chunk_idx, chunk in enumerate(chunks, start=1):
+        prompts = []
+        for page in chunk:
+            user_msg = user_prompt_template.format(
+                text=str(page.get("text") or ""),
+                book_title=str(page.get("book_title") or ""),
+                author=str(page.get("author") or ""),
+                citation=str(page.get("citation") or ""),
+                page_id=str(page.get("page_id") or ""),
+            )
+            prompts.append(build_chat_prompt(system_prompt, user_msg, tokenizer=tokenizer))
+
+        outputs = llm.generate(prompts, sampling_params)
+
+        with output_jsonl.open("a", encoding="utf-8") as fh:
+            for page, out in zip(chunk, outputs):
+                raw_text = ""
+                if getattr(out, "outputs", None):
+                    raw_text = str(out.outputs[0].text or "")
+                parsed, err = parse_and_validate_json_output(raw_text, json_schema=json_schema)
+                if err is None:
+                    valid_json_count += 1
+                else:
+                    invalid_json_count += 1
+
+                record = {
+                    "page_id": str(page.get("page_id") or ""),
+                    "book_title": str(page.get("book_title") or ""),
+                    "author": str(page.get("author") or ""),
+                    "century_h": page.get("century_h"),
+                    "chapter": str(page.get("chapter") or ""),
+                    "citation": str(page.get("citation") or ""),
+                    "source_file": str(page.get("source_file") or ""),
+                    "parsed": parsed,
+                    "schema_error": err,
+                    "raw_response": raw_text if err is not None else "",
+                }
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                processed_now += 1
+            fh.flush()
+
+        completed_total = len(completed_ids) + processed_now
+        ckpt_state = {
+            "completed_pages": completed_total,
+            "total_pages": total_pages,
+            "chunk_index": chunk_idx,
+            "total_chunks": len(chunks),
+            "valid_json_count": valid_json_count,
+            "invalid_json_count": invalid_json_count,
+            "model_id": profile["model_id"],
+            "tier": profile["tier"],
+        }
+        checkpoint_state_path.write_text(json.dumps(ckpt_state, ensure_ascii=False, indent=2), encoding="utf-8")
+        emit(
+            {
+                "type": "checkpoint",
+                **ckpt_state,
+                "output_jsonl": str(output_jsonl),
+            }
+        )
+
+    summary = {
+        "status": "completed",
+        "profile": profile,
+        "total_pages": total_pages,
+        "processed_now": processed_now,
+        "valid_json_count": valid_json_count,
+        "invalid_json_count": invalid_json_count,
+    }
+    emit({"type": "done", **summary})
+    return summary
+
+
+def main(cfg_path: str) -> None:
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    run_batch_inference(cfg)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: vllm_batch_worker.py <config.json>")
+    main(sys.argv[1])

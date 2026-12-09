@@ -509,6 +509,61 @@ export const RECIPES: readonly RecipeDefinition[] = [
     ],
     requires_hf_token_when: "needs_hf_token === true",
   },
+  {
+    name: "lab_vllm_linguistic_miner",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "l4",
+    recommended_profiles: ["l4", "l4_highmem", "g4", "a100", "a100_highmem"],
+    description:
+      "Meja K (Ekstraktor 'Ilal, Syawahid & Anotator Massal): Isolated /tmp/venv_vllm structured-JSON batch miner with VRAM-aware Qwen2.5 14B/32B AWQ selection and 50-page incremental Drive checkpoints.",
+    params_schema: {
+      task_preset: "'ilal_nahwiyyah' | 'syawahid_syiriyyah' | 'speech_acts' | 'custom_schema' (default 'ilal_nahwiyyah')",
+      model_id: "string (optional HF model ID; auto-defaults to 'Qwen/Qwen2.5-14B-Instruct-AWQ' on L4 or 'Qwen/Qwen2.5-32B-Instruct-AWQ' on A100)",
+      custom_json_schema: "object (required when task_preset === 'custom_schema'; valid JSON Schema with type='object' and properties)",
+      custom_instruction: "string (optional extra scholarly instruction for the system prompt)",
+      max_pages: "number (1-50000, default 500)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "extractions.jsonl",
+      "extractions.parquet",
+      "miner_stats.json",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
+  {
+    name: "lab_balaghah_rhetoric",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    default_gpu_profile: "l4",
+    recommended_profiles: ["cpu", "t4", "l4", "l4_highmem", "g4", "a100", "a100_highmem"],
+    description:
+      "Meja F (Laboratorium Balaghah, Badi' & Deteksi Majaz): Hybrid 2-layer engine — deterministic-phonological Saj', Jinas Tamm/Naqis, Tibaq/Muqabalah & Matbu'/Masnu' index + optional vLLM neural Isti'arah/Tasybih/Kinayah annotator.",
+    params_schema: {
+      enable_majaz_llm: "boolean (default true on L4/A100 VRAM >= 20GB, false on CPU/T4)",
+      model_id: "string (optional HF model ID for neural Majaz stage; auto-selected by VRAM)",
+      group_by: "'chapter' | 'book' | 'author' | 'century' (default 'chapter')",
+      max_pages: "number (1-50000, default 500)",
+      min_saj_run: "number (2-20, default 2, minimum rhyming fawashil chain for Saj')",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "rhetoric_profile.parquet",
+      "rhetoric_examples.jsonl",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 4: AI Training & Open Experimentation
   {
@@ -523,7 +578,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree, pre-warms core .tar.zst caches, and optionally fetches OpenITI metadata.",
     params_schema: {
-      warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'qwen25_vl_4bit', 'qwen25_omni_7b'])",
+      warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
       fetch_openiti_meta: "boolean (default false)",
     },
     outputs: ["bootstrap_report.json", "SUMMARY_FOR_GEMINI.md"],

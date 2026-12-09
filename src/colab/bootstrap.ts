@@ -150,6 +150,16 @@ export function buildBootstrapPython(
     }
   }
 
+  if (
+    safeRecipe === "lab_vllm_linguistic_miner" ||
+    safeRecipe === "lab_balaghah_rhetoric" ||
+    safeRecipe === "bootstrap_hub"
+  ) {
+    lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
+    lines.push("_dl('runner/workers/vllm_batch_worker.py', '/tmp/colab_hub/runner/workers/vllm_batch_worker.py')");
+    lines.push("_dl('recipes/constraints/vllm.txt', '/tmp/colab_hub/recipes/constraints/vllm.txt', optional=True)");
+  }
+
   if (hasGh) {
     lines.push("del _gh_tok");
   }
