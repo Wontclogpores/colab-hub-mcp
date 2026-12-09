@@ -843,6 +843,139 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "lab_vllm_linguistic_miner") {
+      const validPresets = ["ilal_nahwiyyah", "syawahid_syiriyyah", "speech_acts", "custom_schema"];
+      const preset = params.task_preset === undefined || params.task_preset === null
+        ? "ilal_nahwiyyah"
+        : String(params.task_preset).trim().toLowerCase();
+      if (!validPresets.includes(preset)) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: task_preset lab_vllm_linguistic_miner tidak valid ('${String(params.task_preset)}'). Pilihan: ${validPresets.join(", ")}.`,
+        };
+      }
+      if (preset === "custom_schema") {
+        const schema = params.custom_json_schema as Record<string, unknown> | undefined;
+        if (
+          !schema ||
+          typeof schema !== "object" ||
+          Array.isArray(schema) ||
+          schema.type !== "object" ||
+          !schema.properties ||
+          typeof schema.properties !== "object" ||
+          Array.isArray(schema.properties) ||
+          Object.keys(schema.properties as Record<string, unknown>).length === 0
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: task_preset 'custom_schema' memerlukan custom_json_schema berupa JSON Schema object dengan type='object' dan properties non-kosong.`,
+          };
+        }
+      } else if (params.custom_json_schema !== undefined && params.custom_json_schema !== null) {
+        if (typeof params.custom_json_schema !== "object" || Array.isArray(params.custom_json_schema)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: custom_json_schema harus berupa JSON object.`,
+          };
+        }
+      }
+      if (params.model_id !== undefined && params.model_id !== null) {
+        if (typeof params.model_id !== "string" || !params.model_id.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: model_id harus berupa string non-kosong.`,
+          };
+        }
+      }
+      if (params.custom_instruction !== undefined && params.custom_instruction !== null) {
+        if (typeof params.custom_instruction !== "string") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: custom_instruction harus berupa string.`,
+          };
+        }
+      }
+      if (params.max_pages !== undefined && params.max_pages !== null) {
+        if (
+          typeof params.max_pages !== "number" ||
+          !Number.isInteger(params.max_pages) ||
+          params.max_pages < 1 ||
+          params.max_pages > 50_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_pages harus bilangan bulat antara 1 dan 50000.`,
+          };
+        }
+      }
+    }
+
+    if (recipeName === "lab_balaghah_rhetoric") {
+      if (
+        params.enable_majaz_llm !== undefined &&
+        params.enable_majaz_llm !== null &&
+        typeof params.enable_majaz_llm !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: enable_majaz_llm harus berupa boolean.`,
+        };
+      }
+      if (params.model_id !== undefined && params.model_id !== null) {
+        if (typeof params.model_id !== "string" || !params.model_id.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: model_id harus berupa string non-kosong.`,
+          };
+        }
+      }
+      if (params.group_by !== undefined && params.group_by !== null) {
+        if (!["chapter", "book", "author", "century"].includes(String(params.group_by))) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: group_by lab_balaghah_rhetoric tidak valid ('${String(params.group_by)}'). Pilihan: chapter, book, author, century.`,
+          };
+        }
+      }
+      if (params.max_pages !== undefined && params.max_pages !== null) {
+        if (
+          typeof params.max_pages !== "number" ||
+          !Number.isInteger(params.max_pages) ||
+          params.max_pages < 1 ||
+          params.max_pages > 50_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_pages harus bilangan bulat antara 1 dan 50000.`,
+          };
+        }
+      }
+      if (params.min_saj_run !== undefined && params.min_saj_run !== null) {
+        if (
+          typeof params.min_saj_run !== "number" ||
+          !Number.isInteger(params.min_saj_run) ||
+          params.min_saj_run < 2 ||
+          params.min_saj_run > 20
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: min_saj_run harus bilangan bulat antara 2 dan 20.`,
+          };
+        }
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );

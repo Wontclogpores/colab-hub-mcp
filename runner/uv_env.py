@@ -109,3 +109,80 @@ def ensure_recipe_venv(
             raise RuntimeError(f"uv pip install gagal (exit {res.returncode}): {detail}")
 
     return python_bin
+
+
+VLLM_DEFAULT_PACKAGES: List[str] = [
+    "vllm",
+    "pydantic",
+    "huggingface_hub",
+    "jsonschema",
+]
+
+
+def resolve_constraints_path(filename: str) -> Optional[Path]:
+    """Locate a constraints file in Colab (/tmp/colab_hub/recipes/constraints/) or local repo."""
+    candidates = [
+        Path("/tmp/colab_hub/recipes/constraints") / filename,
+        Path(__file__).resolve().parents[1] / "recipes" / "constraints" / filename,
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
+def resolve_worker_script_path(filename: str) -> Path:
+    """Locate an isolated worker script in Colab (/tmp/colab_hub/runner/workers/) or local repo."""
+    candidates = [
+        Path("/tmp/colab_hub/runner/workers") / filename,
+        Path(__file__).resolve().parents[1] / "runner" / "workers" / filename,
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    raise FileNotFoundError(
+        f"Worker script '{filename}' tidak ditemukan di {[str(p) for p in candidates]}."
+    )
+
+
+def ensure_vllm_venv(
+    packages: Optional[List[str]] = None,
+    constraints_path: Optional[Path] = None,
+    drive_io: object = None,
+    venv_root: Path = Path("/tmp"),
+    venv_name: str = "venv_vllm",
+    bundle_name: str = "vllm_env",
+) -> Path:
+    """Ensure isolated /tmp/venv_vllm exists, restoring/uploading Drive .tar.zst cache when available."""
+    venv_dir = venv_root / venv_name
+    python_bin = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    has_sync = drive_io is not None and hasattr(drive_io, "sync_cache_bundle")
+    has_upload = drive_io is not None and hasattr(drive_io, "upload_cache_bundle_atomic")
+
+    if not python_bin.exists() and has_sync:
+        try:
+            restored = bool(drive_io.sync_cache_bundle(bundle_name, venv_dir))  # type: ignore[attr-defined]
+            if restored and python_bin.exists():
+                return python_bin
+        except Exception:
+            pass
+
+    existed_before = python_bin.exists()
+    resolved_constraints = constraints_path or resolve_constraints_path("vllm.txt")
+    pkgs = list(packages) if packages is not None else list(VLLM_DEFAULT_PACKAGES)
+    py_path = ensure_recipe_venv(
+        venv_name,
+        packages=pkgs,
+        constraints_path=resolved_constraints,
+        system_site_packages=False,
+        venv_root=venv_root,
+    )
+
+    if not existed_before and has_upload:
+        try:
+            drive_io.upload_cache_bundle_atomic(bundle_name, venv_dir)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    return py_path

@@ -121,6 +121,8 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   lab_turats_network: "🕸️ Jejaring Tokoh",
   lab_diachronic_lexicon: "🧭 Geser Makna Arab",
   lab_nahwu_syntax_profiler: "📐 Profil Nahwu UD",
+  lab_balaghah_rhetoric: "🎨 Lab Balaghah Arab",
+  lab_vllm_linguistic_miner: "⛏️ Tambang 'Ilal vLLM",
 };
 
 export function quickRunTaskLabel(recipe: string): string {
@@ -618,7 +620,9 @@ async function renderTuratsLabPanel(
     "lab_acoustic_phonetics",
     "lab_arudh_stylometry",
     "lab_diachronic_lexicon",
+    "lab_balaghah_rhetoric",
     "lab_nahwu_syntax_profiler",
+    "lab_vllm_linguistic_miner",
     "lab_text_alignment",
     "lab_turats_network",
   ];
@@ -627,7 +631,9 @@ async function renderTuratsLabPanel(
     lab_acoustic_phonetics: "Meja B",
     lab_arudh_stylometry: "Meja C",
     lab_diachronic_lexicon: "Meja E",
+    lab_balaghah_rhetoric: "Meja F",
     lab_nahwu_syntax_profiler: "Meja G",
+    lab_vllm_linguistic_miner: "Meja K",
   };
   const renderLine = (r: (typeof turatsRecipes)[number]): string => {
     const label = quickRunTaskLabel(r.name);

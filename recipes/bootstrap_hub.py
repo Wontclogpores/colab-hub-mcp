@@ -51,6 +51,12 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "repo_id": "Qwen/Qwen2.5-Omni-7B",
         "packages": ["huggingface_hub"],
     },
+    "vllm_env": {
+        "bundle": "vllm_env",
+        "kind": "uv_venv",
+        "constraints": "vllm.txt",
+        "packages": ["vllm", "pydantic", "huggingface_hub", "jsonschema"],
+    },
 }
 
 
@@ -125,6 +131,31 @@ def _warm_surya_models(
     subprocess.run([str(py_bin), "-c", script], env=env, check=True)
 
 
+def _warm_uv_venv(
+    cache_name: str,
+    spec: Dict[str, Any],
+    target_dir: Path,
+) -> None:
+    """Build an isolated uv venv inside target_dir for atomic .tar.zst caching (e.g. vllm_env -> /tmp/venv_vllm)."""
+    constraints_name = str(spec.get("constraints") or "")
+    constraints: Path | None = None
+    if constraints_name:
+        for cand in (
+            Path("/tmp/colab_hub/recipes/constraints") / constraints_name,
+            Path(__file__).resolve().parent / "constraints" / constraints_name,
+        ):
+            if cand.exists():
+                constraints = cand
+                break
+    ensure_recipe_venv(
+        target_dir.name,
+        packages=list(spec.get("packages") or []),
+        constraints_path=constraints,
+        system_site_packages=False,
+        venv_root=target_dir.parent,
+    )
+
+
 def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     """Warm a single named cache into local cache_dir and upload atomic .tar.zst bundle to Drive when supported."""
     key = name.strip().lower()
@@ -150,6 +181,8 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
     if spec.get("kind") == "surya_datalab":
         _warm_surya_models(key, sub, hf_token=hf_token)
+    elif spec.get("kind") == "uv_venv":
+        _warm_uv_venv(key, spec, sub)
     else:
         repo_ids = list(spec.get("repo_ids") or ([spec["repo_id"]] if spec.get("repo_id") else []))
         _warm_hf_repos(key, repo_ids, sub, hf_token=hf_token)
