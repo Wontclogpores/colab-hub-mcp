@@ -101,7 +101,7 @@ All **28 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Multi-source Obsidian Vault builder with Arabic Maqamah/chapter heading detection + sentence snapping, book-wise mean-centered cross-book themes (`min_cluster_size >= 2`), Arabic c-TF-IDF theme naming, GPU `BAAI/bge-m3` `[[wikilinks]]`, medoid JSON Canvas (`00_Peta_Visual.canvas`), `unicode-bidi: plaintext` RTL CSS, Cross-Book Link Matrix chart, optional `.zip`, and safe non-destructive `update` snapshots. |
-| **Zone 3: Arabic Lab Benches** | `merge_corpora` | `cpu` (any GPU incl. `l4`) | Fan-in merger for multiple Shamela/OpenITI/corpus folders (`drive_input` + `drive_inputs` via `$STAGE_N` / `$JOB:<id>`): deterministically deduplicates `(book_id, page_id)` preserving order and exports `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, and `SUMMARY_FOR_GEMINI.md`. |
+| **Zone 3: Arabic Lab Benches** | `merge_corpora` | `cpu` (any GPU incl. `l4`) | Fan-in merger for multiple Shamela/OpenITI/corpus folders and standalone `.md`/`.txt` files (`drive_input` + deduplicated `drive_inputs` via `$STAGE_N` / `$JOB:<id>`): skips `partial_*.jsonl` alongside `corpus.jsonl`, preserves `author`/`death_ah`/`century_h`, warns on 0-record sources (`strict_sources`), respects explicit `cpu` profile, deterministically deduplicates `(book_id, page_id)`, and exports `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, and `SUMMARY_FOR_GEMINI.md`. |
 | | `lab_morphology_semantics` | `t4` / `l4` | **Bench A (Sharf & Nahwu):** Subprocess-isolated `CAMeL Tools` (`CAMeLBERT-CA` GPU-logged / `MLE`) with automatic root canonicalization (`بيان` → `بين`/`ب.ي.ن`), stopword/function-POS root filtering, book metadata propagation, + `bge-m3` + `FAISS` diachronic semantic shift (2H–9H) + optional `Stanza` UD parsing. |
 | | `lab_acoustic_phonetics` | `t4` | **Bench B ('Ilm al-Ashwat):** `Parselmouth` (Praat), `Librosa`, and `Wav2Vec2-XLSR-Arabic` extracting $F_0$, $F_1$–$F_3$ formants, *mad/harakah* ms, VOT, `.TextGrid`, and 3-panel spectrograms. |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Bench C ('Arudh & Forensics):** Deterministic 16-*bahr* Khalil-bin-Ahmad scansion engine (*majzu'*/*masytur* templates, *qasidah* voting, proclitic+`ال`/alif-mahdzufah/anti-`000` *kitabah 'arudhiyyah*, vocalized *rawi*, `غير محدد` threshold, OCR sanitizer, Poetry Gate, & HarfBuzz PDF) + optional `ByT5` + *huruf ma'ani* Burrows' Delta (`N=2` scope & PCA skip notes, single-doc fallback). |
@@ -166,11 +166,11 @@ sequenceDiagram
 **Prerequisites:** Node.js `>= 22.13.0` (built-in `node:sqlite`), Python `>= 3.11`, Cloudflare Free Plan account, Google account with Colab Pro + Drive, and a Telegram Bot.
 
 ```bash
-# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 124 Vitest tests + offline Wrangler bundle check)
+# 1. Install dependencies & run the full TypeScript quality gate (typecheck + 150 Vitest tests + offline Wrangler bundle check)
 npm ci
 npm run check
 
-# 2. Run the Python runner, all 20 recipe tests, Turats Batch A, merge_corpora, Shamela MCP contracts, and Batch A/B stress suite (147 tests)
+# 2. Run the Python runner, shared corpus/plot utilities, all recipe tests, Turats labs, merge_corpora, Shamela MCP contracts, and stress suite (254 tests)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy to Cloudflare Workers (see docs/SETUP.md for OAuth & Wrangler secrets)

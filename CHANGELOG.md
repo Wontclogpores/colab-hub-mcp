@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.2] — 2026-12-13 (Shared Infrastructure Hardening: `merge_corpora`, Corpus Preprocessing, RTL Plotting & Runtime Bottlenecks)
+
+### Added
+- **Shared Corpus Preprocessing & Sampling (`runner/corpus_utils.py`, `runner/corpus_loader.py`):**
+  - `clean_shamela_text(text)` strips Arabic-Indic footnote digits attached to Arabic letters/harakat (`(?<=[\u0600-\u065F\u066A-\u06FF])[\u0660-\u0669]+`) without corrupting standalone multi-digit Arabic numbers (e.g. `٥١٦`), and normalizes whitespace/zero-width artifacts.
+  - `filter_frontmatter_pages()` and `load_corpus_records(..., skip_frontmatter=True)` filter leading modern editor paratext (`مقدمة المحقق`, `مقدمة عامة`, `تصدير`, `ترجمة المؤلف`, etc.) per book with an all-frontmatter safety guard.
+  - `stratified_sample_pages(records, max_pages, group_key="book_id")` performs deterministic round-robin stratified sampling across books so later books are never truncated to 0 pages.
+  - `find_local_hf_model_cache()` detects populated local HuggingFace/SentenceTransformer model directories before pulling `.tar.zst` bundles from Google Drive.
+- **Centralized Arabic RTL Plotting (`runner/plot_utils.py`):**
+  - `ar(text, max_len=None)` truncates logical text first (with `...`) before applying `arabic_reshaper.reshape()` and `bidi.algorithm.get_display()`.
+  - `configure_arabic_matplotlib()` configures local `Amiri` with `DejaVu Sans` fallback (`rcParams['font.sans-serif'] = ['Amiri', 'DejaVu Sans']`) without external webfont downloads.
+  - `log_plot_failure()` and `save_figure_safely()` log full tracebacks to `stderr`/`report_progress` and never emit silent 1x1 placeholder PNGs.
+
+### Fixed
+- **Fan-In `merge_corpora` & Drive Input Deduplication (`recipes/merge_corpora.py`, `runner/drive_io.py`, `runner/colab_runner.py`, `src/do/pipeline.ts`, `src/do/orchestrator.ts`, `src/recipes/registry.ts`):**
+  - Added `ingest_markdown_or_text_file()` adapter for standalone `.md`/`.txt`/`.markdown`/`.ara1` files in `drive_inputs` (splitting by page markers, Markdown headings, or paragraphs with `book_id` from frontmatter/filename).
+  - Tracked per-source record counts via `.drive_sources.json` and `source_XX/`: logs explicit warnings in `SUMMARY_FOR_GEMINI.md` and `index_manifest.json` when any source yields 0 records, and raises `ValueError` when `strict_sources: true` (or total records == 0).
+  - Preserved `author`, `death_ah`, and `century_h` across sidecar manifests and duplicate records without overwriting valid metadata with `null` or `""`.
+  - Ignored `partial_*.jsonl` in directories that already contain `corpus.jsonl`, and deduplicated `[drive_input, *drive_inputs]` across TypeScript and Python before downloading.
+- **Explicit `cpu` Profile Respect (`src/do/runtime_pool.ts`):**
+  - Prevented jobs with `_explicit_gpu_profile: true` and `gpu_profile: "cpu"`/`"cpu_highram"` from being diverted onto locked or standalone unlocked GPU runtimes unless `only_existing_locked: true` or sharing an unlocked GPU with a waiting downstream GPU stage.
+- **Runtime Bottlenecks & Bootstrap (`recipes/lab_text_alignment.py`, `recipes/lab_diachronic_lexicon.py`, `runner/reporting.py`, `src/colab/bootstrap.ts`):**
+  - `lab_text_alignment.py` checks `find_local_hf_model_cache()` before downloading `lab_meja_a_hf.tar.zst` from Drive and removes the 1x1 PNG placeholder fallback.
+  - `reporting.py` disables external webfont downloads by default (`allow_download=False`), enforces a 60-second timeout on `render_report_pdf(..., timeout_sec=60.0)`, and `lab_diachronic_lexicon.py` logs `chart_savefig` and `pdf_render` timings separately.
+  - Added `runner/corpus_utils.py` and `runner/plot_utils.py` to `src/colab/bootstrap.ts`.
+- **Tests:** Added `tests/python/test_shared_infra_fixes.py` and updated `tests/persistent_runtime.test.ts`, `tests/colab_bootstrap.test.ts`, and `tests/python/test_turats_batch_a.py` (254 Python `unittest` + 150 Vitest passing).
+
+---
+
 ## [1.13.1] — 2026-12-13 (Fix `custom_script` `/tmp/job_input/` & `/tmp/job_output/` Path Contract)
 
 ### Fixed

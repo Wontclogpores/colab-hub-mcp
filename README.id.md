@@ -84,7 +84,7 @@ Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Gabung banyak sumber (OCR PDF, Shamela, OpenITI, Markdown) jadi 1 Vault Obsidian siap pakai dengan peta makna GPU (`BAAI/bge-m3`), tautan lintas-buku `[[wikilink]]`, `02_Peta_Tema/`, JSON Canvas (`00_Peta_Visual.canvas`), pengaturan Arab RTL `.obsidian/`, arsip `.zip`, dan mode `update` snapshot aman tanpa menyentuh catatan pribadi. |
-| **Zona 3: 3 Meja Lab Arab & Korpus** | `merge_corpora` | `cpu` (semua GPU incl. `l4`) | Penggabung fan-in banyak folder korpus (`drive_input` + `drive_inputs` via `$STAGE_N` / `$JOB:<id>`): deduplikasi deterministik `(book_id, page_id)`, ekspor `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, dan `SUMMARY_FOR_GEMINI.md`. |
+| **Zona 3: 3 Meja Lab Arab & Korpus** | `merge_corpora` | `cpu` (semua GPU incl. `l4`) | Penggabung fan-in banyak folder korpus & file `.md`/`.txt` tunggal (`drive_input` + `drive_inputs` ter-deduplikasi via `$STAGE_N` / `$JOB:<id>`): abaikan `partial_*.jsonl` saat `corpus.jsonl` ada, lestarikan `author`/`death_ah`/`century_h`, warning/strict untuk sumber 0-record (`strict_sources`), hormati `cpu` eksplisit, deduplikasi `(book_id, page_id)`, ekspor `corpus.jsonl`, `corpus.parquet`, `book_<id>.md` (`[ج X / ص Y]`), `index_manifest.json`, dan `SUMMARY_FOR_GEMINI.md`. |
 | | `lab_morphology_semantics` | `t4` / `l4` | **Meja A:** `CAMeL Tools` (`CAMeLBERT-CA` / `MLE`) + `bge-m3` + `FAISS` (evolusi semantik 2H–9H, isolasi subprocess VRAM) + opsional `Stanza`. |
 | | `lab_acoustic_phonetics` | `t4` | **Meja B:** `Parselmouth` (Praat), `Librosa`, `Wav2Vec2-XLSR-Arabic` ($F_0$, $F_1$–$F_3$, mad/harakah ms, VOT, `.TextGrid`, spektrogram). |
 | | `lab_arudh_stylometry` | `cpu` (`t4`–`l4`) | **Meja C:** Mesin `'Arudh` 16 *bahr* deterministik dengan sanitizer OCR/Markdown, Poetry Gate (`input_mode`), kalibrasi `confidence`, & PDF Arab HarfBuzz (`fpdf2`) + opsional `ByT5` (`drive:<model>` atau HF) + stilometri Burrows' Delta *huruf ma'ani* (termasuk profil univariat & *rolling Delta* otomatis untuk dokumen tunggal). |
@@ -123,11 +123,11 @@ Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/re
 ## Quickstart & Verifikasi Lokal
 
 ```bash
-# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 127 test Vitest + dry-run)
+# 1. Pasang dependensi & jalankan seluruh quality gate TypeScript (typecheck + 150 test Vitest + dry-run)
 npm ci
 npm run check
 
-# 2. Jalankan pengujian Python (147 test: runner + reporting + 20 recipe + Turats Batch A + merge_corpora + checkpoint/yield + kontrak Shamela MCP + Obsidian Vault Builder + stress test Batch A/B)
+# 2. Jalankan pengujian Python (254 test: runner + corpus/plot utils + reporting + semua recipe Turats + merge_corpora + checkpoint/yield + kontrak Shamela MCP + Obsidian + stress test)
 python -m unittest discover -s tests/python -v
 
 # 3. Deploy ke Cloudflare Workers (detail lengkap di docs/SETUP.md)

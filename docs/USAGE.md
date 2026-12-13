@@ -37,7 +37,7 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
 - **Ekstrak korpus raksasa OpenITI / Dump Drive tanpa membebani server Shamela:**
   > "Jalankan `shamela_bulk_export` dengan `source: 'openiti'` membaca folder `corpora/openiti_nahwu` dan ekspor ke `jsonl` + vault Obsidian."
 - **Fan-In & Penggabungan Banyak Korpus (`merge_corpora` + `drive_inputs`):**
-  > "Gabungkan hasil dari beberapa tahap (`drive_inputs: ['$STAGE_0', '$STAGE_1']`) atau lintas pipeline (`$JOB:<job_id>`) memakai `merge_corpora` agar terdeduplikasi deterministik berdasarkan `(book_id, page_id)` dan menghasilkan `corpus.jsonl`, `corpus.parquet`, `book_<id>.md`, dan `index_manifest.json`."
+  > "Gabungkan hasil dari beberapa tahap (`drive_inputs: ['$STAGE_0', '$STAGE_1']`), lintas pipeline (`$JOB:<job_id>`), atau file `.md`/`.txt` terpisah memakai `merge_corpora` (otomatis menduplikasi-bersih Drive ID, melestarikan `author`/`death_ah`/`century_h`, mencatat warning jika ada sumber 0-record atau gagal dengan `strict_sources: true`, serta menghormati `gpu_profile: 'cpu'` eksplisit) untuk menghasilkan `corpus.jsonl`, `corpus.parquet`, `book_<id>.md`, dan `index_manifest.json`."
 - **Cross-Pipeline Chaining & Fast Inspection (`depends_on_job_id`, `read_drive_artifact`, `run_quick_cell`):**
   > "Submit pipeline lanjutan dengan `depends_on_job_id: 'job_parent_123'`, lalu baca artifak JSON secara bertahap lewat `read_drive_artifact` (Range header) atau jalankan inspeksi Python cepat pada GPU idle lewat `run_quick_cell`."
 
