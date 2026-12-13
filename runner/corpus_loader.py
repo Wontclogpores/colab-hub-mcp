@@ -38,6 +38,7 @@ ANALYTIC_PARQUET_EXCLUSIONS = frozenset(
         "extractions.parquet",
         "cognate_matrix.parquet",
         "ishtiqaaq_stats.parquet",
+        "collation_table.parquet",
     }
 )
 
@@ -46,6 +47,7 @@ ANALYTIC_JSONL_EXCLUSIONS = frozenset(
         "constructions.jsonl",
         "syntax_trees.jsonl",
         "rhetoric_examples.jsonl",
+        "variants.jsonl",
         "extractions.jsonl",
     }
 )

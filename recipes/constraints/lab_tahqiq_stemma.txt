@@ -1,0 +1,15 @@
+# Pinned Wave 2 Meja I constraints (Taḥqīq Collation, Variant Classification & Stemma Codicum)
+# collatex is optional (Java/Python version constraints on Colab); lab_tahqiq_stemma ships a
+# deterministic anchor-based multi-sequence alignment engine (difflib + anchor chunking) for speed
+# and accuracy across hundreds of pages.
+scipy>=1.13.0,<2.0.0
+networkx>=3.3,<4.0
+rapidfuzz>=3.9.0,<4.0.0
+numpy>=1.26.0,<3.0.0
+polars>=1.12.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+matplotlib>=3.9.0,<4.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0
+fpdf2>=2.7.9,<3.0.0
+uharfbuzz>=0.39.0,<1.0.0

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.11.0] — 2026-12-13 (Zone 3 Turats Meja I: Manuscript Collation, Taḥqīq Variant Classification & Stemma Codicum)
+
+### Added
+- **Meja I — `lab_tahqiq_stemma` (`recipes/lab_tahqiq_stemma.py`, `recipes/constraints/lab_tahqiq_stemma.txt`):**
+  - **Multi-Witness Ingestion & Anchor-Based Collation:** Ingests 2–15 manuscript witnesses (`.md`, `.txt`, `.jsonl` including direct `ocr_pdf_to_drive` Kraken/Surya outputs) with automatic Arabic sigla (`أ`, `ب`, `ج`, ...) or explicit `witness_labels`, selectable `base_witness` (*al-umm*), configurable `normalize_orthography` (ignoring hamzah/alif maqsurah/harakat during alignment while preserving raw surface forms in footnotes), optional contextual OCR cleanup via `/tmp/venv_vllm` (`enable_llm_ocr_cleanup`), and a deterministic anchor-based multi-sequence alignment engine (`difflib` + monotonic anchor splitting per paragraph) for fast, exact collation across hundreds of pages.
+  - **Arabic Philological Variant Classifier:** Deterministic dotless-*rasm* engine classifying `tashif` (تصحيف — identical rasm, differing dots e.g. `نبت`/`بنت`/`ثبت`), `tahrif` (تحريف — rasm edit distance ≤ 2), `saqt` (سقط — omission with `homoeoteleuton` / *intiqāl al-naẓar* detection), `ziyadah` (زيادة — addition), and `ibdal_taqdim` (إبدال/تقديم وتأخير — transposition or lexical substitution).
+  - **Stemma Codicum & Apparatus Criticus:** Builds a weighted parsimony/Jaccard distance matrix (upweighting shared *saqṭ* and *ziyādah* over polygenetic *taṣḥīf*), reconstructs Neighbor-Joining / UPGMA phylogenetic trees (`stemma.nwk`, `stemma.graphml`, `stemma_metrics.json`), and exports `collation_table.parquet`, `variants.jsonl`, `critical_edition.md`, `critical_edition.typ` (Typst RTL ready for `publish_document`), optional `critical_edition.tex`, RTL-safe 2-panel `preview_chart.png` (≤ 256 KB), `report.pdf`, and `SUMMARY_FOR_GEMINI.md`.
+- **Registry, Validator, GPU Guard, Bootstrap & Telegram (`src/`, `runner/`):**
+  - Registered `lab_tahqiq_stemma` in `src/recipes/registry.ts` (default `cpu`, recommended `['cpu', 'cpu_highram', 't4', 'l4', 'a100']`), added validation & conditional `l4`/`a100` enforcement when `enable_llm_ocr_cleanup: true` in `src/recipes/validator.ts` & `src/do/compute_prefs.ts`, wired `vllm_batch_worker.py` in `src/colab/bootstrap.ts`, added to `OPPORTUNISTIC_HF_TOKEN_RECIPES` in `src/do/orchestrator.ts`, excluded `collation_table.parquet` & `variants.jsonl` in `runner/corpus_loader.py`, and added Meja I (`📜 Kolasi & Stemma Taḥqīq`) to `/turats` in `src/telegram/webhook.ts`.
+- **Tests:** Added `tests/python/test_turats_meja_i_tahqiq.py` (4-witness synthetic corpus verifying *taṣḥīf*, *taḥrīf*, *saqṭ*/*homoeoteleuton*, *ziyādah*, *stemma* topology, and `.typ` output) plus TypeScript contract/validator/registry/Telegram test coverage.
+
+---
+
 ## [1.10.0] — 2026-12-13 (Zone 3 Turats Meja H: Comparative Semitic Philology & Ishtiqaaq Akbar Statistical Lab)
 
 ### Added

@@ -1,0 +1,1931 @@
+"""Zone 3 Recipe (Turats — Meja I): Manuscript Collation, Taḥqīq Variant Classification, Stemma Codicum & Apparatus Criticus."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from arabic_text import (
+    normalize_arabic_orthography,
+    strip_tashkil,
+)
+from corpus_loader import ANALYTIC_PARQUET_EXCLUSIONS, GLOBAL_FILENAME_BLACKLIST
+from reporting import (
+    MAX_SUMMARY_BYTES,
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    truncate_utf8_bytes,
+    write_summary_markdown,
+)
+from uv_env import (
+    ensure_recipe_venv,
+    ensure_vllm_venv,
+    resolve_constraints_path,
+    resolve_worker_script_path,
+)
+
+RECIPE_META = {
+    "name": "lab_tahqiq_stemma",
+    "zone": "turats",
+    "wave": 2,
+    "default_gpu_profile": "cpu",
+}
+
+DEFAULT_ARABIC_SIGLA: Tuple[str, ...] = (
+    "أ",
+    "ب",
+    "ج",
+    "د",
+    "هـ",
+    "و",
+    "ز",
+    "ح",
+    "ط",
+    "ي",
+    "ك",
+    "ل",
+    "م",
+    "ن",
+    "س",
+)
+
+MIN_WITNESSES = 2
+MAX_WITNESSES = 15
+DEFAULT_MAX_SECTIONS = 500
+MAX_SECTIONS_LIMIT = 5000
+VALID_APPARATUS_FORMATS = ("typst", "xelatex", "markdown")
+DEFAULT_APPARATUS_FORMATS = ["typst", "markdown"]
+WITNESS_FILE_EXTS = (".md", ".txt", ".jsonl")
+
+# Philological variant weights (Lachmannian shared-error signal strength)
+VARIANT_WEIGHTS: Dict[str, float] = {
+    "saqt": 3.0,
+    "saqt:homoeoteleuton": 3.5,
+    "ziyadah": 2.5,
+    "ibdal_taqdim": 2.0,
+    "tahrif": 1.5,
+    "tashif": 1.0,
+}
+
+VARIANT_ARABIC_LABELS: Dict[str, str] = {
+    "tashif": "تصحيف",
+    "tahrif": "تحريف",
+    "saqt": "سقط",
+    "ziyadah": "زيادة",
+    "ibdal_taqdim": "إبدال/تقديم",
+}
+
+# Arabic dotless skeleton (rasm) mapping:
+# ب/ت/ث/ن/ي -> ٮ, ج/ح/خ -> ح, د/ذ -> د, ر/ز -> ر, س/ش -> س,
+# ص/ض -> ص, ط/ظ -> ط, ع/غ -> ع, ف/ق -> ڡ, ه/ة -> ه, أ/إ/آ/ٱ/ا -> ا, و/ؤ -> و
+_RASM_TABLE = str.maketrans(
+    {
+        "ب": "ٮ",
+        "ت": "ٮ",
+        "ث": "ٮ",
+        "ن": "ٮ",
+        "ي": "ٮ",
+        "ى": "ٮ",
+        "ئ": "ٮ",
+        "ج": "ح",
+        "ح": "ح",
+        "خ": "ح",
+        "د": "د",
+        "ذ": "د",
+        "ر": "ر",
+        "ز": "ر",
+        "س": "س",
+        "ش": "س",
+        "ص": "ص",
+        "ض": "ص",
+        "ط": "ط",
+        "ظ": "ط",
+        "ع": "ع",
+        "غ": "ع",
+        "ف": "ڡ",
+        "ق": "ڡ",
+        "ة": "ه",
+        "ه": "ه",
+        "أ": "ا",
+        "إ": "ا",
+        "آ": "ا",
+        "ٱ": "ا",
+        "ؤ": "و",
+    }
+)
+
+_PUNCT_EDGE_RE = re.compile(
+    r"^[\s\u060C\u061B\u061F\u066A-\u066D\u06D4\u00AB\u00BB\"'`~!@#$%^&*()\-_=+\[\]{};:,.<>/?\\|،؛؟«»…]+|"
+    r"[\s\u060C\u061B\u061F\u066A-\u066D\u06D4\u00AB\u00BB\"'`~!@#$%^&*()\-_=+\[\]{};:,.<>/?\\|،؛؟«»…]+$"
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_SECTION_SPLIT_RE = re.compile(r"(?:\n\s*\n+|\n(?=#{1,6}\s)|\n---+\s*\n)")
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+_ARABIC_CHAR_RE = re.compile(r"[\u0621-\u064A]")
+
+# Optional vLLM OCR cleanup prompt & schema (reuses /tmp/venv_vllm worker from v1.7+)
+OCR_CLEANUP_SYSTEM_PROMPT = (
+    "أنت محقق نصوص عربية تراثية ومصحح مخرجات OCR للمخطوطات. "
+    "صحّح فقط أخطاء التعرف الضوئي الواضحة (الحروف الملتصقة أو المشوهة أو الضوضاء المطبعية) "
+    "دون تغيير صياغة المؤلف أو حذف كلمات أو إضافة شروح."
+)
+OCR_CLEANUP_USER_TEMPLATE = (
+    "صحّح أخطاء OCR الواضحة في النص التالي وأرجعه بصيغة JSON مطابقة للمخطط:\n\n{text}"
+)
+OCR_CLEANUP_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "cleaned_text": {"type": "string"},
+        "corrections_count": {"type": "integer", "minimum": 0},
+    },
+    "required": ["cleaned_text", "corrections_count"],
+    "additionalProperties": False,
+}
+
+
+# ---------------------------------------------------------------------------
+# Arabic Rasm, Orthography, & Edit Distance Helpers
+# ---------------------------------------------------------------------------
+
+
+def extract_rasm(text: str) -> str:
+    """Convert Arabic text into its dotless skeletal rasm (kerangka huruf tanpa titik)."""
+    if not text:
+        return ""
+    stripped = strip_tashkil(text, strip_tatwil=True)
+    cleaned = _PUNCT_EDGE_RE.sub("", stripped)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    return cleaned.translate(_RASM_TABLE)
+
+
+def normalize_token_for_alignment(token: str, *, normalize_orthography: bool = True) -> str:
+    """Return alignment comparison key for a token without mutating the original surface form."""
+    if not token:
+        return ""
+    core = _PUNCT_EDGE_RE.sub("", token)
+    if not core:
+        return ""
+    if not normalize_orthography:
+        return core.strip()
+    norm = normalize_arabic_orthography(
+        core,
+        strip_diacritics=True,
+        strip_tatwil=True,
+        normalize_alif=True,
+        normalize_ta_marbuta=False,
+        normalize_alif_maqsura=True,
+        normalize_hamza=True,
+        strip_punctuation=True,
+        collapse_whitespace=True,
+    )
+    return norm.strip()
+
+
+def tokenize_arabic_section(text: str, *, normalize_orthography: bool = True) -> List[Tuple[str, str]]:
+    """Tokenize a section into `(raw_token, alignment_key)` pairs, keeping original surface forms."""
+    if not text:
+        return []
+    tokens: List[Tuple[str, str]] = []
+    for raw in _WHITESPACE_RE.split(text.strip()):
+        if not raw:
+            continue
+        key = normalize_token_for_alignment(raw, normalize_orthography=normalize_orthography)
+        if not key:
+            continue
+        tokens.append((raw, key))
+    return tokens
+
+
+def levenshtein_distance(a: str, b: str) -> int:
+    """Exact Levenshtein edit distance using rapidfuzz when installed, else pure-Python DP."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    try:
+        from rapidfuzz.distance import Levenshtein  # type: ignore
+
+        return int(Levenshtein.distance(a, b))
+    except Exception:
+        pass
+
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, start=1):
+        curr = [i] + [0] * len(b)
+        for j, ch_b in enumerate(b, start=1):
+            cost = 0 if ch_a == ch_b else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1]
+
+
+# ---------------------------------------------------------------------------
+# Philological Variant Classification Engine (Deterministic)
+# ---------------------------------------------------------------------------
+
+
+def _detect_homoeoteleuton(
+    omitted_norm_tokens: Sequence[str],
+    context_before_norm: Sequence[str],
+    context_after_norm: Sequence[str],
+) -> bool:
+    """Detect eye-skip (homoeoteleuton / intiqāl al-naẓar) on an omitted segment.
+
+    Triggers when the boundary word of the omitted segment repeats the adjacent
+    retained word (either `last(omitted) == last(before)` or `first(omitted) == first(after)`),
+    or when the two boundary words share an identical suffix of >= 3 Arabic letters.
+    """
+    if not omitted_norm_tokens:
+        return False
+
+    first_om = omitted_norm_tokens[0]
+    last_om = omitted_norm_tokens[-1]
+    prev_tok = context_before_norm[-1] if context_before_norm else ""
+    next_tok = context_after_norm[0] if context_after_norm else ""
+
+    if prev_tok and last_om == prev_tok:
+        return True
+    if next_tok and first_om == next_tok:
+        return True
+    if prev_tok and next_tok and prev_tok == next_tok:
+        return True
+
+    # Homoeoteleuton with identical 3+ char ending (e.g., matching morphological/rhyme ending)
+    if prev_tok and len(prev_tok) >= 4 and len(last_om) >= 4 and prev_tok[-3:] == last_om[-3:]:
+        return True
+    if next_tok and len(next_tok) >= 4 and len(first_om) >= 4 and next_tok[-3:] == first_om[-3:]:
+        return True
+    return False
+
+
+def classify_variant(
+    base_reading: str,
+    witness_reading: str,
+    *,
+    normalize_orthography: bool = True,
+    context_before: str = "",
+    context_after: str = "",
+) -> Dict[str, Any]:
+    """Classify a single philological variant between base witness (al-umm) and a witness.
+
+    Categories:
+    - `identical`: normalized readings match.
+    - `saqt` (سقط): omission of 1+ words in witness; sub_label `homoeoteleuton` if eye-skip detected.
+    - `ziyadah` (زيادة): addition of 1+ words in witness.
+    - `tashif` (تصحيف): identical dotless rasm, differs only in dots (iʿjām).
+    - `tahrif` (تحريف): small rasm divergence (edit distance <= 2, comparable length).
+    - `ibdal_taqdim` (إبدال/تقديم وتأخير): word transposition or lexical substitution.
+    """
+    base_toks = tokenize_arabic_section(base_reading, normalize_orthography=normalize_orthography)
+    wit_toks = tokenize_arabic_section(witness_reading, normalize_orthography=normalize_orthography)
+    base_norm = [k for _, k in base_toks]
+    wit_norm = [k for _, k in wit_toks]
+
+    rasm_base = extract_rasm(base_reading)
+    rasm_wit = extract_rasm(witness_reading)
+
+    if base_norm == wit_norm:
+        return {
+            "variant_type": "identical",
+            "sub_label": "",
+            "rasm_base": rasm_base,
+            "rasm_witness": rasm_wit,
+            "edit_distance": 0,
+        }
+
+    # 1. Saqt (omission)
+    if base_norm and not wit_norm:
+        before_norm = [k for _, k in tokenize_arabic_section(context_before, normalize_orthography=normalize_orthography)]
+        after_norm = [k for _, k in tokenize_arabic_section(context_after, normalize_orthography=normalize_orthography)]
+        is_homoeo = _detect_homoeoteleuton(base_norm, before_norm, after_norm)
+        return {
+            "variant_type": "saqt",
+            "sub_label": "homoeoteleuton" if is_homoeo else "",
+            "rasm_base": rasm_base,
+            "rasm_witness": "",
+            "edit_distance": len(rasm_base),
+        }
+
+    # 2. Ziyadah (addition)
+    if wit_norm and not base_norm:
+        return {
+            "variant_type": "ziyadah",
+            "sub_label": "",
+            "rasm_base": "",
+            "rasm_witness": rasm_wit,
+            "edit_distance": len(rasm_wit),
+        }
+
+    # 3. Tashif (identical dotless rasm, different diacritical dots)
+    if len(base_norm) == len(wit_norm) and rasm_base and rasm_base == rasm_wit:
+        return {
+            "variant_type": "tashif",
+            "sub_label": "ijam",
+            "rasm_base": rasm_base,
+            "rasm_witness": rasm_wit,
+            "edit_distance": 0,
+        }
+
+    # 4. Taqdim wa-ta'khir (transposition of multi-word phrase)
+    if len(base_norm) >= 2 and len(base_norm) == len(wit_norm) and Counter(base_norm) == Counter(wit_norm):
+        return {
+            "variant_type": "ibdal_taqdim",
+            "sub_label": "taqdim_wa_takhir",
+            "rasm_base": rasm_base,
+            "rasm_witness": rasm_wit,
+            "edit_distance": levenshtein_distance(rasm_base, rasm_wit),
+        }
+
+    # 5. Tahrif (small skeletal rasm divergence: edit distance <= 2, comparable length)
+    dist = levenshtein_distance(rasm_base, rasm_wit)
+    len_diff = abs(len(rasm_base) - len(rasm_wit))
+    max_len = max(len(rasm_base), len(rasm_wit), 1)
+    if (
+        len(base_norm) == len(wit_norm)
+        and dist <= 2
+        and len_diff <= 2
+        and max_len >= 2
+        and (dist < max_len)
+    ):
+        return {
+            "variant_type": "tahrif",
+            "sub_label": "rasm_shift",
+            "rasm_base": rasm_base,
+            "rasm_witness": rasm_wit,
+            "edit_distance": dist,
+        }
+
+    # 6. Ibdal / lexical substitution (or multi-word transposition with partial overlap)
+    sub_label = "ibdal"
+    if len(base_norm) >= 2 and len(wit_norm) >= 2:
+        set_b, set_w = set(base_norm), set(wit_norm)
+        overlap = len(set_b & set_w) / max(len(set_b | set_w), 1)
+        if overlap >= 0.6:
+            sub_label = "taqdim_wa_takhir"
+
+    return {
+        "variant_type": "ibdal_taqdim",
+        "sub_label": sub_label,
+        "rasm_base": rasm_base,
+        "rasm_witness": rasm_wit,
+        "edit_distance": dist,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Witness Loading & Section Segmentation
+# ---------------------------------------------------------------------------
+
+
+def _split_text_into_sections(text: str, max_sections: int) -> List[str]:
+    raw_parts = _SECTION_SPLIT_RE.split(text.strip()) if text.strip() else []
+    sections: List[str] = []
+    for part in raw_parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        # Strip pure markdown horizontal rule markers or empty headers
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        # Remove leading '#' heading symbols for collation while keeping text
+        normalized_lines = [_MARKDOWN_HEADING_RE.sub("", ln).strip() for ln in lines]
+        joined = " ".join(ln for ln in normalized_lines if ln)
+        if joined:
+            sections.append(joined)
+        if len(sections) >= max_sections:
+            break
+    return sections
+
+
+def _read_witness_file(path: Path, max_sections: int) -> Tuple[List[str], List[str]]:
+    """Read `.md`, `.txt`, or `.jsonl` (including Kraken/Surya OCR JSONL) into `(sections, citations)`."""
+    ext = path.suffix.lower()
+    if ext == ".jsonl":
+        sections: List[str] = []
+        citations: List[str] = []
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                txt = (
+                    rec.get("text")
+                    or rec.get("markdown")
+                    or rec.get("page_text")
+                    or rec.get("content")
+                    or rec.get("ocr_text")
+                    or ""
+                )
+                if not isinstance(txt, str) or not txt.strip():
+                    continue
+                page_ref = rec.get("page") or rec.get("page_number") or rec.get("folio") or idx
+                sub_secs = _split_text_into_sections(txt, max_sections - len(sections))
+                for s_idx, sec in enumerate(sub_secs, start=1):
+                    sections.append(sec)
+                    citations.append(f"p.{page_ref}" if len(sub_secs) == 1 else f"p.{page_ref}.{s_idx}")
+                    if len(sections) >= max_sections:
+                        break
+                if len(sections) >= max_sections:
+                    break
+        return sections, citations
+
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    sections = _split_text_into_sections(raw_text, max_sections)
+    citations = [f"§{i + 1}" for i in range(len(sections))]
+    return sections, citations
+
+
+def load_witnesses(
+    input_dir: Path,
+    *,
+    witness_labels: Optional[Dict[str, str]] = None,
+    base_witness: Optional[str] = None,
+    max_sections: int = DEFAULT_MAX_SECTIONS,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Discover 2..15 manuscript witness files, assign sigla, and select base witness (al-umm)."""
+    labels_map = {str(k).strip(): str(v).strip() for k, v in (witness_labels or {}).items() if str(v).strip()}
+    candidates: List[Path] = []
+    if input_dir.exists():
+        for p in sorted(input_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            if p.name.startswith(".") or p.name.lower() in GLOBAL_FILENAME_BLACKLIST:
+                continue
+            if p.name.lower() in ANALYTIC_PARQUET_EXCLUSIONS:
+                continue
+            if p.suffix.lower() in WITNESS_FILE_EXTS:
+                candidates.append(p)
+
+    if len(candidates) < MIN_WITNESSES:
+        raise ValueError(
+            f"lab_tahqiq_stemma memerlukan minimal {MIN_WITNESSES} saksi naskah (.md/.txt/.jsonl), "
+            f"ditemukan {len(candidates)} di {input_dir}."
+        )
+    if len(candidates) > MAX_WITNESSES:
+        raise ValueError(
+            f"lab_tahqiq_stemma mendukung maksimal {MAX_WITNESSES} saksi naskah, "
+            f"ditemukan {len(candidates)} file."
+        )
+
+    used_sigla: set[str] = set()
+    witnesses: List[Dict[str, Any]] = []
+
+    # First pass: resolve explicit witness_labels
+    explicit_sigla: Dict[int, str] = {}
+    for idx, p in enumerate(candidates):
+        rel = str(p.relative_to(input_dir)).replace("\\", "/")
+        sig = (
+            labels_map.get(p.name)
+            or labels_map.get(rel)
+            or labels_map.get(p.stem)
+        )
+        if sig:
+            explicit_sigla[idx] = sig
+            used_sigla.add(sig)
+
+    auto_pool = [s for s in DEFAULT_ARABIC_SIGLA if s not in used_sigla]
+    auto_cursor = 0
+
+    for idx, p in enumerate(candidates):
+        if idx in explicit_sigla:
+            siglum = explicit_sigla[idx]
+        elif auto_cursor < len(auto_pool):
+            siglum = auto_pool[auto_cursor]
+            auto_cursor += 1
+        else:
+            siglum = f"ن{idx + 1}"
+        used_sigla.add(siglum)
+
+        sections, citations = _read_witness_file(p, max_sections=max_sections)
+        word_count = sum(len(_WHITESPACE_RE.split(s.strip())) for s in sections if s.strip())
+        witnesses.append(
+            {
+                "siglum": siglum,
+                "filename": p.name,
+                "stem": p.stem,
+                "relpath": str(p.relative_to(input_dir)).replace("\\", "/"),
+                "path": str(p),
+                "sections": sections,
+                "citations": citations,
+                "word_count": word_count,
+            }
+        )
+
+    # Resolve base_witness (al-umm)
+    resolved_base: Optional[str] = None
+    if base_witness and str(base_witness).strip():
+        target = str(base_witness).strip()
+        for w in witnesses:
+            if target in (w["siglum"], w["filename"], w["stem"], w["relpath"]):
+                resolved_base = w["siglum"]
+                break
+        if resolved_base is None:
+            avail = [f"{w['siglum']} ({w['filename']})" for w in witnesses]
+            raise ValueError(
+                f"base_witness '{target}' tidak ditemukan di antara saksi naskah: {', '.join(avail)}."
+            )
+    else:
+        # Default: longest witness by word_count (tie-broken by first in sorted order)
+        best = max(enumerate(witnesses), key=lambda item: (item[1]["word_count"], -item[0]))[1]
+        resolved_base = best["siglum"]
+
+    return witnesses, resolved_base
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Anchor-Based Multi-Sequence Alignment (MSA) Engine
+# ---------------------------------------------------------------------------
+
+
+def _anchor_align_pair(
+    base_keys: Sequence[str],
+    wit_keys: Sequence[str],
+    *,
+    anchor_threshold: int = 350,
+) -> List[Tuple[str, int, int, int, int]]:
+    """Anchor-based sequence alignment returning SequenceMatcher-compatible opcodes.
+
+    For long sections (> anchor_threshold tokens), splits recursively on unique
+    shared anchor tokens so alignment stays fast and deterministic across hundreds
+    of pages without requiring Java CollateX.
+    """
+    n_b, n_w = len(base_keys), len(wit_keys)
+    if n_b == 0 and n_w == 0:
+        return []
+    if n_b == 0:
+        return [("insert", 0, 0, 0, n_w)]
+    if n_w == 0:
+        return [("delete", 0, n_b, 0, 0)]
+
+    if max(n_b, n_w) <= anchor_threshold:
+        sm = difflib.SequenceMatcher(None, base_keys, wit_keys, autojunk=False)
+        return list(sm.get_opcodes())
+
+    # Find unique shared anchors (tokens appearing exactly once in base and once in witness)
+    b_counts = Counter(base_keys)
+    w_counts = Counter(wit_keys)
+    w_pos = {tok: idx for idx, tok in enumerate(wit_keys) if w_counts[tok] == 1}
+    anchors: List[Tuple[int, int]] = []
+    for b_idx, tok in enumerate(base_keys):
+        if b_counts[tok] == 1 and tok in w_pos:
+            anchors.append((b_idx, w_pos[tok]))
+
+    if not anchors:
+        sm = difflib.SequenceMatcher(None, base_keys, wit_keys, autojunk=False)
+        return list(sm.get_opcodes())
+
+    # Longest Increasing Subsequence (LIS) on witness positions to guarantee monotonic anchors
+    dp_ends: List[int] = []
+    dp_idx: List[int] = []
+    parent = [-1] * len(anchors)
+    import bisect
+
+    for i, (_, w_i) in enumerate(anchors):
+        pos = bisect.bisect_left(dp_ends, w_i)
+        if pos == len(dp_ends):
+            dp_ends.append(w_i)
+            dp_idx.append(i)
+        else:
+            dp_ends[pos] = w_i
+            dp_idx[pos] = i
+        if pos > 0:
+            parent[i] = dp_idx[pos - 1]
+
+    lis: List[Tuple[int, int]] = []
+    cur = dp_idx[-1]
+    while cur != -1:
+        lis.append(anchors[cur])
+        cur = parent[cur]
+    lis.reverse()
+
+    # Pick anchor nearest the midpoint for balanced divide-and-conquer
+    mid_b = n_b // 2
+    pivot_b, pivot_w = min(lis, key=lambda pair: abs(pair[0] - mid_b))
+
+    left_ops = _anchor_align_pair(base_keys[:pivot_b], wit_keys[:pivot_w], anchor_threshold=anchor_threshold)
+    right_ops = _anchor_align_pair(
+        base_keys[pivot_b + 1 :],
+        wit_keys[pivot_w + 1 :],
+        anchor_threshold=anchor_threshold,
+    )
+
+    merged: List[Tuple[str, int, int, int, int]] = list(left_ops)
+    merged.append(("equal", pivot_b, pivot_b + 1, pivot_w, pivot_w + 1))
+    for tag, i1, i2, j1, j2 in right_ops:
+        merged.append((tag, i1 + pivot_b + 1, i2 + pivot_b + 1, j1 + pivot_w + 1, j2 + pivot_w + 1))
+
+    # Coalesce adjacent equal opcodes
+    compact: List[Tuple[str, int, int, int, int]] = []
+    for op in merged:
+        if compact and compact[-1][0] == "equal" and op[0] == "equal":
+            prev = compact[-1]
+            compact[-1] = ("equal", prev[1], op[2], prev[3], op[4])
+        else:
+            compact.append(op)
+    return compact
+
+
+def _align_section_multi_witness(
+    section_idx: int,
+    base_siglum: str,
+    base_tokens: List[Tuple[str, str]],
+    other_witness_tokens: Dict[str, List[Tuple[str, str]]],
+    *,
+    normalize_orthography: bool = True,
+    citation: str = "",
+) -> List[Dict[str, Any]]:
+    """Project all witness pairwise alignments onto the base token coordinate grid.
+
+    Produces an ordered list of collation loci (both identical spans and variant loci)
+    so critical editions and apparatus footnotes reconstruct the full text losslessly.
+    """
+    n_base = len(base_tokens)
+    base_keys = [k for _, k in base_tokens]
+    other_sigla = list(other_witness_tokens.keys())
+
+    # Collect per-witness non-equal spans on base coordinates:
+    # - insertions at boundary pos `k` (0 <= k <= n_base)
+    # - deletions/replacements spanning `[i1, i2)` in base
+    insertions_at: Dict[int, Dict[str, str]] = defaultdict(dict)
+    edits_by_witness: Dict[str, List[Tuple[int, int, str]]] = {s: [] for s in other_sigla}
+    raw_intervals: List[Tuple[int, int]] = []
+
+    for sig in other_sigla:
+        w_toks = other_witness_tokens[sig]
+        w_keys = [k for _, k in w_toks]
+        opcodes = _anchor_align_pair(base_keys, w_keys)
+        for tag, i1, i2, j1, j2 in opcodes:
+            if tag == "equal":
+                continue
+            wit_text = " ".join(raw for raw, _ in w_toks[j1:j2])
+            if tag == "insert":
+                insertions_at[i1][sig] = wit_text
+            else:
+                edits_by_witness[sig].append((i1, i2, wit_text))
+                raw_intervals.append((i1, i2))
+
+    # Merge overlapping base intervals across witnesses into disjoint variant windows
+    merged_intervals: List[Tuple[int, int]] = []
+    for start, end in sorted(raw_intervals):
+        if not merged_intervals or start >= merged_intervals[-1][1]:
+            merged_intervals.append((start, end))
+        else:
+            prev_s, prev_e = merged_intervals[-1]
+            merged_intervals[-1] = (prev_s, max(prev_e, end))
+
+    # Build a lookup from witness -> map of merged interval -> reconstructed witness reading
+    interval_readings: Dict[Tuple[int, int], Dict[str, str]] = {}
+    for iv_s, iv_e in merged_intervals:
+        per_wit: Dict[str, str] = {}
+        for sig in other_sigla:
+            # Reconstruct what witness `sig` reads across `[iv_s, iv_e)`
+            sig_edits = [e for e in edits_by_witness[sig] if e[0] < iv_e and e[1] > iv_s]
+            if not sig_edits:
+                # Witness agrees identically with base on this entire merged window
+                per_wit[sig] = " ".join(raw for raw, _ in base_tokens[iv_s:iv_e])
+                continue
+            pieces: List[str] = []
+            cursor = iv_s
+            for e_s, e_e, e_txt in sorted(sig_edits):
+                if cursor < e_s:
+                    pieces.extend(raw for raw, _ in base_tokens[cursor:e_s])
+                if e_txt:
+                    pieces.append(e_txt)
+                cursor = max(cursor, e_e)
+            if cursor < iv_e:
+                pieces.extend(raw for raw, _ in base_tokens[cursor:iv_e])
+            per_wit[sig] = " ".join(pieces).strip()
+        interval_readings[(iv_s, iv_e)] = per_wit
+
+    def _make_locus(
+        tok_start: int,
+        tok_end: int,
+        base_reading: str,
+        wit_readings: Dict[str, str],
+        is_variant: bool,
+    ) -> Dict[str, Any]:
+        ctx_before = " ".join(raw for raw, _ in base_tokens[max(0, tok_start - 3) : tok_start])
+        ctx_after = " ".join(raw for raw, _ in base_tokens[tok_end : min(n_base, tok_end + 3)])
+        readings_all: Dict[str, str] = {base_siglum: base_reading}
+        classifications: Dict[str, Dict[str, Any]] = {}
+        for sig in other_sigla:
+            w_read = wit_readings.get(sig, base_reading)
+            readings_all[sig] = w_read
+            if is_variant:
+                classifications[sig] = classify_variant(
+                    base_reading,
+                    w_read,
+                    normalize_orthography=normalize_orthography,
+                    context_before=ctx_before,
+                    context_after=ctx_after,
+                )
+            else:
+                classifications[sig] = {
+                    "variant_type": "identical",
+                    "sub_label": "",
+                    "rasm_base": extract_rasm(base_reading),
+                    "rasm_witness": extract_rasm(w_read),
+                    "edit_distance": 0,
+                }
+        actual_variant = any(c["variant_type"] != "identical" for c in classifications.values())
+        return {
+            "section_idx": section_idx,
+            "citation": citation or f"§{section_idx + 1}",
+            "token_start": tok_start,
+            "token_end": tok_end,
+            "base_siglum": base_siglum,
+            "base_reading": base_reading,
+            "readings": readings_all,
+            "classifications": classifications,
+            "is_variant": actual_variant,
+            "context_before": ctx_before,
+            "context_after": ctx_after,
+        }
+
+    # Walk base coordinates [0..n_base] emitting insertions, equal spans, and variant windows in order
+    loci: List[Dict[str, Any]] = []
+    iv_map = {s: e for s, e in merged_intervals}
+    pos = 0
+    eq_start = 0
+
+    def _flush_equal(up_to: int) -> None:
+        nonlocal eq_start
+        if eq_start < up_to:
+            txt = " ".join(raw for raw, _ in base_tokens[eq_start:up_to])
+            loci.append(
+                _make_locus(
+                    eq_start,
+                    up_to,
+                    txt,
+                    {sig: txt for sig in other_sigla},
+                    is_variant=False,
+                )
+            )
+            eq_start = up_to
+
+    while pos < n_base:
+        if pos in insertions_at:
+            _flush_equal(pos)
+            ins_readings = {sig: insertions_at[pos].get(sig, "") for sig in other_sigla}
+            loci.append(_make_locus(pos, pos, "", ins_readings, is_variant=True))
+        if pos in iv_map:
+            _flush_equal(pos)
+            iv_end = iv_map[pos]
+            base_txt = " ".join(raw for raw, _ in base_tokens[pos:iv_end])
+            loci.append(_make_locus(pos, iv_end, base_txt, interval_readings[(pos, iv_end)], is_variant=True))
+            pos = iv_end
+            eq_start = iv_end
+        else:
+            pos += 1
+
+    _flush_equal(n_base)
+    if n_base in insertions_at:
+        ins_readings = {sig: insertions_at[n_base].get(sig, "") for sig in other_sigla}
+        loci.append(_make_locus(n_base, n_base, "", ins_readings, is_variant=True))
+
+    return loci
+
+
+def collate_witnesses(
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+    *,
+    normalize_orthography: bool = True,
+) -> List[Dict[str, Any]]:
+    """Run anchor-based multi-sequence collation across all sections of all witnesses."""
+    by_sig = {w["siglum"]: w for w in witnesses}
+    base_w = by_sig[base_siglum]
+    other_sigla = [w["siglum"] for w in witnesses if w["siglum"] != base_siglum]
+
+    n_sections = max(len(w["sections"]) for w in witnesses) if witnesses else 0
+    all_loci: List[Dict[str, Any]] = []
+    locus_counter = 1
+
+    for sec_idx in range(n_sections):
+        base_text = base_w["sections"][sec_idx] if sec_idx < len(base_w["sections"]) else ""
+        citation = (
+            base_w["citations"][sec_idx]
+            if sec_idx < len(base_w["citations"])
+            else f"§{sec_idx + 1}"
+        )
+        base_toks = tokenize_arabic_section(base_text, normalize_orthography=normalize_orthography)
+        other_toks: Dict[str, List[Tuple[str, str]]] = {}
+        for sig in other_sigla:
+            w = by_sig[sig]
+            w_text = w["sections"][sec_idx] if sec_idx < len(w["sections"]) else ""
+            other_toks[sig] = tokenize_arabic_section(w_text, normalize_orthography=normalize_orthography)
+
+        sec_loci = _align_section_multi_witness(
+            sec_idx,
+            base_siglum,
+            base_toks,
+            other_toks,
+            normalize_orthography=normalize_orthography,
+            citation=citation,
+        )
+        for loc in sec_loci:
+            loc["locus_id"] = f"L{locus_counter:05d}"
+            loc["apparatus_note"] = format_apparatus_note(loc) if loc["is_variant"] else ""
+            locus_counter += 1
+            all_loci.append(loc)
+
+    return all_loci
+
+
+# ---------------------------------------------------------------------------
+# Apparatus Criticus (Ḥāshiyat al-Taḥqīq) Formatter & Exporters
+# ---------------------------------------------------------------------------
+
+
+def format_apparatus_note(locus: Dict[str, Any]) -> str:
+    """Format a standard Arabic critical apparatus note (ḥāshiyat al-taḥqīq).
+
+    Examples:
+    - `في (ب): «بنت»، وفي (ج): «ثبت»`
+    - `في (ب): «بنت»، وفي (د) سقط [انتقال نظر]`
+    - `زاد في (ب): «رحمه الله»`
+    """
+    base_sig = locus["base_siglum"]
+    classifications: Dict[str, Dict[str, Any]] = locus["classifications"]
+    readings: Dict[str, str] = locus["readings"]
+
+    # Group witnesses sharing the exact same variant reading and variant_type
+    groups: List[Tuple[str, str, str, List[str]]] = []
+    group_map: Dict[Tuple[str, str, str], List[str]] = {}
+    for sig, cls in classifications.items():
+        if sig == base_sig:
+            continue
+        vtype = cls["variant_type"]
+        if vtype == "identical":
+            continue
+        sub = cls.get("sub_label", "")
+        raw_read = readings.get(sig, "")
+        key = (vtype, sub, raw_read)
+        if key not in group_map:
+            group_map[key] = []
+            groups.append((vtype, sub, raw_read, group_map[key]))
+        group_map[key].append(sig)
+
+    parts: List[str] = []
+    for idx, (vtype, sub, raw_read, sig_list) in enumerate(groups):
+        sig_str = "، ".join(f"({s})" for s in sig_list)
+        prefix = "وفي" if idx > 0 else "في"
+        if vtype == "saqt":
+            tag = " [انتقال نظر]" if sub == "homoeoteleuton" else ""
+            parts.append(f"{prefix} {sig_str} سقط{tag}")
+        elif vtype == "ziyadah":
+            z_prefix = "وزاد في" if idx > 0 else "زاد في"
+            parts.append(f"{z_prefix} {sig_str}: «{raw_read}»")
+        else:
+            ar_tag = VARIANT_ARABIC_LABELS.get(vtype, "")
+            tag_str = f" [{ar_tag}]" if ar_tag else ""
+            parts.append(f"{prefix} {sig_str}: «{raw_read}»{tag_str}")
+
+    return "، ".join(parts)
+
+
+def _escape_typst(text: str) -> str:
+    out = text.replace("\\", r"\\").replace("//", r"\/\/")
+    for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
+        out = out.replace(ch, f"\\{ch}")
+    return out
+
+
+def _escape_latex(text: str) -> str:
+    repl = {
+        "\\": r"\textbackslash{}",
+        "#": r"\#",
+        "$": r"\$",
+        "%": r"\%",
+        "&": r"\&",
+        "_": r"\_",
+        "{": r"\{",
+        "}": r"\}",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+    }
+    return "".join(repl.get(ch, ch) for ch in text)
+
+
+def render_critical_edition_markdown(
+    loci: List[Dict[str, Any]],
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+) -> str:
+    """Render critical edition with Markdown footnotes (`[^n]`) and ḥāshiyat al-taḥqīq."""
+    by_sec: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for loc in loci:
+        by_sec[loc["section_idx"]].append(loc)
+
+    lines: List[str] = [
+        "# النشرة المحققة (Critical Edition — حاشية التحقيق)",
+        "",
+        "## رموز النسخ (Witness Sigla)",
+        "",
+        "| الرمز | اسم الملف | الدور | عدد الكلمات |",
+        "| :---: | :--- | :---: | :---: |",
+    ]
+    for w in witnesses:
+        role = "الأم (Base)" if w["siglum"] == base_siglum else "نسخة مقابلة"
+        lines.append(f"| ({w['siglum']}) | `{w['filename']}` | {role} | {w['word_count']} |")
+    lines.extend(["", "## المتن المحقق", ""])
+
+    footnotes: List[str] = []
+    fn_idx = 1
+
+    for sec_idx in sorted(by_sec.keys()):
+        sec_loci = by_sec[sec_idx]
+        citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
+        chunks: List[str] = []
+        for loc in sec_loci:
+            base_txt = loc["base_reading"]
+            if loc["is_variant"] and loc.get("apparatus_note"):
+                marker = f"[^{fn_idx}]"
+                if base_txt:
+                    chunks.append(f"{base_txt}{marker}")
+                else:
+                    chunks.append(marker)
+                footnotes.append(f"{marker}: ({citation}) {loc['apparatus_note']}.")
+                fn_idx += 1
+            elif base_txt:
+                chunks.append(base_txt)
+        para = " ".join(chunks).strip()
+        if para:
+            lines.append(f"### {citation}")
+            lines.append("")
+            lines.append(para)
+            lines.append("")
+
+    if footnotes:
+        lines.extend(["---", "", "## حاشية التحقيق", ""])
+        lines.extend(footnotes)
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def render_critical_edition_typst(
+    loci: List[Dict[str, Any]],
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+) -> str:
+    """Render publication-grade RTL Typst critical edition ready for `publish_document`."""
+    by_sec: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for loc in loci:
+        by_sec[loc["section_idx"]].append(loc)
+
+    out: List[str] = [
+        '#set page(paper: "a4", margin: (x: 2.2cm, y: 2.4cm), numbering: "1")',
+        '#set text(font: "Amiri", dir: rtl, lang: "ar", size: 12pt)',
+        "#set par(justify: true, leading: 0.85em)",
+        "#set heading(numbering: none)",
+        '#set footnote.entry(separator: line(length: 35%, stroke: 0.5pt))',
+        "",
+        '#align(center)[#text(size: 18pt, weight: "bold")[النشرة المحققة — حاشية التحقيق]]',
+        "#v(0.6em)",
+        "= رموز النسخ",
+        "",
+    ]
+
+    for w in witnesses:
+        role = "الأم" if w["siglum"] == base_siglum else "نسخة مقابلة"
+        out.append(
+            f"- *({_escape_typst(w['siglum'])})*: {_escape_typst(w['filename'])} ({_escape_typst(role)}، {w['word_count']} كلمة)"
+        )
+
+    out.extend(["", "= المتن المحقق", ""])
+
+    for sec_idx in sorted(by_sec.keys()):
+        sec_loci = by_sec[sec_idx]
+        citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
+        chunks: List[str] = []
+        for loc in sec_loci:
+            base_txt = loc["base_reading"]
+            if loc["is_variant"] and loc.get("apparatus_note"):
+                fn_note = _escape_typst(loc["apparatus_note"])
+                if base_txt:
+                    chunks.append(f"{_escape_typst(base_txt)}#footnote[{fn_note}]")
+                else:
+                    chunks.append(f"#footnote[{fn_note}]")
+            elif base_txt:
+                chunks.append(_escape_typst(base_txt))
+        para = " ".join(chunks).strip()
+        if para:
+            out.append(f"== {_escape_typst(citation)}")
+            out.append(para)
+            out.append("")
+
+    return "\n".join(out)
+
+
+def render_critical_edition_xelatex(
+    loci: List[Dict[str, Any]],
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+) -> str:
+    """Render XeLaTeX RTL critical edition with `\\footnote{...}` apparatus."""
+    by_sec: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for loc in loci:
+        by_sec[loc["section_idx"]].append(loc)
+
+    out: List[str] = [
+        r"\documentclass[12pt,a4paper]{article}",
+        r"\usepackage{fontspec}",
+        r"\usepackage{polyglossia}",
+        r"\setmainlanguage{arabic}",
+        r"\newfontfamily\arabicfont[Script=Arabic]{Amiri}",
+        r"\usepackage[margin=2.2cm]{geometry}",
+        r"\title{النشرة المحققة — حاشية التحقيق}",
+        r"\date{}",
+        r"\begin{document}",
+        r"\maketitle",
+        r"\section*{رموز النسخ}",
+        r"\begin{itemize}",
+    ]
+    for w in witnesses:
+        role = "الأم" if w["siglum"] == base_siglum else "نسخة مقابلة"
+        out.append(
+            rf"\item \textbf{{({_escape_latex(w['siglum'])})}}: \texttt{{{_escape_latex(w['filename'])}}} ({role})"
+        )
+    out.extend([r"\end{itemize}", r"\section*{المتن المحقق}"])
+
+    for sec_idx in sorted(by_sec.keys()):
+        sec_loci = by_sec[sec_idx]
+        citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
+        chunks: List[str] = []
+        for loc in sec_loci:
+            base_txt = loc["base_reading"]
+            if loc["is_variant"] and loc.get("apparatus_note"):
+                fn_note = _escape_latex(loc["apparatus_note"])
+                if base_txt:
+                    chunks.append(rf"{_escape_latex(base_txt)}\footnote{{{fn_note}}}")
+                else:
+                    chunks.append(rf"\footnote{{{fn_note}}}")
+            elif base_txt:
+                chunks.append(_escape_latex(base_txt))
+        para = " ".join(chunks).strip()
+        if para:
+            out.append(rf"\subsection*{{{_escape_latex(citation)}}}")
+            out.append(para)
+            out.append("")
+
+    out.append(r"\end{document}")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Stemma Codicum Reconstruction (Weighted Parsimony / Jaccard + NJ / UPGMA)
+# ---------------------------------------------------------------------------
+
+
+def _locus_weight(cls_info: Dict[str, Any]) -> float:
+    vtype = cls_info.get("variant_type", "identical")
+    if vtype == "identical":
+        return 0.0
+    sub = cls_info.get("sub_label", "")
+    key = f"{vtype}:{sub}" if sub else vtype
+    return VARIANT_WEIGHTS.get(key, VARIANT_WEIGHTS.get(vtype, 1.0))
+
+
+def compute_stemma_distance_matrix(
+    loci: List[Dict[str, Any]],
+    sigla: Sequence[str],
+    *,
+    normalize_orthography: bool = True,
+) -> Tuple[np.ndarray, Dict[str, Dict[str, int]]]:
+    """Build weighted parsimony/Jaccard pairwise distance matrix from meaningful variants.
+
+    Shared omissions (saqt) and additions (ziyadah) carry higher phylogenetic weight
+    than single-dot tashif errors, clustering witnesses that share genealogical errors.
+    """
+    n = len(sigla)
+    dist = np.zeros((n, n), dtype=float)
+    shared_innovations: Dict[str, Dict[str, int]] = {s: {t: 0 for t in sigla} for s in sigla}
+
+    variant_loci = [loc for loc in loci if loc.get("is_variant")]
+    if not variant_loci or n < 2:
+        return dist, shared_innovations
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            si, sj = sigla[i], sigla[j]
+            num = 0.0
+            den = 0.0
+            for loc in variant_loci:
+                base_sig = loc["base_siglum"]
+                cls_map = loc["classifications"]
+                wi = 0.0 if si == base_sig else _locus_weight(cls_map.get(si, {}))
+                wj = 0.0 if sj == base_sig else _locus_weight(cls_map.get(sj, {}))
+                locus_w = max(wi, wj)
+                if locus_w <= 0.0:
+                    # Neither witness innovates relative to base at this locus
+                    continue
+
+                ri = normalize_token_for_alignment(
+                    loc["readings"].get(si, ""),
+                    normalize_orthography=normalize_orthography,
+                )
+                rj = normalize_token_for_alignment(
+                    loc["readings"].get(sj, ""),
+                    normalize_orthography=normalize_orthography,
+                )
+                den += locus_w
+                if ri != rj:
+                    num += locus_w
+                elif wi > 0.0 and wj > 0.0:
+                    # Both witnesses share the exact same non-base innovation (error conjunctivus)
+                    shared_innovations[si][sj] += 1
+                    shared_innovations[sj][si] += 1
+
+            d_ij = (num / den) if den > 0.0 else 0.0
+            dist[i, j] = dist[j, i] = round(float(d_ij), 6)
+
+    return dist, shared_innovations
+
+
+def _build_upgma_tree(
+    dist_matrix: np.ndarray,
+    sigla: Sequence[str],
+) -> Tuple[str, List[Dict[str, Any]], List[Tuple[str, str, float]]]:
+    """Deterministic UPGMA hierarchical clustering returning (newick, nodes, edges)."""
+    n = len(sigla)
+    if n == 0:
+        return ";", [], []
+    if n == 1:
+        s = sigla[0]
+        return f"{s}:0.0000;", [{"id": s, "siglum": s, "is_internal": False}], []
+
+    clusters: Dict[str, List[int]] = {sigla[i]: [i] for i in range(n)}
+    heights: Dict[str, float] = {sigla[i]: 0.0 for i in range(n)}
+    newick_repr: Dict[str, str] = {sigla[i]: sigla[i] for i in range(n)}
+    nodes: List[Dict[str, Any]] = [
+        {"id": sigla[i], "siglum": sigla[i], "is_internal": False} for i in range(n)
+    ]
+    edges: List[Tuple[str, str, float]] = []
+
+    internal_idx = 1
+    while len(clusters) > 1:
+        keys = list(clusters.keys())
+        best_pair = (keys[0], keys[1])
+        best_d = float("inf")
+        for a_i in range(len(keys)):
+            for b_i in range(a_i + 1, len(keys)):
+                ka, kb = keys[a_i], keys[b_i]
+                idxs_a, idxs_b = clusters[ka], clusters[kb]
+                d_val = float(np.mean([dist_matrix[ia, ib] for ia in idxs_a for ib in idxs_b]))
+                if d_val < best_d:
+                    best_d = d_val
+                    best_pair = (ka, kb)
+
+        ka, kb = best_pair
+        new_h = max(best_d / 2.0, heights[ka], heights[kb])
+        len_a = max(0.001, round(new_h - heights[ka], 4))
+        len_b = max(0.001, round(new_h - heights[kb], 4))
+        node_id = f"hyparchetype_{internal_idx}" if len(clusters) > 2 else "archetype"
+        internal_idx += 1
+
+        nodes.append({"id": node_id, "siglum": node_id, "is_internal": True})
+        edges.append((node_id, ka, len_a))
+        edges.append((node_id, kb, len_b))
+
+        newick_repr[node_id] = f"({newick_repr[ka]}:{len_a:.4f},{newick_repr[kb]}:{len_b:.4f})"
+        clusters[node_id] = clusters.pop(ka) + clusters.pop(kb)
+        heights[node_id] = new_h
+
+    root_id = next(iter(clusters.keys()))
+    return f"{newick_repr[root_id]};", nodes, edges
+
+
+def _build_neighbor_joining_tree(
+    dist_matrix: np.ndarray,
+    sigla: Sequence[str],
+) -> Tuple[str, List[Dict[str, Any]], List[Tuple[str, str, float]]]:
+    """Exact Saitou-Nei Neighbor-Joining for N >= 3 (falls back to UPGMA for N <= 2)."""
+    n = len(sigla)
+    if n <= 2:
+        return _build_upgma_tree(dist_matrix, sigla)
+
+    active: List[str] = list(sigla)
+    d_map: Dict[Tuple[str, str], float] = {}
+    for i in range(n):
+        for j in range(n):
+            d_map[(sigla[i], sigla[j])] = float(dist_matrix[i, j])
+
+    nodes: List[Dict[str, Any]] = [
+        {"id": s, "siglum": s, "is_internal": False} for s in sigla
+    ]
+    edges: List[Tuple[str, str, float]] = []
+    newick_repr: Dict[str, str] = {s: s for s in sigla}
+    internal_idx = 1
+
+    while len(active) > 2:
+        m = len(active)
+        r_sum = {u: sum(d_map[(u, v)] for v in active if v != u) for u in active}
+        best_q = float("inf")
+        best_pair = (active[0], active[1])
+        for i in range(m):
+            for j in range(i + 1, m):
+                u, v = active[i], active[j]
+                q_uv = (m - 2) * d_map[(u, v)] - r_sum[u] - r_sum[v]
+                if q_uv < best_q:
+                    best_q = q_uv
+                    best_pair = (u, v)
+
+        u, v = best_pair
+        d_uv = d_map[(u, v)]
+        len_u = 0.5 * d_uv + (r_sum[u] - r_sum[v]) / (2.0 * (m - 2))
+        len_v = d_uv - len_u
+        len_u = max(0.001, round(float(len_u), 4))
+        len_v = max(0.001, round(float(len_v), 4))
+
+        new_node = f"hyparchetype_{internal_idx}"
+        internal_idx += 1
+        nodes.append({"id": new_node, "siglum": new_node, "is_internal": True})
+        edges.append((new_node, u, len_u))
+        edges.append((new_node, v, len_v))
+        newick_repr[new_node] = f"({newick_repr[u]}:{len_u:.4f},{newick_repr[v]}:{len_v:.4f})"
+
+        remaining = [w for w in active if w not in (u, v)]
+        d_map[(new_node, new_node)] = 0.0
+        for w in remaining:
+            d_nw = max(0.0, 0.5 * (d_map[(u, w)] + d_map[(v, w)] - d_uv))
+            d_map[(new_node, w)] = d_nw
+            d_map[(w, new_node)] = d_nw
+        active = remaining + [new_node]
+
+    # Join final 2 nodes under an explicit archetype root
+    u, v = active[0], active[1]
+    d_uv = max(0.002, d_map[(u, v)])
+    half = max(0.001, round(d_uv / 2.0, 4))
+    root_id = "archetype"
+    nodes.append({"id": root_id, "siglum": root_id, "is_internal": True})
+    edges.append((root_id, u, half))
+    edges.append((root_id, v, half))
+    newick = f"({newick_repr[u]}:{half:.4f},{newick_repr[v]}:{half:.4f});"
+    return newick, nodes, edges
+
+
+def write_stemma_graphml(
+    path: Path,
+    nodes: List[Dict[str, Any]],
+    edges: List[Tuple[str, str, float]],
+    base_siglum: str,
+) -> None:
+    """Write stemma codicum as GraphML (uses networkx when available, else stdlib XML)."""
+    try:
+        import networkx as nx  # type: ignore
+
+        g = nx.DiGraph()
+        for nd in nodes:
+            g.add_node(
+                nd["id"],
+                siglum=str(nd["siglum"]),
+                is_internal=bool(nd["is_internal"]),
+                is_base=bool(nd["siglum"] == base_siglum),
+            )
+        for src, dst, weight in edges:
+            g.add_edge(src, dst, weight=float(weight))
+        nx.write_graphml(g, str(path))
+        return
+    except Exception:
+        pass
+
+    # Deterministic stdlib GraphML fallback
+    ns = "http://graphml.graphdrawing.org/xmlns"
+    ET.register_namespace("", ns)
+    root = ET.Element(f"{{{ns}}}graphml")
+    for k_id, k_for, k_name, k_type in (
+        ("d0", "node", "siglum", "string"),
+        ("d1", "node", "is_internal", "boolean"),
+        ("d2", "node", "is_base", "boolean"),
+        ("d3", "edge", "weight", "double"),
+    ):
+        ET.SubElement(
+            root,
+            f"{{{ns}}}key",
+            {"id": k_id, "for": k_for, "attr.name": k_name, "attr.type": k_type},
+        )
+    graph_el = ET.SubElement(root, f"{{{ns}}}graph", {"id": "stemma_codicum", "edgedefault": "directed"})
+    for nd in nodes:
+        n_el = ET.SubElement(graph_el, f"{{{ns}}}node", {"id": str(nd["id"])})
+        d0 = ET.SubElement(n_el, f"{{{ns}}}data", {"key": "d0"})
+        d0.text = str(nd["siglum"])
+        d1 = ET.SubElement(n_el, f"{{{ns}}}data", {"key": "d1"})
+        d1.text = "true" if nd["is_internal"] else "false"
+        d2 = ET.SubElement(n_el, f"{{{ns}}}data", {"key": "d2"})
+        d2.text = "true" if nd["siglum"] == base_siglum else "false"
+    for idx, (src, dst, weight) in enumerate(edges, start=1):
+        e_el = ET.SubElement(
+            graph_el,
+            f"{{{ns}}}edge",
+            {"id": f"e{idx}", "source": str(src), "target": str(dst)},
+        )
+        d3 = ET.SubElement(e_el, f"{{{ns}}}data", {"key": "d3"})
+        d3.text = f"{float(weight):.4f}"
+
+    tree = ET.ElementTree(root)
+    tree.write(str(path), encoding="utf-8", xml_declaration=True)
+
+
+# ---------------------------------------------------------------------------
+# Optional vLLM OCR Cleanup (/tmp/venv_vllm)
+# ---------------------------------------------------------------------------
+
+
+def _run_optional_llm_ocr_cleanup(
+    ctx: Any,
+    witnesses: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Optionally clean noisy OCR sections via isolated /tmp/venv_vllm worker on L4/A100."""
+    pages: List[Dict[str, Any]] = []
+    for w in witnesses:
+        for sec_idx, sec_txt in enumerate(w["sections"]):
+            pages.append(
+                {
+                    "page_id": f"{w['siglum']}::{sec_idx}",
+                    "text": sec_txt,
+                }
+            )
+    if not pages:
+        return {"enabled": True, "applied": False, "reason": "no_sections"}
+
+    try:
+        constraints_path = resolve_constraints_path("vllm.txt")
+        venv_python = ensure_vllm_venv(
+            constraints_path=constraints_path,
+            drive_io=getattr(ctx, "drive_io", None) if getattr(ctx, "cache_hf_to_drive", True) else None,
+        )
+        worker_script = resolve_worker_script_path("vllm_batch_worker.py")
+    except Exception as exc:
+        return {"enabled": True, "applied": False, "reason": f"vllm_unavailable: {exc}"}
+
+    out_dir = Path(ctx.output_dir)
+    pages_path = out_dir / "_tahqiq_ocr_pages.json"
+    raw_jsonl = out_dir / "_tahqiq_ocr_cleaned.jsonl"
+    pages_path.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
+
+    model_id = str((ctx.params or {}).get("model_id") or "Qwen/Qwen2.5-7B-Instruct")
+    worker_cfg = {
+        "pages_path": str(pages_path),
+        "output_jsonl": str(raw_jsonl),
+        "checkpoint_state_path": str(out_dir / "_tahqiq_ocr_ckpt.json"),
+        "model_id": model_id,
+        "json_schema": OCR_CLEANUP_JSON_SCHEMA,
+        "system_prompt": OCR_CLEANUP_SYSTEM_PROMPT,
+        "user_prompt_template": OCR_CLEANUP_USER_TEMPLATE,
+        "checkpoint_every": 25,
+        "temperature": 0.0,
+        "max_tokens": 1024,
+        "max_retries": 1,
+        "reject_language_leak": True,
+        "hf_home": str(Path(ctx.cache_dir) / "hf_vllm"),
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix="_tahqiq_vllm.json", encoding="utf-8", delete=False) as tf:
+        json.dump(worker_cfg, tf, ensure_ascii=False, indent=2)
+        cfg_path = Path(tf.name)
+
+    env = dict(os.environ)
+    hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    env["HF_HOME"] = worker_cfg["hf_home"]
+
+    try:
+        proc = subprocess.run(
+            [str(venv_python), str(worker_script), "--config", str(cfg_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3600,
+        )
+        if proc.returncode != 0 or not raw_jsonl.exists():
+            return {
+                "enabled": True,
+                "applied": False,
+                "model_id": model_id,
+                "reason": f"worker_exit_{proc.returncode}",
+            }
+
+        cleaned_map: Dict[str, str] = {}
+        total_corrections = 0
+        for line in raw_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            pid = rec.get("page_id")
+            parsed = rec.get("parsed") if isinstance(rec.get("parsed"), dict) else rec
+            cleaned_txt = parsed.get("cleaned_text") if isinstance(parsed, dict) else None
+            if isinstance(pid, str) and isinstance(cleaned_txt, str) and cleaned_txt.strip():
+                cleaned_map[pid] = cleaned_txt.strip()
+                total_corrections += int(parsed.get("corrections_count") or 0)
+
+        updated_sections = 0
+        for w in witnesses:
+            for sec_idx in range(len(w["sections"])):
+                key = f"{w['siglum']}::{sec_idx}"
+                if key in cleaned_map:
+                    w["sections"][sec_idx] = cleaned_map[key]
+                    updated_sections += 1
+
+        return {
+            "enabled": True,
+            "applied": True,
+            "model_id": model_id,
+            "sections_cleaned": updated_sections,
+            "corrections_count": total_corrections,
+        }
+    except Exception as exc:
+        return {"enabled": True, "applied": False, "model_id": model_id, "reason": str(exc)}
+    finally:
+        cfg_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Parquet Writer & RTL-Safe Stemma Visualization (<= 256 KB)
+# ---------------------------------------------------------------------------
+
+
+def _write_parquet(rows: List[Dict[str, Any]], fallback_row: Dict[str, Any], path: Path) -> bool:
+    data = rows if rows else [fallback_row]
+    try:
+        import polars as pl  # type: ignore
+
+        pl.DataFrame(data).write_parquet(str(path))
+        return True
+    except Exception:
+        pass
+    try:
+        import pyarrow as pa  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
+
+        pq.write_table(pa.Table.from_pylist(data), str(path))
+        return True
+    except Exception:
+        # JSONL fallback bytes if neither polars nor pyarrow is installed in minimal test env
+        path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in data) + "\n",
+            encoding="utf-8",
+        )
+        return False
+
+
+def _render_stemma_chart(
+    nodes: List[Dict[str, Any]],
+    edges: List[Tuple[str, str, float]],
+    base_siglum: str,
+    variant_counts_by_witness: Dict[str, Dict[str, int]],
+    output_dir: Path,
+    cache_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Render 2-panel RTL-safe Stemma Codicum tree + variant distribution chart (<= 256 KB)."""
+    chart_path = output_dir / "preview_chart.png"
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        configure_matplotlib_arabic_font(cache_dir=cache_dir)
+
+        fig, (ax_tree, ax_bar) = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=115)
+        fig.patch.set_facecolor("#FAF8F5")
+
+        # Left panel: Stemma Codicum phylogram layout (top-down rooted tree)
+        children: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
+        all_dst = {dst for _, dst, _ in edges}
+        all_ids = [nd["id"] for nd in nodes]
+        roots = [nid for nid in all_ids if nid not in all_dst]
+        root = roots[0] if roots else (all_ids[0] if all_ids else "archetype")
+        for src, dst, w in edges:
+            children[src].append((dst, w))
+
+        # Assign x-coordinates to leaves, then center internal nodes
+        leaf_order: List[str] = []
+        depth_y: Dict[str, float] = {}
+
+        def _dfs_layout(u: str, cur_d: float) -> None:
+            depth_y[u] = cur_d
+            if not children.get(u):
+                leaf_order.append(u)
+                return
+            for v, w in children[u]:
+                _dfs_layout(v, cur_d + max(w, 0.05))
+
+        _dfs_layout(root, 0.0)
+        pos_x: Dict[str, float] = {leaf: float(i) for i, leaf in enumerate(leaf_order)}
+
+        def _compute_x(u: str) -> float:
+            if u in pos_x:
+                return pos_x[u]
+            xs = [_compute_x(v) for v, _ in children[u]]
+            pos_x[u] = float(np.mean(xs)) if xs else 0.0
+            return pos_x[u]
+
+        _compute_x(root)
+        max_d = max(depth_y.values()) if depth_y else 1.0
+        pos_y = {u: max_d - d for u, d in depth_y.items()}
+
+        ax_tree.set_facecolor("#FAF8F5")
+        for src, dst, w in edges:
+            x1, y1 = pos_x[src], pos_y[src]
+            x2, y2 = pos_x[dst], pos_y[dst]
+            # Orthogonal cladogram elbow
+            ax_tree.plot([x1, x2], [y1, y1], color="#4A5568", lw=1.6)
+            ax_tree.plot([x2, x2], [y1, y2], color="#4A5568", lw=1.6)
+            ax_tree.text(
+                x2 + 0.04,
+                (y1 + y2) / 2.0,
+                f"{w:.2f}",
+                fontsize=7.5,
+                color="#718096",
+                ha="left",
+                va="center",
+            )
+
+        node_map = {nd["id"]: nd for nd in nodes}
+        for nid, nd in node_map.items():
+            x, y = pos_x.get(nid, 0.0), pos_y.get(nid, 0.0)
+            if nd["is_internal"]:
+                ax_tree.scatter([x], [y], s=55, color="#CBD5E0", edgecolors="#2D3748", zorder=4)
+                lbl = "Ω" if nid == "archetype" else nid.replace("hyparchetype_", "α")
+                ax_tree.text(x, y + max_d * 0.04, lbl, fontsize=8.5, ha="center", va="bottom", color="#2D3748")
+            else:
+                is_base = nd["siglum"] == base_siglum
+                color = "#2B6CB0" if is_base else "#2F855A"
+                ax_tree.scatter([x], [y], s=140, color=color, edgecolors="#1A202C", zorder=5)
+                sig_lbl = format_arabic_label(f"({nd['siglum']})" + (" ★" if is_base else ""))
+                ax_tree.text(
+                    x,
+                    y - max_d * 0.07,
+                    sig_lbl,
+                    fontsize=10.5,
+                    fontweight="bold",
+                    ha="center",
+                    va="top",
+                    color="#1A202C",
+                )
+
+        ax_tree.set_title(format_arabic_label("Stemma Codicum — شجرة النسخ"), fontsize=11, fontweight="bold")
+        ax_tree.set_xlim(-0.7, max(len(leaf_order) - 0.3, 1.0))
+        ax_tree.set_ylim(-max_d * 0.22, max_d * 1.18)
+        ax_tree.axis("off")
+
+        # Right panel: Stacked bar chart of variant types per witness
+        ax_bar.set_facecolor("#FAF8F5")
+        witness_sigs = list(variant_counts_by_witness.keys())
+        vtypes = ["tashif", "tahrif", "saqt", "ziyadah", "ibdal_taqdim"]
+        colors = {
+            "tashif": "#4299E1",
+            "tahrif": "#ED8936",
+            "saqt": "#E53E3E",
+            "ziyadah": "#38A169",
+            "ibdal_taqdim": "#805AD5",
+        }
+        x_idx = np.arange(len(witness_sigs))
+        bottom = np.zeros(len(witness_sigs), dtype=float)
+        for vt in vtypes:
+            vals = np.array([variant_counts_by_witness[s].get(vt, 0) for s in witness_sigs], dtype=float)
+            ax_bar.bar(
+                x_idx,
+                vals,
+                bottom=bottom,
+                label=format_arabic_label(f"{VARIANT_ARABIC_LABELS[vt]} ({vt})"),
+                color=colors[vt],
+                width=0.58,
+            )
+            bottom += vals
+
+        ax_bar.set_xticks(x_idx)
+        ax_bar.set_xticklabels([format_arabic_label(f"({s})") for s in witness_sigs], fontsize=10)
+        ax_bar.set_ylabel("Variant Count", fontsize=9)
+        ax_bar.set_title(format_arabic_label("توزيع الفروق الفيلولوجية"), fontsize=11, fontweight="bold")
+        ax_bar.legend(fontsize=7.5, loc="upper right", frameon=True)
+        ax_bar.grid(axis="y", linestyle="--", alpha=0.35)
+
+        plt.tight_layout()
+        saved = save_preview_chart(fig, output_dir, filename="preview_chart.png", max_bytes=200_000)
+        plt.close(fig)
+        return saved
+    except Exception:
+        # Minimal valid PNG fallback using Pillow when matplotlib is unavailable
+        try:
+            from PIL import Image, ImageDraw  # type: ignore
+
+            img = Image.new("RGB", (640, 320), (250, 248, 245))
+            draw = ImageDraw.Draw(img)
+            draw.text((24, 24), "Stemma Codicum (Meja I - lab_tahqiq_stemma)", fill=(26, 32, 44))
+            draw.text((24, 60), f"Witnesses: {len(variant_counts_by_witness)} | Base: {base_siglum}", fill=(45, 55, 72))
+            img.save(chart_path, format="PNG", optimize=True)
+            return chart_path
+        except Exception:
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Recipe Entry Point
+# ---------------------------------------------------------------------------
+
+
+def run(ctx: Any) -> None:
+    """Execute Zone 3 Turats Meja I (lab_tahqiq_stemma)."""
+    params = dict(getattr(ctx, "params", None) or {})
+    out_dir = Path(ctx.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    in_dir = Path(ctx.input_dir)
+
+    base_witness_param = params.get("base_witness")
+    witness_labels = params.get("witness_labels") if isinstance(params.get("witness_labels"), dict) else None
+    normalize_orthography = bool(params.get("normalize_orthography", True))
+    enable_llm_ocr_cleanup = bool(params.get("enable_llm_ocr_cleanup", False))
+    raw_formats = params.get("export_apparatus_format")
+    if isinstance(raw_formats, list) and raw_formats:
+        export_formats = [str(f).strip().lower() for f in raw_formats if str(f).strip().lower() in VALID_APPARATUS_FORMATS]
+    else:
+        export_formats = list(DEFAULT_APPARATUS_FORMATS)
+    if not export_formats:
+        export_formats = list(DEFAULT_APPARATUS_FORMATS)
+
+    max_sections = int(params.get("max_sections") or DEFAULT_MAX_SECTIONS)
+    max_sections = max(1, min(MAX_SECTIONS_LIMIT, max_sections))
+
+    # Ensure isolated recipe venv on Colab when running outside minimal unit tests
+    if os.environ.get("COLAB_HUB_ENSURE_VENV", "0") == "1":
+        constraints_path = resolve_constraints_path("lab_tahqiq_stemma.txt")
+        ensure_recipe_venv(
+            "lab_tahqiq_stemma",
+            packages=["scipy", "networkx", "rapidfuzz", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "fpdf2"],
+            constraints_path=constraints_path,
+        )
+
+    ctx.report_progress(10, "Memuat saksi naskah (nusakh) dan memetakan siglum...")
+    witnesses, base_siglum = load_witnesses(
+        in_dir,
+        witness_labels=witness_labels,
+        base_witness=base_witness_param,
+        max_sections=max_sections,
+    )
+
+    ocr_cleanup_meta: Dict[str, Any] = {"enabled": enable_llm_ocr_cleanup, "applied": False}
+    if enable_llm_ocr_cleanup:
+        ctx.report_progress(25, "Menjalankan koreksi OCR kontekstual via /tmp/venv_vllm...")
+        ocr_cleanup_meta = _run_optional_llm_ocr_cleanup(ctx, witnesses)
+
+    ctx.report_progress(45, f"Menjalankan kolasi multi-saksi terhadap naskah induk ({base_siglum})...")
+    loci = collate_witnesses(
+        witnesses,
+        base_siglum=base_siglum,
+        normalize_orthography=normalize_orthography,
+    )
+
+    variant_loci = [loc for loc in loci if loc["is_variant"]]
+    sigla = [w["siglum"] for w in witnesses]
+
+    # Summarize variant types per witness
+    variant_counts_by_witness: Dict[str, Dict[str, int]] = {
+        s: {"tashif": 0, "tahrif": 0, "saqt": 0, "homoeoteleuton": 0, "ziyadah": 0, "ibdal_taqdim": 0}
+        for s in sigla
+        if s != base_siglum
+    }
+    total_by_type: Counter[str] = Counter()
+    homoeoteleuton_count = 0
+
+    for loc in variant_loci:
+        for sig, cls in loc["classifications"].items():
+            if sig == base_siglum:
+                continue
+            vtype = cls["variant_type"]
+            if vtype == "identical":
+                continue
+            variant_counts_by_witness[sig][vtype] = variant_counts_by_witness[sig].get(vtype, 0) + 1
+            total_by_type[vtype] += 1
+            if cls.get("sub_label") == "homoeoteleuton":
+                variant_counts_by_witness[sig]["homoeoteleuton"] += 1
+                homoeoteleuton_count += 1
+
+    ctx.report_progress(65, "Merekonstruksi Stemma Codicum (Neighbor-Joining / UPGMA)...")
+    dist_matrix, shared_innovations = compute_stemma_distance_matrix(
+        loci,
+        sigla,
+        normalize_orthography=normalize_orthography,
+    )
+    algorithm = "neighbor_joining" if len(sigla) >= 3 else "upgma"
+    newick_str, tree_nodes, tree_edges = (
+        _build_neighbor_joining_tree(dist_matrix, sigla)
+        if algorithm == "neighbor_joining"
+        else _build_upgma_tree(dist_matrix, sigla)
+    )
+    upgma_newick, _, _ = _build_upgma_tree(dist_matrix, sigla)
+
+    # Persist stemma artifacts
+    (out_dir / "stemma.nwk").write_text(newick_str + "\n", encoding="utf-8")
+    write_stemma_graphml(out_dir / "stemma.graphml", tree_nodes, tree_edges, base_siglum=base_siglum)
+
+    dist_dict = {
+        sigla[i]: {sigla[j]: float(dist_matrix[i, j]) for j in range(len(sigla))}
+        for i in range(len(sigla))
+    }
+    stemma_metrics = {
+        "recipe": "lab_tahqiq_stemma",
+        "algorithm": algorithm,
+        "base_witness": base_siglum,
+        "witnesses": [
+            {
+                "siglum": w["siglum"],
+                "filename": w["filename"],
+                "word_count": w["word_count"],
+                "sections_count": len(w["sections"]),
+                "is_base": w["siglum"] == base_siglum,
+            }
+            for w in witnesses
+        ],
+        "normalize_orthography": normalize_orthography,
+        "llm_ocr_cleanup": ocr_cleanup_meta,
+        "total_loci": len(loci),
+        "total_variant_loci": len(variant_loci),
+        "variant_totals": dict(total_by_type),
+        "homoeoteleuton_count": homoeoteleuton_count,
+        "variant_counts_by_witness": variant_counts_by_witness,
+        "distance_matrix": dist_dict,
+        "shared_innovations": shared_innovations,
+        "newick": newick_str,
+        "upgma_newick": upgma_newick,
+    }
+    (out_dir / "stemma_metrics.json").write_text(
+        json.dumps(stemma_metrics, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    ctx.report_progress(78, "Menulis collation_table.parquet, variants.jsonl, dan draf ḥāshiyat al-taḥqīq...")
+
+    # Write variants.jsonl
+    with (out_dir / "variants.jsonl").open("w", encoding="utf-8") as vfh:
+        for loc in variant_loci:
+            record = {
+                "locus_id": loc["locus_id"],
+                "section_idx": loc["section_idx"],
+                "citation": loc["citation"],
+                "token_start": loc["token_start"],
+                "token_end": loc["token_end"],
+                "base_siglum": loc["base_siglum"],
+                "base_reading": loc["base_reading"],
+                "readings": loc["readings"],
+                "classifications": loc["classifications"],
+                "apparatus_note": loc["apparatus_note"],
+            }
+            vfh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    # Write collation_table.parquet
+    collation_rows: List[Dict[str, Any]] = []
+    for loc in loci:
+        vtypes = sorted(
+            {
+                c["variant_type"]
+                for s, c in loc["classifications"].items()
+                if s != base_siglum and c["variant_type"] != "identical"
+            }
+        )
+        collation_rows.append(
+            {
+                "locus_id": loc["locus_id"],
+                "section_idx": int(loc["section_idx"]),
+                "citation": loc["citation"],
+                "token_start": int(loc["token_start"]),
+                "token_end": int(loc["token_end"]),
+                "base_siglum": loc["base_siglum"],
+                "base_reading": loc["base_reading"],
+                "is_variant": bool(loc["is_variant"]),
+                "variant_types": ",".join(vtypes),
+                "apparatus_note": loc["apparatus_note"],
+                "readings_json": json.dumps(loc["readings"], ensure_ascii=False),
+            }
+        )
+    collation_fallback = {
+        "locus_id": "L00000",
+        "section_idx": 0,
+        "citation": "§1",
+        "token_start": 0,
+        "token_end": 0,
+        "base_siglum": base_siglum,
+        "base_reading": "",
+        "is_variant": False,
+        "variant_types": "",
+        "apparatus_note": "",
+        "readings_json": "{}",
+    }
+    _write_parquet(collation_rows, collation_fallback, out_dir / "collation_table.parquet")
+
+    # Export critical edition apparatus in requested formats
+    exported_files: List[str] = []
+    if "markdown" in export_formats:
+        md_content = render_critical_edition_markdown(loci, witnesses, base_siglum)
+        (out_dir / "critical_edition.md").write_text(md_content, encoding="utf-8")
+        exported_files.append("critical_edition.md")
+    if "typst" in export_formats:
+        typ_content = render_critical_edition_typst(loci, witnesses, base_siglum)
+        (out_dir / "critical_edition.typ").write_text(typ_content, encoding="utf-8")
+        exported_files.append("critical_edition.typ")
+    if "xelatex" in export_formats:
+        tex_content = render_critical_edition_xelatex(loci, witnesses, base_siglum)
+        (out_dir / "critical_edition.tex").write_text(tex_content, encoding="utf-8")
+        exported_files.append("critical_edition.tex")
+
+    ctx.report_progress(90, "Merender preview_chart.png, report.pdf, dan SUMMARY_FOR_GEMINI.md...")
+    chart_path = _render_stemma_chart(
+        nodes=tree_nodes,
+        edges=tree_edges,
+        base_siglum=base_siglum,
+        variant_counts_by_witness=variant_counts_by_witness,
+        output_dir=out_dir,
+        cache_dir=Path(ctx.cache_dir),
+    )
+
+    highlights: List[str] = [
+        f"Kolasi {len(witnesses)} saksi naskah (induk: `({base_siglum})`) menghasilkan {len(variant_loci)} lokus varian dari {len(loci)} segmen.",
+        f"Klasifikasi filologis: taṣḥīf={total_by_type.get('tashif', 0)}, taḥrīf={total_by_type.get('tahrif', 0)}, "
+        f"saqṭ={total_by_type.get('saqt', 0)} (homoeoteleuton={homoeoteleuton_count}), "
+        f"ziyādah={total_by_type.get('ziyadah', 0)}, ibdāl/taqdīm={total_by_type.get('ibdal_taqdim', 0)}.",
+        f"Stemma Codicum ({algorithm}): `{newick_str}`",
+        f"Format edisi kritis diekspor: {', '.join(exported_files)}.",
+    ]
+
+    sample_apparatus = [
+        f"- `{loc['locus_id']}` ({loc['citation']}): {loc['apparatus_note']}"
+        for loc in variant_loci[:20]
+        if loc.get("apparatus_note")
+    ]
+
+    pdf_sections: List[Tuple[str, str]] = [
+        ("Tahqiq & Stemma Codicum Summary", "\n".join(highlights)),
+        (
+            "Sample Hashiyat al-Tahqiq (Critical Apparatus)",
+            "\n".join(sample_apparatus) or "No textual variants detected across witnesses.",
+        ),
+    ]
+    render_report_pdf(
+        out_dir,
+        title="Meja I — Taḥqīq Collation & Stemma Codicum",
+        sections=pdf_sections,
+        image_paths=[chart_path] if chart_path else None,
+        rtl=True,
+        cache_dir=Path(ctx.cache_dir),
+    )
+
+    summary_path = write_summary_markdown(
+        out_dir,
+        title="Meja I — Kolasi Manuskrip, Klasifikasi Varian Taḥqīq & Stemma Codicum",
+        metadata={
+            "base_witness": base_siglum,
+            "witness_count": len(witnesses),
+            "total_loci": len(loci),
+            "total_variant_loci": len(variant_loci),
+            "tashif": total_by_type.get("tashif", 0),
+            "tahrif": total_by_type.get("tahrif", 0),
+            "saqt": total_by_type.get("saqt", 0),
+            "homoeoteleuton": homoeoteleuton_count,
+            "ziyadah": total_by_type.get("ziyadah", 0),
+            "ibdal_taqdim": total_by_type.get("ibdal_taqdim", 0),
+            "stemma_algorithm": algorithm,
+            "export_apparatus_format": export_formats,
+            "normalize_orthography": normalize_orthography,
+            "llm_ocr_cleanup_applied": ocr_cleanup_meta.get("applied", False),
+        },
+        highlights=highlights,
+        notes=[
+            "File `critical_edition.typ` siap langsung diteruskan ke resep `publish_document` untuk kompilasi PDF cetak RTL.",
+        ],
+    )
+    if sample_apparatus:
+        cur_md = summary_path.read_text(encoding="utf-8")
+        app_block = "\n## Sampel Ḥāshiyat al-Taḥqīq\n\n" + "\n".join(sample_apparatus) + "\n"
+        capped = truncate_utf8_bytes(cur_md + app_block, MAX_SUMMARY_BYTES, "\n\n... (truncated to 64 KB cap)\n")
+        summary_path.write_bytes(capped.encode("utf-8"))
+
+    ctx.report_progress(96, "Meja I (lab_tahqiq_stemma) selesai.")

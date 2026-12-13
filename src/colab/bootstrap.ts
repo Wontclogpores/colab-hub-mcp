@@ -155,6 +155,7 @@ export function buildBootstrapPython(
   if (
     safeRecipe === "lab_vllm_linguistic_miner" ||
     safeRecipe === "lab_balaghah_rhetoric" ||
+    safeRecipe === "lab_tahqiq_stemma" ||
     safeRecipe === "bootstrap_hub"
   ) {
     lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");

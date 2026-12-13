@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 26 Live Recipes Across 4 Zones
+## Capabilities: All 27 Live Recipes Across 4 Zones
 
-All **26 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 20 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **27 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 21 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,7 +91,7 @@ All **26 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, HyperFrames Production, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (20 Recipes)
+### Wave 2 — Multimodal Video, HyperFrames Production, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (21 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -114,6 +114,7 @@ All **26 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `lab_vllm_linguistic_miner` | `l4` (`l4`–`a100`) | **Meja K (vLLM Linguistic Miner):** Isolated `/tmp/venv_vllm` structured-JSON batch extractor for *'Ilal Nahwiyyah*, *Syawahid Syi'riyyah*, *Speech Acts* (*Khabar/Insya'*), or custom JSON schemas with VRAM-aware Qwen2.5 14B/32B AWQ selection and 50-page incremental Drive checkpoints (`extractions.jsonl`, `extractions.parquet`, `miner_stats.json`, `report.pdf`). |
 | | `lab_balaghah_rhetoric` | `l4` (`cpu`–`a100`) | **Meja F (Balaghah, Badi' & Majaz Lab):** Hybrid 2-layer engine — deterministic-phonological *Saj'* density, *Jinas Tamm/Naqis/Qalb*, *Tibaq/Muqabalah*, and *Matbu'* vs *Masnu'* index + optional `/tmp/venv_vllm` neural *Isti'arah*/*Tasybih*/*Kinayah* annotator (`rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, heatmap `preview_chart.png`, `report.pdf`). |
 | | `lab_comparative_semitic` | `t4` (`cpu`–`g4`) | **Meja H (Comparative Semitic & Ishtiqāq Akbar):** Needleman-Wunsch cognate alignment across `ar`/`he`/`syc`/`gez`/`akk`/`uga` weighted by articulatory IPA features + Proto-Semitic sound-law detection (`ث/ذ/ظ/ض/ش`) + Ibn Jinnī *Ishtiqāq Akbar* root-permutation Monte Carlo cohesion test (`BAAI/bge-m3` GPU / TF-IDF CPU fallback, `cognate_matrix.parquet`, `ishtiqaaq_stats.parquet`, `semitic_analysis.json`, RTL `preview_chart.png`, `report.pdf`). |
+| | `lab_tahqiq_stemma` | `cpu` (`cpu`–`a100`) | **Meja I (Taḥqīq Collation & Stemma Codicum):** Deterministic anchor-based multi-witness collation (2–15 `.md`/`.txt`/`.jsonl` manuscripts), Arabic dotless-*rasm* variant classifier (*taṣḥīf*, *taḥrīf*, *saqṭ* + *homoeoteleuton*, *ziyādah*, *ibdāl/taqdīm*), weighted Neighbor-Joining/UPGMA stemma (`stemma.nwk`, `stemma.graphml`, `stemma_metrics.json`), optional `/tmp/venv_vllm` OCR cleanup (auto-requires `l4`/`a100`), and ready-to-publish critical apparatus (`critical_edition.typ`, `critical_edition.md`, `collation_table.parquet`, `variants.jsonl`, RTL `preview_chart.png`, `report.pdf`). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

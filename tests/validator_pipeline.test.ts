@@ -784,4 +784,104 @@ describe("Recipe Validator & Pipeline Module", () => {
     );
     expect(validSemitic.ok).toBe(true);
   });
+
+  it("validates Meja I (lab_tahqiq_stemma) witness inputs, params, and conditional L4/A100 GPU upgrade", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    // Missing drive_input / drive_inputs rejected
+    expect(
+      validateAndNormalizeSubmission({ recipe: "lab_tahqiq_stemma", params: {} }, opts).ok
+    ).toBe(false);
+
+    // Default CPU submission with drive_inputs succeeds
+    const validCpu = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_tahqiq_stemma",
+        drive_inputs: ["inbox/ms_top.md", "inbox/ms_cairo.md", "inbox/ms_esc.md"],
+        params: {
+          base_witness: "ms_top.md",
+          witness_labels: { "ms_top.md": "أ", "ms_cairo.md": "ب", "ms_esc.md": "ج" },
+          normalize_orthography: true,
+          enable_llm_ocr_cleanup: false,
+          export_apparatus_format: ["typst", "markdown"],
+          max_sections: 500,
+        },
+      },
+      opts
+    );
+    expect(validCpu.ok).toBe(true);
+    if (validCpu.ok) {
+      expect(validCpu.stages?.[0]?.gpu_profile).toBe("cpu");
+    }
+
+    // enable_llm_ocr_cleanup: true without explicit gpu_profile auto-selects l4
+    const autoL4 = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_tahqiq_stemma",
+        drive_input: "inbox/manuscripts/",
+        params: { enable_llm_ocr_cleanup: true },
+      },
+      opts
+    );
+    expect(autoL4.ok).toBe(true);
+    if (autoL4.ok) {
+      expect(autoL4.stages?.[0]?.gpu_profile).toBe("l4");
+    }
+
+    // enable_llm_ocr_cleanup: true with explicit cpu or t4 is rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          recipe: "lab_tahqiq_stemma",
+          gpu_profile: "cpu",
+          drive_input: "inbox/manuscripts/",
+          params: { enable_llm_ocr_cleanup: true },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          recipe: "lab_tahqiq_stemma",
+          gpu_profile: "t4",
+          drive_input: "inbox/manuscripts/",
+          params: { enable_llm_ocr_cleanup: true },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Invalid export_apparatus_format, max_sections, or witness_labels rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          recipe: "lab_tahqiq_stemma",
+          drive_input: "inbox/manuscripts/",
+          params: { export_apparatus_format: ["docx"] },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          recipe: "lab_tahqiq_stemma",
+          drive_input: "inbox/manuscripts/",
+          params: { max_sections: 5001 },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          recipe: "lab_tahqiq_stemma",
+          drive_input: "inbox/manuscripts/",
+          params: { witness_labels: { "a.md": "" } },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+  });
 });
