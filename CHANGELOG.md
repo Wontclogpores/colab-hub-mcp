@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.10.0] — 2026-12-13 (Zone 3 Turats Meja H: Comparative Semitic Philology & Ishtiqaaq Akbar Statistical Lab)
+
+### Added
+- **Meja H — `lab_comparative_semitic` (`recipes/lab_comparative_semitic.py`, `recipes/constraints/lab_comparative_semitic.txt`):**
+  - **Jalur A (`cognate_alignment`):** Loads cognate tables from `drive_input` (CSV/TSV with explicit `sep="\t"` & quoted-field handling, Parquet, JSONL) or projects target Arabic roots via Proto-Semitic correspondences (`ar`, `he`, `syc`, `gez`, `akk`, `uga`). Computes Needleman-Wunsch alignment weighted by articulatory IPA features (deterministic built-in Semitic feature vectors + optional `panphon` verification) and detects regular Proto-Semitic sound laws (`ث/ذ/ظ/ض/ش`).
+  - **Jalur B (`ishtiqaaq_akbar`):** Generates all unique permutations of each 3-letter target Arabic root (up to 6), extracts contextual definitions/passages via shared `runner/corpus_loader.py` & `runner/arabic_text.py`, computes permutation centroid embeddings (`BAAI/bge-m3` in isolated GPU uv venv reusing Drive cache `lab_meja_a_hf`, with deterministic TF-IDF fallback on CPU smoke tests), and runs `n_permutations` (100–5000) Monte Carlo random root-cluster trials for empirical *p*-value, z-score, and Cohen's *d* effect size.
+  - **Artifacts:** Exports `cognate_matrix.parquet`, `semitic_analysis.json`, `ishtiqaaq_stats.parquet` (with `[الكتاب، ج / ص]` citations), RTL-safe 2-panel `preview_chart.png` (≤ 256 KB), `report.pdf`, and `SUMMARY_FOR_GEMINI.md` with statistical p-value table.
+- **Registry, Validator, Bootstrap, Cache Exclusion & Telegram (`src/`, `runner/`):**
+  - Registered `lab_comparative_semitic` in `src/recipes/registry.ts`, added strict validation in `src/recipes/validator.ts`, added to `OPPORTUNISTIC_HF_TOKEN_RECIPES` in `src/do/orchestrator.ts`, ensured `runner/arabic_text.py` download in `src/colab/bootstrap.ts`, excluded `cognate_matrix.parquet` & `ishtiqaaq_stats.parquet` from `ANALYTIC_PARQUET_EXCLUSIONS` in `runner/corpus_loader.py`, and added Meja H (`🧬 Komparasi Semitik`) to `/turats` in `src/telegram/webhook.ts`.
+- **Tests:** Added `tests/python/test_turats_meja_h_semitic.py` plus contract and validator coverage in `tests/contract_recipes.test.ts`, `tests/validator_pipeline.test.ts`, `tests/crypto_registry.test.ts`, `tests/telegram.test.ts`, and `tests/colab_bootstrap.test.ts`.
+
+---
+
 ## [1.9.0] — 2026-12-13 (10-Recipe Turats & Obsidian L4 Audit Hardening, Shared Cache Idempotency & Locked-Runtime Guard)
 
 ### Added & Hardened (Shared Infrastructure — S1–S5 & Locked Guard)

@@ -83,6 +83,28 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     }
   });
 
+  it("enforces Meja H (lab_comparative_semitic) contract, constraints file, and recommended profiles", () => {
+    const mejaH = RECIPES.find((r) => r.name === "lab_comparative_semitic");
+    expect(mejaH).toBeDefined();
+    expect(mejaH!.zone).toBe("turats");
+    expect(mejaH!.wave).toBe(2);
+    expect(mejaH!.runnable).toBe(true);
+    expect(mejaH!.default_gpu_profile).toBe("t4");
+    expect(mejaH!.recommended_profiles).toEqual(["t4", "t4_highmem", "l4", "l4_highmem", "g4", "cpu"]);
+    expect(Object.keys(mejaH!.params_schema).sort()).toEqual([
+      "embedding_model",
+      "languages",
+      "max_corpus_entries",
+      "mode",
+      "n_permutations",
+      "needs_hf_token",
+      "target_roots",
+    ]);
+    const constraintPath = path.join(RECIPES_DIR, "constraints", "lab_comparative_semitic.txt");
+    expect(fs.existsSync(constraintPath)).toBe(true);
+    expect(fs.readFileSync(constraintPath, "utf8")).toContain("panphon");
+  });
+
   it("keeps MCP_TOOLS submit_colab_job schema aligned with GPU_PROFILES and OrchestratorCore tools", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name).sort();
     expect(toolNames).toEqual([

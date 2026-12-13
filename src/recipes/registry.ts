@@ -608,6 +608,36 @@ export const RECIPES: readonly RecipeDefinition[] = [
     ],
     requires_hf_token_when: "needs_hf_token === true",
   },
+  {
+    name: "lab_comparative_semitic",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4", "cpu"],
+    description:
+      "Meja H (Filologi Semitik Komparatif & Uji Statistik Ishtiqaaq Akbar ala Ibn Jinni): Penyelarasan kognat Proto-Semitik (ar/he/syc/gez/akk/uga) berbobot fitur artikulatoris + uji permutasi Monte Carlo kohesi semantik (BAAI/bge-m3 GPU / fallback TF-IDF CPU).",
+    params_schema: {
+      mode: "'cognate_alignment' | 'ishtiqaaq_akbar' | 'both' (default 'both')",
+      target_roots: "string[] (optional, 1-50 Arabic triliteral/quadriliteral roots e.g. ['قول', 'قلب', 'رئة', 'ودد']; required if no cognate CSV/TSV/JSONL in drive_input)",
+      languages: "('ar' | 'he' | 'syc' | 'gez' | 'akk' | 'uga')[] (default ['ar', 'he', 'syc', 'gez', 'akk'])",
+      embedding_model: "string (default 'BAAI/bge-m3')",
+      n_permutations: "number (100-5000, default 1000)",
+      max_corpus_entries: "number (100-50000, default 5000)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "cognate_matrix.parquet",
+      "semitic_analysis.json",
+      "ishtiqaaq_stats.parquet",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 4: AI Training & Open Experimentation
   {

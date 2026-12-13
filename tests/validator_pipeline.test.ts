@@ -711,4 +711,77 @@ describe("Recipe Validator & Pipeline Module", () => {
     );
     expect(explicitInstructId.ok).toBe(true);
   });
+
+  it("validates Meja H (lab_comparative_semitic) modes, target_roots/drive_input rules, languages, and bounds", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    // Missing both target_roots and drive_input rejected
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", params: { mode: "both" } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // ishtiqaaq_akbar requires target_roots even when drive_input is provided
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", drive_input: "corpora/lisan.jsonl", params: { mode: "ishtiqaaq_akbar" } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // cognate_alignment with drive_input and no target_roots is allowed
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", drive_input: "inbox/cognates.tsv", params: { mode: "cognate_alignment" } },
+        opts
+      ).ok
+    ).toBe(true);
+
+    // Invalid mode, language, n_permutations, and max_corpus_entries rejected
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", params: { mode: "invalid", target_roots: ["قول"] } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", params: { target_roots: ["قول"], languages: ["ar", "lat"] } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", params: { target_roots: ["قول"], n_permutations: 50 } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_comparative_semitic", params: { target_roots: ["قول"], max_corpus_entries: 99 } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Valid full submission with CPU or T4 profile
+    const validSemitic = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_comparative_semitic",
+        gpu_profile: "cpu",
+        drive_input: "corpora/lisan.jsonl",
+        params: {
+          mode: "both",
+          target_roots: ["قول", "قلب", "رئة", "ودد"],
+          languages: ["ar", "he", "syc", "gez", "akk", "uga"],
+          embedding_model: "BAAI/bge-m3",
+          n_permutations: 1000,
+          max_corpus_entries: 5000,
+        },
+      },
+      opts
+    );
+    expect(validSemitic.ok).toBe(true);
+  });
 });

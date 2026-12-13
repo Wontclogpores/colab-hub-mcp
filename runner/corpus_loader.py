@@ -36,6 +36,8 @@ ANALYTIC_PARQUET_EXCLUSIONS = frozenset(
         "syntax_profile.parquet",
         "rhetoric_profile.parquet",
         "extractions.parquet",
+        "cognate_matrix.parquet",
+        "ishtiqaaq_stats.parquet",
     }
 )
 

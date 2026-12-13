@@ -10,7 +10,7 @@
 
 **Colab-Hub** is a **\$0/month Remote Streamable HTTP MCP Server** on **Cloudflare Workers + SQLite Durable Objects** that turns **Google Colab Pro** (`CPU` / `CPU-HR` / `T4` / `T4-HM` / `L4` / `L4-HM` / `G4` / `A100` / `A100-HM`) into an asynchronous, unattended GPU compute backend controlled directly from **Gemini Chat**, backed by **Google Drive (`Drive:/Colab-Hub/`)** for persistent storage/caching and **Telegram** as a real-time **Interactive Control Center**.
 
-> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~457 KiB raw / ~100 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 24/24 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**293 automated tests:** 129 Vitest + 164 Python `unittest` including Zone 3 Turats Batch A + Meja E/F/G/K, isolated `/tmp/venv_vllm` structured JSON worker, cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
+> **Live-Verified Architecture:** End-to-end verified on Cloudflare Workers Free Plan (~457 KiB raw / ~100 KiB gzip with zero-SDK Sentry envelope reporter, native DO RPC, edge webhook auth, partial SQLite indexes, and 10% trace sampling) driving live Google Colab Pro runtimes (`colaboratory.googleapis.com/mcp`), Google Drive API v3, and Telegram webhooks — with **all 26/26 recipes across 4 zones live & runnable** and **12 anti-timeout MCP tools** (**293 automated tests:** 129 Vitest + 164 Python `unittest` including Zone 3 Turats Batch A + Meja E/F/G/K, isolated `/tmp/venv_vllm` structured JSON worker, cross-pipeline chaining, `$STAGE_N`/`$JOB:<id>` fan-in, `rehunt_strict` preemption recovery, active heartbeat telemetry, `read_drive_artifact`, `run_quick_cell`, TS ↔ Python schema parity, golden external MCP contracts, GPU Auto-Hunter & per-profile cooldown suites, and Batch A/B logic stress tests).
 
 ---
 
@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 25 Live Recipes Across 4 Zones
+## Capabilities: All 26 Live Recipes Across 4 Zones
 
-All **25 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 19 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **26 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 20 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,7 +91,7 @@ All **25 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, HyperFrames Production, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (19 Recipes)
+### Wave 2 — Multimodal Video, HyperFrames Production, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (20 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -113,6 +113,7 @@ All **25 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | | `lab_nahwu_syntax_profiler` | `t4` (`l4`–`g4`) | **Meja G (Nahwu Syntax Profiler):** Batched VRAM-aware `Stanza` Arabic UD (`padt`) profiler for *Jumlah Fi'liyyah* vs *Ismiyyah* ratio, MDD & tree depth, UD relation distribution (`nsubj`/`obj`/`obl`/`advcl`/`acl`), *Taqdim wa Ta'khir*, and cited *Syart*/*Hal*/*Istithna* constructions (`syntax_profile.parquet`, `constructions.jsonl`, `syntax_summary.json`, `preview_chart.png`, `report.pdf`). |
 | | `lab_vllm_linguistic_miner` | `l4` (`l4`–`a100`) | **Meja K (vLLM Linguistic Miner):** Isolated `/tmp/venv_vllm` structured-JSON batch extractor for *'Ilal Nahwiyyah*, *Syawahid Syi'riyyah*, *Speech Acts* (*Khabar/Insya'*), or custom JSON schemas with VRAM-aware Qwen2.5 14B/32B AWQ selection and 50-page incremental Drive checkpoints (`extractions.jsonl`, `extractions.parquet`, `miner_stats.json`, `report.pdf`). |
 | | `lab_balaghah_rhetoric` | `l4` (`cpu`–`a100`) | **Meja F (Balaghah, Badi' & Majaz Lab):** Hybrid 2-layer engine — deterministic-phonological *Saj'* density, *Jinas Tamm/Naqis/Qalb*, *Tibaq/Muqabalah*, and *Matbu'* vs *Masnu'* index + optional `/tmp/venv_vllm` neural *Isti'arah*/*Tasybih*/*Kinayah* annotator (`rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, heatmap `preview_chart.png`, `report.pdf`). |
+| | `lab_comparative_semitic` | `t4` (`cpu`–`g4`) | **Meja H (Comparative Semitic & Ishtiqāq Akbar):** Needleman-Wunsch cognate alignment across `ar`/`he`/`syc`/`gez`/`akk`/`uga` weighted by articulatory IPA features + Proto-Semitic sound-law detection (`ث/ذ/ظ/ض/ش`) + Ibn Jinnī *Ishtiqāq Akbar* root-permutation Monte Carlo cohesion test (`BAAI/bge-m3` GPU / TF-IDF CPU fallback, `cognate_matrix.parquet`, `ishtiqaaq_stats.parquet`, `semitic_analysis.json`, RTL `preview_chart.png`, `report.pdf`). |
 | **Zone 4: AI Training** | `finetune_model` | `l4` / `a100` | `Unsloth` QLoRA / `PEFT` / `ByT5` fine-tuning with streaming epoch checkpoint tarballs, `overwrite` collision guard, loss curve `preview_chart.png`, and final adapter saved to `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

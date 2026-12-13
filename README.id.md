@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 25/25 Recipe Aktif, 12 MCP Tools)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 26/26 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**360 test**: 137 Vitest + 223 Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **26 recipe** (6 Wave 1 + 20 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (Vitest + Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, Zone 3 Turats Meja H Semitik Komparatif & *Ishtiqāq Akbar* v1.10, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -74,7 +74,7 @@ Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (19 Recipe)
+### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (20 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -96,6 +96,7 @@ Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/re
 | | `lab_nahwu_syntax_profiler` | `t4` (`l4`–`g4`) | **Meja G (Profil Sintaksis & Uji Kaidah Nahwu):** Batch `Stanza` Arabic UD (`padt`) VRAM-aware untuk rasio *jumlah fi'liyyah* vs *ismiyyah*, MDD & kedalaman pohon, distribusi relasi UD (`nsubj`/`obj`/`obl`/`advcl`/`acl`), *taqdim wa ta'khir*, & contoh kalimat ber-sitasi *syart*/*hal*/*istithna* (`syntax_profile.parquet`, `constructions.jsonl`, `syntax_summary.json`, `preview_chart.png`, `report.pdf`). |
 | | `lab_vllm_linguistic_miner` | `l4` (`l4`–`a100`) | **Meja K (Ekstraktor *'Ilal*, *Syawahid* & Anotator Massal):** Worker `vLLM` terisolasi (`/tmp/venv_vllm`) dengan *guided JSON decoding* untuk *'ilal nahwiyyah*, *syawahid syi'riyyah*, tindak tutur (*khabar/insya'*), atau skema kustom; deteksi VRAM otomatis (L4 14B / A100 32B AWQ) & checkpoint Drive tiap 50 halaman (`extractions.jsonl`, `extractions.parquet`, `miner_stats.json`, `report.pdf`). |
 | | `lab_balaghah_rhetoric` | `l4` (`cpu`–`a100`) | **Meja F (Laboratorium *Balaghah*, *Badi'* & Deteksi *Majaz*):** Modul hibrida 2 lapis — deterministik-fonologis (*saj'*, *jinas tamm/naqis/qalb*, *tibaq/muqabalah*, indeks *matbu'* vs *masnu'*) + lapis neural opsional `vLLM` untuk *isti'arah*, *tasybih*, & *kinayah* (`rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, heatmap `preview_chart.png`, `report.pdf`). |
+| | `lab_comparative_semitic` | `t4` (`cpu`–`g4`) | **Meja H (Filologi Semitik Komparatif & *Ishtiqāq Akbar*):** Penyelarasan kognat Needleman-Wunsch lintas `ar`/`he`/`syc`/`gez`/`akk`/`uga` berbobot fitur artikulatoris IPA + deteksi hukum bunyi Proto-Semitik (`ث/ذ/ظ/ض/ش`) + uji permutasi Monte Carlo kohesi akar *Ishtiqāq Akbar* ala Ibn Jinnī (`BAAI/bge-m3` GPU / fallback TF-IDF CPU, `cognate_matrix.parquet`, `ishtiqaaq_stats.parquet`, `semitic_analysis.json`, `preview_chart.png`, `report.pdf`). |
 | **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---

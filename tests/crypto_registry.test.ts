@@ -42,10 +42,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 25 recipes across 4 zones with all 25/25 recipes runnable", () => {
+  it("lists all 26 recipes across 4 zones with all 26/26 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(25);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(25);
+    expect(all.recipes).toHaveLength(26);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(26);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
@@ -57,6 +57,16 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("lab_vllm_linguistic_miner")?.runnable).toBe(true);
     expect(getRecipe("lab_vllm_linguistic_miner")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_balaghah_rhetoric")?.runnable).toBe(true);
+    expect(getRecipe("lab_comparative_semitic")?.runnable).toBe(true);
+    expect(getRecipe("lab_comparative_semitic")?.quick_runnable).toBe(false);
+    expect(getRecipe("lab_comparative_semitic")?.recommended_profiles).toEqual([
+      "t4",
+      "t4_highmem",
+      "l4",
+      "l4_highmem",
+      "g4",
+      "cpu",
+    ]);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
     expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
@@ -99,7 +109,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(13);
+    expect(listCapabilities("turats").recipes.length).toBe(14);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 
@@ -151,6 +161,7 @@ describe("4-Zone recipe registry", () => {
       "video_multimodal_intel",
       "query_semantic_index",
       "lab_diachronic_lexicon",
+      "lab_comparative_semitic",
     ]) {
       expect(getRecipe(name)?.quick_runnable).toBe(false);
     }
@@ -232,6 +243,7 @@ describe("4-Zone recipe registry", () => {
       "lab_turats_network",
       "lab_diachronic_lexicon",
       "lab_nahwu_syntax_profiler",
+      "lab_comparative_semitic",
     ]) {
       expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has(name)).toBe(true);
       expect(shouldInjectHfTokenForJob({ recipe: name, needs_hf_token: 0 })).toBe(true);

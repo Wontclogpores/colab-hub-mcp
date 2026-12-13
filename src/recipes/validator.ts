@@ -1298,6 +1298,101 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "lab_comparative_semitic") {
+      const validModes = ["cognate_alignment", "ishtiqaaq_akbar", "both"];
+      const mode =
+        params.mode === undefined || params.mode === null
+          ? "both"
+          : String(params.mode).trim().toLowerCase();
+      if (!validModes.includes(mode)) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: mode lab_comparative_semitic tidak valid ('${String(params.mode)}'). Pilihan: ${validModes.join(", ")}.`,
+        };
+      }
+
+      const hasDriveInput =
+        (typeof s.drive_input === "string" && s.drive_input.trim().length > 0) ||
+        (normalizedDriveInputs !== undefined && normalizedDriveInputs.length > 0);
+      const hasTargetRoots = params.target_roots !== undefined && params.target_roots !== null;
+      if (hasTargetRoots) {
+        if (
+          !Array.isArray(params.target_roots) ||
+          params.target_roots.length < 1 ||
+          params.target_roots.length > 50 ||
+          params.target_roots.some((r) => typeof r !== "string" || !r.trim())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: target_roots lab_comparative_semitic harus berupa array 1-50 akar Arab non-kosong.`,
+          };
+        }
+      } else if (mode === "ishtiqaaq_akbar" || !hasDriveInput) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: lab_comparative_semitic memerlukan target_roots (1-50 akar Arab) ketika mode '${mode}' atau tidak ada drive_input kognat.`,
+        };
+      }
+
+      if (params.languages !== undefined && params.languages !== null) {
+        const validLangs = ["ar", "he", "syc", "gez", "akk", "uga"];
+        if (
+          !Array.isArray(params.languages) ||
+          params.languages.length === 0 ||
+          params.languages.some((l) => typeof l !== "string" || !validLangs.includes(l.trim().toLowerCase()))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: languages harus array non-kosong dari: ${validLangs.join(", ")}.`,
+          };
+        }
+      }
+
+      if (params.embedding_model !== undefined && params.embedding_model !== null) {
+        if (typeof params.embedding_model !== "string" || !params.embedding_model.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: embedding_model harus berupa string non-kosong.`,
+          };
+        }
+      }
+
+      if (params.n_permutations !== undefined && params.n_permutations !== null) {
+        if (
+          typeof params.n_permutations !== "number" ||
+          !Number.isInteger(params.n_permutations) ||
+          params.n_permutations < 100 ||
+          params.n_permutations > 5000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: n_permutations harus bilangan bulat antara 100 dan 5000.`,
+          };
+        }
+      }
+
+      if (params.max_corpus_entries !== undefined && params.max_corpus_entries !== null) {
+        if (
+          typeof params.max_corpus_entries !== "number" ||
+          !Number.isInteger(params.max_corpus_entries) ||
+          params.max_corpus_entries < 100 ||
+          params.max_corpus_entries > 50_000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_corpus_entries harus bilangan bulat antara 100 dan 50000.`,
+          };
+        }
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );
