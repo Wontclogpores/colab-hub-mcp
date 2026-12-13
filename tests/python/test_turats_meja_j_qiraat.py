@@ -415,6 +415,80 @@ class TestMejaJQiraatPhonology(unittest.TestCase):
             self.assertEqual(summary["audio_qiraat"]["files_analyzed"], 1)
             self.assertGreaterEqual(summary["text_lahajat"]["extractions_count"], 1)
 
+    def test_expanded_tribes_dictionary_has_25_plus_entries(self):
+        self.assertGreaterEqual(len(lab_qiraat_phonology.CLASSICAL_TRIBE_GEO), 25)
+        self.assertGreaterEqual(len(lab_qiraat_phonology.DEFAULT_TRIBES), 25)
+        for req_tribe in (
+            "عقيل", "قريش", "كنانة", "ثقيف", "خزاعة", "كلب", "قضاعة",
+            "عبد القيس", "غطفان", "هوازن", "سليم",
+            "أهل العالية", "أهل مكة", "أهل المدينة", "أهل الحرمين",
+        ):
+            self.assertIn(req_tribe, lab_qiraat_phonology.CLASSICAL_TRIBE_GEO)
+            self.assertIn(req_tribe, lab_qiraat_phonology.DEFAULT_TRIBES)
+
+    def test_proximity_window_and_strict_non_empty_cues(self):
+        passages = [
+            {
+                "page_id": "far_1",
+                "book_title": "الاختبار",
+                "page": 1,
+                "text": "وفي لغة أهل البصرة والكوفة والبغداديين والنحاة المتأخرين كلام طويل جداً في المسألة النحوية عن قيس.",
+            },
+            {
+                "page_id": "near_1",
+                "book_title": "الاختبار",
+                "page": 2,
+                "text": "وفي لغة قيس إبدال الهمزة.",
+            },
+        ]
+        res = lab_qiraat_phonology.extract_lahajat_from_passages(passages)
+        self.assertEqual(res["extractions_count"], 1)
+        self.assertEqual(res["extractions"][0]["passage_id"], "near_1")
+        for ext in res["extractions"]:
+            self.assertTrue(ext["attribution_cues"], "attribution_cues must never be empty")
+
+    def test_al_muhtasab_regression_negative_and_positive_cases(self):
+        passages = [
+            # Negative cases (must be 0% FP)
+            {"page_id": "neg_1", "book_title": "المحتسب", "page": 10, "text": "قرأ ابن عمرو الأسدي والمنهال بن عمرو الأسدي في القراءة."},
+            {"page_id": "neg_2", "book_title": "المحتسب", "page": 12, "text": "ذكر أبو بكر أحمد بن موسى في كتابه هذا الحرف."},
+            {"page_id": "neg_3", "book_title": "المحتسب", "page": 14, "text": "قال امرؤ القيس في شعره وهو شاهد معروف."},
+            {"page_id": "neg_4", "book_title": "المحتسب", "page": 54, "text": "فأمالوا نحو: السيال والصياح، كما أمالوا نحو: شيبان وقيس عيلان."},
+            {"page_id": "neg_5", "book_title": "المحتسب", "page": 16, "text": "وقرأ الأشهب العقيلي وعيسى الثقفي وكطي السجل والأسد في الغار."},
+            # Positive cases (must be extracted)
+            {"page_id": "pos_55", "book_title": "المحتسب", "page": 55, "text": "قال: وقيس تقول: اشترءوا الضلالة."},
+            {"page_id": "pos_17", "book_title": "المحتسب", "page": 17, "text": "وذلك أنني سمعت عامة عقيل تقول ذاك ولا تقف فيه."},
+            {"page_id": "pos_18", "book_title": "المحتسب", "page": 18, "text": "وعلى ذلك ما رويناه عن قطرب: أن لغة عقيل أن يقولوا في أعطيتك: أعطاتك."},
+            {"page_id": "pos_60", "book_title": "المحتسب", "page": 60, "text": "فيقول الحجازيون: نبقة وفخذ، وبنو تميم تقول: نبقه وفخذ."},
+            {"page_id": "pos_61", "book_title": "المحتسب", "page": 61, "text": "التميميون يميلون والهذليون يبدلون."},
+        ]
+        res = lab_qiraat_phonology.extract_lahajat_from_passages(passages)
+        extracted_pids = {e["passage_id"] for e in res["extractions"]}
+        for neg_id in ("neg_1", "neg_2", "neg_3", "neg_4", "neg_5"):
+            self.assertNotIn(neg_id, extracted_pids, f"False positive on {neg_id}")
+        for pos_id in ("pos_55", "pos_17", "pos_18", "pos_60", "pos_61"):
+            self.assertIn(pos_id, extracted_pids, f"Missed true positive on {pos_id}")
+
+        by_pid = {e["passage_id"]: e for e in res["extractions"]}
+        self.assertIn("قيس", by_pid["pos_55"]["tribes"])
+        self.assertIn("عقيل", by_pid["pos_17"]["tribes"])
+        self.assertIn("عقيل", by_pid["pos_18"]["tribes"])
+        self.assertIn("حجاز", by_pid["pos_60"]["tribes"])
+        self.assertIn("تميم", by_pid["pos_60"]["tribes"])
+        self.assertIn("تميم", by_pid["pos_61"]["tribes"])
+        self.assertIn("هذيل", by_pid["pos_61"]["tribes"])
+
+    def test_matrix_rows_include_general_lughah_for_map_heatmap_sync(self):
+        passages = [
+            {"page_id": "g1", "book_title": "المحتسب", "page": 55, "text": "قال: وقيس تقول: اشترءوا الضلالة."},
+        ]
+        res = lab_qiraat_phonology.extract_lahajat_from_passages(passages)
+        qays_row = next(r for r in res["matrix_rows"] if r["tribe"] == "قيس")
+        self.assertIn("general_lughah", qays_row)
+        self.assertEqual(qays_row["general_lughah"], 1)
+        synced = lab_qiraat_phonology._get_synced_lahajat_rows(res)
+        self.assertEqual([r["tribe"] for r in synced], ["قيس"])
+
 
 if __name__ == "__main__":
     unittest.main()

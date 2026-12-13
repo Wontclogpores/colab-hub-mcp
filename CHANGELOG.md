@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.5] — 2026-12-13 (Meja H & Meja J Philological, Statistical & Performance Hardening)
+
+### Fixed
+- **Meja H — `lab_comparative_semitic` (`recipes/lab_comparative_semitic.py`, `recipes/constraints/lab_comparative_semitic.txt`):**
+  - Replaced raw subsequence regex matching with morphological root extraction (`extract_arabic_root`: optional `CAMeL Tools` `MLEDisambiguator` + classical pattern stemmer validated against `CLASSICAL_TRILITERAL_ROOTS`), eliminating false matches (`قالوا -> قلو`, `وقيل -> وقل`, `كتبت -> كبت`).
+  - Enforced strict cross-permutation `passage_id` deduplication (one passage enters at most one permutation) and `min_contexts_per_perm >= 5` before computing permutation centroids.
+  - Curated `CURATED_SEMITIC_LEXICON`: removed false cognates (`לבב`/`ܠܒܐ`/`ልብ`/`libbu`/`lb`) from `قلب` (`*qlb` -> `None`/`unattested`) and added authentic `لبب` (`*libb`); removed fictional Akkadian `elēmu` (`علم`) and `kitbu` (`كتب`) -> `None`/`unattested`; added `غرب` (`*ɣrb`); added `cognate_status` (`inherited` | `loanword` | `unattested`) and `null`-safe alignment + Parquet fields (`cognate_status_a`, `cognate_status_b`).
+  - Vectorized Monte Carlo permutation test over precomputed cosine similarity matrix `S = E @ E.T` (`_compute_cosine_similarity_matrix`, `< 1s` for 500 iterations), fixed `cohens_d == z_score` bug (true pooled pairwise Cohen's d), added `extract_consonantal_root_skeleton()` (stripping *matres lectionis* & `-ā`/`-u`/`-tu` affixes), and used Arabic reflexes (`ع` vs `غ`) as anchor to disambiguate `PS *ʕ` vs `PS *ɣ`.
+  - Moved `preview_chart.png` legend outside plot (`bbox_to_anchor=(1.02, 1)`) and added adaptive white/dark heatmap text.
+- **Meja J — `lab_qiraat_phonology` (`recipes/lab_qiraat_phonology.py`, `src/recipes/registry.ts`):**
+  - Expanded classical tribe/region dictionary from 10 to 28 entries (`عقيل`, `قريش`, `كنانة`, `ثقيف`, `خزاعة`, `كلب`, `قضاعة`, `عبد القيس`, `غطفان`, `هوازن`, `سليم`, `أهل العالية`, `أهل مكة`, `أهل المدينة`, `أهل الحرمين`, `تغلب`, `ضبة`, `أهل البادية`) + plural nisbahs (`الحجازيون`, `التميميون`, `الهذليون`) and classical verbal patterns `(?:و|ف)?(?:بعض|عامة)? [KABILA] (?:تقول|يقولون|قال|قرأ|يقرؤون|تميل|تهمز|تبدل|تدغم)`.
+  - Enforced `MAX_CUE_PROXIMITY_WORDS = 8` between strict dialectal attribution cues and tribe mentions, rejected empty `attribution_cues`, and added span-level negative patterns (`_mask_negative_spans`) excluding scholar/poet names (`ابن ... الأسدي`, `أبو بكر`, `امرؤ القيس`, `عبيد بن عقيل`, `هذا بكر`) and phonological example phrases (`نحو: شيبان وقيس عيلان`, `مثل: ...`).
+  - Synchronized map and heatmap rows (`_get_synced_lahajat_rows`), added `general_lughah` (`لغة عامة`) column, auto-white text on dark cells (`v > 0.5 * vmax`), and color + bubble-size map legends.
+- **Tests & Regression:** Expanded `tests/python/test_turats_meja_h_semitic.py` & `tests/python/test_turats_meja_j_qiraat.py` (19/19 `unittest` OK) and verified on 60 pages of *Al-Muhtasab* matan (`book_id=704`: 0% FP on rejected cases, positive extraction on `وقيس تقول: اشترءوا الضلالة` and `عقيل`).
+
+---
+
 ## [1.13.4] — 2026-12-13 (Paket 3 Precision & Sampling Hardening: Meja E, F, G & K)
 
 ### Fixed

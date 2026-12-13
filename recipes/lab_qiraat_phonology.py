@@ -102,6 +102,24 @@ DEFAULT_TRIBES: List[str] = [
     "يمن",
     "أزد",
     "بكر",
+    "عقيل",
+    "قريش",
+    "كنانة",
+    "ثقيف",
+    "خزاعة",
+    "كلب",
+    "قضاعة",
+    "عبد القيس",
+    "غطفان",
+    "هوازن",
+    "سليم",
+    "أهل العالية",
+    "أهل مكة",
+    "أهل المدينة",
+    "أهل الحرمين",
+    "تغلب",
+    "ضبة",
+    "أهل البادية",
 ]
 DEFAULT_MAX_PASSAGES = 5000
 MIN_MAX_PASSAGES = 100
@@ -141,62 +159,170 @@ CLASSICAL_TRIBE_GEO: Dict[str, Dict[str, Any]] = {
     "حجاز": {
         "lon": 39.8,
         "lat": 22.8,
-        "region": "West Arabia (Makkah / Madīnah)",
-        "aliases": ["حجاز", "الحجاز", "حجازي", "حجازيون", "حجازيين", "اهل الحجاز", "قريش", "القرشي"],
+        "region": "West Arabia (Ḥijāz)",
+        "aliases": ["حجاز", "الحجاز", "حجازي", "حجازيون", "حجازيين", "الحجازيون", "الحجازيين", "الحجازية", "اهل الحجاز", "بنو الحجاز"],
     },
     "تميم": {
         "lon": 45.8,
         "lat": 25.8,
         "region": "Central-East Najd & Yamāmah",
-        "aliases": ["تميم", "بني تميم", "بنو تميم", "تميمي", "التميمي", "التميميين", "تميمية"],
+        "aliases": ["تميم", "بني تميم", "بنو تميم", "التميميون", "التميميين", "تميميون", "تميميين", "تميمية", "التميمية"],
     },
     "هذيل": {
         "lon": 40.5,
         "lat": 21.3,
         "region": "Sarāt / East of Makkah",
-        "aliases": ["هذيل", "الهذلي", "هذلي", "هذليين", "بني هذيل"],
+        "aliases": ["هذيل", "الهذليون", "الهذليين", "هذليون", "هذليين", "الهذلية", "هذلية", "بني هذيل", "بنو هذيل"],
     },
     "طيئ": {
         "lon": 41.7,
         "lat": 27.5,
         "region": "Jabalay Ṭayyiʾ (Ḥāʾil)",
-        "aliases": ["طيئ", "طيء", "طي", "طائي", "الطائي", "الطائيين", "بني طيئ"],
+        "aliases": ["طيئ", "طيء", "الطائيون", "الطائيين", "طائيون", "الطائية", "طائية", "بني طيئ", "بنو طيئ"],
     },
     "أسد": {
         "lon": 43.6,
         "lat": 26.8,
         "region": "North-Central Najd (Qaṣīm)",
-        "aliases": ["اسد", "بني اسد", "بنو اسد", "الاسدي", "اسديين"],
+        "aliases": ["أسد", "اسد", "بني اسد", "بنو اسد", "الاسديون", "الاسديين", "اسديون", "اسديين", "الاسدية"],
     },
     "قيس": {
         "lon": 42.2,
         "lat": 23.8,
-        "region": "Upper Najd (ʿĀliyah)",
-        "aliases": ["قيس", "قيس عيلان", "القيسي", "قيسية", "بني قيس", "سليم", "هوازن", "غطفان"],
+        "region": "Upper Najd (Qays ʿAylān)",
+        "aliases": ["قيس", "قيس عيلان", "القيسيون", "القيسيين", "قيسيون", "قيسيين", "القيسية", "قيسية", "بني قيس", "بنو قيس"],
     },
     "ربيعة": {
         "lon": 47.5,
         "lat": 26.5,
         "region": "East Arabia & Baḥrayn",
-        "aliases": ["ربيعة", "الربعي", "بني ربيعة", "تغلب", "عبد القيس"],
+        "aliases": ["ربيعة", "بني ربيعة", "بنو ربيعة", "الربعيون", "الربعيين", "الربعية"],
     },
     "يمن": {
         "lon": 44.2,
         "lat": 15.4,
         "region": "South Arabia (Yemen / Ḥimyar)",
-        "aliases": ["يمن", "اليمن", "اهل اليمن", "يماني", "اليمانية", "حمير", "الحميرية"],
+        "aliases": ["يمن", "اليمن", "اهل اليمن", "اليمانيون", "اليمانيين", "يمانية", "اليمانية", "حمير", "الحميرية"],
     },
     "أزد": {
         "lon": 42.5,
         "lat": 18.6,
         "region": "ʿAsīr Sarāh & Oman",
-        "aliases": ["ازد", "الازد", "ازدي", "الازدي", "ازد شنوءة", "شنوءة"],
+        "aliases": ["أزد", "ازد", "الازد", "الازديون", "الازديين", "الازدية", "ازد شنوءة", "شنوءة"],
     },
     "بكر": {
         "lon": 46.8,
         "lat": 28.2,
         "region": "Northeast Arabia (Yamāmah–Baṣrah)",
-        "aliases": ["بكر", "بكر بن وائل", "البكري", "بني بكر", "شيبان"],
+        "aliases": ["بكر", "بكر بن وائل", "بني بكر", "بنو بكر", "البكريون", "البكريين", "البكرية", "شيبان", "بني شيبان"],
+    },
+    "عقيل": {
+        "lon": 43.0,
+        "lat": 24.4,
+        "region": "Najd & Yamāmah (Banū ʿUqayl)",
+        "aliases": ["عقيل", "بني عقيل", "بنو عقيل", "العقيليون", "العقيليين", "العقيلية"],
+    },
+    "قريش": {
+        "lon": 39.82,
+        "lat": 21.42,
+        "region": "Makkah (Quraysh)",
+        "aliases": ["قريش", "القرشيون", "القرشيين", "القرشية", "بني قريش"],
+    },
+    "كنانة": {
+        "lon": 39.4,
+        "lat": 21.8,
+        "region": "Tihāmah & Coastal Ḥijāz",
+        "aliases": ["كنانة", "بني كنانة", "بنو كنانة", "الكنانيون", "الكنانيين", "الكنانية"],
+    },
+    "ثقيف": {
+        "lon": 40.42,
+        "lat": 21.27,
+        "region": "Ṭāʾif (Thaqīf)",
+        "aliases": ["ثقيف", "الثقفيون", "الثقفيين", "الثقفية", "بني ثقيف"],
+    },
+    "خزاعة": {
+        "lon": 39.55,
+        "lat": 21.65,
+        "region": "Makkah Environs (Khuzāʿah)",
+        "aliases": ["خزاعة", "الخزاعيون", "الخزاعيين", "الخزاعية", "بني خزاعة"],
+    },
+    "كلب": {
+        "lon": 38.5,
+        "lat": 29.8,
+        "region": "Dūmat al-Jandal & North Arabia",
+        "aliases": ["كلب", "بني كلب", "بنو كلب", "الكلبيون", "الكلبيين", "الكلبية"],
+    },
+    "قضاعة": {
+        "lon": 37.2,
+        "lat": 28.0,
+        "region": "Northwest Arabia (Quḍāʿah)",
+        "aliases": ["قضاعة", "القضاعيون", "القضاعيين", "القضاعية"],
+    },
+    "عبد القيس": {
+        "lon": 49.6,
+        "lat": 25.4,
+        "region": "Al-Aḥsāʾ & Baḥrayn (ʿAbd al-Qays)",
+        "aliases": ["عبد القيس", "بني عبد القيس", "بنو عبد القيس"],
+    },
+    "غطفان": {
+        "lon": 41.2,
+        "lat": 25.2,
+        "region": "North-Central Najd (Ghaṭafān)",
+        "aliases": ["غطفان", "الغطفانيون", "الغطفانيين", "الغطفانية"],
+    },
+    "هوازن": {
+        "lon": 41.0,
+        "lat": 21.8,
+        "region": "East of Ṭāʾif (Hawāzin)",
+        "aliases": ["هوازن", "الهوازنيون", "الهوازنية"],
+    },
+    "سليم": {
+        "lon": 40.6,
+        "lat": 23.2,
+        "region": "Ḥarrat Banī Sulaym (Ḥijāz–Najd)",
+        "aliases": ["سليم", "بني سليم", "بنو سليم", "السلميون", "السلميين"],
+    },
+    "أهل العالية": {
+        "lon": 41.5,
+        "lat": 23.6,
+        "region": "Upper Najd (ʿĀliyat Najd)",
+        "aliases": ["أهل العالية", "اهل العالية", "العالية"],
+    },
+    "أهل مكة": {
+        "lon": 39.85,
+        "lat": 21.4,
+        "region": "Makkah al-Mukarramah",
+        "aliases": ["أهل مكة", "اهل مكة", "المكيون", "المكيين"],
+    },
+    "أهل المدينة": {
+        "lon": 39.61,
+        "lat": 24.47,
+        "region": "al-Madīnah al-Munawwarah",
+        "aliases": ["أهل المدينة", "اهل المدينة", "المدنيون", "المدنيين", "الأنصار", "الانصار"],
+    },
+    "أهل الحرمين": {
+        "lon": 39.7,
+        "lat": 22.9,
+        "region": "Makkah & Madīnah (al-Ḥaramayn)",
+        "aliases": ["أهل الحرمين", "اهل الحرمين"],
+    },
+    "تغلب": {
+        "lon": 44.0,
+        "lat": 30.5,
+        "region": "Jazīrah & Lower Euphrates (Taghlib)",
+        "aliases": ["تغلب", "بني تغلب", "بنو تغلب", "التغلبيون", "التغلبيين"],
+    },
+    "ضبة": {
+        "lon": 45.2,
+        "lat": 26.2,
+        "region": "Central Najd (Ḍabbah)",
+        "aliases": ["ضبة", "بني ضبة", "بنو ضبة", "الضبيون"],
+    },
+    "أهل البادية": {
+        "lon": 42.8,
+        "lat": 24.9,
+        "region": "Interior Bedouin Dialects",
+        "aliases": ["أهل البادية", "اهل البادية", "البادية"],
     },
 }
 
@@ -229,7 +355,7 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
         "arabic": "إمالة",
         "patterns": [
             r"امال[ةه]",
-            r"يميل(?:ون|ان)?",
+            r"[يت]ميل(?:ون|ان)?",
             r"امال(?:وا|ت)?",
             r"ممال[ةه]?",
             r"تقليل",
@@ -244,8 +370,9 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
             r"تسهيل الهمز",
             r"تخفيف الهمز",
             r"ترك الهمز",
-            r"لا يهمز(?:ون)?",
-            r"يهمز(?:ون)?",
+            r"لا [يت]همز(?:ون)?",
+            r"[يت]همز(?:ون)?",
+            r"مهموز[ةه]?",
             r"تليين الهمز",
             r"ابدال الهمز",
         ],
@@ -306,8 +433,8 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
         "patterns": [
             r"استبدال",
             r"ابدال",
-            r"يبدل(?:ون)?",
-            r"يقلب(?:ون)?",
+            r"[يت]بدل(?:ون|وا)?",
+            r"[يت]قلب(?:ون|وا)?",
             r"عجعج[ةه]",
             r"شنشن[ةه]",
             r"استنطاء",
@@ -318,7 +445,7 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
         "arabic": "إدغام",
         "patterns": [
             r"ادغام",
-            r"يدغم(?:ون)?",
+            r"[يت]دغم(?:ون|وا)?",
             r"مدغم",
             r"فك الادغام",
             r"اظهار",
@@ -326,16 +453,21 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+MAX_CUE_PROXIMITY_WORDS = 8
+
 ATTRIBUTION_CUE_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("في لغة", r"في لغ[ةه]"),
-    ("لغة", r"\bلغ[ةه]\b"),
-    ("لغات", r"\bلغات\b"),
-    ("أهل", r"\bاهل\b"),
-    ("بني/بنو", r"\bبن[يو]\b"),
-    ("عند", r"\bعند\b"),
-    ("قراءة", r"\bقراء[ةه]\b|\bيقر[اأ](?:ون)?\b"),
-    ("كلام", r"\bكلام\b"),
-    ("لهجة", r"\bلهج[ةه]\b"),
+    ("لغة", r"\b(?:[وفبل])?لغ[ةه]\b"),
+    ("لغات", r"\b(?:[وفبل])?لغات\b"),
+    ("لهجة", r"\b(?:[وفبل])?لهج[ةه]\b|\b(?:[وفبل])?لهجات\b"),
+    ("عند", r"\b(?:[وف])?عند\b"),
+    ("في كلام", r"في كلام|\bكلامهم\b|\bكلامها\b"),
+    ("تقول/يقولون", r"\b(?:[وف])?(?:تقول|يقولون|يقولوا|يقول|قال|قالت|قالوا)\b"),
+    ("يقرؤون/قراءة", r"\b(?:[وفبل])?(?:قراء[ةه]|يقر[اأؤء]ون|قر[اأ](?:وا)?|تقر[اأ])\b"),
+    ("تميل/يميلون", r"\b(?:[وف])?(?:تميل|يميلون|يميلوا|امال|امالوا)\b"),
+    ("تهمز/يهمزون", r"\b(?:لا يهمزون|(?:[وف])?(?:تهمز|يهمزون|يهمزوا|يحققون|يسهلون|تسهل))\b"),
+    ("تبدل/تقلب", r"\b(?:[وف])?(?:تبدل|يبدلون|يبدلوا|تقلب|يقلبون|يقلبوا|تجعل|يجعلون)\b"),
+    ("تدغم/يدغمون", r"\b(?:[وف])?(?:تدغم|يدغمون|يدغموا|يظهرون|يكسرون|يسكنون|يفتحون|يضمون|يختارون)\b"),
 )
 
 
@@ -1150,8 +1282,54 @@ def _norm_ar_match(text: str) -> str:
     )
 
 
+_NEGATIVE_SPAN_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # Kunyah & famous poet/scholar personal names
+    re.compile(r"(?:^|[\s،؛:(])(?:اب[ويا]|ابي)\s+بكر\b"),
+    re.compile(r"(?:^|[\s،؛:(])امر[ؤوايئ]\s+القيس\b"),
+    re.compile(r"(?:^|[\s،؛:(])(?:اب[ويا]|ابي)\s+(?:قيس|اسد|تميم|عقيل|سليم|كنان[ةه]|هذيل|ثقيف|غطفان|ربيع[ةه]|كلب)\b"),
+    # Personal nasab + nisbah (e.g. ابن عمرو الأسدي, منهال بن عمرو الأسدي)
+    re.compile(
+        r"(?:^|[\s،؛:(])(?:اب|و|ف|ل|ب)?بن\s+(?:\S+\s+){0,2}"
+        r"(?:الاسدي|البكري|التميمي|الهذلي|القيسي|القرشي|الثقفي|العقيلي|الطائي|الازدي|اليماني|الكناني|السلمي|الكلبي|القضاعي|الهوازني|الغطفاني|الخزاعي|الربعي|الشيباني|الحجازي|المكي|المدني)\b"
+    ),
+    # Personal nasab where father is a tribe homonym (e.g. عبيد بن عقيل), excluding بني/بنو/قبيلة/أهل
+    re.compile(
+        r"(?:^|[\s،؛:(])(?!بني\b|بنو\b|قبيل[ةه]\b|بطن\b|اهل\b)\S+\s+بن\s+"
+        r"(?:عقيل|قيس|اسد|تميم|بكر|سليم|كلب|هذيل|ثقيف|كنان[ةه]|ربيع[ةه]|شيبان)\b"
+    ),
+    # Personal nasab where given name is a tribe homonym followed by بن <father> (preserving بكر بن وائل)
+    re.compile(r"(?:^|[\s،؛:(])(?:ربيع[ةه]|قيس|اسد|سليم|عقيل|كلب|كنان[ةه]|تميم)\s+بن\s+\S+"),
+    # Singular definite nisbah after transmission/poetry verbs (e.g. قال الهذلي, قرأ الأشهب العقيلي)
+    re.compile(
+        r"(?:^|[\s،؛:(])(?:قال|انشد|قرا|روي|حدثنا|اخبرنا|ذكر|عن)\s+(?:\S+\s+){0,2}"
+        r"(?:الهذلي|الاسدي|العقيلي|الثقفي|التميمي|القيسي|القرشي|البكري|الطائي|الازدي)\b"
+    ),
+    # Non-tribal adjective & grammatical proper-noun example collocations
+    re.compile(r"(?:^|[\s،؛:(])(?:قلب|لفظ|حرف|صحيح)\s+سليم\b"),
+    re.compile(r"(?:^|[\s،؛:(])(?:هذا|رايت|مررت ب|ضرب|جاء|قام)\s+بكر\b"),
+    # Phonological/morphological example clauses (e.g. نحو: شيبان وقيس عيلان, مثل: بكر وقيس)
+    re.compile(r"(?:^|[\s،؛:(])(?:نحو|مثل|كمثل)\s*:?\s*(?!لغ[ةه]\b|لهج[ةه]\b)[^،؛.\n؟!()«»]{1,100}"),
+)
+
+
+def _mask_negative_spans(norm_sent: str) -> List[Tuple[int, int]]:
+    """Return character intervals in normalized sentence that represent personal names or example lists."""
+    spans: List[Tuple[int, int]] = []
+    for rx in _NEGATIVE_SPAN_PATTERNS:
+        for m in rx.finditer(norm_sent):
+            spans.append((m.start(), m.end()))
+    return spans
+
+
+def _overlaps_any(start: int, end: int, spans: Sequence[Tuple[int, int]]) -> bool:
+    for s0, e0 in spans:
+        if start < e0 and end > s0:
+            return True
+    return False
+
+
 def _compile_tribe_matchers(tribes_filter: Sequence[str]) -> List[Tuple[str, re.Pattern[str]]]:
-    """Compile normalized regex matchers for each classical tribe (plus aliases)."""
+    """Compile normalized regex matchers for each classical tribe (plus explicit aliases)."""
     matchers: List[Tuple[str, re.Pattern[str]]] = []
     seen = set()
     for raw_tribe in tribes_filter:
@@ -1164,10 +1342,40 @@ def _compile_tribe_matchers(tribes_filter: Sequence[str]) -> List[Tuple[str, re.
         if tribe not in aliases:
             aliases.insert(0, tribe)
         norm_forms = sorted({_norm_ar_match(a) for a in aliases if a.strip()}, key=len, reverse=True)
-        # Allow Arabic prefix clitics (و/ف/ب/ل/ال) before tribe name
-        pat = r"(?:^|[\s،؛:()«»\"'ـ])(?:[وفبل]?(?:ال)?)?(?:" + "|".join(re.escape(f) for f in norm_forms) + r")(?:[\s،؛.:()«»\"'؟!]|$)"
+        # Allow proclitic conjunctions/prepositions (و/ف/ب/ل) without blindly prepending ال to bare nouns
+        pat = (
+            r"(?:^|[\s،؛:()«»\"'ـ])(?:[وفبل])?(?P<tribe>"
+            + "|".join(re.escape(f) for f in norm_forms)
+            + r")(?=[\s،؛.:()«»\"'؟!]|$)"
+        )
         matchers.append((tribe, re.compile(pat)))
     return matchers
+
+
+def _compile_verbal_attribution_patterns(tribes_filter: Sequence[str]) -> Tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile classical verbal dialect patterns: (و/ف)?(بعض)? [KABILA] (تقول/يقولون/قال/قرأ/تميل/تهمز/تبدل/تدغم)."""
+    all_aliases: List[str] = []
+    for raw_tribe in tribes_filter:
+        tribe = str(raw_tribe).strip()
+        geo = CLASSICAL_TRIBE_GEO.get(tribe)
+        aliases = list(geo["aliases"]) if geo else [tribe]
+        if tribe not in aliases:
+            aliases.append(tribe)
+        all_aliases.extend(_norm_ar_match(a) for a in aliases if a.strip())
+    unique_forms = sorted(set(all_aliases), key=len, reverse=True)
+    tribe_alt = "|".join(re.escape(f) for f in unique_forms) if unique_forms else r"\S+"
+    verbs = (
+        r"(?:تقول|يقولون|يقولوا|قال|قر[اأ]|يقر[اأؤء]ون|تميل|يميلون|"
+        r"تهمز|يهمزون|تبدل|يبدلون|تدغم|يدغمون|تقلب|يقلبون|تسهل|يسهلون|"
+        r"يحققون|يكسرون|يسكنون|يفتحون|يضمون|يختارون)"
+    )
+    fwd = re.compile(
+        rf"(?:^|[\s،؛:()«»\"'ـ])(?:[وف])?(?:(?:بعض|عام[ةه]|اكثر|بن[يو]|اهل)\s+)?(?:{tribe_alt})\s+(?:لا\s+)?(?P<cue>{verbs})\b"
+    )
+    inv = re.compile(
+        rf"(?:^|[\s،؛:()«»\"'ـ])(?:[وف])?(?P<cue>{verbs})\s+(?:{tribe_alt})\b"
+    )
+    return fwd, inv
 
 
 def _compile_phenomena_matchers() -> List[Tuple[str, str, re.Pattern[str]]]:
@@ -1187,17 +1395,52 @@ def _split_arabic_sentences(text: str) -> List[str]:
     return out if out else [text.strip()]
 
 
+def _char_span_to_word_range(
+    word_spans: Sequence[Tuple[int, int]],
+    start: int,
+    end: int,
+) -> Tuple[int, int]:
+    """Map a character interval [start, end) to inclusive word-index range (w_lo, w_hi)."""
+    w_lo = len(word_spans)
+    w_hi = -1
+    for idx, (ws, we) in enumerate(word_spans):
+        if ws < end and we > start:
+            if idx < w_lo:
+                w_lo = idx
+            if idx > w_hi:
+                w_hi = idx
+    if w_hi < w_lo:
+        # Fallback to nearest word
+        for idx, (ws, _we) in enumerate(word_spans):
+            if ws >= start:
+                return idx, idx
+        last = max(0, len(word_spans) - 1)
+        return last, last
+    return w_lo, w_hi
+
+
+def _word_range_distance(a: Tuple[int, int], b: Tuple[int, int]) -> int:
+    """Return word gap between two inclusive word-index ranges (0 if overlapping, 1 if adjacent)."""
+    if a[1] < b[0]:
+        return b[0] - a[1]
+    if b[1] < a[0]:
+        return a[0] - b[1]
+    return 0
+
+
 def extract_lahajat_from_passages(
     passages: Sequence[Dict[str, Any]],
     *,
     tribes_filter: Optional[Sequence[str]] = None,
     max_passages: int = DEFAULT_MAX_PASSAGES,
+    max_cue_distance_words: int = MAX_CUE_PROXIMITY_WORDS,
 ) -> Dict[str, Any]:
-    """Scan classical Arabic passages for tribal dialect attributions and phonological phenomena."""
+    """Scan classical Arabic passages for tribal dialect attributions with proximity window & negative filtering."""
     tribes = list(tribes_filter) if tribes_filter else list(DEFAULT_TRIBES)
     tribe_matchers = _compile_tribe_matchers(tribes)
     phenom_matchers = _compile_phenomena_matchers()
     cue_matchers = [(lbl, re.compile(pat)) for lbl, pat in ATTRIBUTION_CUE_PATTERNS]
+    verbal_fwd_rx, verbal_inv_rx = _compile_verbal_attribution_patterns(tribes)
 
     extractions: List[Dict[str, Any]] = []
     tribe_totals: Counter[str] = Counter()
@@ -1226,17 +1469,57 @@ def extract_lahajat_from_passages(
 
         for sent in _split_arabic_sentences(cleaned):
             norm_sent = _norm_ar_match(sent)
-            matched_tribes = [t for t, rx in tribe_matchers if rx.search(norm_sent)]
-            if not matched_tribes:
+            neg_spans = _mask_negative_spans(norm_sent)
+            word_spans = [(wm.start(), wm.end()) for wm in re.finditer(r"\S+", norm_sent)]
+            if not word_spans:
                 continue
 
-            matched_cues = [lbl for lbl, rx in cue_matchers if rx.search(norm_sent)]
+            # Collect valid tribe occurrences (excluding negative spans)
+            tribe_hits: List[Tuple[str, Tuple[int, int]]] = []
+            for t, rx in tribe_matchers:
+                for tm in rx.finditer(norm_sent):
+                    ts, te = tm.start("tribe"), tm.end("tribe")
+                    if _overlaps_any(ts, te, neg_spans):
+                        continue
+                    tribe_hits.append((t, _char_span_to_word_range(word_spans, ts, te)))
+            if not tribe_hits:
+                continue
+
+            # Collect dialectal attribution cue occurrences (lexical cues + classical verbal patterns)
+            cue_hits: List[Tuple[str, Tuple[int, int]]] = []
+            for lbl, rx in cue_matchers:
+                for cm in rx.finditer(norm_sent):
+                    cue_hits.append((lbl, _char_span_to_word_range(word_spans, cm.start(), cm.end())))
+            for vrx in (verbal_fwd_rx, verbal_inv_rx):
+                for vm in vrx.finditer(norm_sent):
+                    cs, ce = vm.start("cue"), vm.end("cue")
+                    if not _overlaps_any(cs, ce, neg_spans):
+                        cue_hits.append(("نمط فعلي كلاسيكي", _char_span_to_word_range(word_spans, cs, ce)))
+
+            if not cue_hits:
+                continue
+
+            # Enforce proximity window <= max_cue_distance_words between tribe mention and attribution cue
+            matched_tribes: List[str] = []
+            matched_cues: List[str] = []
+            for t, t_wrange in tribe_hits:
+                near_cues = [
+                    lbl
+                    for lbl, c_wrange in cue_hits
+                    if _word_range_distance(t_wrange, c_wrange) <= max_cue_distance_words
+                ]
+                if near_cues:
+                    if t not in matched_tribes:
+                        matched_tribes.append(t)
+                    for lbl in near_cues:
+                        if lbl not in matched_cues:
+                            matched_cues.append(lbl)
+
+            # Hard gate: reject extraction if no tribe within proximity window or attribution_cues is empty
+            if not matched_tribes or not matched_cues:
+                continue
+
             matched_phenoms = [key for key, _ar, rx in phenom_matchers if rx.search(norm_sent)]
-
-            # Require either a dialect attribution cue OR an explicit phonological phenomenon
-            if not matched_cues and not matched_phenoms:
-                continue
-
             if not matched_phenoms:
                 matched_phenoms = ["general_lughah"]
 
@@ -1263,7 +1546,7 @@ def extract_lahajat_from_passages(
                     matrix_counts[t][p] += 1
 
     # Build tribe x phenomenon matrix rows
-    phenom_keys = list(LAHAJAT_PHENOMENA_SPECS.keys())
+    phenom_keys = list(LAHAJAT_PHENOMENA_SPECS.keys()) + ["general_lughah"]
     matrix_rows: List[Dict[str, Any]] = []
     for t in tribes:
         geo = CLASSICAL_TRIBE_GEO.get(t, {"lon": 43.0, "lat": 23.0, "region": "Arabian Peninsula"})
@@ -1412,8 +1695,17 @@ def _plot_madd_ratios_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
     ax.grid(axis="y", linestyle="--", alpha=0.35)
 
 
+def _get_synced_lahajat_rows(text_res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return active tribes (total_mentions > 0) for synchronized map & heatmap, falling back to first 6 if empty."""
+    all_rows = list(text_res.get("matrix_rows") or [])
+    active = [r for r in all_rows if int(r.get("total_mentions") or 0) > 0]
+    return active if active else all_rows[:6]
+
+
 def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
     """Plot schematic classical Arabian Peninsula dialect map using matplotlib only."""
+    from matplotlib.lines import Line2D  # type: ignore
+
     ax.set_facecolor("#EBF5FB")
     coast_lon = [pt[0] for pt in ARABIA_COASTLINE]
     coast_lat = [pt[1] for pt in ARABIA_COASTLINE]
@@ -1429,21 +1721,78 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
         "fakhfakhah": "#059669",
         "istibdal": "#EA580C",
         "idgham": "#4F46E5",
+        "general_lughah": "#64748B",
+    }
+    phenom_ar_labels = {
+        **{k: str(v["arabic"]) for k, v in LAHAJAT_PHENOMENA_SPECS.items()},
+        "general_lughah": "لغة عامة",
     }
 
-    rows = text_res.get("matrix_rows") or []
+    rows = _get_synced_lahajat_rows(text_res)
     max_m = max((int(r.get("total_mentions") or 0) for r in rows), default=1)
+    seen_doms: List[str] = []
     for r in rows:
         lon = float(r.get("lon") or 43.0)
         lat = float(r.get("lat") or 23.0)
         cnt = int(r.get("total_mentions") or 0)
-        dom = str(r.get("dominant_phenomenon") or "")
+        dom = str(r.get("dominant_phenomenon") or "general_lughah")
+        if dom not in seen_doms and cnt > 0:
+            seen_doms.append(dom)
         col = phenom_colors.get(dom, "#64748B")
         size = 45.0 + (260.0 * (cnt / max(1, max_m))) if cnt > 0 else 28.0
         alpha = 0.85 if cnt > 0 else 0.35
         ax.scatter([lon], [lat], s=size, color=col, alpha=alpha, edgecolors="#1A202C", linewidth=0.8, zorder=4)
         lbl = format_arabic_label(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
         ax.text(lon, lat + 0.55, lbl, fontsize=8, ha="center", va="bottom", fontweight="bold" if cnt > 0 else "normal", zorder=5)
+
+    # Color legend for dominant phenomena
+    if seen_doms:
+        color_handles = [
+            Line2D(
+                [0], [0],
+                marker="o",
+                color="w",
+                label=format_arabic_label(phenom_ar_labels.get(d, d)),
+                markerfacecolor=phenom_colors.get(d, "#64748B"),
+                markeredgecolor="#1A202C",
+                markersize=7,
+            )
+            for d in seen_doms[:6]
+        ]
+        color_leg = ax.legend(
+            handles=color_handles,
+            title=format_arabic_label("الظاهرة الغالبة"),
+            fontsize=6.8,
+            title_fontsize=7.2,
+            loc="lower left",
+            frameon=True,
+            framealpha=0.9,
+        )
+        ax.add_artist(color_leg)
+
+    # Bubble-size legend for mention counts
+    size_ticks = sorted({1, max(1, max_m // 2), max(1, max_m)})
+    size_handles = [
+        Line2D(
+            [0], [0],
+            marker="o",
+            color="w",
+            label=f"{t}",
+            markerfacecolor="#94A3B8",
+            markeredgecolor="#1A202C",
+            markersize=math.sqrt(45.0 + (260.0 * (t / max(1, max_m)))) * 0.65,
+        )
+        for t in size_ticks
+    ]
+    ax.legend(
+        handles=size_handles,
+        title="Mentions",
+        fontsize=6.8,
+        title_fontsize=7.2,
+        loc="lower right",
+        frameon=True,
+        framealpha=0.9,
+    )
 
     ax.set_xlim(33.5, 61.0)
     ax.set_ylim(11.5, 33.0)
@@ -1454,22 +1803,25 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
 
 
 def _plot_lahajat_heatmap_ax(ax: Any, text_res: Dict[str, Any]) -> None:
-    """Plot tribe x phonological phenomenon frequency heatmap."""
-    rows = [r for r in (text_res.get("matrix_rows") or []) if int(r.get("total_mentions") or 0) > 0]
-    if not rows:
-        rows = list(text_res.get("matrix_rows") or [])[:6]
-    pkeys = list(LAHAJAT_PHENOMENA_SPECS.keys())
+    """Plot tribe x phonological phenomenon frequency heatmap synchronized with map rows."""
+    rows = _get_synced_lahajat_rows(text_res)
+    pkeys = list(LAHAJAT_PHENOMENA_SPECS.keys()) + ["general_lughah"]
+    xlabels = [format_arabic_label(LAHAJAT_PHENOMENA_SPECS[pk]["arabic"]) for pk in LAHAJAT_PHENOMENA_SPECS] + [
+        format_arabic_label("لغة عامة")
+    ]
     mat = np.array([[int(r.get(pk) or 0) for pk in pkeys] for r in rows], dtype=float) if rows else np.zeros((1, len(pkeys)))
-    ax.imshow(mat, aspect="auto", cmap="YlOrRd")
+    vmax = float(np.max(mat)) if mat.size else 0.0
+    ax.imshow(mat, aspect="auto", cmap="YlOrRd", vmin=0.0, vmax=max(1.0, vmax))
     ax.set_yticks(np.arange(len(rows)))
     ax.set_yticklabels([format_arabic_label(str(r["tribe"])) for r in rows], fontsize=8.5)
     ax.set_xticks(np.arange(len(pkeys)))
-    ax.set_xticklabels([format_arabic_label(LAHAJAT_PHENOMENA_SPECS[pk]["arabic"]) for pk in pkeys], rotation=35, ha="right", fontsize=7.5)
+    ax.set_xticklabels(xlabels, rotation=35, ha="right", fontsize=7.5)
     for i in range(mat.shape[0]):
         for j in range(mat.shape[1]):
             v = int(mat[i, j])
             if v > 0:
-                ax.text(j, i, str(v), ha="center", va="center", fontsize=7.5, color="#1A202C")
+                txt_col = "#FFFFFF" if (vmax > 0 and v > 0.5 * vmax) else "#1A202C"
+                ax.text(j, i, str(v), ha="center", va="center", fontsize=7.5, color=txt_col)
     ax.set_title(format_arabic_label("مصفوفة القبائل × الظواهر الصوتية"), fontsize=10, fontweight="bold")
 
 
@@ -1690,6 +2042,7 @@ def run(ctx: Any) -> None:
             "total_mentions": 0,
             "dominant_phenomenon": "",
             **{pk: 0 for pk in LAHAJAT_PHENOMENA_SPECS},
+            "general_lughah": 0,
         }
         _write_parquet(text_res["matrix_rows"], fallback_mat, out_dir / "lahajat_matrix.parquet")
 

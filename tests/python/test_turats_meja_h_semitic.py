@@ -164,64 +164,49 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
                 "ذهب", "فضة", "سيف", "رمح", "فرس", "طير", "سماء", "أرض",
                 "ليل", "نهار", "علم", "حكم", "عدل", "صدق", "نور", "روح",
             ]
-            records = [
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 101,
-                    "text": "القلب تحويل الشيء عن وجهه، وقد قلبه يقلبه قلبا.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 102,
-                    "text": "أقبل عليه إقبالا وتقابل القوم في المجال.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 103,
-                    "text": "اللقب النبز، ولقبه تلقيبا فتلقلب بذلك.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 104,
-                    "text": "اللبق الحاذق اللطيف، رجل لبيق يلبق بالأمر.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 105,
-                    "text": "البقل نبات الأرض، أبقل المكان وكثر بقله.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 1,
-                    "page": 106,
-                    "text": "بلق الباب فتحه كله، وانبلق الشيء وتبلق.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 3,
-                    "page": 45,
-                    "text": "الود المحبة، وده يوده ودا ومودة وتودد إليه.",
-                },
-                {
-                    "book_id": "lisan",
-                    "book_title": "لسان العرب",
-                    "vol": 3,
-                    "page": 46,
-                    "text": "الدود معروف، ودود الطعام إذا وقع فيه الدود.",
-                },
+            qlb_seed_texts = [
+                ("قلب", "القلب تحويل الشيء عن وجهه، وقد قلبه يقلبه قلبا."),
+                ("قبل", "أقبل عليه إقبالا وتقابل القوم في المجال."),
+                ("لقب", "اللقب النبز، ولقبه تلقيبا بذلك."),
+                ("لبق", "اللبق الحاذق اللطيف، رجل لبيق يلبق بالأمر."),
+                ("بقل", "البقل نبات الأرض، أبقل المكان وكثر بقله."),
+                ("بلق", "بلق الباب فتحه كله، وانبلق الشيء وتبلق."),
             ]
+            records = []
+            pg_counter = 101
+            for _perm, txt in qlb_seed_texts:
+                for rep_i in range(5):
+                    records.append(
+                        {
+                            "book_id": "lisan",
+                            "book_title": "لسان العرب",
+                            "vol": 1,
+                            "page": pg_counter,
+                            "page_id": f"lisan_1_{pg_counter}",
+                            "text": f"{txt} (شاهد رقم {rep_i + 1})",
+                        }
+                    )
+                    pg_counter += 1
+            records.extend(
+                [
+                    {
+                        "book_id": "lisan",
+                        "book_title": "لسان العرب",
+                        "vol": 3,
+                        "page": 45,
+                        "page_id": "lisan_3_45",
+                        "text": "الود المحبة، وده يوده ودا ومودة وتودد إليه.",
+                    },
+                    {
+                        "book_id": "lisan",
+                        "book_title": "لسان العرب",
+                        "vol": 3,
+                        "page": 46,
+                        "page_id": "lisan_3_46",
+                        "text": "الدود معروف، ودود الطعام إذا وقع فيه الدود.",
+                    },
+                ]
+            )
             for idx, w in enumerate(bg_words, start=200):
                 records.append(
                     {
@@ -290,6 +275,7 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
             self.assertGreater(qlb_res["cohesion_score"], 0.9)
             self.assertGreater(qlb_res["z_score"], 2.0)
             self.assertGreater(qlb_res["cohens_d"], 2.0)
+            self.assertNotAlmostEqual(qlb_res["cohens_d"], qlb_res["z_score"], places=3)
             self.assertLess(qlb_res["p_value"], 0.05)
             self.assertTrue(qlb_res["significant_05"])
             self.assertIn("لسان العرب", qlb_res["representative_citation"])
@@ -333,6 +319,105 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
             self.assertEqual(analysis["cognate_alignment"]["entries_count"], 2)
             self.assertTrue((ctx.output_dir / "cognate_matrix.parquet").exists())
             self.assertTrue((ctx.output_dir / "ishtiqaaq_stats.parquet").exists())
+
+    def test_morphological_root_extractor_rejects_false_subsequence_matches(self):
+        # Must NOT match false subsequence permutations (قالوا->قلو, وقيل->وقل, كتبت->كبت)
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("قالوا", use_camel=False), "قول")
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("وقيل", use_camel=False), "قول")
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("كتبت", use_camel=False), "كتب")
+
+        # Positive matches for genuine permutation forms
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("مقلي", use_camel=False), "قلو")
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("الوقل", use_camel=False), "وقل")
+        self.assertEqual(lab_comparative_semitic.extract_arabic_root("مكبوت", use_camel=False), "كبت")
+        for perm in ("قلب", "قبل", "لقب", "لبق", "بقل", "بلق"):
+            self.assertEqual(lab_comparative_semitic.extract_arabic_root(perm, use_camel=False), perm)
+
+    def test_passage_dedup_and_min_contexts_per_perm_threshold(self):
+        # A single passage containing tokens from 2 permutations must enter at most 1 permutation
+        records = [
+            {
+                "page_id": "shared_p1",
+                "citation": "[ص 1]",
+                "text": "القلب والقبول: قلب يقلب قلبا، وأقبل إقبالا.",
+            },
+        ]
+        # Add 5 distinct passages for 'قلب' and 4 distinct passages for 'قبل' (< min_contexts_per_perm=5)
+        for i in range(5):
+            records.append({"page_id": f"qlb_{i}", "citation": f"[ص {i+10}]", "text": f"قلب الشيء قلبا {i}"})
+        for i in range(4):
+            records.append({"page_id": f"qbl_{i}", "citation": f"[ص {i+20}]", "text": f"أقبل الرجل إقبالا {i}"})
+
+        grouped, _counts, _bg = lab_comparative_semitic._extract_contexts_from_corpus(records, target_roots=["قلب"])
+        seen_ids: list[str] = []
+        for _perm, items in grouped["قلب"].items():
+            for it in items:
+                seen_ids.append(it["passage_id"])
+        self.assertEqual(len(seen_ids), len(set(seen_ids)), "passage_id duplicated across permutations")
+
+        # Verify min_contexts_per_perm >= 5 excludes 'قبل' (4 contexts) when run end-to-end
+        with tempfile.TemporaryDirectory() as td:
+            ctx, _ = _make_ctx(Path(td), {"mode": "ishtiqaaq_akbar", "target_roots": ["قلب"], "n_permutations": 100})
+            (ctx.input_dir / "corpus.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(lab_comparative_semitic, "_has_cuda_device", return_value=False):
+                lab_comparative_semitic.run(ctx)
+            analysis = json.loads((ctx.output_dir / "semitic_analysis.json").read_text(encoding="utf-8"))
+            qlb_res = analysis["ishtiqaaq_akbar"]["roots"][0]
+            self.assertEqual(qlb_res["active_permutations"], 1)
+            by_perm = {p["permutation"]: p for p in qlb_res["permutations"]}
+            self.assertTrue(by_perm["قلب"]["included_in_cohesion"])
+            self.assertFalse(by_perm["قبل"]["included_in_cohesion"])
+
+    def test_curated_lexicon_fixes_and_cognate_status_nulls(self):
+        qlb = lab_comparative_semitic.project_arabic_root_to_semitic("قلب", ["ar", "he", "syc", "gez", "akk", "uga"])
+        self.assertEqual(qlb["forms"]["ar"], "قلب")
+        for lang in ("he", "syc", "gez", "akk", "uga"):
+            self.assertIsNone(qlb["forms"][lang])
+            self.assertEqual(qlb["cognate_status"][lang], "unattested")
+
+        lbb = lab_comparative_semitic.project_arabic_root_to_semitic("لبب", ["ar", "he", "syc", "gez", "akk", "uga"])
+        self.assertEqual(lbb["forms"]["he"], "לבב")
+        self.assertEqual(lbb["forms"]["syc"], "ܠܒܐ")
+        self.assertEqual(lbb["forms"]["gez"], "ልብ")
+        self.assertEqual(lbb["forms"]["akk"], "libbu")
+        self.assertEqual(lbb["cognate_status"]["akk"], "inherited")
+
+        ilm = lab_comparative_semitic.project_arabic_root_to_semitic("علم", ["ar", "he", "syc", "gez", "akk", "uga"])
+        self.assertIsNone(ilm["forms"]["akk"])
+        self.assertEqual(ilm["cognate_status"]["akk"], "unattested")
+
+        ktb = lab_comparative_semitic.project_arabic_root_to_semitic("كتب", ["ar", "he", "syc", "gez", "akk", "uga"])
+        self.assertIsNone(ktb["forms"]["akk"])
+        self.assertEqual(ktb["cognate_status"]["akk"], "unattested")
+
+    def test_arabic_anchor_disambiguates_ayn_vs_ghayn_and_strips_affixes(self):
+        # Consonantal skeleton strips Syriac -ā, Hebrew matres lectionis, Akkadian -etu
+        self.assertEqual(lab_comparative_semitic.extract_consonantal_root_skeleton("ܥܠܡܐ", "syc"), ["ʕ", "l", "m"])
+        self.assertEqual(lab_comparative_semitic.extract_consonantal_root_skeleton("עולם", "he"), ["ʕ", "l", "m"])
+        self.assertEqual(lab_comparative_semitic.extract_consonantal_root_skeleton("erṣetu", "akk"), ["r", "sˤ"])
+
+        # Arabic anchor 'ع' vs 'غ' disambiguates PS *ʕ vs PS *ɣ in he/syc/gez
+        aln_ilm = lab_comparative_semitic.align_semitic_cognates("עולם", "ܥܠܡܐ", "he", "syc", anchor_ar="علم")
+        self.assertEqual(aln_ilm["aligned_pairs"][0]["ps_rule"], "*ʕ")
+        aln_grb = lab_comparative_semitic.align_semitic_cognates("ערב", "ܥܪܒܐ", "he", "syc", anchor_ar="غرب")
+        self.assertEqual(aln_grb["aligned_pairs"][0]["ps_rule"], "*ɣ")
+
+    def test_vectorized_monte_carlo_speed_and_distinct_cohens_d(self):
+        import time
+
+        rng = np.random.default_rng(42)
+        bg = lab_comparative_semitic._l2_normalize_rows(rng.normal(size=(200, 64)).astype(np.float32))
+        cluster = lab_comparative_semitic._l2_normalize_rows(
+            np.tile(np.eye(1, 64, 0, dtype=np.float32), (6, 1)) + 0.05 * rng.normal(size=(6, 64)).astype(np.float32)
+        )
+        t0 = time.perf_counter()
+        res = lab_comparative_semitic.run_monte_carlo_cohesion_test(cluster, bg, n_permutations=500, seed=123)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertGreater(abs(res["cohens_d"] - res["z_score"]), 0.1)
 
 
 if __name__ == "__main__":

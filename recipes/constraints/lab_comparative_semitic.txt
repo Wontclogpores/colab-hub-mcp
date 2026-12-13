@@ -14,3 +14,5 @@ fpdf2>=2.7.9,<3.0.0
 uharfbuzz>=0.39.0,<1.0.0
 panphon>=0.20.0,<1.0.0
 epitran>=1.24,<2.0
+# Optional CAMeL Tools morphological root analyzer (falls back cleanly to classical morphological stemmer if absent)
+camel-tools>=1.5.5,<2.0.0

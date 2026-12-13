@@ -699,7 +699,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       reference_harakah_ms:
         "number (optional; auto-computed from median short-vowel duration per qāriʾ for ḥadr/tadwīr/taḥqīq tempo normalization)",
       tribes_filter:
-        "string[] (optional for text_lahajat; default 10 classical tribes: ['حجاز', 'تميم', 'هذيل', 'طيئ', 'أسد', 'قيس', 'ربيعة', 'يمن', 'أزد', 'بكر'])",
+        "string[] (optional for text_lahajat; defaults to 28 classical tribes & dialect regions including حجاز, تميم, هذيل, عقيل, قريش, أهل العالية, أهل مكة, أهل المدينة, أهل الحرمين)",
       max_passages: "number (100-50000, default 5000)",
       needs_hf_token: "boolean (default false, for gated HF models)",
     },

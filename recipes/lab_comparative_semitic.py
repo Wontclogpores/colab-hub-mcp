@@ -357,42 +357,226 @@ _IPA_FEATURES: Dict[str, Tuple[float, float, float, float, float, float, float, 
 
 _FEATURE_WEIGHTS = np.array([1.6, 1.4, 0.8, 1.1, 0.9, 0.7, 0.6, 0.8], dtype=np.float64)
 
+VALID_COGNATE_STATUSES: Tuple[str, ...] = ("inherited", "loanword", "unattested")
+
 # Curated Comparative Semitic Cognate Lexicon (standard attested cognates across 6 languages)
-CURATED_SEMITIC_LEXICON: Dict[str, Dict[str, str]] = {
-    "قول": {"proto": "*qwl", "gloss": "to speak, voice", "ar": "قول", "he": "קול", "syc": "ܩܠܐ", "gez": "ቃል", "akk": "qālu", "uga": "ql"},
-    "قلب": {"proto": "*qlb", "gloss": "heart, turn", "ar": "قلب", "he": "לבב", "syc": "ܠܒܐ", "gez": "ልብ", "akk": "libbu", "uga": "lb"},
-    "رئة": {"proto": "*rʔy", "gloss": "lung, breath", "ar": "رئة", "he": "ראה", "syc": "ܪܐܬܐ", "gez": "ርእየ", "akk": "irtu", "uga": "rʾt"},
-    "ودد": {"proto": "*wdd", "gloss": "love, affection", "ar": "ودد", "he": "ידד", "syc": "ܘܕܕ", "gez": "ወደደ", "akk": "dadū", "uga": "wdd"},
-    "ثور": {"proto": "*θawr", "gloss": "bull, ox", "ar": "ثور", "he": "שׁור", "syc": "ܬܘܪܐ", "gez": "ሰውር", "akk": "šūru", "uga": "ṯr"},
-    "ذهب": {"proto": "*ðahab", "gloss": "gold", "ar": "ذهب", "he": "זהב", "syc": "ܕܗܒܐ", "gez": "ዘሀብ", "akk": "šēbu", "uga": "ḏhb"},
-    "ظل":  {"proto": "*θʼill", "gloss": "shadow, shade", "ar": "ظل", "he": "צל", "syc": "ܛܠܠܐ", "gez": "ጸላሎት", "akk": "ṣillu", "uga": "ẓl"},
-    "أرض": {"proto": "*ʔarɬʼ", "gloss": "earth, land", "ar": "أرض", "he": "ארץ", "syc": "ܐܪܥܐ", "gez": "ምድር", "akk": "erṣetu", "uga": "ʾarṣ"},
-    "شمس": {"proto": "*ʃamʃ", "gloss": "sun", "ar": "شمس", "he": "שׁמשׁ", "syc": "ܫܡܫܐ", "gez": "ሰምስ", "akk": "šamšu", "uga": "špš"},
-    "بيت": {"proto": "*bayt", "gloss": "house", "ar": "بيت", "he": "בית", "syc": "ܒܝܬܐ", "gez": "ቤት", "akk": "bītu", "uga": "bt"},
-    "كتب": {"proto": "*ktb", "gloss": "to write", "ar": "كتب", "he": "כתב", "syc": "ܟܬܒ", "gez": "ከተበ", "akk": "kitbu", "uga": "ktb"},
-    "ملك": {"proto": "*mlk", "gloss": "king, rule", "ar": "ملك", "he": "מלך", "syc": "ܡܠܟܐ", "gez": "መለከ", "akk": "malku", "uga": "mlk"},
-    "علم": {"proto": "*ʕlm", "gloss": "world, eternity, sign", "ar": "علم", "he": "עולם", "syc": "ܥܠܡܐ", "gez": "ዓለም", "akk": "elēmu", "uga": "ʿlm"},
-    "سلام": {"proto": "*ʃlm", "gloss": "peace, wholeness", "ar": "سلم", "he": "שׁלם", "syc": "ܫܠܡܐ", "gez": "ሰላም", "akk": "šalāmu", "uga": "šlm"},
-    "ماء": {"proto": "*may", "gloss": "water", "ar": "ماء", "he": "מים", "syc": "ܡܝܐ", "gez": "ማይ", "akk": "mū", "uga": "my"},
-    "دم":  {"proto": "*dam", "gloss": "blood", "ar": "دم", "he": "דם", "syc": "ܕܡܐ", "gez": "ደም", "akk": "dāmu", "uga": "dm"},
-    "يد":  {"proto": "*yad", "gloss": "hand", "ar": "يد", "he": "יד", "syc": "ܐܝܕܐ", "gez": "እድ", "akk": "idu", "uga": "yd"},
-    "عين": {"proto": "*ʕayn", "gloss": "eye, spring", "ar": "عين", "he": "עין", "syc": "ܥܝܢܐ", "gez": "ዐይን", "akk": "īnu", "uga": "ʿn"},
-    "أذن": {"proto": "*ʔuðn", "gloss": "ear", "ar": "أذن", "he": "אזן", "syc": "ܐܕܢܐ", "gez": "እዝን", "akk": "uznu", "uga": "ʾuḏn"},
-    "رأس": {"proto": "*raʔʃ", "gloss": "head", "ar": "رأس", "he": "ראשׁ", "syc": "ܪܝܫܐ", "gez": "ርእስ", "akk": "rēšu", "uga": "rʾš"},
-    "لسان": {"proto": "*liʃān", "gloss": "tongue", "ar": "لسن", "he": "לשׁון", "syc": "ܠܫܢܐ", "gez": "ልሳን", "akk": "lišānu", "uga": "lšn"},
-    "سمع": {"proto": "*ʃmʕ", "gloss": "to hear", "ar": "سمع", "he": "שׁמע", "syc": "ܫܡܥ", "gez": "ሰምዐ", "akk": "šemû", "uga": "šmʿ"},
-    "موت": {"proto": "*mwt", "gloss": "death", "ar": "موت", "he": "מות", "syc": "ܡܘܬܐ", "gez": "ሞት", "akk": "mūtu", "uga": "mt"},
-    "قتل": {"proto": "*qtl", "gloss": "to kill", "ar": "قتل", "he": "קטל", "syc": "ܩܛܠ", "gez": "ቀተለ", "akk": "qatālu", "uga": "qtl"},
-    "ثلاث": {"proto": "*θalāθ", "gloss": "three", "ar": "ثلث", "he": "שׁלושׁ", "syc": "ܬܠܬ", "gez": "ሠለስቱ", "akk": "šalāš", "uga": "ṯlṯ"},
-    "ثمان": {"proto": "*θamān", "gloss": "eight", "ar": "ثمن", "he": "שׁמונה", "syc": "ܬܡܢܝܐ", "gez": "ሰማንቱ", "akk": "samāne", "uga": "ṯmn"},
-    "ذبح": {"proto": "*ðbħ", "gloss": "to slaughter", "ar": "ذبح", "he": "זבח", "syc": "ܕܒܚ", "gez": "ዘብሐ", "akk": "zebû", "uga": "ḏbḥ"},
-    "ذكر": {"proto": "*ðkr", "gloss": "to remember, male", "ar": "ذكر", "he": "זכר", "syc": "ܕܟܪ", "gez": "ዘከረ", "akk": "zakāru", "uga": "ḏkr"},
-    "ضرب": {"proto": "*ɬʼrb", "gloss": "to strike", "ar": "ضرب", "he": "צרב", "syc": "ܥܪܒ", "gez": "ፀረበ", "akk": "ṣarābu", "uga": "ṣrb"},
-    "فتح": {"proto": "*ptħ", "gloss": "to open", "ar": "فتح", "he": "פתח", "syc": "ܦܬܚ", "gez": "ፈትሐ", "akk": "petû", "uga": "ptḥ"},
-    "شعر": {"proto": "*ɬʕr", "gloss": "hair, know", "ar": "شعر", "he": "שׂער", "syc": "ܣܥܪܐ", "gez": "ሠዕርት", "akk": "šārtu", "uga": "šʿr"},
-    "نور": {"proto": "*nwr", "gloss": "light", "ar": "نور", "he": "נור", "syc": "ܢܘܪܐ", "gez": "ናር", "akk": "nūru", "uga": "nr"},
-    "روح": {"proto": "*rwħ", "gloss": "wind, spirit", "ar": "روح", "he": "רוח", "syc": "ܪܘܚܐ", "gez": "ሮሕ", "akk": "rūḫu", "uga": "rḥ"},
-    "نجم": {"proto": "*ngm", "gloss": "star", "ar": "نجم", "he": "נגה", "syc": "ܢܓܗܐ", "gez": "ነግህ", "akk": "nagû", "uga": "ngm"},
+CURATED_SEMITIC_LEXICON: Dict[str, Dict[str, Any]] = {
+    "قول": {
+        "proto": "*qwl",
+        "gloss": "to speak, voice",
+        "ar": "قول", "he": "קול", "syc": "ܩܠܐ", "gez": "ቃል", "akk": "qālu", "uga": "ql",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "قلب": {
+        "proto": "*qlb",
+        "gloss": "to turn, invert; heart (Arabic semantic innovation)",
+        "ar": "قلب", "he": None, "syc": None, "gez": None, "akk": None, "uga": None,
+        "cognate_status": {"ar": "inherited", "he": "unattested", "syc": "unattested", "gez": "unattested", "akk": "unattested", "uga": "unattested"},
+    },
+    "لبب": {
+        "proto": "*libb",
+        "gloss": "heart, core",
+        "ar": "لبب", "he": "לבב", "syc": "ܠܒܐ", "gez": "ልብ", "akk": "libbu", "uga": "lb",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "رئة": {
+        "proto": "*rʔy",
+        "gloss": "lung, breath",
+        "ar": "رئة", "he": "ראה", "syc": "ܪܐܬܐ", "gez": "ርእየ", "akk": "irtu", "uga": "rʾt",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ودد": {
+        "proto": "*wdd",
+        "gloss": "love, affection",
+        "ar": "ودد", "he": "ידד", "syc": "ܘܕܕ", "gez": "ወደደ", "akk": "dadū", "uga": "wdd",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ثور": {
+        "proto": "*θawr",
+        "gloss": "bull, ox",
+        "ar": "ثور", "he": "שׁור", "syc": "ܬܘܪܐ", "gez": "ሰውር", "akk": "šūru", "uga": "ṯr",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ذهب": {
+        "proto": "*ðahab",
+        "gloss": "gold",
+        "ar": "ذهب", "he": "זהב", "syc": "ܕܗܒܐ", "gez": "ዘሀብ", "akk": None, "uga": "ḏhb",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "unattested", "uga": "inherited"},
+    },
+    "ظل": {
+        "proto": "*θʼill",
+        "gloss": "shadow, shade",
+        "ar": "ظل", "he": "צל", "syc": "ܛܠܠܐ", "gez": "ጸላሎት", "akk": "ṣillu", "uga": "ẓl",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "أرض": {
+        "proto": "*ʔarɬʼ",
+        "gloss": "earth, land",
+        "ar": "أرض", "he": "ארץ", "syc": "ܐܪܥܐ", "gez": None, "akk": "erṣetu", "uga": "ʾarṣ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "unattested", "akk": "inherited", "uga": "inherited"},
+    },
+    "شمس": {
+        "proto": "*ʃamʃ",
+        "gloss": "sun",
+        "ar": "شمس", "he": "שׁמשׁ", "syc": "ܫܡܫܐ", "gez": "ሰምስ", "akk": "šamšu", "uga": "špš",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "loanword", "akk": "inherited", "uga": "inherited"},
+    },
+    "بيت": {
+        "proto": "*bayt",
+        "gloss": "house",
+        "ar": "بيت", "he": "בית", "syc": "ܒܝܬܐ", "gez": "ቤት", "akk": "bītu", "uga": "bt",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "كتب": {
+        "proto": "*ktb",
+        "gloss": "to write",
+        "ar": "كتب", "he": "כתב", "syc": "ܟܬܒ", "gez": "ከተበ", "akk": None, "uga": "ktb",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "loanword", "akk": "unattested", "uga": "inherited"},
+    },
+    "ملك": {
+        "proto": "*mlk",
+        "gloss": "king, rule",
+        "ar": "ملك", "he": "מלך", "syc": "ܡܠܟܐ", "gez": "መለከ", "akk": "malku", "uga": "mlk",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "علم": {
+        "proto": "*ʕlm",
+        "gloss": "world, eternity, sign",
+        "ar": "علم", "he": "עולם", "syc": "ܥܠܡܐ", "gez": "ዓለም", "akk": None, "uga": "ʿlm",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "loanword", "akk": "unattested", "uga": "inherited"},
+    },
+    "غرب": {
+        "proto": "*ɣrb",
+        "gloss": "evening, west, to set",
+        "ar": "غرب", "he": "ערב", "syc": "ܥܪܒܐ", "gez": "ዐረበ", "akk": "erēbu", "uga": "ġrb",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "سلام": {
+        "proto": "*ʃlm",
+        "gloss": "peace, wholeness",
+        "ar": "سلم", "he": "שׁלם", "syc": "ܫܠܡܐ", "gez": "ሰላም", "akk": "šalāmu", "uga": "šlm",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ماء": {
+        "proto": "*may",
+        "gloss": "water",
+        "ar": "ماء", "he": "מים", "syc": "ܡܝܐ", "gez": "ማይ", "akk": "mū", "uga": "my",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "دم": {
+        "proto": "*dam",
+        "gloss": "blood",
+        "ar": "دم", "he": "דם", "syc": "ܕܡܐ", "gez": "ደም", "akk": "dāmu", "uga": "dm",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "يد": {
+        "proto": "*yad",
+        "gloss": "hand",
+        "ar": "يد", "he": "יד", "syc": "ܐܝܕܐ", "gez": "እድ", "akk": "idu", "uga": "yd",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "عين": {
+        "proto": "*ʕayn",
+        "gloss": "eye, spring",
+        "ar": "عين", "he": "עין", "syc": "ܥܝܢܐ", "gez": "ዐይን", "akk": "īnu", "uga": "ʿn",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "أذن": {
+        "proto": "*ʔuðn",
+        "gloss": "ear",
+        "ar": "أذن", "he": "אזן", "syc": "ܐܕܢܐ", "gez": "እዝን", "akk": "uznu", "uga": "ʾuḏn",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "رأس": {
+        "proto": "*raʔʃ",
+        "gloss": "head",
+        "ar": "رأس", "he": "ראשׁ", "syc": "ܪܝܫܐ", "gez": "ርእስ", "akk": "rēšu", "uga": "rʾš",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "لسان": {
+        "proto": "*liʃān",
+        "gloss": "tongue",
+        "ar": "لسن", "he": "לשׁון", "syc": "ܠܫܢܐ", "gez": "ልሳን", "akk": "lišānu", "uga": "lšn",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "سمع": {
+        "proto": "*ʃmʕ",
+        "gloss": "to hear",
+        "ar": "سمع", "he": "שׁמע", "syc": "ܫܡܥ", "gez": "ሰምዐ", "akk": "šemû", "uga": "šmʿ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "موت": {
+        "proto": "*mwt",
+        "gloss": "death",
+        "ar": "موت", "he": "מות", "syc": "ܡܘܬܐ", "gez": "ሞት", "akk": "mūtu", "uga": "mt",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "قتل": {
+        "proto": "*qtl",
+        "gloss": "to kill",
+        "ar": "قتل", "he": "קטל", "syc": "ܩܛܠ", "gez": "ቀተለ", "akk": "qatālu", "uga": "qtl",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ثلاث": {
+        "proto": "*θalāθ",
+        "gloss": "three",
+        "ar": "ثلث", "he": "שׁלושׁ", "syc": "ܬܠܬ", "gez": "ሠለስቱ", "akk": "šalāš", "uga": "ṯlṯ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ثمان": {
+        "proto": "*θamān",
+        "gloss": "eight",
+        "ar": "ثمن", "he": "שׁמונה", "syc": "ܬܡܢܝܐ", "gez": "ሰማንቱ", "akk": "samāne", "uga": "ṯmn",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ذبح": {
+        "proto": "*ðbħ",
+        "gloss": "to slaughter",
+        "ar": "ذبح", "he": "זבח", "syc": "ܕܒܚ", "gez": "ዘብሐ", "akk": "zebû", "uga": "ḏbḥ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ذكر": {
+        "proto": "*ðkr",
+        "gloss": "to remember, male",
+        "ar": "ذكر", "he": "זכר", "syc": "ܕܟܪ", "gez": "ዘከረ", "akk": "zakāru", "uga": "ḏkr",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "ضرب": {
+        "proto": "*ɬʼrb",
+        "gloss": "to strike",
+        "ar": "ضرب", "he": "צרב", "syc": "ܥܪܒ", "gez": "ፀረበ", "akk": "ṣarābu", "uga": "ṣrb",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "فتح": {
+        "proto": "*ptħ",
+        "gloss": "to open",
+        "ar": "فتح", "he": "פתח", "syc": "ܦܬܚ", "gez": "ፈትሐ", "akk": "petû", "uga": "ptḥ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "شعر": {
+        "proto": "*ɬʕr",
+        "gloss": "hair, know",
+        "ar": "شعر", "he": "שׂער", "syc": "ܣܥܪܐ", "gez": "ሠዕርት", "akk": "šārtu", "uga": "šʿr",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "نور": {
+        "proto": "*nwr",
+        "gloss": "light",
+        "ar": "نور", "he": "נור", "syc": "ܢܘܪܐ", "gez": "ናር", "akk": "nūru", "uga": "nr",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "روح": {
+        "proto": "*rwħ",
+        "gloss": "wind, spirit",
+        "ar": "روح", "he": "רוח", "syc": "ܪܘܚܐ", "gez": "ሮሕ", "akk": "rūḫu", "uga": "rḥ",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
+    "نجم": {
+        "proto": "*ngm",
+        "gloss": "star",
+        "ar": "نجم", "he": "נגה", "syc": "ܢܓܗܐ", "gez": "ነግህ", "akk": "nagû", "uga": "ngm",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "inherited", "akk": "inherited", "uga": "inherited"},
+    },
 }
 
 # Build reverse lookup: (lang, surface_token_or_ipa) -> set of Proto-Semitic phonemes
@@ -428,8 +612,18 @@ def _geez_char_to_ipa(ch: str) -> Optional[str]:
     return None
 
 
-def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
-    """Convert an attested Semitic word/root in native script or Latin transliteration into IPA consonants."""
+def tokenize_semitic_consonants(
+    form: str,
+    lang: str = "ar",
+    *,
+    strip_affixes: bool = True,
+) -> List[str]:
+    """Convert an attested Semitic word/root in native script or Latin transliteration into IPA consonants.
+
+    When `strip_affixes=True` (default), extracts the pure consonantal root skeleton
+    by stripping nominal/emphatic state suffixes (-ā/-tā/-u/-tu/-ot) and internal
+    matres lectionis before articulatory feature distance computation.
+    """
     raw = str(form or "").strip()
     if not raw:
         return []
@@ -443,6 +637,14 @@ def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
                 tokens.append(_ARABIC_TO_IPA[ch])
             elif ch in _LATIN_SEMITIC_TO_IPA:
                 tokens.append(_LATIN_SEMITIC_TO_IPA[ch])
+        if strip_affixes and len(tokens) >= 3:
+            if cleaned.endswith("ة") and tokens[-1] == "t":
+                tokens = tokens[:-1]
+            # Strip internal long-vowel matres lectionis (ا / و / ي) on >3 consonant nominal citations
+            if len(tokens) > 3:
+                core = [tokens[0]] + [t for t in tokens[1:] if t not in ("ʔ", "w", "j")]
+                if len(core) == 3:
+                    tokens = core
         return tokens
 
     if lang_code == "he":
@@ -464,6 +666,22 @@ def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
             elif ch in _LATIN_SEMITIC_TO_IPA:
                 tokens.append(_LATIN_SEMITIC_TO_IPA[ch])
             i += 1
+        if strip_affixes and len(tokens) >= 3:
+            if cleaned == "מים":
+                return ["m", "j"]
+            if len(tokens) >= 4 and (cleaned.endswith("ים") or cleaned.endswith("ות")):
+                tokens = tokens[:-2]
+            if len(tokens) > 3 and cleaned.endswith("ה") and tokens[-1] == "h":
+                tokens = tokens[:-1]
+            if len(tokens) > 3:
+                # Strip internal matres lectionis (ו / י), preserving initial radical
+                stripped_matres = [tokens[0]]
+                for tok in tokens[1:]:
+                    if tok in ("w", "j") and len(stripped_matres) + (len(tokens) - len(stripped_matres)) > 3:
+                        continue
+                    stripped_matres.append(tok)
+                if len(stripped_matres) >= 3:
+                    tokens = stripped_matres[:3] if len(stripped_matres) > 3 and all(t in ("w", "j") for t in stripped_matres[3:]) else stripped_matres
         return tokens
 
     if lang_code == "syc":
@@ -474,6 +692,16 @@ def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
                 tokens.append(_SYRIAC_TO_IPA[ch])
             elif ch in _LATIN_SEMITIC_TO_IPA:
                 tokens.append(_LATIN_SEMITIC_TO_IPA[ch])
+        if strip_affixes and len(tokens) >= 3:
+            # Strip Syriac emphatic feminine suffix -tā (ܬܐ) or emphatic state -ā (ܐ)
+            if cleaned.endswith("ܬܐ") and len(tokens) >= 4:
+                tokens = tokens[:-2]
+            elif cleaned.endswith("ܐ") and tokens[-1] == "ʔ" and len(tokens) >= 3:
+                tokens = tokens[:-1]
+            if len(tokens) > 3:
+                core = [tokens[0]] + [t for t in tokens[1:] if t not in ("w", "j")]
+                if len(core) >= 3:
+                    tokens = core
         return tokens
 
     if lang_code == "gez":
@@ -484,11 +712,22 @@ def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
                 tokens.append(ipa)
             elif ch in _LATIN_SEMITIC_TO_IPA:
                 tokens.append(_LATIN_SEMITIC_TO_IPA[ch])
+        if strip_affixes and len(tokens) > 3 and tokens[-1] == "t":
+            tokens = tokens[:-1]
         return tokens
 
     # Akkadian / Ugaritic / general transliteration (drop Latin vowels, keep Semitic consonants)
     tokens = []
     lower = raw.lower()
+    if strip_affixes and lang_code == "akk":
+        # Strip mimation (-um/-am/-im) and feminine nominal suffix (-etu/-atu/-itu/-tu) when >= 2 stem consonants precede
+        no_m = re.sub(r"([aeiouāēīōū])m$", r"\1", lower)
+        fem_m = re.match(r"^(.*?)(?:[aei]?tu|t[aeiu]?)$", no_m)
+        if fem_m:
+            stem_part = fem_m.group(1)
+            stem_cons = [c for c in stem_part if c not in set("aeiouāēīōūâêîôûáéíóúàèìòù- .*_")]
+            if len(stem_cons) >= 2:
+                lower = stem_part
     i = 0
     digraphs = ("dʒ", "tˤ", "tʼ", "sˤ", "sʼ", "dˤ", "ðˤ", "ɬʼ")
     vowels = set("aeiouāēīōūâêîôûáéíóúàèìòù- .*_")
@@ -507,6 +746,11 @@ def tokenize_semitic_consonants(form: str, lang: str = "ar") -> List[str]:
             tokens.append(_ARABIC_TO_IPA[ch])
         i += 1
     return tokens
+
+
+def extract_consonantal_root_skeleton(form: str, lang: str = "ar") -> List[str]:
+    """Extract the pure consonantal root skeleton (stripping matres lectionis & -ā/-u/-tu affixes)."""
+    return tokenize_semitic_consonants(form, lang, strip_affixes=True)
 
 
 def _ipa_feature_vec(ipa: str) -> np.ndarray:
@@ -538,26 +782,59 @@ def consonant_feature_distance(ipa_a: str, ipa_b: str) -> float:
     return max(0.0, min(1.0, round(det_dist, 6)))
 
 
-def _detect_ps_correspondence(lang_a: str, ipa_a: str, lang_b: str, ipa_b: str) -> Optional[str]:
-    """Identify whether (lang_a: ipa_a) and (lang_b: ipa_b) share a Proto-Semitic antecedent."""
-    # Convert IPA back to canonical reflex representation in each language to check PS table
-    ps_a: set[str] = set()
-    ps_b: set[str] = set()
-    for ps, reflexes in PROTO_SEMITIC_CORRESPONDENCES.items():
-        ra = reflexes.get(lang_a)
-        rb = reflexes.get(lang_b)
-        if ra:
-            ipa_ra = tokenize_semitic_consonants(ra, lang_a)
-            if ipa_a in ipa_ra or (ra == "∅" and ipa_a == "∅"):
-                ps_a.add(ps)
-        if rb:
-            ipa_rb = tokenize_semitic_consonants(rb, lang_b)
-            if ipa_b in ipa_rb or (rb == "∅" and ipa_b == "∅"):
-                ps_b.add(ps)
-    shared = sorted(ps_a & ps_b)
+_PS_REFLEX_IPA: Dict[Tuple[str, str], List[str]] = {}
+for _ps, _reflexes in PROTO_SEMITIC_CORRESPONDENCES.items():
+    for _lang, _surf in _reflexes.items():
+        if _surf == "∅":
+            _PS_REFLEX_IPA[(_ps, _lang)] = ["∅"]
+        else:
+            _PS_REFLEX_IPA[(_ps, _lang)] = tokenize_semitic_consonants(_surf, _lang, strip_affixes=False)
+
+_PS_PRIORITY_ORDER: Tuple[str, ...] = (
+    "*ʕ", "*ɣ", "*ħ", "*x", "*s", "*ʃ", "*ɬ", "*z", "*ð",
+    "*tsʼ", "*θʼ", "*ɬʼ", "*t", "*θ", "*d", "*b", "*p", "*m",
+    "*w", "*n", "*l", "*r", "*j", "*k", "*g", "*q", "*tʼ", "*ʔ", "*h",
+)
+_PS_PRIORITY_RANK: Dict[str, int] = {ps: idx for idx, ps in enumerate(_PS_PRIORITY_ORDER)}
+
+
+def _detect_ps_correspondence(
+    lang_a: str,
+    ipa_a: str,
+    lang_b: str,
+    ipa_b: str,
+    *,
+    anchor_ar_ipa: Optional[Sequence[str]] = None,
+    pos_idx: Optional[int] = None,
+) -> Optional[str]:
+    """Identify shared Proto-Semitic antecedent, disambiguating mergers (e.g. *ʕ vs *ɣ) via Arabic anchor."""
+    ps_a = {ps for ps in PROTO_SEMITIC_CORRESPONDENCES if ipa_a in _PS_REFLEX_IPA.get((ps, lang_a), ())}
+    ps_b = {ps for ps in PROTO_SEMITIC_CORRESPONDENCES if ipa_b in _PS_REFLEX_IPA.get((ps, lang_b), ())}
+    shared = ps_a & ps_b
     if not shared:
         return None
-    return shared[0]
+    if len(shared) == 1:
+        return next(iter(shared))
+
+    if anchor_ar_ipa:
+        if pos_idx is not None and 0 <= pos_idx < len(anchor_ar_ipa):
+            ar_tok = anchor_ar_ipa[pos_idx]
+            ar_ps = {ps for ps in shared if ar_tok in _PS_REFLEX_IPA.get((ps, "ar"), ())}
+            if len(ar_ps) == 1:
+                return next(iter(ar_ps))
+            if ar_ps:
+                shared = ar_ps
+        all_ar_ps = {
+            ps
+            for ps in shared
+            if any(ar_tok in _PS_REFLEX_IPA.get((ps, "ar"), ()) for ar_tok in anchor_ar_ipa)
+        }
+        if len(all_ar_ps) == 1:
+            return next(iter(all_ar_ps))
+        if all_ar_ps:
+            shared = all_ar_ps
+
+    return min(shared, key=lambda ps: (_PS_PRIORITY_RANK.get(ps, 999), ps))
 
 
 def align_semitic_cognates(
@@ -567,10 +844,19 @@ def align_semitic_cognates(
     lang_b: str,
     *,
     gap_penalty: float = 0.45,
+    anchor_ar: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run Needleman-Wunsch weighted by articulatory feature distance + Proto-Semitic sound-law detection."""
-    seq_a = tokenize_semitic_consonants(form_a, lang_a)
-    seq_b = tokenize_semitic_consonants(form_b, lang_b)
+    seq_a = extract_consonantal_root_skeleton(form_a, lang_a)
+    seq_b = extract_consonantal_root_skeleton(form_b, lang_b)
+    anchor_ar_ipa: Optional[List[str]] = None
+    if anchor_ar:
+        anchor_ar_ipa = extract_consonantal_root_skeleton(anchor_ar, "ar")
+    elif lang_a.lower().strip() == "ar":
+        anchor_ar_ipa = seq_a
+    elif lang_b.lower().strip() == "ar":
+        anchor_ar_ipa = seq_b
+
     if not seq_a and not seq_b:
         return {
             "ipa_a": "",
@@ -605,7 +891,9 @@ def align_semitic_cognates(
         for j in range(1, m + 1):
             ca, cb = seq_a[i - 1], seq_b[j - 1]
             dist = consonant_feature_distance(ca, cb)
-            ps_rule = _detect_ps_correspondence(lang_a, ca, lang_b, cb)
+            ps_rule = _detect_ps_correspondence(
+                lang_a, ca, lang_b, cb, anchor_ar_ipa=anchor_ar_ipa, pos_idx=min(i - 1, j - 1)
+            )
             # Regular Proto-Semitic sound correspondence receives full cognate alignment credit
             sub_score = (1.0 - 0.15 * dist) if ps_rule else (1.0 - 1.35 * dist)
             diag = dp[i - 1, j - 1] + sub_score
@@ -630,7 +918,9 @@ def align_semitic_cognates(
         if i > 0 and j > 0 and move == 0:
             ca, cb = seq_a[i - 1], seq_b[j - 1]
             dist = consonant_feature_distance(ca, cb)
-            ps_rule = _detect_ps_correspondence(lang_a, ca, lang_b, cb)
+            ps_rule = _detect_ps_correspondence(
+                lang_a, ca, lang_b, cb, anchor_ar_ipa=anchor_ar_ipa, pos_idx=min(i - 1, j - 1)
+            )
             if ps_rule and ca != cb:
                 rule_label = f"PS {ps_rule}: {lang_a} /{ca}/ ↔ {lang_b} /{cb}/"
                 if rule_label not in sound_laws:
@@ -640,7 +930,9 @@ def align_semitic_cognates(
             j -= 1
         elif i > 0 and (j == 0 or move == 1):
             ca = seq_a[i - 1]
-            ps_loss = _detect_ps_correspondence(lang_a, ca, lang_b, "∅")
+            ps_loss = _detect_ps_correspondence(
+                lang_a, ca, lang_b, "∅", anchor_ar_ipa=anchor_ar_ipa, pos_idx=i - 1
+            )
             if ps_loss:
                 rule_label = f"PS {ps_loss}: {lang_a} /{ca}/ ↔ {lang_b} ∅ (laryngeal/guttural loss)"
                 if rule_label not in sound_laws:
@@ -649,7 +941,9 @@ def align_semitic_cognates(
             i -= 1
         else:
             cb = seq_b[j - 1]
-            ps_loss = _detect_ps_correspondence(lang_a, "∅", lang_b, cb)
+            ps_loss = _detect_ps_correspondence(
+                lang_a, "∅", lang_b, cb, anchor_ar_ipa=anchor_ar_ipa, pos_idx=j - 1
+            )
             if ps_loss:
                 rule_label = f"PS {ps_loss}: {lang_a} ∅ ↔ {lang_b} /{cb}/"
                 if rule_label not in sound_laws:
@@ -691,11 +985,21 @@ def project_arabic_root_to_semitic(root: str, languages: Sequence[str]) -> Dict[
         normalize_ta_marbuta=False,
         normalize_alif_maqsura=True,
     )
-    curated = CURATED_SEMITIC_LEXICON.get(norm_root) or CURATED_SEMITIC_LEXICON.get(norm_key)
+    curated_key = "لبب" if norm_key in ("لب", "لبب") else norm_key
+    curated = (
+        CURATED_SEMITIC_LEXICON.get(norm_root)
+        or CURATED_SEMITIC_LEXICON.get(norm_key)
+        or CURATED_SEMITIC_LEXICON.get(curated_key)
+    )
     if curated:
-        forms = {lang: curated.get(lang, "") for lang in languages if curated.get(lang)}
-        if "ar" not in forms:
+        forms: Dict[str, Optional[str]] = {lang: curated.get(lang) for lang in languages}
+        if "ar" in languages and not forms.get("ar"):
             forms["ar"] = curated.get("ar", norm_root)
+        raw_status = curated.get("cognate_status") or {}
+        cognate_status = {
+            lang: str(raw_status.get(lang) or ("inherited" if forms.get(lang) else "unattested"))
+            for lang in languages
+        }
         return {
             "root_id": norm_root,
             "arabic_root": curated.get("ar", norm_root),
@@ -703,11 +1007,13 @@ def project_arabic_root_to_semitic(root: str, languages: Sequence[str]) -> Dict[
             "gloss": curated.get("gloss", ""),
             "source": "attested_lexicon",
             "forms": forms,
+            "cognate_status": cognate_status,
         }
 
     letters = _ARABIC_LETTER_RE.findall(norm_root)
     ps_chain = [_ARABIC_TO_PS.get(ch, f"*{ch}") for ch in letters]
-    forms: Dict[str, str] = {}
+    forms = {}
+    cognate_status = {}
     for lang in languages:
         projected_parts: List[str] = []
         for idx, ch in enumerate(letters):
@@ -718,7 +1024,9 @@ def project_arabic_root_to_semitic(root: str, languages: Sequence[str]) -> Dict[
             reflex = PROTO_SEMITIC_CORRESPONDENCES.get(ps, {}).get(lang, "")
             if reflex and reflex != "∅":
                 projected_parts.append(reflex)
-        forms[lang] = "".join(projected_parts)
+        val = "".join(projected_parts) or None
+        forms[lang] = val
+        cognate_status[lang] = "inherited" if val else "unattested"
     return {
         "root_id": norm_root or root,
         "arabic_root": norm_root or root,
@@ -726,6 +1034,7 @@ def project_arabic_root_to_semitic(root: str, languages: Sequence[str]) -> Dict[
         "gloss": "",
         "source": "ps_projection",
         "forms": forms,
+        "cognate_status": cognate_status,
     }
 
 
@@ -753,10 +1062,15 @@ _LANG_COL_ALIASES: Dict[str, str] = {
 
 def _normalize_cognate_row(raw: Dict[str, Any], idx: int) -> Optional[Dict[str, Any]]:
     lower_map = {str(k).strip().lower(): v for k, v in raw.items() if k is not None}
-    forms: Dict[str, str] = {}
+    forms: Dict[str, Optional[str]] = {}
     for col, val in lower_map.items():
-        if col in _LANG_COL_ALIASES and val is not None and str(val).strip():
-            forms[_LANG_COL_ALIASES[col]] = str(val).strip()
+        if col in _LANG_COL_ALIASES:
+            lc = _LANG_COL_ALIASES[col]
+            sval = str(val).strip() if val is not None else ""
+            if sval and sval.lower() not in ("null", "none", "nan", "-"):
+                forms[lc] = sval
+            elif lc not in forms:
+                forms[lc] = None
 
     ar_root = str(
         forms.get("ar")
@@ -765,14 +1079,32 @@ def _normalize_cognate_row(raw: Dict[str, Any], idx: int) -> Optional[Dict[str, 
         or lower_map.get("ar_root")
         or ""
     ).strip()
-    if ar_root and "ar" not in forms:
+    if ar_root and not forms.get("ar"):
         forms["ar"] = ar_root
 
-    if len(forms) < 2 and not ar_root:
+    non_null_forms = {k: v for k, v in forms.items() if v}
+    if len(non_null_forms) < 2 and not ar_root:
         return None
     # Reject Shamela/OpenITI literary page records accidentally scanned as JSONL cognate table
-    if ("page_id" in lower_map or "book_id" in lower_map) and ("text" in lower_map or "content" in lower_map) and len(forms) < 2:
+    if ("page_id" in lower_map or "book_id" in lower_map) and ("text" in lower_map or "content" in lower_map) and len(non_null_forms) < 2:
         return None
+
+    raw_status = lower_map.get("cognate_status")
+    status_map: Dict[str, str] = {}
+    if isinstance(raw_status, str) and raw_status.strip().startswith("{"):
+        try:
+            raw_status = json.loads(raw_status)
+        except Exception:
+            raw_status = None
+    if isinstance(raw_status, dict):
+        for k, v in raw_status.items():
+            lc = _LANG_COL_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+            sv = str(v).strip().lower()
+            if sv in VALID_COGNATE_STATUSES:
+                status_map[lc] = sv
+    for lc, val in forms.items():
+        if lc not in status_map:
+            status_map[lc] = "inherited" if val else "unattested"
 
     return {
         "root_id": str(lower_map.get("root_id") or ar_root or f"row_{idx}").strip(),
@@ -781,6 +1113,7 @@ def _normalize_cognate_row(raw: Dict[str, Any], idx: int) -> Optional[Dict[str, 
         "gloss": str(lower_map.get("gloss") or lower_map.get("meaning") or lower_map.get("definition") or "").strip(),
         "source": "drive_input_table",
         "forms": forms,
+        "cognate_status": status_map,
     }
 
 
@@ -852,17 +1185,24 @@ def run_cognate_alignment(
 
     for entry in cognate_entries:
         forms = entry.get("forms") or {}
-        avail_langs = [l for l in languages if forms.get(l)]
+        entry_status = entry.get("cognate_status") or {}
+        anchor_ar = str(forms.get("ar") or entry.get("arabic_root") or "").strip() or None
+        avail_langs = [
+            l for l in languages
+            if forms.get(l) and entry_status.get(l) != "unattested"
+        ]
         entry_pairs: List[Dict[str, Any]] = []
         for i in range(len(avail_langs)):
             for j in range(i + 1, len(avail_langs)):
                 la, lb = avail_langs[i], avail_langs[j]
                 fa, fb = str(forms[la]), str(forms[lb])
-                aln = align_semitic_cognates(fa, fb, la, lb)
+                aln = align_semitic_cognates(fa, fb, la, lb, anchor_ar=anchor_ar)
                 for rule in aln["sound_laws"]:
                     sound_law_counter[rule] += 1
                 pair_dists[(la, lb)].append(aln["distance"])
                 pair_dists[(lb, la)].append(aln["distance"])
+                st_a = str(entry_status.get(la) or "inherited")
+                st_b = str(entry_status.get(lb) or "inherited")
                 row = {
                     "root_id": entry["root_id"],
                     "arabic_root": entry["arabic_root"],
@@ -873,6 +1213,8 @@ def run_cognate_alignment(
                     "lang_b": lb,
                     "form_a": fa,
                     "form_b": fb,
+                    "cognate_status_a": st_a,
+                    "cognate_status_b": st_b,
                     "ipa_a": aln["ipa_a"],
                     "ipa_b": aln["ipa_b"],
                     "phonological_similarity": aln["similarity"],
@@ -895,7 +1237,11 @@ def run_cognate_alignment(
                 "proto_semitic": entry.get("proto_semitic", ""),
                 "gloss": entry.get("gloss", ""),
                 "source": entry.get("source", ""),
-                "forms": {l: forms[l] for l in avail_langs},
+                "forms": {l: forms.get(l) for l in languages},
+                "cognate_status": {
+                    l: str(entry_status.get(l) or ("inherited" if forms.get(l) else "unattested"))
+                    for l in languages
+                },
                 "mean_similarity": round(
                     float(np.mean([p["similarity"] for p in entry_pairs])), 6
                 )
@@ -962,27 +1308,297 @@ def generate_root_permutations(root: str) -> List[str]:
     return perms
 
 
-def _build_permutation_regex(perm: str) -> re.Pattern[str]:
-    """Build morphological Arabic word matcher for a 3-letter root permutation (strong, hollow, geminate)."""
-    c1, c2, c3 = perm[0], perm[1], perm[2]
-    variants: List[str] = []
-    if c2 == c3:
-        e1, e2 = re.escape(c1), re.escape(c2)
-        variants.append(rf"{e1}[اوي]?{e2}(?:[اوي]?{e2})?")
-    elif c2 in ("و", "ي", "ا"):
-        e1, e3 = re.escape(c1), re.escape(c3)
-        variants.append(rf"{e1}[ات]?[اوياي][اوي]?{e3}")
-    elif c3 in ("و", "ي", "ا"):
-        e1, e2 = re.escape(c1), re.escape(c2)
-        variants.append(rf"{e1}[اويت]?{e2}[اوي]?[اوياي]?")
-    else:
-        e1, e2, e3 = re.escape(c1), re.escape(c2), re.escape(c3)
-        variants.append(rf"{e1}[اويت]?{e2}[اوي]?{e3}")
+DEFAULT_MIN_CONTEXTS_PER_PERM = 5
 
-    variants.append(re.escape(perm))
-    prefix = r"(?:[وفبكل]?(?:ال)?|[وفبكل]?(?:است|مست|مت|نت|يت|تت|ات|ان|ت|ي|ن|ا|م|س)?)"
-    suffix = r"(?:ون|ين|ان|ات|هم|هن|كم|كن|ها|نا|تم|تن|وا|[هةيكتنان])*"
-    return re.compile(rf"^{prefix}(?:{'|'.join(variants)}){suffix}$")
+_ARABIC_STOPWORDS: frozenset[str] = frozenset({
+    "في", "من", "الي", "علي", "عن", "مع", "عند", "بين", "بعد", "فوق", "تحت",
+    "امام", "خلف", "حول", "ضد", "نحو", "مثل", "غير", "سوي", "كل", "بعض", "اي", "ايه",
+    "ان", "انا", "انت", "انتم", "انتن", "هو", "هي", "هم", "هن", "نحن", "ايا", "اياك",
+    "هذا", "هذه", "هؤلاء", "ذلك", "تلك", "اولئك", "الذي", "التي", "الذين", "اللاتي",
+    "ما", "ماذا", "من", "متي", "اين", "كيف", "كم", "هل", "قد", "لقد", "لم", "لن", "لا",
+    "ما", "ان", "لو", "لولا", "اما", "او", "ام", "ثم", "حتي", "بل", "لكن", "و", "ف",
+    "كان", "كانت", "كانوا", "يكون", "تكون", "ليس", "ليست", "صار", "اصبح", "ظل", "بات",
+})
+
+_HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT: Dict[str, str] = {
+    # قول (hollow waw)
+    "قال": "قول", "قالت": "قول", "قالا": "قول", "قالوا": "قول", "قلن": "قول",
+    "قلت": "قول", "قلتم": "قول", "قلتن": "قول", "قلنا": "قول",
+    "قيل": "قول", "قيلت": "قول",
+    "يقول": "قول", "تقول": "قول", "نقول": "قول", "اقول": "قول",
+    "يقولون": "قول", "تقولون": "قول", "يقلن": "قول", "تقلن": "قول",
+    "قل": "قول", "قولا": "قول", "قولوا": "قول", "قولي": "قول",
+    "قائل": "قول", "قائله": "قول", "قائلون": "قول", "قائلين": "قول",
+    "مقول": "قول", "مقوله": "قول", "مقال": "قول", "مقاله": "قول",
+    "قول": "قول", "اقوال": "قول", "اقاويل": "قول", "تقول": "قول",
+    # قلو (defective waw: to fry / hate)
+    "قلا": "قلو", "قلي": "قلو", "يقلي": "قلو", "تقلي": "قلو", "مقلي": "قلو", "قليه": "قلو",
+    # وقل (mountain goat / climb)
+    "وقل": "وقل", "اوقل": "وقل", "موقل": "وقل", "وقول": "وقل",
+    # ودد / دود
+    "ود": "ودد", "وده": "ودد", "ودا": "ودد", "يود": "ودد", "يوده": "ودد",
+    "موده": "ودد", "تودد": "ودد", "وداد": "ودد", "وديد": "ودد",
+    "دود": "دود", "دوده": "دود", "ديدان": "دود", "ادود": "دود", "مدود": "دود",
+    # كون / سير / بيع / خوف / نوم
+    "كان": "كون", "كانت": "كون", "كانوا": "كون", "كنت": "كون", "يكون": "كون", "تكون": "كون",
+    "سار": "سير", "يسير": "سير", "تسير": "سير", "مسير": "سير", "سيره": "سير",
+    "باع": "بيع", "يبيع": "بيع", "مبيع": "بيع", "بيعه": "بيع",
+    "خاف": "خوف", "يخاف": "خوف", "خوف": "خوف", "مخيف": "خوف",
+    "نام": "نوم", "ينام": "نوم", "نوم": "نوم", "منام": "نوم",
+    # رئة / رأي
+    "رئه": "رأي", "رئته": "رأي", "رئتان": "رأي", "راي": "رأي", "يري": "رأي", "رؤيه": "رأي",
+}
+
+_BASE_TRILITERAL_ROOTS: Tuple[str, ...] = (
+    # Curated comparative Semitic roots & their Ishtiqaaq Akbar permutations
+    "قول", "قلو", "وقل", "ولق", "لقو", "لوق",
+    "قلب", "قبل", "لقب", "لبق", "بقل", "بلق",
+    "كتب", "كبت", "بتك", "بكت", "تبك", "تكب",
+    "علم", "عمل", "لمع", "لعم", "معل", "ملع",
+    "سمع", "سعم", "مسع", "معس", "عسم", "عمس",
+    "سلم", "سمل", "لسم", "لمس", "مسل", "ملس",
+    "قتل", "قلت", "تقل", "تلق", "لقت", "لتق",
+    "كلم", "كمل", "لكم", "لمك", "مكل", "ملك",
+    "جبر", "جرب", "بجر", "برج", "رجب", "ربج",
+    "ودد", "دود", "لبب", "بلل",
+    "رأي", "ثور", "ذهب", "ظلل", "ارض", "شمس", "بيت", "غرب", "دمو", "يدي",
+    "عين", "اذن", "راس", "لسن", "موت", "ثلث", "ثمن", "ذبح", "ذكر", "ضرب",
+    "فتح", "شعر", "نور", "روح", "نجم",
+    # Common Classical Arabic / Turats lexicon roots
+    "قمر", "بحر", "جبل", "شجر", "حجر", "فضض", "سيف", "رمح", "فرس", "طير",
+    "سمو", "ليل", "نهر", "حكم", "عدل", "صدق", "كذب", "حقو", "بطل", "فعل",
+    "صنع", "خلق", "رزق", "عبد", "حمد", "شكر", "صبر", "غفر", "رحم", "نصر",
+    "هدي", "ضلل", "رشد", "فهم", "عقل", "جهل", "حفظ", "نسي", "قرا", "تلو",
+    "درس", "فقه", "حدث", "خبر", "روي", "سند", "متن", "جمع", "فرق", "قسم",
+    "وصل", "فصل", "بدا", "ختم", "دخل", "خرج", "نزل", "صعد", "ركب", "مشي",
+    "جري", "وقف", "قعد", "جلس", "رجع", "عاد", "ذهب", "اتي", "جاء", "اخذ",
+    "ترك", "وهب", "منع", "اعط", "عطي", "سال", "جوب", "امر", "نهي", "طوع",
+    "عصي", "صلح", "فسد", "حسن", "قبح", "كبر", "صغر", "كثر", "قلل", "طول",
+    "قصر", "عرض", "عمق", "قرب", "بعد", "سبق", "لحق", "بلغ", "نقص", "زيد",
+    "نفع", "ضرر", "شفي", "مرض", "حيي", "ولد", "زوج", "اهل", "بني", "عمر",
+    "خرب", "سكن", "وطن", "بلد", "مصر", "دار", "باب", "نار", "ترب", "هوي",
+    "لغو", "نطق", "لفظ", "حرف", "نحو", "صرف", "عرب", "عجم", "شعر", "نثر",
+    "مدح", "ذمم", "هجو", "رثي", "وصف", "شبه", "مثل", "قيس", "نظر", "بصر",
+    "سمع", "ذوق", "شمم", "مسس", "ضوء", "ظلم", "برد", "حرث", "زرع", "حصد",
+    "طعم", "شرب", "لبس", "كسا", "نوم", "يقظ", "حلم", "فرح", "حزن", "غضب",
+    "رضي", "خوف", "امن", "رجو", "ياس", "توب", "دعو", "صلو", "زكو", "صوم",
+    "حجج", "جهد", "غزو", "سير", "ملأ", "فرغ", "ثقل", "خفف", "شدد", "لين",
+    "صلب", "سهل", "صعب", "ظهر", "بطن", "خفي", "بدل", "غير", "حول", "نقل",
+    "رفع", "وضع", "نصب", "خفض", "جزم", "وقف", "وصل", "همز", "ميل", "دغم",
+)
+
+CLASSICAL_TRILITERAL_ROOTS: frozenset[str] = frozenset(
+    normalize_root_letters(r) for r in _BASE_TRILITERAL_ROOTS if len(normalize_root_letters(r)) == 3
+)
+
+_CAMEL_DISAMBIG: Optional[Any] = None
+_CAMEL_TRIED = False
+
+
+def _get_camel_root_extractor() -> Optional[Any]:
+    """Lazily load CAMeL Tools MLE disambiguator if installed with data; otherwise return None."""
+    global _CAMEL_DISAMBIG, _CAMEL_TRIED
+    if _CAMEL_TRIED:
+        return _CAMEL_DISAMBIG
+    _CAMEL_TRIED = True
+    try:
+        if importlib.util.find_spec("camel_tools") is not None:
+            from camel_tools.disambig.mle import MLEDisambiguator  # type: ignore[import-not-found]
+
+            _CAMEL_DISAMBIG = MLEDisambiguator.pretrained("calima-msa-r13")
+    except Exception:
+        _CAMEL_DISAMBIG = None
+    return _CAMEL_DISAMBIG
+
+
+def _normalize_camel_root_str(raw_root: str) -> str:
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u0640.]", "", str(raw_root or "")).strip()
+    if not cleaned or cleaned.upper() in ("NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"):
+        return ""
+    if "#" in cleaned:
+        cleaned = ("أ" + cleaned[1:].replace("#", "و")) if cleaned.startswith("#") else cleaned.replace("#", "و")
+    return normalize_root_letters(cleaned)
+
+
+def _strip_affixes_and_match_wazn(
+    norm_tok: str,
+    valid_roots: frozenset[str],
+) -> Optional[str]:
+    """Extract a 3-letter Arabic root from a normalized token via classical awzan + dictionary validation."""
+    if norm_tok in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
+        return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[norm_tok]
+
+    proclitics = (
+        ("وال", 2), ("فال", 2), ("بال", 2), ("كال", 2), ("ولل", 2), ("فلل", 2),
+        ("ال", 1), ("لل", 2),
+        ("وس", 3), ("فس", 3),
+        ("و", 3), ("ف", 3), ("ب", 3), ("ك", 3), ("ل", 3), ("س", 3),
+    )
+    enclitics = (
+        "تما", "هما", "تم", "تن", "هم", "هن", "كم", "كن", "ها", "نا", "ني",
+        "ون", "ين", "ان", "ات", "وا", "تا", "ت", "ة", "ه", "ك", "ي", "ا",
+    )
+
+    best_score = -1
+    best_root: Optional[str] = None
+
+    def _consider(cand: str, score: int) -> None:
+        nonlocal best_score, best_root
+        if len(cand) != 3:
+            return
+        if score > best_score:
+            best_score = score
+            best_root = cand
+
+    stem_cands: List[Tuple[str, int]] = [(norm_tok, 0)]
+    for pre, p_pen in proclitics:
+        if norm_tok.startswith(pre) and len(norm_tok) - len(pre) >= 2:
+            s_pre = norm_tok[len(pre):]
+            stem_cands.append((s_pre, p_pen))
+            for suf in enclitics:
+                if s_pre.endswith(suf) and len(s_pre) - len(suf) >= 2:
+                    stem_cands.append((s_pre[: -len(suf)], p_pen + 1))
+    for suf in enclitics:
+        if norm_tok.endswith(suf) and len(norm_tok) - len(suf) >= 2:
+            stem_cands.append((norm_tok[: -len(suf)], 1))
+
+    for stem, penalty in stem_cands:
+        # 1) Exact hollow/irregular stem match (e.g. 'قيل' from 'وقيل', 'قال' from 'قالوا')
+        if stem in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
+            irreg_root = _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[stem]
+            base_sc = 95 if penalty <= 3 else 80
+            _consider(irreg_root, base_sc - penalty)
+            continue
+
+        n = len(stem)
+        if n == 3:
+            if stem in valid_roots:
+                # Direct 3-letter root match (unstripped or 'ال'-stripped beats proclitic 'و'/'ب'/'ل' strip)
+                _consider(stem, (92 if penalty <= 1 else 65) - penalty)
+            if stem[1] == "ا":
+                for mid in ("و", "ي"):
+                    h = stem[0] + mid + stem[2]
+                    if h in valid_roots:
+                        _consider(h, 82 - penalty)
+            if stem[2] in ("ا", "ي"):
+                for end in ("و", "ي"):
+                    d = stem[:2] + end
+                    if d in valid_roots:
+                        _consider(d, 78 - penalty)
+            if stem[0] not in ("ا", "و", "ي") and stem[1] != "ا" and penalty <= 2:
+                _consider(stem, 20 - penalty)
+
+        elif n == 4:
+            # Pattern checks -> candidate roots
+            cands_4: List[Tuple[str, int]] = []
+            # فاعل (hollow فائ/ي ع -> ف و/ي ع, or sound فاعل)
+            if stem[1] == "ا":
+                if stem[2] in ("ئ", "ي", "و"):
+                    cands_4.append((stem[0] + "و" + stem[3], 6))
+                    cands_4.append((stem[0] + "ي" + stem[3], 6))
+                cands_4.append((stem[0] + stem[2] + stem[3], 5))
+            # م + C1 + ا + C3 (مقال -> قول)
+            if stem[0] == "م" and stem[2] == "ا":
+                cands_4.append((stem[1] + "و" + stem[3], 6))
+                cands_4.append((stem[1] + "ي" + stem[3], 6))
+            # يفعل / تفعل / نفعل / أفعل / مفعل / تفعل
+            if stem[0] in ("ي", "ت", "ن", "ا", "م"):
+                cands_4.append((stem[1:], 5))
+            # فعال / فعول / فعيل
+            if stem[2] in ("ا", "و", "ي"):
+                cands_4.append((stem[0] + stem[1] + stem[3], 4))
+            for r_cand, w_bonus in cands_4:
+                if r_cand in valid_roots:
+                    _consider(r_cand, 76 + w_bonus - penalty)
+                elif penalty <= 1 and len(r_cand) == 3:
+                    _consider(r_cand, 15 + w_bonus - penalty)
+
+        elif n == 5:
+            cands_5: List[Tuple[str, int]] = []
+            if stem[0] == "م" and stem[3] == "و":  # مفعول
+                cands_5.append((stem[1] + stem[2] + stem[4], 7))
+            if stem[0] == "ت" and stem[3] == "ي":  # تفعيل
+                cands_5.append((stem[1] + stem[2] + stem[4], 7))
+            if stem.startswith("ان"):  # انفعل
+                cands_5.append((stem[2:], 6))
+            if stem[0] in ("ا", "ي", "ت", "ن", "م") and stem[2] == "ت":  # افتعل / يفتعل / مفتعل
+                cands_5.append((stem[1] + stem[3] + stem[4], 7))
+            if stem[0] == "ا" and stem[3] == "ا":  # إفعال / أفعال
+                cands_5.append((stem[1] + stem[2] + stem[4], 6))
+            if stem[0] == "ت" and stem[2] == "ا":  # تفاعل
+                cands_5.append((stem[1] + stem[3] + stem[4], 6))
+            if stem[:2] in ("مت", "من"):  # متفعل / منفعل
+                cands_5.append((stem[2:], 6))
+            if stem[0] == "م" and stem[2] == "ا":  # مفاعل
+                cands_5.append((stem[1] + stem[3] + stem[4], 6))
+            if stem[0] == "م" and stem[3] == "ا":  # مفعال
+                cands_5.append((stem[1] + stem[2] + stem[4], 6))
+            if stem[1] == "و" and stem[2] == "ا":  # فواعل
+                cands_5.append((stem[0] + stem[3] + stem[4], 5))
+            if stem[2] == "ا" and stem[3] in ("ئ", "ي"):  # فعائل
+                cands_5.append((stem[0] + stem[1] + stem[4], 5))
+            for r_cand, w_bonus in cands_5:
+                if r_cand in valid_roots:
+                    _consider(r_cand, 74 + w_bonus - penalty)
+                elif penalty <= 1 and len(r_cand) == 3:
+                    _consider(r_cand, 14 + w_bonus - penalty)
+
+        elif n == 6:
+            cands_6: List[Tuple[str, int]] = []
+            if stem[0] in ("ا", "م", "ي", "ت", "ن") and stem[1:3] == "ست":  # استفعل / مستفعل
+                if len(stem[3:]) == 3:
+                    cands_6.append((stem[3:], 7))
+                elif len(stem) == 6 and stem[4] == "ا":  # استقال -> قول
+                    cands_6.append((stem[3] + "و" + stem[5], 7))
+                    cands_6.append((stem[3] + "ي" + stem[5], 7))
+            if stem.startswith("ان") and stem[4] == "ا":  # انفعال
+                cands_6.append((stem[2] + stem[3] + stem[5], 6))
+            if stem[0] == "ا" and stem[2] == "ت" and stem[4] == "ا":  # افتعال
+                cands_6.append((stem[1] + stem[3] + stem[5], 6))
+            if stem.startswith("مت") and stem[3] == "ا":  # متفاعل
+                cands_6.append((stem[2] + stem[4] + stem[5], 6))
+            for r_cand, w_bonus in cands_6:
+                if r_cand in valid_roots:
+                    _consider(r_cand, 72 + w_bonus - penalty)
+                elif penalty <= 1 and len(r_cand) == 3:
+                    _consider(r_cand, 12 + w_bonus - penalty)
+
+        elif n == 7 and stem.startswith("است") and stem[5] == "ا":  # استفعال
+            r_cand = stem[3] + stem[4] + stem[6]
+            if r_cand in valid_roots:
+                _consider(r_cand, 78 - penalty)
+
+    return best_root
+
+
+def extract_arabic_root(
+    token: str,
+    *,
+    extra_valid_roots: Optional[set[str]] = None,
+    use_camel: bool = True,
+) -> Optional[str]:
+    """Extract a single canonical 3-letter Arabic root using CAMeL Tools (if available) or a validated morphological stemmer."""
+    norm_tok = normalize_root_letters(token)
+    if len(norm_tok) < 2 or norm_tok in _ARABIC_STOPWORDS:
+        return None
+
+    if use_camel:
+        disambig = _get_camel_root_extractor()
+        if disambig is not None:
+            try:
+                res = disambig.disambiguate([strip_tashkil(str(token), strip_tatwil=True)])
+                if res and res[0].analyses:
+                    a = res[0].analyses[0].analysis
+                    pos = str(a.get("pos") or "").lower()
+                    if pos not in ("prep", "conj", "conj_sub", "part", "part_neg", "pron", "pron_dem", "pron_rel", "punc"):
+                        r_norm = _normalize_camel_root_str(str(a.get("root") or ""))
+                        if len(r_norm) == 3:
+                            return r_norm
+            except Exception:
+                pass
+
+    valid_roots = CLASSICAL_TRILITERAL_ROOTS | frozenset(extra_valid_roots or ())
+    return _strip_affixes_and_match_wazn(norm_tok, valid_roots)
 
 
 def _extract_contexts_from_corpus(
@@ -991,58 +1607,90 @@ def _extract_contexts_from_corpus(
     max_contexts_per_perm: int = 35,
     max_background_contexts: int = 600,
 ) -> Tuple[Dict[str, Dict[str, List[Dict[str, str]]]], Dict[str, int], Dict[str, List[str]]]:
-    """Scan corpus records once to collect contexts per permutation and background stem groups."""
+    """Scan corpus records once using morphological root extraction and cross-permutation passage_id deduplication."""
     root_perms: Dict[str, List[str]] = {}
-    perm_regexes: Dict[str, re.Pattern[str]] = {}
     all_target_perms: set[str] = set()
     for root in target_roots:
         perms = generate_root_permutations(root)
         if perms:
             root_perms[root] = perms
-            for p in perms:
-                all_target_perms.add(p)
-                if p not in perm_regexes:
-                    perm_regexes[p] = _build_permutation_regex(p)
+            all_target_perms.update(perms)
 
     perm_contexts: Dict[str, List[Dict[str, str]]] = {p: [] for p in all_target_perms}
     perm_total_counts: Dict[str, int] = {p: 0 for p in all_target_perms}
+    perm_seen_passages: Dict[str, set[str]] = {p: set() for p in all_target_perms}
+    assigned_passage_ids: set[str] = set()
     background_groups: Dict[str, List[str]] = defaultdict(list)
+    bg_seen_passages: set[str] = set()
     bg_total = 0
 
-    for rec in records:
+    token_root_cache: Dict[str, Optional[str]] = {}
+
+    for rec_idx, rec in enumerate(records):
         raw_text = str(rec.get("text") or "").strip()
         if not raw_text:
             continue
+        passage_id = str(rec.get("page_id") or f"rec_{rec_idx}")
         citation = str(rec.get("citation") or f"[{rec.get('book_title') or 'كتاب'}، ص {rec.get('page') or 1}]")
+
+        perm_hits: Counter[str] = Counter()
+        perm_first_info: Dict[str, Tuple[int, str, str]] = {}
+        bg_root_hits: Counter[str] = Counter()
+        bg_first_snip: Dict[str, str] = {}
+
         for m in _ARABIC_WORD_RE.finditer(raw_text):
             raw_tok = m.group(0)
-            norm_tok = normalize_for_lexical_matching(raw_tok)
-            if len(norm_tok) < 2:
+            norm_tok = normalize_root_letters(raw_tok)
+            if len(norm_tok) < 2 or norm_tok in _ARABIC_STOPWORDS:
                 continue
+            if norm_tok in token_root_cache:
+                extracted_root = token_root_cache[norm_tok]
+            else:
+                extracted_root = extract_arabic_root(raw_tok, extra_valid_roots=all_target_perms)
+                token_root_cache[norm_tok] = extracted_root
+            if not extracted_root:
+                continue
+
             lo = max(0, m.start() - 140)
             hi = min(len(raw_text), m.end() + 140)
             snippet = raw_text[lo:hi].strip()
 
-            matched_any = False
-            for p, rx in perm_regexes.items():
-                if norm_tok == p or rx.match(norm_tok):
-                    matched_any = True
-                    perm_total_counts[p] += 1
-                    if len(perm_contexts[p]) < max_contexts_per_perm:
-                        perm_contexts[p].append(
-                            {
-                                "matched_token": raw_tok,
-                                "citation": citation,
-                                "snippet": snippet,
-                            }
-                        )
+            if extracted_root in all_target_perms:
+                perm_hits[extracted_root] += 1
+                if extracted_root not in perm_first_info:
+                    perm_first_info[extracted_root] = (m.start(), raw_tok, snippet)
+            else:
+                bg_root_hits[extracted_root] += 1
+                if extracted_root not in bg_first_snip:
+                    bg_first_snip[extracted_root] = snippet
 
-            if not matched_any and bg_total < max_background_contexts and len(norm_tok) >= 3:
-                # Group background contexts by stripped 3-char stem signature for realistic null root clusters
-                stem_key = norm_tok[:3]
-                if len(background_groups[stem_key]) < 8:
-                    background_groups[stem_key].append(snippet)
-                    bg_total += 1
+        if perm_hits:
+            # Strict cross-permutation passage_id deduplication: a passage enters AT MOST ONE permutation
+            if passage_id in assigned_passage_ids:
+                continue
+            chosen_perm = max(
+                perm_hits.keys(),
+                key=lambda p: (perm_hits[p], -perm_first_info[p][0]),
+            )
+            assigned_passage_ids.add(passage_id)
+            perm_seen_passages[chosen_perm].add(passage_id)
+            perm_total_counts[chosen_perm] += int(perm_hits[chosen_perm])
+            if len(perm_contexts[chosen_perm]) < max_contexts_per_perm:
+                _, rep_tok, rep_snip = perm_first_info[chosen_perm]
+                perm_contexts[chosen_perm].append(
+                    {
+                        "passage_id": passage_id,
+                        "matched_token": rep_tok,
+                        "citation": citation,
+                        "snippet": rep_snip,
+                    }
+                )
+        elif bg_root_hits and bg_total < max_background_contexts and passage_id not in bg_seen_passages:
+            chosen_bg = max(bg_root_hits.keys(), key=lambda r: bg_root_hits[r])
+            if len(background_groups[chosen_bg]) < 8:
+                bg_seen_passages.add(passage_id)
+                background_groups[chosen_bg].append(bg_first_snip[chosen_bg])
+                bg_total += 1
 
     grouped_by_root: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
     for root, perms in root_perms.items():
@@ -1210,13 +1858,31 @@ def mean_pairwise_cosine_similarity(centroids: np.ndarray) -> float:
     return float(np.mean(sim[iu]))
 
 
+def _compute_cosine_similarity_matrix(mat: np.ndarray) -> np.ndarray:
+    """Precompute pairwise cosine similarity matrix S = E @ E.T once (GPU if available, else BLAS)."""
+    normed = _l2_normalize_rows(mat)
+    if normed.shape[0] == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if _has_cuda_device() and normed.shape[0] >= 256:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            t = torch.from_numpy(normed).cuda()
+            sim = (t @ t.T).cpu().numpy()
+            return np.asarray(sim, dtype=np.float64)
+        except Exception:
+            pass
+    return np.asarray(normed @ normed.T, dtype=np.float64)
+
+
 def run_monte_carlo_cohesion_test(
     cluster_centroids: np.ndarray,
     background_centroids: np.ndarray,
     n_permutations: int = DEFAULT_N_PERMUTATIONS,
     seed: int = 20261213,
+    precomputed_sim_bg: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Compare intra-cluster mean pairwise cosine cohesion against Monte Carlo random root clusters."""
+    """Compare intra-cluster mean pairwise cosine cohesion against vectorized Monte Carlo random root clusters."""
     k = int(cluster_centroids.shape[0])
     if k < 2:
         return {
@@ -1232,10 +1898,15 @@ def run_monte_carlo_cohesion_test(
             "null_samples": [],
         }
 
-    obs_cohesion = mean_pairwise_cosine_similarity(cluster_centroids)
+    c_mat = _l2_normalize_rows(cluster_centroids)
+    sim_obs = np.asarray(c_mat @ c_mat.T, dtype=np.float64)
+    tri_i, tri_j = np.triu_indices(k, k=1)
+    obs_pairs = sim_obs[tri_i, tri_j]
+    obs_cohesion = float(np.mean(obs_pairs))
+
     bg = _l2_normalize_rows(background_centroids)
-    if bg.shape[0] < k:
-        # Insufficient distinct background stems: synthesize fallback pool from cluster + orthogonal jitter
+    n_bg = bg.shape[0]
+    if n_bg < k:
         return {
             "active_permutations": k,
             "cohesion_score": round(obs_cohesion, 6),
@@ -1249,22 +1920,48 @@ def run_monte_carlo_cohesion_test(
             "null_samples": [obs_cohesion],
         }
 
+    if precomputed_sim_bg is not None and precomputed_sim_bg.shape == (n_bg, n_bg):
+        sim_bg = precomputed_sim_bg
+    else:
+        sim_bg = _compute_cosine_similarity_matrix(bg)
+
     rng = np.random.default_rng(seed)
-    n_bg = bg.shape[0]
-    sim_bg = bg @ bg.T
-    null_scores = np.empty(n_permutations, dtype=np.float64)
-    for b in range(n_permutations):
-        idx = rng.choice(n_bg, size=k, replace=False)
-        sub = sim_bg[np.ix_(idx, idx)]
-        iu = np.triu_indices(k, k=1)
-        null_scores[b] = float(np.mean(sub[iu]))
+    if n_bg <= 250:
+        idx = np.argpartition(rng.random((n_permutations, n_bg)), kth=k - 1, axis=1)[:, :k]
+    else:
+        idx = rng.integers(0, n_bg, size=(n_permutations, k))
+        dup_mask = np.any(np.diff(np.sort(idx, axis=1), axis=1) == 0, axis=1)
+        while np.any(dup_mask):
+            bad_rows = np.flatnonzero(dup_mask)
+            for row_i in bad_rows:
+                idx[row_i] = rng.choice(n_bg, size=k, replace=False)
+            dup_mask = np.any(np.diff(np.sort(idx, axis=1), axis=1) == 0, axis=1)
+
+    # Vectorized indexing over precomputed S = E @ E.T across all n_permutations simultaneously
+    pair_sims = sim_bg[idx[:, tri_i], idx[:, tri_j]]
+    null_scores = pair_sims.mean(axis=1)
 
     null_mean = float(np.mean(null_scores))
     null_std = float(np.std(null_scores, ddof=1)) if n_permutations > 1 else 0.0
-    denom = max(null_std, 1e-9)
-    z_score = (obs_cohesion - null_mean) / denom
-    # Cohen's d = standardized difference between observed cluster cohesion and null mean
-    cohens_d = (obs_cohesion - null_mean) / denom
+    z_score = (obs_cohesion - null_mean) / max(null_std, 1e-9)
+
+    # True Cohen's d at the pairwise cosine similarity level (standardized by pooled SD of pairwise similarities)
+    bg_tri_i, bg_tri_j = np.triu_indices(n_bg, k=1)
+    bg_pairs = sim_bg[bg_tri_i, bg_tri_j]
+    bg_pair_mean = float(np.mean(bg_pairs))
+    bg_pair_var = float(np.var(bg_pairs, ddof=1)) if bg_pairs.size > 1 else 0.0
+    n_obs_pairs = int(obs_pairs.size)
+    n_bg_pairs = int(bg_pairs.size)
+    if n_obs_pairs > 1 and n_bg_pairs > 1:
+        obs_pair_var = float(np.var(obs_pairs, ddof=1))
+        pooled_var = (
+            (n_obs_pairs - 1) * obs_pair_var + (n_bg_pairs - 1) * bg_pair_var
+        ) / float(n_obs_pairs + n_bg_pairs - 2)
+        pooled_sd = math.sqrt(max(pooled_var, 0.0))
+    else:
+        pooled_sd = math.sqrt(max(bg_pair_var, 0.0))
+    cohens_d = (obs_cohesion - bg_pair_mean) / max(pooled_sd, 1e-9)
+
     ge_count = int(np.sum(null_scores >= obs_cohesion))
     p_value = (1.0 + ge_count) / (1.0 + float(n_permutations))
 
@@ -1325,7 +2022,7 @@ def _render_semitic_chart(
         return out_path
 
     configure_matplotlib_arabic_font(cache_dir=cache_dir)
-    fig, (ax_heat, ax_perm) = plt.subplots(1, 2, figsize=(11.5, 4.8))
+    fig, (ax_heat, ax_perm) = plt.subplots(1, 2, figsize=(13.0, 4.8))
 
     # Left: Language-to-Language Phonological Distance Heatmap
     langs = list(languages) or ["ar", "he"]
@@ -1342,7 +2039,8 @@ def _render_semitic_chart(
     ax_heat.set_yticklabels([l.upper() for l in langs], fontsize=9)
     for i in range(len(langs)):
         for j in range(len(langs)):
-            ax_heat.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=8, color="#111827")
+            txt_col = "#FFFFFF" if mat[i, j] > 0.55 else "#111827"
+            ax_heat.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=8, color=txt_col)
     ax_heat.set_title(format_arabic_label("Semitic Phonological Distance Matrix"), fontsize=10)
     fig.colorbar(im, ax=ax_heat, label="Mean Feature Distance", fraction=0.046, pad=0.04)
 
@@ -1360,7 +2058,13 @@ def _render_semitic_chart(
         ax_perm.set_xlabel("Mean Pairwise Cosine Cohesion")
         ax_perm.set_ylabel("Monte Carlo Count")
         ax_perm.set_title(format_arabic_label("Ishtiqaaq Akbar Cohesion vs Null"), fontsize=10)
-        ax_perm.legend(fontsize=7.5, loc="upper left")
+        ax_perm.legend(
+            fontsize=7.5,
+            loc="upper left",
+            bbox_to_anchor=(1.02, 1),
+            borderaxespad=0.0,
+            frameon=True,
+        )
     elif ishtiqaaq_roots:
         roots_lbl = [format_arabic_label(r["root"]) for r in ishtiqaaq_roots[:10]]
         cohesions = [float(r.get("cohesion_score") or 0.0) for r in ishtiqaaq_roots[:10]]
@@ -1471,6 +2175,8 @@ def run(
     ishtiqaaq_roots_summary: List[Dict[str, Any]] = []
     corpus_records_loaded = 0
     embedding_backend = "not_run"
+    min_contexts_per_perm = DEFAULT_MIN_CONTEXTS_PER_PERM
+    root_extractor_name = "camel_tools" if _get_camel_root_extractor() is not None else "classical_morph_stemmer"
 
     if mode in ("ishtiqaaq_akbar", "both"):
         ctx.report_progress(42, "Jalur B: Memuat korpus leksikon/Turats untuk uji Ishtiqaaq Akbar...")
@@ -1526,6 +2232,7 @@ def run(
                 if bg_centroid_list
                 else np.zeros((0, all_vecs.shape[1] if all_vecs.ndim == 2 and all_vecs.size else 16), dtype=np.float32)
             )
+            sim_bg_precomputed = _compute_cosine_similarity_matrix(bg_centroids) if bg_centroids.shape[0] >= 2 else None
 
             ctx.report_progress(82, f"Menjalankan uji permutasi Monte Carlo ({n_permutations} iterasi)...")
             for r_idx, root in enumerate(target_roots):
@@ -1551,18 +2258,21 @@ def run(
                 perm_details: List[Dict[str, Any]] = []
                 for perm in perms:
                     s_idx, e_idx = perm_slices.get((root, perm), (0, 0))
+                    n_ctx = e_idx - s_idx
                     ctx_items = grouped_contexts.get(root, {}).get(perm, [])
                     occ_count = int(perm_counts.get(perm, 0))
                     rep_cit = ctx_items[0]["citation"] if ctx_items else ""
                     rep_snip = ctx_items[0]["snippet"][:220] if ctx_items else ""
-                    if e_idx > s_idx:
+                    included = n_ctx >= min_contexts_per_perm
+                    if included:
                         centroid = all_vecs[s_idx:e_idx].mean(axis=0)
                         active_centroids.append(centroid)
                     perm_details.append(
                         {
                             "permutation": perm,
                             "occurrence_count": occ_count,
-                            "contexts_embedded": e_idx - s_idx,
+                            "contexts_embedded": n_ctx,
+                            "included_in_cohesion": included,
                             "representative_citation": rep_cit,
                             "representative_snippet": rep_snip,
                         }
@@ -1578,6 +2288,7 @@ def run(
                     bg_centroids,
                     n_permutations=n_permutations,
                     seed=20261213 + r_idx,
+                    precomputed_sim_bg=sim_bg_precomputed,
                 )
 
                 for pd_item in perm_details:
@@ -1639,6 +2350,8 @@ def run(
         "lang_b": "",
         "form_a": "",
         "form_b": "",
+        "cognate_status_a": "",
+        "cognate_status_b": "",
         "ipa_a": "",
         "ipa_b": "",
         "phonological_similarity": 0.0,
@@ -1674,6 +2387,8 @@ def run(
         "target_roots": target_roots,
         "embedding_model": embedding_model,
         "embedding_backend": embedding_backend,
+        "root_extractor": root_extractor_name,
+        "min_contexts_per_perm": min_contexts_per_perm,
         "n_permutations": n_permutations,
         "max_corpus_entries": max_corpus_entries,
         "corpus_records_loaded": corpus_records_loaded,
