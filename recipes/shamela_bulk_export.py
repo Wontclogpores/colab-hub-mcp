@@ -6,12 +6,34 @@ import json
 import os
 import random
 import re
+import shutil
 import sqlite3
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from corpus_utils import (
+        clean_book_id,
+        count_arabic_words,
+        lookup_classical_book_metadata,
+        mark_frontmatter_pages,
+        normalize_corpus_record,
+        normalize_nfc,
+        safe_book_filename_id,
+    )
+except ImportError:
+    from runner.corpus_utils import (
+        clean_book_id,
+        count_arabic_words,
+        lookup_classical_book_metadata,
+        mark_frontmatter_pages,
+        normalize_corpus_record,
+        normalize_nfc,
+        safe_book_filename_id,
+    )
 
 RECIPE_META = {
     "name": "shamela_bulk_export",
@@ -26,6 +48,7 @@ DEFAULT_DELAY_MAX_SEC = 1.5
 DEFAULT_MAX_PAGES = 300
 DEFAULT_CHECKPOINT_INTERVAL_PAGES = 50
 DEFAULT_SOFT_SLICE_MINUTES = 45.0
+DEFAULT_MIN_ARABIC_WORDS = 5
 PROBE_TIMEOUT_SEC = 3.0
 
 
@@ -275,17 +298,26 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
                 if bid in completed_books:
                     continue
                 records.append(
-                    {
-                        "book_id": bid,
-                        "title": row.get("book_title") or row.get("title") or bid,
-                        "book_title": row.get("book_title") or row.get("title") or bid,
-                        "author": row.get("author", ""),
-                        "death_ah": row.get("death_ah"),
-                        "century_h": row.get("century_h"),
-                        "juz": row.get("juz", row.get("volume", 1)),
-                        "page": row.get("page", 1),
-                        "text": row.get("text", ""),
-                    }
+                    normalize_corpus_record(
+                        {
+                            "book_id": bid,
+                            "page_id": row.get("page_id"),
+                            "title": row.get("book_title") or row.get("title") or bid,
+                            "book_title": row.get("book_title") or row.get("title") or bid,
+                            "author": row.get("author", ""),
+                            "death_ah": row.get("death_ah"),
+                            "century_h": row.get("century_h"),
+                            "chapter": row.get("chapter", ""),
+                            "juz": row.get("juz", row.get("volume", 1)),
+                            "page": row.get("page", 1),
+                            "text": row.get("text", ""),
+                            "source_file": row.get("source_file") or path.name,
+                            "source_type": row.get("source_type") or "shamela",
+                            "is_frontmatter": row.get("is_frontmatter", False),
+                        },
+                        default_source_type="shamela",
+                        default_source_file=path.name,
+                    )
                 )
         elif suffix in (".sqlite", ".db"):
             conn = sqlite3.connect(str(path))
@@ -319,17 +351,23 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
                         bm = book_meta.get(bid, {})
                         btitle = bm.get("title") or bid
                         records.append(
-                            {
-                                "book_id": bid,
-                                "title": btitle,
-                                "book_title": btitle,
-                                "author": bm.get("author", ""),
-                                "death_ah": bm.get("death_ah"),
-                                "century_h": bm.get("century_h"),
-                                "juz": row[1],
-                                "page": row[2],
-                                "text": row[3] or "",
-                            }
+                            normalize_corpus_record(
+                                {
+                                    "book_id": bid,
+                                    "title": btitle,
+                                    "book_title": btitle,
+                                    "author": bm.get("author", ""),
+                                    "death_ah": bm.get("death_ah"),
+                                    "century_h": bm.get("century_h"),
+                                    "juz": row[1],
+                                    "page": row[2],
+                                    "text": row[3] or "",
+                                    "source_file": path.name,
+                                    "source_type": "shamela",
+                                },
+                                default_source_type="shamela",
+                                default_source_file=path.name,
+                            )
                         )
             finally:
                 conn.close()
@@ -338,15 +376,22 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
             if bid in completed_books:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
+            src_type = "markdown_ocr" if suffix in (".md", ".markdown") else ("openiti" if "-ara" in path.name.lower() or suffix in (".completed", ".inprogress", "") else "text")
             records.append(
-                {
-                    "book_id": bid,
-                    "title": bid,
-                    "author": "",
-                    "juz": 1,
-                    "page": 1,
-                    "text": text,
-                }
+                normalize_corpus_record(
+                    {
+                        "book_id": bid,
+                        "title": bid,
+                        "author": "",
+                        "juz": 1,
+                        "page": 1,
+                        "text": text,
+                        "source_file": path.name,
+                        "source_type": src_type,
+                    },
+                    default_source_type=src_type,
+                    default_source_file=path.name,
+                )
             )
     return records
 
@@ -378,16 +423,16 @@ def _parse_shamela_open_result(
     if not payload:
         return "", f"Book {bid}", 1, fallback_page_id, None
 
-    page_text = str(payload.get("text") or "").strip()
+    page_text = normalize_nfc(payload.get("text") or "").strip()
     title = f"Book {bid}"
     juz = 1
     page_num = fallback_page_id
 
-    cit_md = str((payload.get("citation") or {}).get("markdown") or "")
+    cit_md = normalize_nfc((payload.get("citation") or {}).get("markdown") or "")
     # Example: [الكتاب لسيبويه (١/ ٣)](https://shamela.ws/book/23018/1)
     m_cit = re.match(r"\[(.+?)\s*\(([^)]+)\)\]", cit_md)
     if m_cit:
-        title = m_cit.group(1).strip() or title
+        title = normalize_nfc(m_cit.group(1)).strip() or title
         ref_nums = m_cit.group(2).translate(_ARABIC_DIGITS)
         if "/" in ref_nums:
             parts = [p.strip() for p in ref_nums.split("/", 1)]
@@ -402,6 +447,88 @@ def _parse_shamela_open_result(
     raw_next = nav.get("next_page_id")
     next_page_id = int(raw_next) if isinstance(raw_next, int) and raw_next > 0 else None
     return page_text, title, juz, page_num, next_page_id
+
+
+def _extract_shamela_page_metadata(
+    resp: Dict[str, Any],
+    bid: str,
+    title: str,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract author/death_ah/century_h/chapter from Shamela response with classical fallback."""
+    res = resp.get("result") or {}
+    payload = res.get("structuredContent") if isinstance(res.get("structuredContent"), dict) else {}
+    book_obj = payload.get("book") if isinstance(payload.get("book"), dict) else {}
+    meta_obj = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    cit_obj = payload.get("citation") if isinstance(payload.get("citation"), dict) else {}
+
+    author = ""
+    death_ah: Optional[int] = None
+    century_h: Optional[int] = None
+    chapter = ""
+
+    for src in (payload, book_obj, meta_obj, cit_obj):
+        if not author:
+            raw_auth = src.get("author") or src.get("author_name")
+            if isinstance(raw_auth, dict):
+                raw_auth = raw_auth.get("name") or raw_auth.get("text")
+            if raw_auth:
+                author = normalize_nfc(raw_auth).strip()
+        if death_ah is None:
+            for k in ("death_ah", "death_year_h", "death_year", "author_death_ah", "wafat"):
+                v = src.get(k)
+                if v is not None and str(v).strip().isdigit():
+                    y = int(str(v).strip())
+                    if 1 <= y <= 1600:
+                        death_ah = y
+                        break
+        if century_h is None:
+            for k in ("century_h", "author_century_h", "century"):
+                v = src.get(k)
+                if v is not None and str(v).strip().isdigit():
+                    c = int(str(v).strip())
+                    if 1 <= c <= 20:
+                        century_h = c
+                        break
+        if not chapter:
+            raw_ch = src.get("chapter") or src.get("section") or src.get("heading")
+            if raw_ch:
+                chapter = normalize_nfc(raw_ch).strip()
+
+    if isinstance(overrides, dict):
+        ov = overrides.get(str(bid))
+        if isinstance(ov, dict):
+            if not author and ov.get("author"):
+                author = normalize_nfc(ov["author"]).strip()
+            if death_ah is None and ov.get("death_ah") is not None:
+                try:
+                    death_ah = int(ov["death_ah"])
+                except (TypeError, ValueError):
+                    pass
+            if century_h is None and ov.get("century_h") is not None:
+                try:
+                    century_h = int(ov["century_h"])
+                except (TypeError, ValueError):
+                    pass
+
+    if not author or death_ah is None or century_h is None:
+        fb = lookup_classical_book_metadata(book_id=bid, title=title, author=author)
+        if not author and fb.get("author"):
+            author = normalize_nfc(fb["author"]).strip()
+        if death_ah is None and fb.get("death_ah") is not None:
+            death_ah = int(fb["death_ah"])
+        if century_h is None and fb.get("century_h") is not None:
+            century_h = int(fb["century_h"])
+
+    if century_h is None and death_ah is not None and 1 <= death_ah <= 1600:
+        century_h = ((death_ah - 1) // 100) + 1
+
+    return {
+        "author": author,
+        "death_ah": death_ah,
+        "century_h": century_h,
+        "chapter": chapter,
+    }
 
 
 def _extract_from_shamela_mcp(
@@ -440,6 +567,9 @@ def _extract_from_shamela_mcp(
     )
     checkpoint_interval = _resolve_checkpoint_interval(ctx.params)
     soft_slice_sec = _resolve_soft_slice_sec(ctx.params)
+    raw_min_words = ctx.params.get("min_arabic_words")
+    min_arabic_words = max(0, int(raw_min_words)) if raw_min_words is not None else DEFAULT_MIN_ARABIC_WORDS
+    books_meta_overrides = ctx.params.get("books_metadata") if isinstance(ctx.params.get("books_metadata"), dict) else None
     slice_start = start_mono if start_mono is not None else time.monotonic()
 
     book_id_strs = [str(b) for b in book_ids]
@@ -550,25 +680,38 @@ def _extract_from_shamela_mcp(
 
             fetched_pid = next_pid
             page_text, title, juz, page_num, nxt = _parse_shamela_open_result(resp, bid, fetched_pid)
-            if not page_text:
+            if not page_text and nxt is None:
                 break
 
-            rec = {
-                "book_id": bid,
-                "title": title,
-                "author": "",
-                "juz": juz,
-                "page": page_num,
-                "page_id": fetched_pid,
-                "text": page_text,
-            }
-            key = _record_dedup_key(rec)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                pending_buffer.append(rec)
-                book_pages_fetched += 1
-                pages_fetched += 1
-                pages_since_cp += 1
+            if page_text and (min_arabic_words <= 0 or count_arabic_words(page_text) >= min_arabic_words):
+                meta_info = _extract_shamela_page_metadata(resp, bid, title, overrides=books_meta_overrides)
+                rec = normalize_corpus_record(
+                    {
+                        "book_id": bid,
+                        "title": title,
+                        "book_title": title,
+                        "author": meta_info["author"],
+                        "death_ah": meta_info["death_ah"],
+                        "century_h": meta_info["century_h"],
+                        "chapter": meta_info["chapter"],
+                        "juz": juz,
+                        "page": page_num,
+                        "page_id": fetched_pid,
+                        "text": page_text,
+                        "source_file": f"shamela:{bid}",
+                        "source_type": "shamela",
+                        "is_frontmatter": False,
+                    },
+                    default_source_type="shamela",
+                    default_source_file=f"shamela:{bid}",
+                )
+                key = _record_dedup_key(rec)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    pending_buffer.append(rec)
+                    book_pages_fetched += 1
+                    pages_fetched += 1
+                    pages_since_cp += 1
 
             last_page_id = fetched_pid
             next_pid = nxt
@@ -658,10 +801,49 @@ def _extract_from_shamela_mcp(
     return _load_and_merge_partials(output_dir, preferred_book_order=book_id_strs), None
 
 
+def _cleanup_transient_checkpoint_artifacts(ctx: Any) -> None:
+    """Move local partial_*.jsonl / _checkpoint.json into .tmp/ and remove transient copies on Drive."""
+    output_dir = Path(ctx.output_dir)
+    transient: List[Path] = sorted(output_dir.glob("partial_*.jsonl"))
+    local_cp = output_dir / "_checkpoint.json"
+    if local_cp.exists() and local_cp.is_file():
+        transient.append(local_cp)
+    if transient:
+        tmp_dir = output_dir / ".tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        for p in transient:
+            try:
+                dst = tmp_dir / p.name
+                if dst.exists():
+                    dst.unlink()
+                shutil.move(str(p), str(dst))
+            except OSError:
+                pass
+
+    dio = getattr(ctx, "drive_io", None)
+    if dio is not None and hasattr(dio, "list_files") and hasattr(dio, "delete_file"):
+        folder_ids = getattr(dio, "drive_folder_ids", None) or {}
+        out_id = folder_ids.get("job_output")
+        if out_id:
+            try:
+                for item in dio.list_files(out_id, page_size=200):
+                    name = str(item.get("name", ""))
+                    if name == "_checkpoint.json" or (name.startswith("partial_") and name.endswith(".jsonl")):
+                        try:
+                            dio.delete_file(str(item["id"]))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+
 def run(ctx: Any) -> Optional[Dict[str, Any]]:
     source = str(ctx.params.get("source") or "shamela_mcp")
     formats = list(ctx.params.get("formats") or ["jsonl", "markdown"])
     preserve_citations = bool(ctx.params.get("preserve_citations", True))
+    raw_min_words = ctx.params.get("min_arabic_words")
+    min_arabic_words = max(0, int(raw_min_words)) if raw_min_words is not None else DEFAULT_MIN_ARABIC_WORDS
+    flag_frontmatter = bool(ctx.params.get("flag_frontmatter", True))
 
     checkpoint = dict(getattr(ctx, "checkpoint", None) or {})
     completed_books = {str(b) for b in (checkpoint.get("completed_books") or [])}
@@ -706,6 +888,24 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         raise ValueError(f"Source tidak didukung: {source}. Gunakan 'shamela_mcp', 'openiti', atau 'drive_dump'.")
 
     records = _deduplicate_records(records)
+    default_st = "shamela" if source == "shamela_mcp" else ("openiti" if source == "openiti" else "shamela")
+    records = [
+        normalize_corpus_record(r, default_source_type=default_st, default_source_file=str(r.get("source_file") or ""))
+        for r in records
+    ]
+    filtered_short_pages = 0
+    if min_arabic_words > 0:
+        kept_records: List[Dict[str, Any]] = []
+        for r in records:
+            if count_arabic_words(r.get("text", "")) < min_arabic_words:
+                filtered_short_pages += 1
+                continue
+            kept_records.append(r)
+        records = kept_records
+
+    if flag_frontmatter and records:
+        records = mark_frontmatter_pages(records, group_key="book_id")
+
     if not records and not had_prior_checkpoint:
         raise RuntimeError(
             f"Ekstraksi korpus (source='{source}') menghasilkan 0 record. "
@@ -715,7 +915,7 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
     # Group by book for markdown/obsidian export
     by_book: Dict[str, List[Dict[str, Any]]] = {}
     for rec in records:
-        by_book.setdefault(str(rec["book_id"]), []).append(rec)
+        by_book.setdefault(clean_book_id(rec["book_id"]), []).append(rec)
 
     if "jsonl" in formats:
         jsonl_path = ctx.output_dir / "corpus.jsonl"
@@ -727,18 +927,22 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
     if "parquet" in formats or "jsonl" in formats:
         parquet_written = _write_parquet(records, ctx.output_dir / "corpus.parquet")
 
+    used_md_ids: set[str] = set()
+    book_md_files: Dict[str, str] = {}
     if "markdown" in formats or "obsidian" in formats:
         for bid, rows in by_book.items():
             title = rows[0].get("book_title") or rows[0].get("title") or bid
             author = rows[0].get("author", "")
             death_ah = rows[0].get("death_ah")
             century_h = rows[0].get("century_h")
+            src_type = rows[0].get("source_type") or default_st
             lines = [
                 "---",
                 f"book_id: \"{bid}\"",
                 f"book_title: \"{title}\"",
                 f"title: \"{title}\"",
                 f"author: \"{author}\"",
+                f"source_type: \"{src_type}\"",
             ]
             if death_ah is not None:
                 lines.append(f"death_ah: {death_ah}")
@@ -758,7 +962,9 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
                     lines.append(f"## [ج {r.get('juz', 1)} / ص {r.get('page', 1)}]")
                 lines.append(str(r.get("text", "")))
                 lines.append("")
-            (ctx.output_dir / f"book_{bid}.md").write_text("\n".join(lines), encoding="utf-8")
+            md_name = f"book_{safe_book_filename_id(bid, used=used_md_ids)}.md"
+            book_md_files[bid] = md_name
+            (ctx.output_dir / md_name).write_text("\n".join(lines), encoding="utf-8")
 
     for bid in by_book:
         completed_books.add(bid)
@@ -775,10 +981,14 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         bid: {
             "book_id": bid,
             "book_title": rows[0].get("book_title") or rows[0].get("title") or bid,
+            "title": rows[0].get("book_title") or rows[0].get("title") or bid,
             "author": rows[0].get("author", ""),
             "death_ah": rows[0].get("death_ah"),
             "century_h": rows[0].get("century_h"),
+            "source_type": rows[0].get("source_type") or default_st,
             "page_count": len(rows),
+            "frontmatter_pages": sum(1 for r in rows if r.get("is_frontmatter")),
+            **({"markdown_file": book_md_files[bid]} if bid in book_md_files else {}),
         }
         for bid, rows in by_book.items()
         if rows
@@ -788,6 +998,8 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         "books_exported": sorted(by_book.keys()),
         "books_metadata": books_metadata,
         "total_records": len(records),
+        "filtered_short_pages": filtered_short_pages,
+        "min_arabic_words": min_arabic_words,
         "formats": formats,
         "parquet_generated": parquet_written,
         "preserve_citations": preserve_citations,
@@ -800,9 +1012,11 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         f"- Source: `{source}`\n"
         f"- Books exported: `{len(by_book)}` ({', '.join(sorted(by_book.keys())[:20])})\n"
         f"- Total pages/records: `{len(records)}`\n"
+        f"- Filtered short/empty pages (< {min_arabic_words} Arabic words): `{filtered_short_pages}`\n"
         f"- Formats: `{', '.join(formats)}`\n"
         f"- Citations preserved (`[ج X / ص Y]`): `{preserve_citations}`\n",
         encoding="utf-8",
     )
+    _cleanup_transient_checkpoint_artifacts(ctx)
     ctx.report_progress(90, f"Ekstraksi korpus selesai ({len(records)} halaman).")
     return None

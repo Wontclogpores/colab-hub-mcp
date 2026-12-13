@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -83,9 +84,13 @@ def _parse_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     return meta, raw[m.end() :]
 
 
+def _nfc(val: Any) -> str:
+    return unicodedata.normalize("NFC", str(val or ""))
+
+
 def _sanitize_alias(raw: str) -> str:
     """Strip characters that break Obsidian [[stem|alias]] wikilink syntax."""
-    return str(raw or "").replace("|", " - ").replace("[", "(").replace("]", ")").replace("\r", " ").replace("\n", " ").strip()
+    return _nfc(raw).replace("|", " - ").replace("[", "(").replace("]", ")").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _is_colab_hub_markdown(path: Path) -> bool:
@@ -360,31 +365,32 @@ def render_vault(
     # 1. Write 01_Buku/<book_slug>/ chapter notes + per-book map
     total_links = 0
     for book in books:
-        book_dir = vault_dir / "01_Buku" / book.book_slug
+        book_slug = _nfc(book.book_slug)
+        book_dir = vault_dir / "01_Buku" / book_slug
         book_dir.mkdir(parents=True, exist_ok=True)
-        book_map_stem = f"_Peta_{book.book_slug}"
+        book_map_stem = _nfc(f"_Peta_{book_slug}")
         book_themes_seen: List[ThemeCluster] = []
 
         for sec in book.sections:
-            stem = note_stems[sec.section_uid]
+            stem = _nfc(note_stems[sec.section_uid])
             t_cluster = theme_by_uid.get(sec.section_uid)
             if t_cluster and t_cluster not in book_themes_seen:
                 book_themes_seen.append(t_cluster)
 
-            tags = [f"buku/{book.book_slug}"]
+            tags = [f"buku/{book_slug}"]
             if t_cluster:
-                tags.append(f"tema/{t_cluster.slug}")
+                tags.append(f"tema/{_nfc(t_cluster.slug)}")
 
             cssclasses_line = 'cssclasses: ["colab-hub-rtl"]\n' if rtl else ""
             fm = (
                 "---\n"
                 'generated_by: "colab-hub"\n'
-                f'book_slug: "{_yaml_escape(book.book_slug)}"\n'
-                f'book_title: "{_yaml_escape(book.book_title)}"\n'
-                f'author: "{_yaml_escape(book.author)}"\n'
-                f'source_type: "{_yaml_escape(book.source_type)}"\n'
+                f'book_slug: "{_yaml_escape(book_slug)}"\n'
+                f'book_title: "{_yaml_escape(_nfc(book.book_title))}"\n'
+                f'author: "{_yaml_escape(_nfc(book.author))}"\n'
+                f'source_type: "{_yaml_escape(_nfc(book.source_type))}"\n'
                 f"section_index: {sec.section_index}\n"
-                f'section_title: "{_yaml_escape(sec.section_title)}"\n'
+                f'section_title: "{_yaml_escape(_nfc(sec.section_title))}"\n'
                 f'source_hash: "{sec.content_sha256}"\n'
                 f"{cssclasses_line}"
                 f"tags: [{', '.join(tags)}]\n"
@@ -395,14 +401,14 @@ def render_vault(
                 f"[[{book_map_stem}|{_sanitize_alias(book.book_title)}]]",
             ]
             if t_cluster:
-                nav_parts.append(f"[[{t_cluster.slug}|{_sanitize_alias(t_cluster.label)}]]")
+                nav_parts.append(f"[[{_nfc(t_cluster.slug)}|{_sanitize_alias(t_cluster.label)}]]")
 
             lines = [
-                fm + f"# {sec.section_title}",
+                fm + f"# {_nfc(sec.section_title)}",
                 "",
                 f"> Navigasi: {' · '.join(nav_parts)}",
                 "",
-                sec.text,
+                _nfc(sec.text),
             ]
 
             links = related_links.get(sec.section_uid, [])
@@ -411,13 +417,13 @@ def render_vault(
                 lines.append(_RELATED_FOOTER_MARKER.rstrip("\n"))
                 for lk in links:
                     pct = int(round(lk.similarity * 100))
-                    tgt_book_display = (
+                    tgt_book_display = _nfc(
                         getattr(lk, "target_book_title", "")
                         or (sections_by_uid[lk.target_uid].book_title if lk.target_uid in sections_by_uid else "")
                         or lk.target_book_slug
                     )
                     lines.append(
-                        f"- [[{lk.target_note_stem}|{_sanitize_alias(lk.target_title)}]] — *{tgt_book_display}* ({pct}%)"
+                        f"- [[{_nfc(lk.target_note_stem)}|{_sanitize_alias(lk.target_title)}]] — *{tgt_book_display}* ({pct}%)"
                     )
 
             (book_dir / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -481,7 +487,7 @@ def render_vault(
             for sec in bsecs:
                 t_lines.append(f"- [[{note_stems[sec.section_uid]}|{_sanitize_alias(sec.section_title)}]]")
             t_lines.append("")
-        (tema_dir / f"{t.slug}.md").write_text("\n".join(t_lines), encoding="utf-8")
+        (tema_dir / f"{_nfc(t.slug)}.md").write_text("\n".join(t_lines), encoding="utf-8")
 
     # 3. Write 03_Catatan_Saya/ safe zone (never overwrite if exists)
     notes_dir = vault_dir / "03_Catatan_Saya"

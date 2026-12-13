@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.8] — 2026-12-13 (Phase 0 Metadata/Sanitization, Obsidian Vault Hardening & Text Alignment TOC/RTL Fixes)
+
+### Fixed
+- **Bagian A — Fase 0 Metadata, Schema Parity, NFC Filenames & Cleanup (`recipes/shamela_bulk_export.py`, `recipes/merge_corpora.py`, `runner/corpus_utils.py`, `runner/corpus_loader.py`, `runner/colab_runner.py`, `runner/drive_io.py`):**
+  - Auto-populated `author`, `death_ah`, and `century_h` from Shamela MCP metadata + classical Arabic book/author lookup fallback (`lookup_classical_book_metadata()`) + optional `books_metadata` overrides.
+  - Unified all JSONL and Parquet outputs (both Shamela and `.md`/`.txt`/OpenITI) onto the canonical 15-field `UNIFIED_CORPUS_FIELDS` schema via `normalize_corpus_record()` (`title == book_title`, `juz == volume`, `source_type`, `is_frontmatter`), and normalized `book_id` to Unicode NFC with trailing `_` stripped (`clean_book_id()`).
+  - Replaced ASCII-only filename sanitization in `merge_corpora` / `shamela_bulk_export` with `safe_book_filename_id()` (`book_<slug_sha8>.md` in NFC), eliminating `book_unknown.md` collisions across multiple Arabic Markdown books.
+  - Added `min_arabic_words=5` default filter (`count_arabic_words()`) to drop empty/dot-only pages without breaking Shamela pagination, plus optional `flag_frontmatter=true` (`mark_frontmatter_pages()`).
+  - Moved transient `partial_*.jsonl` and `_checkpoint.json` into `.tmp/` locally (excluded from `DriveIO.upload_output_dir()`) and deleted transient copies from Drive `job_output` root after export; skipped unused `drive_input`/`drive_inputs` downloads in `colab_runner.py` when `shamela_bulk_export` uses `source="shamela_mcp"`.
+  - Added lightweight `.md` cleaning (`strip_html_and_mathml()` removing `<math>...</math>`, `<sup>`, `<br>`, `<b>`, and Telegram URLs) plus `detect_ocr_repetition_loop()` warnings (>10 consecutive identical words).
+- **Bagian B — `obsidian_vault_builder` (`runner/obsidian_ingest.py`, `runner/obsidian_semantics.py`, `runner/obsidian_render.py`, `recipes/obsidian_vault_builder.py`):**
+  - Stripped HTML/MathML tags and expanded Arabic stopwords (`كيف`, `الذي`, `التي`, `في`, `على`, `من`, `إلى`, `هذا`, `ذلك`, etc.) + HTML/MathML boilerplate before c-TF-IDF theme naming (preferring Arabic-only tokens when Arabic content exists).
+  - Normalized all filenames, folders, and `[[wikilinks]]` to Unicode NFC and enforced `_` word-boundary slug truncation (`_truncate_slug_on_word_boundary()`) so Arabic words are never sliced mid-word.
+  - Read `source_type` (`markdown_ocr` vs `shamela`) and `author` from `index_manifest.json` / `manifest.json` (with classical fallback).
+  - Lowered `DEFAULT_MIN_LINK_SIM` from `0.72` to `0.65` with adaptive fallback (floor `0.50`) when cross-book links fall below 20% of notes, and normalized harakat/alif in `_prepare_embed_input()`.
+- **Bagian C — `lab_text_alignment` (`recipes/lab_text_alignment.py`, `runner/plot_utils.py`, `src/recipes/registry.ts`, `src/recipes/validator.ts`):**
+  - Added `skip_toc: true` (default) to filter *fihris al-maudhu'at* and sequential short numbered chapter TOC pages via `is_toc_page()`, and stripped `<sup>`/`<br>`/HTML tags before sliding-window paragraph chunking.
+  - Applied NFC normalization before `arabic_reshaper.reshape()` + `bidi.algorithm.get_display()` in `plot_utils.ar()`, and ensured `ensure_arabic_shaping_libs(auto_install=is_colab)` + Amiri font setup run in `configure_arabic_matplotlib()` and `_render_alignment_matrix_chart()`.
+- **Tests:** `npm run check` (`tsc --noEmit` + 20 files / 152 Vitest tests + `wrangler deploy --dry-run`) and `python -m unittest discover -s tests/python -p "test_*.py"` (302 tests OK, including `tests/python/test_phase0_vault_alignment_fixes.py`).
+
+---
+
 ## [1.13.7] — 2026-12-13 (P0 Cache Sync, Stall-Aware Watchdog & Meja H Vectorized Monte Carlo)
 
 ### Fixed

@@ -987,6 +987,13 @@ export function validateAndNormalizeSubmission(
           error: `Stage ${i}: cross_book_only harus berupa boolean.`,
         };
       }
+      if (params.skip_toc !== undefined && params.skip_toc !== null && typeof params.skip_toc !== "boolean") {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: skip_toc harus berupa boolean.`,
+        };
+      }
       if (params.max_pairs !== undefined && params.max_pairs !== null) {
         if (
           typeof params.max_pairs !== "number" ||

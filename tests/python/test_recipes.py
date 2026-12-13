@@ -129,7 +129,7 @@ class TestWave1Recipes(unittest.TestCase):
         dump.write_text(
             "\n".join([
                 json.dumps({"book_id": "book_already_done", "title": "Skip", "juz": 1, "page": 1, "text": "skip"}),
-                json.dumps({"book_id": "99", "title": "الخصائص", "author": "ابن جني", "juz": 1, "page": 42, "text": "باب القول على اللغة"}),
+                json.dumps({"book_id": "99", "title": "الخصائص", "author": "ابن جني", "juz": 1, "page": 42, "text": "باب القول على اللغة العربية"}),
             ]),
             encoding="utf-8",
         )

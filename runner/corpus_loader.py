@@ -17,9 +17,25 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
-    from corpus_utils import clean_shamela_text, filter_frontmatter_pages, stratified_sample_pages
+    from corpus_utils import (
+        clean_book_id,
+        clean_shamela_text,
+        filter_frontmatter_pages,
+        lookup_classical_book_metadata,
+        normalize_nfc,
+        stratified_sample_pages,
+        strip_html_and_mathml,
+    )
 except ImportError:
-    from runner.corpus_utils import clean_shamela_text, filter_frontmatter_pages, stratified_sample_pages
+    from runner.corpus_utils import (
+        clean_book_id,
+        clean_shamela_text,
+        filter_frontmatter_pages,
+        lookup_classical_book_metadata,
+        normalize_nfc,
+        stratified_sample_pages,
+        strip_html_and_mathml,
+    )
 
 GLOBAL_FILENAME_BLACKLIST = frozenset(
     {
@@ -109,10 +125,11 @@ def sanitize_turats_text(
     """
     if not text:
         return ""
-    cleaned = _FRONTMATTER_RE.sub("", text)
+    cleaned = _FRONTMATTER_RE.sub("", normalize_nfc(text))
     cleaned = _MD_HEADER_RE.sub("", cleaned)
     cleaned = _META_BULLET_RE.sub("", cleaned)
     cleaned = _OPENITI_TAG_RE.sub(" ", cleaned)
+    cleaned = strip_html_and_mathml(cleaned)
     if clean_shamela:
         cleaned = clean_shamela_text(cleaned)
 
@@ -216,10 +233,10 @@ def _extract_century_h(rec: Dict[str, Any], filename: str = "") -> Optional[int]
 
 def canonicalize_book_id(raw_book_id: Any, fallback_stem: str = "unknown") -> str:
     """Normalize book_id variants like 'Book 1589' / 'book_1589' / 1589 -> '1589'."""
-    raw = str(raw_book_id or "").strip()
+    raw = clean_book_id(raw_book_id, fallback="")
     if not raw:
-        raw = str(fallback_stem or "unknown").strip()
-    stripped = _BOOK_PREFIX_RE.sub("", raw).strip()
+        raw = clean_book_id(fallback_stem, fallback="unknown")
+    stripped = _BOOK_PREFIX_RE.sub("", raw).strip().strip("_").strip()
     if stripped:
         return stripped
     return raw or "unknown"
@@ -643,16 +660,28 @@ def load_corpus_records(
             rec.get("book_id") or rec.get("shamela_id") or rec.get("id_book"),
             fallback_stem=path.stem,
         )
-        title = best_title_by_book.get(bid) or str(
-            rec.get("book_title") or rec.get("title") or rec.get("book") or bid
+        title = normalize_nfc(
+            best_title_by_book.get(bid)
+            or rec.get("book_title")
+            or rec.get("title")
+            or rec.get("book")
+            or bid
         ).strip()
-        author = best_author_by_book.get(bid) or str(rec.get("author") or "").strip()
+        author = normalize_nfc(best_author_by_book.get(bid) or rec.get("author") or "").strip()
         death_ah = _extract_death_ah(rec, path.name)
         if death_ah is None:
             death_ah = best_death_by_book.get(bid)
         century_h = _extract_century_h(rec, path.name)
         if century_h is None:
             century_h = best_century_by_book.get(bid)
+        if not author or death_ah is None or century_h is None:
+            fb = lookup_classical_book_metadata(book_id=bid, title=title, author=author)
+            if not author and fb.get("author"):
+                author = normalize_nfc(fb["author"]).strip()
+            if death_ah is None and fb.get("death_ah") is not None:
+                death_ah = int(fb["death_ah"])
+            if century_h is None and fb.get("century_h") is not None:
+                century_h = int(fb["century_h"])
         if century_h is None and death_ah is not None:
             century_h = ((death_ah - 1) // 100) + 1
 

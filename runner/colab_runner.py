@@ -526,6 +526,14 @@ def collect_runtime_telemetry(
     return metrics
 
 
+def _should_skip_drive_input_download(recipe: str, params: Dict[str, Any]) -> bool:
+    """Return True when a recipe does not consume pipeline drive_input/drive_inputs."""
+    if recipe == "shamela_bulk_export":
+        source = str((params or {}).get("source") or "shamela_mcp").strip().lower()
+        return source == "shamela_mcp"
+    return False
+
+
 def run_job(
     config_path: str = "/tmp/job_config.json",
     recipes_dir: str = "/tmp/colab_hub/recipes",
@@ -757,37 +765,44 @@ def run_job(
         )
         drive_sources_meta: List[Dict[str, str]] = []
 
-        if drive_input:
-            report_progress(5, f"Mengunduh input dari Drive ({drive_input})...")
-            dio.resolve_and_download_input(str(drive_input), input_dir)
-            drive_sources_meta.append(
-                {
-                    "source_dir": ".",
-                    "drive_ref": str(drive_input),
-                    "normalized_ref": DriveIO.normalize_drive_ref(str(drive_input)),
-                }
-            )
-
-        if drive_inputs:
-            report_progress(7, f"Mengunduh {len(drive_inputs)} fan-in inputs dari Drive...")
-            dio.resolve_and_download_inputs(drive_inputs, input_dir)
-            for idx, ref in enumerate(drive_inputs):
+        if _should_skip_drive_input_download(recipe, params):
+            if drive_input or drive_inputs:
+                report_progress(
+                    5,
+                    f"Melewati unduhan drive_input untuk {recipe} (source='shamela_mcp' menarik langsung dari MCP).",
+                )
+        else:
+            if drive_input:
+                report_progress(5, f"Mengunduh input dari Drive ({drive_input})...")
+                dio.resolve_and_download_input(str(drive_input), input_dir)
                 drive_sources_meta.append(
                     {
-                        "source_dir": f"source_{idx + 1:02d}",
-                        "drive_ref": ref,
-                        "normalized_ref": DriveIO.normalize_drive_ref(ref),
+                        "source_dir": ".",
+                        "drive_ref": str(drive_input),
+                        "normalized_ref": DriveIO.normalize_drive_ref(str(drive_input)),
                     }
                 )
 
-        if drive_sources_meta:
-            try:
-                (input_dir / ".drive_sources.json").write_text(
-                    json.dumps(drive_sources_meta, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            if drive_inputs:
+                report_progress(7, f"Mengunduh {len(drive_inputs)} fan-in inputs dari Drive...")
+                dio.resolve_and_download_inputs(drive_inputs, input_dir)
+                for idx, ref in enumerate(drive_inputs):
+                    drive_sources_meta.append(
+                        {
+                            "source_dir": f"source_{idx + 1:02d}",
+                            "drive_ref": ref,
+                            "normalized_ref": DriveIO.normalize_drive_ref(ref),
+                        }
+                    )
+
+            if drive_sources_meta:
+                try:
+                    (input_dir / ".drive_sources.json").write_text(
+                        json.dumps(drive_sources_meta, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
 
         checkpoint = dio.load_checkpoint() if resume else {}
 

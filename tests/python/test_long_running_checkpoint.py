@@ -90,7 +90,7 @@ def _start_mock_shamela_server(book_pages: dict[int, int]):
                     "id": 1,
                     "result": {
                         "structuredContent": {
-                            "text": f"نص كتاب {bid} صفحة {pid}",
+                            "text": f"هذا نص عربي كامل من كتاب {bid} في صفحة {pid}",
                             "citation": {"markdown": f"[كتاب {bid} (1/ {pid})](https://shamela.ws/book/{bid}/{pid})"},
                             "navigation": {"next_page_id": nxt},
                         }
@@ -170,7 +170,7 @@ class TestShamelaIncrementalCheckpoint(unittest.TestCase):
                 p10 = seed_dir / "partial_10.jsonl"
                 p10.write_text(
                     "\n".join(
-                        json.dumps({"book_id": "10", "title": "كتاب 10", "author": "", "juz": 1, "page": i, "page_id": i, "text": f"B10 P{i}"})
+                        json.dumps({"book_id": "10", "title": "كتاب 10", "author": "", "juz": 1, "page": i, "page_id": i, "text": f"هذا نص عربي من الكتاب العاشر صفحة {i}"})
                         for i in range(1, 4)
                     )
                     + "\n",
@@ -179,7 +179,7 @@ class TestShamelaIncrementalCheckpoint(unittest.TestCase):
                 p20 = seed_dir / "partial_20.jsonl"
                 p20.write_text(
                     "\n".join(
-                        json.dumps({"book_id": "20", "title": "كتاب 20", "author": "", "juz": 1, "page": i, "page_id": i, "text": f"B20 P{i}"})
+                        json.dumps({"book_id": "20", "title": "كتاب 20", "author": "", "juz": 1, "page": i, "page_id": i, "text": f"هذا نص عربي من الكتاب العشرين صفحة {i}"})
                         for i in range(1, 3)
                     )
                     + "\n",

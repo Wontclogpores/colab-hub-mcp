@@ -16,10 +16,10 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 
 try:
-    from corpus_utils import find_local_hf_model_cache
+    from corpus_utils import find_local_hf_model_cache, normalize_nfc
 except ImportError:
-    from runner.corpus_utils import find_local_hf_model_cache
-from obsidian_ingest import BookDocument, SectionRecord, ingest_sources, sanitize_obsidian_slug
+    from runner.corpus_utils import find_local_hf_model_cache, normalize_nfc
+from obsidian_ingest import BookDocument, SectionRecord, _truncate_slug_on_word_boundary, ingest_sources, sanitize_obsidian_slug
 from obsidian_render import load_existing_vault_for_update, render_vault
 from obsidian_semantics import (
     DEFAULT_MIN_LINK_SIM,
@@ -99,21 +99,21 @@ def _build_embed_fn(model_name: str) -> Optional[Callable[[List[str]], np.ndarra
 
 
 def _assign_note_stems(books: List[BookDocument]) -> Dict[str, str]:
-    """Assign unique, Obsidian-safe note filenames (stems) bounded <= 200 UTF-8 bytes for ext4 NAME_MAX safety."""
+    """Assign unique, NFC-normalized, word-boundary-safe Obsidian note filenames bounded <= 200 UTF-8 bytes."""
     stems: Dict[str, str] = {}
     used: set[str] = set()
     for book in books:
         for sec in book.sections:
             title_slug = sanitize_obsidian_slug(sec.section_title, fallback=f"bagian_{sec.section_index}", max_len=80)
-            base = f"{book.book_slug}_{sec.section_index:02d}_{title_slug}"
+            base = normalize_nfc(f"{book.book_slug}_{sec.section_index:02d}_{title_slug}")
             if len(base.encode("utf-8")) > 190:
                 short_hash = hashlib.sha256(base.encode("utf-8")).hexdigest()[:8]
-                trimmed = base.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip("._- ")
-                base = f"{trimmed}_{short_hash}"
+                trimmed = _truncate_slug_on_word_boundary(base, 180)
+                base = normalize_nfc(f"{trimmed}_{short_hash}" if trimmed else short_hash)
             cand = base
             n = 2
             while cand in used:
-                cand = f"{base}_{n}"
+                cand = normalize_nfc(f"{base}_{n}")
                 n += 1
             used.add(cand)
             stems[sec.section_uid] = cand

@@ -11,15 +11,25 @@ from typing import Callable, Dict, List, Optional, Union
 
 import numpy as np
 
+try:
+    from arabic_text import normalize_arabic_orthography
+except ImportError:
+    from runner.arabic_text import normalize_arabic_orthography
+try:
+    from corpus_utils import normalize_nfc, strip_html_and_mathml
+except ImportError:
+    from runner.corpus_utils import normalize_nfc, strip_html_and_mathml
 from obsidian_ingest import SectionRecord, sanitize_obsidian_slug, sanitize_turats_title
 
-DEFAULT_MIN_LINK_SIM = 0.72
+DEFAULT_MIN_LINK_SIM = 0.65
 
 _GENERIC_SECTION_TITLE_RE = re.compile(
     r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]",
     re.IGNORECASE,
 )
 _DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_ARABIC_KEYPHRASE_TOKEN_RE = re.compile(r"[\u0621-\u064A]{3,}")
+_LATIN_KEYPHRASE_TOKEN_RE = re.compile(r"[A-Za-z]{4,}")
 _KEYPHRASE_TOKEN_RE = re.compile(r"[\u0621-\u064A]{3,}|[A-Za-z]{4,}")
 _THEME_STOPWORDS = frozenset(
     {
@@ -29,8 +39,22 @@ _THEME_STOPWORDS = frozenset(
         "فإن", "وإن", "ولا", "وما", "وقد", "فقد", "ولم", "فلم", "ولكن", "ليس", "غير", "عند",
         "بين", "بعد", "قبل", "مع", "كل", "بعض", "أنه", "أنها", "إنه", "إنها", "لما", "إذا",
         "اذا", "حيث", "أبو", "أبي", "ابن", "حدثنا", "الحارث", "همام", "عيسى", "هشام",
+        "كيف", "لماذا", "ماذا", "أين", "متى", "هل", "نعم", "بل", "أو", "أما", "إنما", "كأن",
+        "لعل", "ليت", "منذ", "ربما", "سوف", "لقد", "فقط", "أيضا", "جدا", "نحو", "مثل", "نفس",
+        "ذات", "جميع", "سائر", "أكثر", "أقل", "أول", "ثاني", "آخر", "أخرى", "لدى", "إليها",
+        "إليهم", "عليهم", "فيهم", "منهم", "بها", "بهم", "لها", "لهم", "عنها", "عنهم", "معه",
+        "معها", "بينها", "بينه", "بينهم", "فكان", "وكان", "تكون", "يكون", "يكن", "تكن", "صار",
+        "أصبح", "ظل", "ليست", "يمكن", "يجب", "ينبغي", "أراد", "يريد", "ذكر", "يذكر", "روى",
+        "يروي", "ورد", "جاء", "تأتي", "يأتي", "القول", "قول", "كتاب", "صفحة", "الجزء", "الكتاب",
+        "المؤلف", "المحقق", "الطبعة", "دار", "مكتبة", "انظر", "راجع", "انتهى", "المصدر", "السابق",
+        "الهامش", "حاشية", "تعليق", "فهرس", "وفي", "ومن", "وعلى", "وإلى", "وهذا", "وذلك",
+        "وكيف", "والذي", "والتي", "ففي", "فمن", "فعلى", "فهذا", "فذلك", "وكذلك", "كذلك",
+        "لذلك", "بذلك", "بهذا", "لهذا", "فهو", "فهي", "وهم", "فهم", "بما", "مما", "عما", "فيما",
         # Turats religious/structural boilerplate stopwords
-        "الله", "تعالى", "تعالي", "رحمه", "صلى", "صلي", "عليه", "وسلم", "قوله", "بيتا", "باب", "فصل",
+        "الله", "تعالى", "تعالي", "رحمه", "صلى", "صلي", "وسلم", "قوله", "بيتا", "باب", "فصل",
+        # HTML/MathML & generic boilerplate
+        "math", "msup", "mrow", "mfrac", "msub", "mspace", "mtext", "html", "span", "href",
+        "http", "https", "nbsp", "style", "class", "display", "inline",
         "bagian", "halaman", "page", "section", "chunk", "yang", "dan", "dari", "untuk", "dengan",
         "this", "that", "with", "from", "have", "were", "their", "about",
     }
@@ -96,9 +120,16 @@ def _default_embed_texts(texts: List[str], model_name: str) -> np.ndarray:
 
 
 def _prepare_embed_input(sec: SectionRecord) -> str:
-    header = f"{sec.book_title} — {sec.section_title}".strip(" —")
-    snippet = sec.text[:4000]
-    return f"{header}\n{snippet}" if header else snippet
+    header = strip_html_and_mathml(f"{sec.book_title} — {sec.section_title}").strip(" —")
+    snippet = strip_html_and_mathml(sec.text[:4000])
+    combined = f"{header}\n{snippet}" if header else snippet
+    return normalize_arabic_orthography(
+        combined,
+        strip_diacritics=True,
+        normalize_alif=True,
+        normalize_alif_maqsura=False,
+        normalize_ta_marbuta=False,
+    )
 
 
 def compute_or_load_embeddings(
@@ -160,8 +191,10 @@ def build_cross_book_links(
     top_k: int = 5,
     min_similarity: float = DEFAULT_MIN_LINK_SIM,
     min_link_sim: Optional[float] = None,
+    adaptive_fallback: bool = True,
+    min_adaptive_floor: float = 0.50,
 ) -> Dict[str, List[RelatedLink]]:
-    """Build top-K cosine similarity links across distinct books (falling back to non-adjacent sections if 1 book)."""
+    """Build top-K cosine similarity links across distinct books (with adaptive fallback if < 20% of notes)."""
     threshold = float(min_link_sim) if min_link_sim is not None else float(min_similarity)
     n = len(sections)
     result: Dict[str, List[RelatedLink]] = {s.section_uid: [] for s in sections}
@@ -171,10 +204,12 @@ def build_cross_book_links(
     sim_matrix = embeddings @ embeddings.T
     distinct_books = {s.book_slug for s in sections}
     multi_book = len(distinct_books) > 1
+    fallback_pool: List[tuple[float, int, int]] = []
 
     for i, src in enumerate(sections):
         row = sim_matrix[i]
         candidates: List[tuple[float, int]] = []
+        best_below: Optional[tuple[float, int]] = None
         for j, tgt in enumerate(sections):
             if i == j:
                 continue
@@ -187,6 +222,9 @@ def build_cross_book_links(
             score = float(row[j])
             if score >= threshold:
                 candidates.append((score, j))
+            elif adaptive_fallback and score >= min_adaptive_floor:
+                if best_below is None or score > best_below[0]:
+                    best_below = (score, j)
         candidates.sort(key=lambda x: x[0], reverse=True)
         links: List[RelatedLink] = []
         for score, j in candidates[:top_k]:
@@ -202,6 +240,33 @@ def build_cross_book_links(
                 )
             )
         result[src.section_uid] = links
+        if not links and best_below is not None:
+            fallback_pool.append((best_below[0], i, best_below[1]))
+
+    if adaptive_fallback and fallback_pool and threshold > min_adaptive_floor:
+        target_min_links = max(1, math.ceil(0.20 * n))
+        current_links = sum(len(v) for v in result.values())
+        if current_links < target_min_links:
+            fallback_pool.sort(key=lambda x: x[0], reverse=True)
+            for score, i, j in fallback_pool:
+                if current_links >= target_min_links:
+                    break
+                src = sections[i]
+                tgt = sections[j]
+                if len(result[src.section_uid]) >= top_k:
+                    continue
+                result[src.section_uid].append(
+                    RelatedLink(
+                        target_uid=tgt.section_uid,
+                        target_book_slug=tgt.book_slug,
+                        target_note_stem=note_stems[tgt.section_uid],
+                        target_title=tgt.section_title,
+                        similarity=round(score, 4),
+                        target_book_title=tgt.book_title or tgt.book_slug,
+                    )
+                )
+                current_links += 1
+
     return result
 
 
@@ -250,6 +315,15 @@ def _is_stopword_token(tok: str) -> bool:
     return norm in _THEME_STOPWORDS
 
 
+def _extract_clean_tokens(raw_text: str, *, prefer_arabic_only: bool = True) -> List[str]:
+    cleaned = strip_html_and_mathml(normalize_nfc(raw_text))
+    cleaned = _DIACRITICS_RE.sub("", cleaned)
+    ar_tokens = [t for t in _ARABIC_KEYPHRASE_TOKEN_RE.findall(cleaned) if not _is_stopword_token(t)]
+    if ar_tokens or prefer_arabic_only:
+        return ar_tokens
+    return [t for t in _LATIN_KEYPHRASE_TOKEN_RE.findall(cleaned) if not _is_stopword_token(t)]
+
+
 def _extract_ctfidf_theme_label(
     member_indices: List[int],
     sections: List[SectionRecord],
@@ -257,14 +331,15 @@ def _extract_ctfidf_theme_label(
     total_docs: int,
     fallback: str,
 ) -> str:
-    """Extract top Arabic/Latin c-TF-IDF keyphrases for a theme cluster."""
+    """Extract top Arabic (or Latin if no Arabic exists) c-TF-IDF keyphrases for a theme cluster."""
     cluster_tf: Counter[str] = Counter()
+    has_arabic = any(
+        _ARABIC_KEYPHRASE_TOKEN_RE.search(_DIACRITICS_RE.sub("", strip_html_and_mathml(sections[idx].text[:2500])))
+        for idx in member_indices
+    )
     for idx in member_indices:
         raw = f"{sections[idx].section_title} {sections[idx].text[:2500]}"
-        clean = _DIACRITICS_RE.sub("", raw)
-        for tok in _KEYPHRASE_TOKEN_RE.findall(clean):
-            if _is_stopword_token(tok):
-                continue
+        for tok in _extract_clean_tokens(raw, prefer_arabic_only=has_arabic):
             cluster_tf[tok] += 1
     if not cluster_tf:
         return fallback
@@ -275,7 +350,7 @@ def _extract_ctfidf_theme_label(
         scored.append((tf * idf, term))
     scored.sort(key=lambda x: (-x[0], x[1]))
     top_terms = [t for _, t in scored[:3]]
-    return " — ".join(top_terms) if top_terms else fallback
+    return normalize_nfc(" — ".join(top_terms)) if top_terms else fallback
 
 
 def cluster_sections_into_themes(
@@ -332,8 +407,7 @@ def cluster_sections_into_themes(
     # Precompute document frequency across sections for c-TF-IDF theme naming
     doc_freq: Counter[str] = Counter()
     for sec in sections:
-        clean = _DIACRITICS_RE.sub("", f"{sec.section_title} {sec.text[:2500]}")
-        seen_in_doc = {t for t in _KEYPHRASE_TOKEN_RE.findall(clean) if not _is_stopword_token(t)}
+        seen_in_doc = set(_extract_clean_tokens(f"{sec.section_title} {sec.text[:2500]}", prefer_arabic_only=False))
         doc_freq.update(seen_in_doc)
 
     clusters: List[ThemeCluster] = []
@@ -353,10 +427,20 @@ def cluster_sections_into_themes(
         sims = cluster_vecs @ centroid
         rep_idx = member_indices[int(np.argmax(sims))]
         rep_sec = sections[rep_idx]
-        candidate_heading = sanitize_turats_title(rep_sec.section_title.strip())
+        candidate_heading = sanitize_turats_title(strip_html_and_mathml(rep_sec.section_title.strip()))
         heading_tokens = _KEYPHRASE_TOKEN_RE.findall(_DIACRITICS_RE.sub("", candidate_heading))
         only_stopwords = bool(heading_tokens) and all(_is_stopword_token(t) for t in heading_tokens)
-        is_generic = (not candidate_heading) or only_stopwords or bool(_GENERIC_SECTION_TITLE_RE.search(candidate_heading))
+        has_ar_members = any(
+            _ARABIC_KEYPHRASE_TOKEN_RE.search(_DIACRITICS_RE.sub("", strip_html_and_mathml(sections[idx].text[:1500])))
+            for idx in member_indices
+        )
+        has_latin_in_heading = bool(_LATIN_KEYPHRASE_TOKEN_RE.search(candidate_heading))
+        is_generic = (
+            (not candidate_heading)
+            or only_stopwords
+            or (has_ar_members and has_latin_in_heading)
+            or bool(_GENERIC_SECTION_TITLE_RE.search(candidate_heading))
+        )
         if is_generic:
             raw_label = _extract_ctfidf_theme_label(
                 member_indices=member_indices,

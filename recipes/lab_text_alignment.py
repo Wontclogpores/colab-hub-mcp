@@ -16,9 +16,16 @@ import numpy as np
 
 from arabic_text import normalize_for_lexical_matching
 from corpus_loader import load_corpus_records
-from corpus_utils import clean_shamela_text, find_local_hf_model_cache
+from corpus_utils import (
+    clean_shamela_text,
+    find_local_hf_model_cache,
+    is_toc_page,
+    strip_html_and_mathml,
+)
 from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
+    ensure_arabic_shaping_libs,
+    find_arabic_font,
     render_report_pdf,
     write_summary_markdown,
 )
@@ -47,6 +54,7 @@ DEFAULT_PASSAGE_OVERLAP_WORDS = 30
 DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_SKIP_TOC = True
 
 _VALID_MATCH_MODES = ("or", "and")
 _MAQAMAH_HEADING_RE = re.compile(
@@ -355,7 +363,7 @@ def split_into_paragraph_windows(
     overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
 ) -> List[str]:
     """Split a page/document into sliding-window paragraph chunks (100-150 words, ~30-word overlap)."""
-    cleaned = clean_shamela_text(text or "")
+    cleaned = clean_shamela_text(strip_html_and_mathml(text or ""))
     if not cleaned:
         return []
 
@@ -401,9 +409,12 @@ def load_multibook_corpus(
     *,
     window_words: int = DEFAULT_PASSAGE_WINDOW_WORDS,
     overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
+    skip_toc: bool = DEFAULT_SKIP_TOC,
 ) -> List[Dict[str, Any]]:
     """Load multi-book passages via shared runner/corpus_loader.py with sliding-window paragraph chunking."""
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
+    if skip_toc:
+        records = [r for r in records if not is_toc_page(r)]
     passages: List[Dict[str, Any]] = []
     for idx, rec in enumerate(records, start=1):
         sub_chunks = split_into_paragraph_windows(
@@ -569,7 +580,19 @@ def _render_alignment_matrix_chart(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
 
+        is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
+        ensure_arabic_shaping_libs(auto_install=is_colab)
         configure_arabic_matplotlib(cache_dir=cache_dir)
+        arabic_fp = None
+        try:
+            from matplotlib.font_manager import FontProperties  # type: ignore[import-not-found]
+
+            fp_path = find_arabic_font(cache_dir=cache_dir, allow_download=is_colab)
+            if fp_path is not None:
+                arabic_fp = FontProperties(fname=str(fp_path))
+        except Exception:
+            arabic_fp = None
+        fp_kw: Dict[str, Any] = {"fontproperties": arabic_fp} if arabic_fp is not None else {}
 
         if 1 <= len(alignments) <= 5:
             fig, ax = plt.subplots(figsize=(10.5, max(3.6, 1.4 + 0.85 * len(alignments))))
@@ -595,10 +618,10 @@ def _render_alignment_matrix_chart(
                 label=f"min_semantic_sim={min_semantic_sim:.2f}",
             )
             ax.set_yticks(y_pos)
-            ax.set_yticklabels(pair_labels[::-1], fontsize=8.5)
+            ax.set_yticklabels(pair_labels[::-1], fontsize=8.5, **fp_kw)
             ax.set_xlim(0.0, 1.08)
             ax.set_xlabel("Similarity Score")
-            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11)
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, **fp_kw)
             ax.legend(fontsize=8, loc="lower right")
             ax.grid(axis="x", linestyle="--", alpha=0.35)
             fig.tight_layout()
@@ -619,8 +642,9 @@ def _render_alignment_matrix_chart(
                 va="center",
                 fontsize=11,
                 transform=ax.transAxes,
+                **fp_kw,
             )
-            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11)
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, **fp_kw)
             ax.axis("off")
             fig.tight_layout()
             return save_figure_safely(
@@ -648,9 +672,9 @@ def _render_alignment_matrix_chart(
         labels = [ar(b, max_len=28) for b in top_books]
         ax_mat.set_xticks(range(size))
         ax_mat.set_yticks(range(size))
-        ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
-        ax_mat.set_yticklabels(labels, fontsize=8)
-        ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=10)
+        ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=8, **fp_kw)
+        ax_mat.set_yticklabels(labels, fontsize=8, **fp_kw)
+        ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=10, **fp_kw)
         fig.colorbar(im, ax=ax_mat, label="Aligned Pairs", fraction=0.046, pad=0.04)
 
         scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
@@ -724,6 +748,7 @@ def run(
         if ctx.params.get("overlap_words") is not None
         else DEFAULT_PASSAGE_OVERLAP_WORDS
     )
+    skip_toc = bool(ctx.params.get("skip_toc", DEFAULT_SKIP_TOC))
 
     if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
@@ -734,6 +759,7 @@ def run(
         max_passages=max_passages,
         window_words=window_words,
         overlap_words=overlap_words,
+        skip_toc=skip_toc,
     )
     if len(passages) < 2:
         raise FileNotFoundError("Korpus minimal memerlukan 2 paragraf/halaman untuk analisis text alignment.")
@@ -859,6 +885,7 @@ def run(
         "match_mode": match_mode,
         "max_pairs_per_passage": max_pairs_per_passage,
         "cross_book_only": cross_book_only,
+        "skip_toc": skip_toc,
         "total_alignments": len(alignments),
         "counts_by_type": counts_by_type,
         "alignments": alignments,
@@ -915,6 +942,7 @@ def run(
             "match_mode": match_mode,
             "max_pairs_per_passage": max_pairs_per_passage,
             "cross_book_only": cross_book_only,
+            "skip_toc": skip_toc,
             "total_alignments": len(alignments),
             "embedding_model": embedding_model,
         },

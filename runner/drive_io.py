@@ -1439,7 +1439,7 @@ class DriveIO:
             exclude_names={"_checkpoint.json", "partial_tashkil.jsonl"},
             exclude_prefixes=("partial_",),
             exclude_suffixes=("_ckpt.jsonl",),
-            exclude_dirs={"_checkpoints", ".checkpoints"},
+            exclude_dirs={"_checkpoints", ".checkpoints", ".tmp"},
             replace_existing=True,
             preserve_subdirs=True,
         )

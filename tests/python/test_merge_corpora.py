@@ -53,8 +53,8 @@ class TestMergeCorporaRecipe(unittest.TestCase):
             (ctx.input_dir / "corpus.jsonl").write_text(
                 "\n".join(
                     [
-                        json.dumps({"book_id": "200", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الثاني", "text": "نص 200-2"}, ensure_ascii=False),
-                        json.dumps({"book_id": "100", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الأول", "text": "نص 100-2"}, ensure_ascii=False),
+                        json.dumps({"book_id": "200", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الثاني", "text": "هذا نص عربي من الكتاب الثاني نص 200-2"}, ensure_ascii=False),
+                        json.dumps({"book_id": "100", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الأول", "text": "هذا نص عربي من الكتاب الأول نص 100-2"}, ensure_ascii=False),
                     ]
                 )
                 + "\n",
@@ -67,8 +67,8 @@ class TestMergeCorporaRecipe(unittest.TestCase):
             (s1 / "partial_100.jsonl").write_text(
                 "\n".join(
                     [
-                        json.dumps({"book_id": "100", "page_id": 1, "juz": 1, "page": 1, "title": "الكتاب الأول", "text": "نص 100-1"}, ensure_ascii=False),
-                        json.dumps({"book_id": "100", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الأول", "text": "نسخة مكررة"}, ensure_ascii=False),
+                        json.dumps({"book_id": "100", "page_id": 1, "juz": 1, "page": 1, "title": "الكتاب الأول", "text": "هذا نص عربي من الكتاب الأول نص 100-1"}, ensure_ascii=False),
+                        json.dumps({"book_id": "100", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الأول", "text": "هذا نص عربي مكرر من الكتاب الأول"}, ensure_ascii=False),
                     ]
                 )
                 + "\n",
@@ -81,8 +81,8 @@ class TestMergeCorporaRecipe(unittest.TestCase):
             (s2 / "corpus.jsonl").write_text(
                 "\n".join(
                     [
-                        json.dumps({"book_id": "200", "page_id": 1, "juz": 1, "page": 1, "title": "الكتاب الثاني", "text": "نص 200-1"}, ensure_ascii=False),
-                        json.dumps({"book_id": "200", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الثاني", "text": "نسخة مكررة 200"}, ensure_ascii=False),
+                        json.dumps({"book_id": "200", "page_id": 1, "juz": 1, "page": 1, "title": "الكتاب الثاني", "text": "هذا نص عربي من الكتاب الثاني نص 200-1"}, ensure_ascii=False),
+                        json.dumps({"book_id": "200", "page_id": 2, "juz": 1, "page": 2, "title": "الكتاب الثاني", "text": "هذا نص عربي مكرر من الكتاب الثاني"}, ensure_ascii=False),
                     ]
                 )
                 + "\n",
@@ -99,7 +99,7 @@ class TestMergeCorporaRecipe(unittest.TestCase):
                 [("100", 1), ("100", 2), ("200", 1), ("200", 2)],
             )
             # First-seen record kept on collision (corpus.jsonl sorted before source_01/)
-            self.assertEqual(merged[1]["text"], "نص 100-2")
+            self.assertEqual(merged[1]["text"], "هذا نص عربي من الكتاب الأول نص 100-2")
 
             # Verify book_<id>.md with [ج X / ص Y]
             md100 = (ctx.output_dir / "book_100.md").read_text(encoding="utf-8")

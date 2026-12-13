@@ -7,12 +7,39 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from corpus_utils import (
+        clean_book_id,
+        count_arabic_words,
+        detect_ocr_repetition_loop,
+        lookup_classical_book_metadata,
+        mark_frontmatter_pages,
+        normalize_corpus_record,
+        normalize_nfc,
+        safe_book_filename_id,
+        strip_html_and_mathml,
+    )
+except ImportError:
+    from runner.corpus_utils import (
+        clean_book_id,
+        count_arabic_words,
+        detect_ocr_repetition_loop,
+        lookup_classical_book_metadata,
+        mark_frontmatter_pages,
+        normalize_corpus_record,
+        normalize_nfc,
+        safe_book_filename_id,
+        strip_html_and_mathml,
+    )
+
 RECIPE_META = {
     "name": "merge_corpora",
     "zone": "turats",
     "wave": 2,
     "default_gpu_profile": "cpu",
 }
+
+DEFAULT_MIN_ARABIC_WORDS = 5
 
 TEXT_EXTS = frozenset({".md", ".txt", ".markdown", ".ara1"})
 IGNORED_SUBDIRS = frozenset(
@@ -53,9 +80,8 @@ _DEATH_IN_TEXT_RE = re.compile(
 )
 
 
-def _safe_book_filename_id(book_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(book_id).strip()).strip("._")
-    return cleaned or "unknown"
+def _safe_book_filename_id(book_id: str, *, used: Optional[set[str]] = None) -> str:
+    return safe_book_filename_id(book_id, used=used)
 
 
 def _int_or_none(val: Any) -> Optional[int]:
@@ -260,16 +286,21 @@ def _update_book_meta(
     rec: Dict[str, Any],
     filename: str = "",
 ) -> None:
-    cur = book_meta.setdefault(bid, {})
-    title = str(
+    bid_clean = clean_book_id(bid)
+    cur = book_meta.setdefault(bid_clean, {})
+    title = normalize_nfc(
         rec.get("book_title") or rec.get("book_name") or rec.get("title") or rec.get("book") or ""
     ).strip()
     if _is_better_title(title, str(cur.get("book_title") or "")):
         cur["book_title"] = title
 
-    author = str(rec.get("author") or rec.get("author_name") or "").strip()
+    author = normalize_nfc(rec.get("author") or rec.get("author_name") or "").strip()
     if author and len(author) > len(str(cur.get("author") or "")):
         cur["author"] = author
+
+    src_type = normalize_nfc(rec.get("source_type") or "").strip()
+    if src_type and not cur.get("source_type"):
+        cur["source_type"] = src_type
 
     dah = _extract_death_ah(rec, filename)
     if dah is not None and cur.get("death_ah") is None:
@@ -280,6 +311,19 @@ def _update_book_meta(
         cur["century_h"] = ch
     elif cur.get("death_ah") is not None and cur.get("century_h") is None:
         cur["century_h"] = ((int(cur["death_ah"]) - 1) // 100) + 1
+
+    if not cur.get("author") or cur.get("death_ah") is None or cur.get("century_h") is None:
+        fb = lookup_classical_book_metadata(
+            book_id=bid_clean,
+            title=str(cur.get("book_title") or title),
+            author=str(cur.get("author") or author),
+        )
+        if not cur.get("author") and fb.get("author"):
+            cur["author"] = normalize_nfc(fb["author"]).strip()
+        if cur.get("death_ah") is None and fb.get("death_ah") is not None:
+            cur["death_ah"] = int(fb["death_ah"])
+        if cur.get("century_h") is None and fb.get("century_h") is not None:
+            cur["century_h"] = int(fb["century_h"])
 
 
 def _load_sidecar_book_metadata(input_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -315,31 +359,57 @@ def _load_sidecar_book_metadata(input_dir: Path) -> Dict[str, Dict[str, Any]]:
                         if bid_raw is not None:
                             entries.append((str(bid_raw), item))
             for raw_bid, info in entries:
-                bid = str(raw_bid).strip()
+                bid = clean_book_id(raw_bid, fallback="")
                 if bid:
                     _update_book_meta(meta_by_book, bid, info, mpath.name)
     return meta_by_book
 
 
-def ingest_markdown_or_text_file(path: Path) -> List[Dict[str, Any]]:
+def ingest_markdown_or_text_file(
+    path: Path,
+    *,
+    warnings: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """Ingest a standalone `.md`/`.txt`/`.ara1` file into standard JSONL corpus records."""
-    raw = path.read_text(encoding="utf-8", errors="ignore")
+    raw = normalize_nfc(path.read_text(encoding="utf-8", errors="ignore"))
     if not raw.strip():
         return []
 
     meta, body = _parse_yaml_frontmatter(raw)
-    stem = path.stem or "unknown"
-    book_id = str(meta.get("book_id") or meta.get("id") or stem).strip() or stem
-    author = str(meta.get("author") or meta.get("author_name") or "").strip()
+    stem = clean_book_id(path.stem, fallback="unknown")
+    book_id = clean_book_id(meta.get("book_id") or meta.get("id") or stem, fallback=stem)
+    author = normalize_nfc(meta.get("author") or meta.get("author_name") or "").strip()
     death_ah = _extract_death_ah(meta, path.name)
     century_h = _extract_century_h(meta, path.name)
     default_juz = _int_or_none(meta.get("juz") or meta.get("volume")) or 1
 
     heading_matches = list(_MD_HEADING_RE.finditer(body))
     first_h1 = next((m.group(2).strip() for m in heading_matches if len(m.group(1)) == 1), "")
-    title = str(
+    title = normalize_nfc(
         meta.get("book_title") or meta.get("title") or meta.get("book") or first_h1 or stem
     ).strip()
+
+    if not author or death_ah is None or century_h is None:
+        fb = lookup_classical_book_metadata(book_id=book_id, title=title, author=author)
+        if not author and fb.get("author"):
+            author = normalize_nfc(fb["author"]).strip()
+        if death_ah is None and fb.get("death_ah") is not None:
+            death_ah = int(fb["death_ah"])
+        if century_h is None and fb.get("century_h") is not None:
+            century_h = int(fb["century_h"])
+
+    ext = path.suffix.lower()
+    raw_src = str(meta.get("source") or "").strip().lower()
+    source_type = normalize_nfc(meta.get("source_type") or "").strip()
+    if not source_type:
+        if "shamela" in raw_src:
+            source_type = "shamela"
+        elif ext in (".md", ".markdown"):
+            source_type = "markdown_ocr"
+        elif ext == ".ara1":
+            source_type = "openiti"
+        else:
+            source_type = "text"
 
     def _make_record(
         *,
@@ -349,20 +419,37 @@ def ingest_markdown_or_text_file(path: Path) -> List[Dict[str, Any]]:
         text: str,
         chapter: str = "",
     ) -> Dict[str, Any]:
-        return {
-            "book_id": book_id,
-            "page_id": page_id,
-            "juz": juz,
-            "page": page,
-            "title": title,
-            "book_title": title,
-            "author": author,
-            "death_ah": death_ah,
-            "century_h": century_h,
-            "chapter": chapter,
-            "text": text,
-            "source_file": path.name,
-        }
+        cleaned_text = strip_html_and_mathml(text, strip_telegram_urls=True)
+        cleaned_chapter = strip_html_and_mathml(chapter, strip_telegram_urls=True)
+        if warnings is not None and cleaned_text:
+            rep = detect_ocr_repetition_loop(cleaned_text, threshold=10)
+            if rep is not None:
+                word, run_len = rep
+                warnings.append(
+                    f"Deteksi OCR repetition loop pada {path.name} (book_id={book_id}, page={page}): "
+                    f"kata '{word}' berulang {run_len}x berturut-turut."
+                )
+        return normalize_corpus_record(
+            {
+                "book_id": book_id,
+                "page_id": page_id,
+                "juz": juz,
+                "volume": juz,
+                "page": page,
+                "title": title,
+                "book_title": title,
+                "author": author,
+                "death_ah": death_ah,
+                "century_h": century_h,
+                "chapter": cleaned_chapter,
+                "text": cleaned_text,
+                "source_file": path.name,
+                "source_type": source_type,
+                "is_frontmatter": False,
+            },
+            default_source_type=source_type,
+            default_source_file=path.name,
+        )
 
     # 1. Explicit Shamela/OpenITI page markers
     page_matches = list(_PAGE_MARKER_RE.finditer(body))
@@ -448,13 +535,20 @@ def _read_jsonl_records(path: Path) -> List[Dict[str, Any]]:
                 obj["book_id"] = path.stem[len("partial_") :]
             else:
                 obj["book_id"] = path.parent.name or "unknown"
+        obj["book_id"] = clean_book_id(obj["book_id"], fallback="unknown")
+        if not obj.get("source_type"):
+            sf = str(obj.get("source_file") or "").lower()
+            if sf.endswith((".md", ".markdown")) and not re.match(r"^book_\d+\.md$", sf):
+                obj["source_type"] = "markdown_ocr"
+            else:
+                obj["source_type"] = "shamela"
         rows.append(obj)
     return rows
 
 
-def _read_corpus_file(path: Path) -> List[Dict[str, Any]]:
+def _read_corpus_file(path: Path, *, warnings: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     if path.suffix.lower() in TEXT_EXTS:
-        return ingest_markdown_or_text_file(path)
+        return ingest_markdown_or_text_file(path, warnings=warnings)
     return _read_jsonl_records(path)
 
 
@@ -542,6 +636,8 @@ def merge_corpus_with_diagnostics(
     input_dir: Path,
     *,
     sort_books: bool = True,
+    min_arabic_words: int = DEFAULT_MIN_ARABIC_WORDS,
+    flag_frontmatter: bool = True,
 ) -> Dict[str, Any]:
     """Merge corpus files with metadata preservation and per-source zero-record diagnostics."""
     files = _discover_corpus_files(input_dir)
@@ -553,18 +649,23 @@ def merge_corpus_with_diagnostics(
     by_book: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
     book_order: List[str] = []
     duplicates_removed = 0
+    filtered_short_pages = 0
+    warnings: List[str] = []
     seq = 0
 
     for fp in files:
         rel_posix = fp.relative_to(input_dir).as_posix()
         slot = _source_slot_for_file(rel_posix)
         source_record_counts.setdefault(slot, 0)
-        file_rows = _read_corpus_file(fp)
+        file_rows = _read_corpus_file(fp, warnings=warnings)
         source_record_counts[slot] += len(file_rows)
 
         for rec in file_rows:
-            bid = str(rec.get("book_id", "unknown")).strip() or "unknown"
+            bid = clean_book_id(rec.get("book_id", "unknown"), fallback="unknown")
             rec["book_id"] = bid
+            if min_arabic_words > 0 and count_arabic_words(rec.get("text", "")) < min_arabic_words:
+                filtered_short_pages += 1
+                continue
             _update_book_meta(book_meta, bid, rec, fp.name)
 
             key = _record_dedup_key(rec)
@@ -597,10 +698,18 @@ def merge_corpus_with_diagnostics(
                     rec["century_h"] = bmeta["century_h"]
                 elif _int_or_none(rec.get("death_ah")) is not None:
                     rec["century_h"] = ((int(rec["death_ah"]) - 1) // 100) + 1
-            merged.append(rec)
+            merged.append(
+                normalize_corpus_record(
+                    rec,
+                    default_source_type=str(rec.get("source_type") or bmeta.get("source_type") or "shamela"),
+                    default_source_file=str(rec.get("source_file") or ""),
+                )
+            )
+
+    if flag_frontmatter and merged:
+        merged = mark_frontmatter_pages(merged, group_key="book_id")
 
     zero_record_sources: List[Dict[str, str]] = []
-    warnings: List[str] = []
     for src in expected_sources:
         sdir = src["source_dir"]
         if source_record_counts.get(sdir, 0) == 0:
@@ -620,6 +729,7 @@ def merge_corpus_with_diagnostics(
         "records": merged,
         "source_files": rel_files,
         "duplicates_removed": duplicates_removed,
+        "filtered_short_pages": filtered_short_pages,
         "book_meta": book_meta,
         "zero_record_sources": zero_record_sources,
         "warnings": warnings,
@@ -642,12 +752,21 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
     preserve_citations = bool(params.get("preserve_citations", True))
     sort_books = bool(params.get("sort_books", True))
     strict_sources = bool(params.get("strict_sources", False))
+    raw_min_words = params.get("min_arabic_words")
+    min_arabic_words = max(0, int(raw_min_words)) if raw_min_words is not None else DEFAULT_MIN_ARABIC_WORDS
+    flag_frontmatter = bool(params.get("flag_frontmatter", True))
 
     ctx.report_progress(15, "Memindai file korpus (JSONL / MD / TXT) dari seluruh input...")
-    diag = merge_corpus_with_diagnostics(ctx.input_dir, sort_books=sort_books)
+    diag = merge_corpus_with_diagnostics(
+        ctx.input_dir,
+        sort_books=sort_books,
+        min_arabic_words=min_arabic_words,
+        flag_frontmatter=flag_frontmatter,
+    )
     records: List[Dict[str, Any]] = diag["records"]
     source_files: List[str] = diag["source_files"]
     duplicates_removed: int = diag["duplicates_removed"]
+    filtered_short_pages: int = diag.get("filtered_short_pages", 0)
     zero_record_sources: List[Dict[str, str]] = diag["zero_record_sources"]
     warnings: List[str] = diag["warnings"]
 
@@ -688,18 +807,22 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
 
     # 3. book_<id>.md with [ج X / ص Y] citations
     markdown_files: List[str] = []
+    used_md_ids: set[str] = set()
+    book_md_file: Dict[str, str] = {}
     if "markdown" in formats:
         for bid, rows in by_book.items():
             title = rows[0].get("book_title") or rows[0].get("title") or bid
             author = rows[0].get("author") or ""
             death_ah = rows[0].get("death_ah")
             century_h = rows[0].get("century_h")
+            src_type = rows[0].get("source_type") or "shamela"
             lines = [
                 "---",
                 f'book_id: "{bid}"',
                 f'book_title: "{title}"',
                 f'title: "{title}"',
                 f'author: "{author}"',
+                f'source_type: "{src_type}"',
             ]
             if death_ah is not None:
                 lines.append(f"death_ah: {death_ah}")
@@ -719,7 +842,8 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
                     lines.append(f"## [ج {r.get('juz', 1)} / ص {r.get('page', 1)}]")
                 lines.append(str(r.get("text", "")))
                 lines.append("")
-            md_name = f"book_{_safe_book_filename_id(bid)}.md"
+            md_name = f"book_{_safe_book_filename_id(bid, used=used_md_ids)}.md"
+            book_md_file[bid] = md_name
             (ctx.output_dir / md_name).write_text("\n".join(lines), encoding="utf-8")
             markdown_files.append(md_name)
 
@@ -729,10 +853,14 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         bid: {
             "book_id": bid,
             "book_title": rows[0].get("book_title") or rows[0].get("title") or bid,
+            "title": rows[0].get("book_title") or rows[0].get("title") or bid,
             "author": rows[0].get("author") or "",
             "death_ah": rows[0].get("death_ah"),
             "century_h": rows[0].get("century_h"),
+            "source_type": rows[0].get("source_type") or "shamela",
             "page_count": len(rows),
+            "frontmatter_pages": sum(1 for r in rows if r.get("is_frontmatter")),
+            **({"markdown_file": book_md_file[bid]} if bid in book_md_file else {}),
         }
         for bid, rows in by_book.items()
         if rows
@@ -745,6 +873,8 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         "book_page_counts": book_counts,
         "total_records": len(records),
         "duplicates_removed": duplicates_removed,
+        "filtered_short_pages": filtered_short_pages,
+        "min_arabic_words": min_arabic_words,
         "formats": formats,
         "parquet_generated": parquet_written,
         "markdown_files": markdown_files,
@@ -766,6 +896,7 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         f"- Books merged: `{len(by_book)}` ({book_list_preview})",
         f"- Total unique pages/records: `{len(records)}`",
         f"- Duplicates removed: `{duplicates_removed}`",
+        f"- Filtered short/empty pages (< {min_arabic_words} Arabic words): `{filtered_short_pages}`",
         f"- Parquet generated: `{parquet_written}`",
         f"- Citations preserved (`[ج X / ص Y]`): `{preserve_citations}`",
     ]

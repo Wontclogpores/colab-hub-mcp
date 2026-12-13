@@ -395,9 +395,9 @@ class TestObsidianVaultBuilderPaket2(unittest.TestCase):
             self.assertNotIn(sw, label.split())
         self.assertIn("البلاغة", label)
 
-        # 4. min_link_sim default >= 0.72 filters out 0.65 links
-        self.assertEqual(obsidian_semantics.DEFAULT_MIN_LINK_SIM, 0.72)
-        emb_low = np.array([[1.0, 0.0], [0.65, 0.7599]], dtype=np.float32)
+        # 4. min_link_sim default >= 0.65 filters out links below floor (0.45)
+        self.assertEqual(obsidian_semantics.DEFAULT_MIN_LINK_SIM, 0.65)
+        emb_low = np.array([[1.0, 0.0], [0.45, 0.893]], dtype=np.float32)
         emb_low = obsidian_semantics._l2_normalize(emb_low)
         stems = {"b1::0001": "b1_01", "b2::0001": "b2_01"}
         links_filtered = obsidian_semantics.build_cross_book_links(secs, emb_low, stems)

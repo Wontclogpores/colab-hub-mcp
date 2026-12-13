@@ -32,12 +32,12 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
   > "Ambil ringkasan hasil job `job_xxxxxxxx` pakai `read_job_summary`, lalu buatkan daftar isi dan catatan tahqiq dari hasilnya."
 
 ### Zona 3 — Riset Arab & Turats (Shamela + OpenITI)
-- **Tarik kitab terarah dari Shamela MCP (mode sopan):**
-  > "Jalankan `shamela_bulk_export` di CPU (`source: 'shamela_mcp'`, `book_ids: ['1234']`, `max_pages: 200`, format `jsonl` dan `obsidian`, `preserve_citations: true`)."
+- **Tarik kitab terarah dari Shamela MCP (mode sopan, otomatis isi `author`/`death_ah`/`century_h` & lewati unduhan `drive_input`):**
+  > "Jalankan `shamela_bulk_export` di CPU (`source: 'shamela_mcp'`, `book_ids: ['1234']`, `max_pages: 200`, format `jsonl` dan `obsidian`, `preserve_citations: true`, `min_arabic_words: 5`, `flag_frontmatter: true`)."
 - **Ekstrak korpus raksasa OpenITI / Dump Drive tanpa membebani server Shamela:**
   > "Jalankan `shamela_bulk_export` dengan `source: 'openiti'` membaca folder `corpora/openiti_nahwu` dan ekspor ke `jsonl` + vault Obsidian."
 - **Fan-In & Penggabungan Banyak Korpus (`merge_corpora` + `drive_inputs`):**
-  > "Gabungkan hasil dari beberapa tahap (`drive_inputs: ['$STAGE_0', '$STAGE_1']`), lintas pipeline (`$JOB:<job_id>`), atau file `.md`/`.txt` terpisah memakai `merge_corpora` (otomatis menduplikasi-bersih Drive ID, melestarikan `author`/`death_ah`/`century_h`, mencatat warning jika ada sumber 0-record atau gagal dengan `strict_sources: true`, serta menghormati `gpu_profile: 'cpu'` eksplisit) untuk menghasilkan `corpus.jsonl`, `corpus.parquet`, `book_<id>.md`, dan `index_manifest.json`."
+  > "Gabungkan hasil dari beberapa tahap (`drive_inputs: ['$STAGE_0', '$STAGE_1']`), lintas pipeline (`$JOB:<job_id>`), atau file `.md`/`.txt` terpisah memakai `merge_corpora` (otomatis menduplikasi-bersih Drive ID, menyeragamkan schema 15-field JSONL/Parquet, menamai `book_<slug_sha8>.md` unik NFC, melengkapi `author`/`death_ah`/`century_h`, menyaring halaman titik via `min_arabic_words=5`, menandai `is_frontmatter`, membersihkan HTML/MathML/Telegram pada `.md`, mencatat warning jika ada sumber 0-record atau repetition loop OCR, serta menghormati `gpu_profile: 'cpu'` eksplisit) untuk menghasilkan `corpus.jsonl`, `corpus.parquet`, `book_<slug_sha8>.md`, dan `index_manifest.json`."
 - **Cross-Pipeline Chaining & Fast Inspection (`depends_on_job_id`, `read_drive_artifact`, `run_quick_cell`):**
   > "Submit pipeline lanjutan dengan `depends_on_job_id: 'job_parent_123'`, lalu baca artifak JSON secara bertahap lewat `read_drive_artifact` (Range header) atau jalankan inspeksi Python cepat pada GPU idle lewat `run_quick_cell`."
 

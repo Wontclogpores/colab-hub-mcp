@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 import time
@@ -52,11 +53,11 @@ def _truncate_logical_text(text: str, max_len: Optional[int]) -> str:
 
 
 def ar(text: Any, max_len: Optional[int] = None) -> str:
-    """Truncate logical Arabic/mixed text first (with '...'), then reshape and apply BiDi display."""
+    """Normalize to NFC, truncate logical Arabic/mixed text, then reshape and apply BiDi display."""
     global _WARNED_MISSING_SHAPING
     if text is None:
         return ""
-    s = str(text)
+    s = unicodedata.normalize("NFC", str(text))
     if not s:
         return ""
 
@@ -66,7 +67,10 @@ def ar(text: Any, max_len: Optional[int] = None) -> str:
 
     try:
         import arabic_reshaper  # type: ignore
-        from bidi.algorithm import get_display  # type: ignore
+        try:
+            from bidi.algorithm import get_display  # type: ignore
+        except ImportError:
+            from bidi import get_display  # type: ignore
 
         return str(get_display(arabic_reshaper.reshape(s)))
     except ImportError:
@@ -90,6 +94,7 @@ def configure_arabic_matplotlib(cache_dir: Optional[Path] = None) -> Optional[st
         log_plot_failure("configure_arabic_matplotlib.import", exc)
         return None
 
+    is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
     font_path: Optional[Path] = None
     try:
         try:
@@ -97,7 +102,8 @@ def configure_arabic_matplotlib(cache_dir: Optional[Path] = None) -> Optional[st
         except ImportError:
             from runner import reporting  # type: ignore
 
-        font_path = reporting.find_arabic_font(cache_dir=cache_dir, allow_download=False)
+        reporting.ensure_arabic_shaping_libs(auto_install=is_colab)
+        font_path = reporting.find_arabic_font(cache_dir=cache_dir, allow_download=is_colab)
     except Exception:
         font_path = None
 

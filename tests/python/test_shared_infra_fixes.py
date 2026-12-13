@@ -126,7 +126,7 @@ class TestMergeCorporaSharedFixes(unittest.TestCase):
             s2 = ctx.input_dir / "source_02"
             s1.mkdir(parents=True)
             s2.mkdir(parents=True)
-            (s1 / "book_a.md").write_text("# كتاب أ\n\nنص عربي صحيح.\n", encoding="utf-8")
+            (s1 / "book_a.md").write_text("# كتاب أ\n\nهذا نص عربي صحيح من الكتاب الأول.\n", encoding="utf-8")
             # source_02 is empty -> 0 records!
             (ctx.input_dir / ".drive_sources.json").write_text(
                 json.dumps(
@@ -154,7 +154,7 @@ class TestMergeCorporaSharedFixes(unittest.TestCase):
             ctx_strict, _, _ = _make_ctx(tmp / "strict", "merge_corpora", {"strict_sources": True})
             (ctx_strict.input_dir / "source_01").mkdir(parents=True)
             (ctx_strict.input_dir / "source_02").mkdir(parents=True)
-            (ctx_strict.input_dir / "source_01" / "book_a.md").write_text("نص", encoding="utf-8")
+            (ctx_strict.input_dir / "source_01" / "book_a.md").write_text("هذا نص عربي صحيح من الكتاب الأول", encoding="utf-8")
             (ctx_strict.input_dir / ".drive_sources.json").write_text(
                 json.dumps(
                     [
@@ -184,7 +184,7 @@ class TestMergeCorporaSharedFixes(unittest.TestCase):
                         "author": "الجاحظ",
                         "death_ah": 255,
                         "century_h": 3,
-                        "text": "نص من corpus.jsonl",
+                        "text": "هذا نص عربي محفوظ من ملف corpus.jsonl",
                     },
                     ensure_ascii=False,
                 )
@@ -217,7 +217,7 @@ class TestMergeCorporaSharedFixes(unittest.TestCase):
                         "author": "",
                         "death_ah": None,
                         "century_h": None,
-                        "text": "صفحة ثانية بلا ميتاداتا",
+                        "text": "هذه صفحة ثانية كاملة بلا ميتاداتا قديمة",
                     },
                     ensure_ascii=False,
                 )

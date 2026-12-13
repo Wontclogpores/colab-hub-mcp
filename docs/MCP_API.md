@@ -43,7 +43,7 @@ Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = fals
 Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
-  - `recipe: string` — salah satu dari 25 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `hyperframes_render`, `lab_vllm_linguistic_miner`, `lab_balaghah_rhetoric`, `lab_diachronic_lexicon`, `lab_nahwu_syntax_profiler`, `merge_corpora`, `obsidian_vault_builder`, `video_multimodal_intel`, dst.)
+  - `recipe: string` — salah satu dari 28 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `hyperframes_render`, `lab_vllm_linguistic_miner`, `lab_balaghah_rhetoric`, `lab_diachronic_lexicon`, `lab_nahwu_syntax_profiler`, `merge_corpora`, `obsidian_vault_builder`, `video_multimodal_intel`, dst.)
   - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"`
   - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/T4-HM/CPU atau `scene_vlm`/`hybrid` ke CPU)
   - `retention_mode?: "persistent" | "ephemeral"` — override mode tahan GPU per job (`persistent` membiarkan runtime idle di pool; `ephemeral` langsung mematikan runtime setelah job selesai)
