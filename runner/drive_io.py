@@ -927,7 +927,7 @@ class DriveIO:
 
     def _extract_archive(self, archive_path: Path, dst_dir: Path) -> None:
         dst_dir.mkdir(parents=True, exist_ok=True)
-        if archive_path.name.endswith(".tar.zst"):
+        if archive_path.name.endswith(".tar.zst") or ".tar.zst." in archive_path.name:
             zstd_proc = subprocess.Popen(
                 ["zstd", "-dc", str(archive_path)],
                 stdout=subprocess.PIPE,
@@ -1097,7 +1097,7 @@ class DriveIO:
         safe_bundle = re.sub(r"[^A-Za-z0-9_.-]+", "_", bundle_name.strip()) or "bundle"
         dst_dir.parent.mkdir(parents=True, exist_ok=True)
         part_path = dst_dir.parent / f".{safe_bundle}{self.archive_ext}.part"
-        staging_arch = dst_dir.parent / f".{safe_bundle}{self.archive_ext}.staging"
+        staging_arch = dst_dir.parent / f".{safe_bundle}.staging{self.archive_ext}"
 
         with self._sync_state_lock:
             self._active_sync_state = {
