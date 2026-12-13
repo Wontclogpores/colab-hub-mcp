@@ -18,7 +18,7 @@
 
 ---
 
-## 2. Daftar Lengkap 12 Anti-Timeout MCP Tools
+## 2. Daftar Lengkap 14 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`, Stateless Edge)*
 Mengembalikan katalog **25/25 recipe aktif** (6 Wave 1 + 19 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
@@ -117,6 +117,19 @@ Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`,
 - **Parameter:**
   - `gpu_profile: "any" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"` *(wajib)* — pilih `"any"` untuk langsung memburu GPU pertama yang tersedia (`l4` → `l4_highmem` → `t4_highmem` → `t4`) dengan pengurutan kesehatan profil adaptif.
   - `hunt_minutes?: number` *(opsional, `0–180`, default `60`)* — batas waktu mode Auto-Hunter di background (isi `0` untuk percobaan cepat tanpa perburuan panjang).
+
+### 13. `list_caches` *(Latensi: `<300 ms`)*
+Membaca isi cache model, adapter fine-tune, dan index cache pada `Drive:/Colab-Hub/models/` (serta `corpora/` bila diminta) via Drive API v3, mengembalikan daftar item (`name`, `drive_id`, `area`, `kind`, `size_mb`, `modified_time`, `web_view_link`) beserta total penggunaan ruang dalam MB dan GB (`total_mb`, `total_gb`).
+- **Parameter:**
+  - `area?: "models" | "corpora" | "all"` *(opsional, default `"models"`)* — area Drive yang dipindai.
+  - `pattern?: string` *(opsional)* — filter substring case-insensitive pada nama file/folder (mis. `".tar.zst"` atau `"whisper"`).
+
+### 14. `prune_caches` *(Latensi: `<500 ms`)*
+Memindahkan file/folder cache target di dalam `Drive:/Colab-Hub/models/` ke **Google Drive Trash** (bukan *permanent delete*) atau hanya melaporkan pratinjau saat `dry_run: true`, lalu mengembalikan total ruang yang dibebaskan (`freed_mb`, `freed_gb`). Dilengkapi verifikasi ketat *parent folder ID* dan *fail-closed path-traversal guard* sehingga tidak pernah bisa menghapus file/folder di luar `Colab-Hub/models/`.
+- **Parameter:**
+  - `targets: string[]` *(wajib, 1–100 item)* — daftar `drive_id` atau nama persis file/folder langsung di dalam `Drive:/Colab-Hub/models/`.
+  - `dry_run?: boolean` *(opsional, default `true`)* — bila `true`, hanya melaporkan daftar item dan estimasi ruang MB yang akan dibebaskan tanpa memindahkan apa pun ke Trash.
+  - `confirm_delete?: boolean` *(opsional, default `false`)* — **wajib `true`** saat `dry_run: false`; permintaan akan ditolak bila `confirm_delete` tidak `true`.
 
 ---
 

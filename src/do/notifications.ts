@@ -3,6 +3,7 @@ import { signReauthUrl } from "../utils/crypto";
 import { getValidGoogleAccessToken } from "../auth/google";
 import type { DriveClient } from "../drive/client";
 import { escapeHtml, type TelegramClient } from "../telegram/client";
+import { maybeSendDailyCuAlert } from "./cu_ledger";
 import { DAY_6_MS, getAuthRow, getTgRateLimitedUntil, tgBackoffMs } from "./scheduler";
 
 export interface TelegramNotificationStepDeps {
@@ -154,5 +155,12 @@ export async function runTelegramAndRemindersStep(
         now
       );
     }
+  }
+
+  // 4. Optional informational daily CU alert (disabled by default when daily_cu_alert_threshold is null)
+  try {
+    await maybeSendDailyCuAlert(sql, tg, now);
+  } catch {
+    // non-blocking informational alert must never disrupt alarm ticks
   }
 }

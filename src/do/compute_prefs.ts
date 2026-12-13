@@ -24,6 +24,7 @@ export interface ComputePrefs {
   default_gpu: DefaultGpuPref;
   fallback_policy: FallbackPolicy;
   retention_mode: RuntimeRetentionMode;
+  daily_cu_alert_threshold: number | null;
   updated_at: number;
 }
 
@@ -31,8 +32,16 @@ const DEFAULT_PREFS: ComputePrefs = {
   default_gpu: "auto",
   fallback_policy: "smart_gpu",
   retention_mode: "persistent",
+  daily_cu_alert_threshold: null,
   updated_at: 0,
 };
+
+export function normalizeDailyCuAlertThreshold(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.round(value * 100) / 100;
+  }
+  return null;
+}
 
 /**
  * Recipes that strictly require CUDA GPU and must never auto-fallback to CPU.
@@ -270,6 +279,7 @@ export function getComputePrefs(sql: SqlStorageLike): ComputePrefs {
       retention_mode: isValidRetentionMode(parsed.retention_mode)
         ? parsed.retention_mode
         : DEFAULT_PREFS.retention_mode,
+      daily_cu_alert_threshold: normalizeDailyCuAlertThreshold(parsed.daily_cu_alert_threshold),
       updated_at: typeof parsed.updated_at === "number" ? parsed.updated_at : 0,
     };
   } catch {
@@ -279,7 +289,12 @@ export function getComputePrefs(sql: SqlStorageLike): ComputePrefs {
 
 export function setComputePrefs(
   sql: SqlStorageLike,
-  patch: Partial<Pick<ComputePrefs, "default_gpu" | "fallback_policy" | "retention_mode">>,
+  patch: Partial<
+    Pick<
+      ComputePrefs,
+      "default_gpu" | "fallback_policy" | "retention_mode" | "daily_cu_alert_threshold"
+    >
+  >,
   nowMs = Date.now()
 ): ComputePrefs {
   const current = getComputePrefs(sql);
@@ -296,6 +311,10 @@ export function setComputePrefs(
       patch.retention_mode !== undefined && isValidRetentionMode(patch.retention_mode)
         ? patch.retention_mode
         : current.retention_mode,
+    daily_cu_alert_threshold:
+      patch.daily_cu_alert_threshold !== undefined
+        ? normalizeDailyCuAlertThreshold(patch.daily_cu_alert_threshold)
+        : current.daily_cu_alert_threshold,
     updated_at: nowMs,
   };
   sql.exec(

@@ -1,6 +1,9 @@
 import type { GpuProfile, JobRow, JobStatus, RuntimeSessionRow, SqlStorageLike } from "../types";
+import type { TelegramClient } from "../telegram/client";
+import { getComputePrefs, setComputePrefs } from "./compute_prefs";
 
 export const CU_BASELINE_KEY = "cu_balance_baseline";
+export const CU_DAILY_ALERT_STATE_KEY = "cu_daily_alert_last_date";
 
 /**
  * Approximate Google Colab Pro Compute Units consumption rates per hour.
@@ -38,10 +41,27 @@ export interface CuUsageSummary {
   baseline: CuBaseline | null;
   used_since_baseline_cu: number;
   estimated_remaining_cu: number | null;
+  used_today_cu: number;
+  daily_cu_alert_threshold: number | null;
   used_7d_cu: number;
   used_30d_cu: number;
   total_all_time_cu: number;
   recent_entries: CuLedgerEntry[];
+}
+
+export interface DailyCuAlertResult {
+  sent: boolean;
+  reason: "disabled" | "below_threshold" | "already_sent_today" | "sent" | "telegram_failed";
+  used_today_cu: number;
+  threshold_cu: number | null;
+  utc_date: string;
+}
+
+function getUtcDayBounds(nowMs: number): { utcDate: string; dayStartMs: number } {
+  const d = new Date(nowMs);
+  const utcDate = d.toISOString().slice(0, 10);
+  const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  return { utcDate, dayStartMs };
 }
 
 function round2(n: number): number {
@@ -124,12 +144,144 @@ export function setCuBaseline(
   return payload;
 }
 
+export function getDailyCuAlertThreshold(sql: SqlStorageLike): number | null {
+  return getComputePrefs(sql).daily_cu_alert_threshold;
+}
+
+export function setDailyCuAlertThreshold(
+  sql: SqlStorageLike,
+  threshold: number | null,
+  nowMs = Date.now()
+): number | null {
+  const saved = setComputePrefs(sql, { daily_cu_alert_threshold: threshold }, nowMs);
+  return saved.daily_cu_alert_threshold;
+}
+
+/**
+ * Estimates Compute Units consumed during the current UTC day across active/released
+ * pooled runtime sessions and standalone jobs (deduplicated by `runtime_name`).
+ */
+export function getDailyCuUsage(sql: SqlStorageLike, nowMs = Date.now()): number {
+  const { dayStartMs } = getUtcDayBounds(nowMs);
+  const sessions = sql
+    .exec<RuntimeSessionRow>(`SELECT * FROM runtime_sessions ORDER BY acquired_at DESC`)
+    .toArray();
+  const sessionRuntimeNames = new Set(sessions.map((s) => s.runtime_name));
+
+  const rows = sql
+    .exec<Pick<JobRow, "gpu_profile" | "runtime_name" | "started_at" | "finished_at">>(
+      `SELECT gpu_profile, runtime_name, started_at, finished_at
+       FROM jobs
+       WHERE started_at IS NOT NULL`
+    )
+    .toArray();
+
+  let usedToday = 0;
+  for (const s of sessions) {
+    usedToday += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, dayStartMs, nowMs);
+  }
+  for (const r of rows) {
+    if (r.runtime_name && sessionRuntimeNames.has(r.runtime_name)) {
+      continue;
+    }
+    usedToday += estimateWindowCu(r.gpu_profile, r.started_at, r.finished_at, dayStartMs, nowMs);
+  }
+  return round2(usedToday);
+}
+
+/**
+ * Optional informational daily CU alert (disabled by default when `daily_cu_alert_threshold` is null).
+ * Sends at most 1 informational Telegram notification per UTC day when daily CU usage exceeds
+ * the configured threshold, WITHOUT blocking jobs or shutting down any GPU runtime.
+ */
+export async function maybeSendDailyCuAlert(
+  sql: SqlStorageLike,
+  tg: Pick<TelegramClient, "sendReply">,
+  nowMs = Date.now()
+): Promise<DailyCuAlertResult> {
+  const { utcDate } = getUtcDayBounds(nowMs);
+  const threshold = getDailyCuAlertThreshold(sql);
+  if (threshold === null || threshold <= 0) {
+    return {
+      sent: false,
+      reason: "disabled",
+      used_today_cu: 0,
+      threshold_cu: null,
+      utc_date: utcDate,
+    };
+  }
+
+  const lastRow = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      CU_DAILY_ALERT_STATE_KEY
+    )
+    .toArray()[0];
+
+  const usedToday = getDailyCuUsage(sql, nowMs);
+
+  if (lastRow?.value === utcDate) {
+    return {
+      sent: false,
+      reason: "already_sent_today",
+      used_today_cu: usedToday,
+      threshold_cu: threshold,
+      utc_date: utcDate,
+    };
+  }
+
+  if (usedToday < threshold) {
+    return {
+      sent: false,
+      reason: "below_threshold",
+      used_today_cu: usedToday,
+      threshold_cu: threshold,
+      utc_date: utcDate,
+    };
+  }
+
+  const msg = [
+    `ℹ️ <b>Info Pemakaian CU Harian</b>`,
+    `• Tanggal (UTC): <code>${utcDate}</code>`,
+    `• Estimasi Pemakaian Hari Ini: <b>~${usedToday.toFixed(2)} CU</b>`,
+    `• Ambang Notifikasi: <code>${threshold.toFixed(2)} CU</code>`,
+    `<i>Notifikasi ini hanya bersifat informasi — runtime GPU dan antrean job tidak diblokir atau dimatikan.</i>`,
+  ].join("\n");
+
+  const res = await tg.sendReply(msg, undefined, { nowMs });
+  if (!res.ok) {
+    return {
+      sent: false,
+      reason: "telegram_failed",
+      used_today_cu: usedToday,
+      threshold_cu: threshold,
+      utc_date: utcDate,
+    };
+  }
+
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    CU_DAILY_ALERT_STATE_KEY,
+    utcDate,
+    nowMs
+  );
+  return {
+    sent: true,
+    reason: "sent",
+    used_today_cu: usedToday,
+    threshold_cu: threshold,
+    utc_date: utcDate,
+  };
+}
+
 /**
  * Aggregates CU usage rollups (since calibration, 7d, 30d, all-time) plus
  * the 10 most recent started/finished jobs from the `jobs` table.
  */
 export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUsageSummary {
   const baseline = getCuBaseline(sql);
+  const dailyAlertThreshold = getDailyCuAlertThreshold(sql);
+  const { dayStartMs } = getUtcDayBounds(nowMs);
   const sessions = sql
     .exec<RuntimeSessionRow>(
       `SELECT * FROM runtime_sessions ORDER BY acquired_at DESC`
@@ -155,12 +307,14 @@ export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUs
   const cut30d = nowMs - 30 * 86_400_000;
 
   let usedSinceBaseline = 0;
+  let usedToday = 0;
   let used7d = 0;
   let used30d = 0;
   let totalAll = 0;
 
   for (const s of sessions) {
     totalAll += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, 0, nowMs);
+    usedToday += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, dayStartMs, nowMs);
     used7d += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, cut7d, nowMs);
     used30d += estimateWindowCu(s.gpu_profile, s.acquired_at, s.released_at, cut30d, nowMs);
     if (baseline) {
@@ -180,6 +334,7 @@ export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUs
     }
     const totalJobCu = estimateJobCu(r, nowMs);
     totalAll += totalJobCu;
+    usedToday += estimateWindowCu(r.gpu_profile, r.started_at, r.finished_at, dayStartMs, nowMs);
     used7d += estimateWindowCu(r.gpu_profile, r.started_at, r.finished_at, cut7d, nowMs);
     used30d += estimateWindowCu(r.gpu_profile, r.started_at, r.finished_at, cut30d, nowMs);
     if (baseline) {
@@ -219,6 +374,8 @@ export function getCuUsageSummary(sql: SqlStorageLike, nowMs = Date.now()): CuUs
     baseline,
     used_since_baseline_cu: usedBaselineRounded,
     estimated_remaining_cu: estimatedRemaining,
+    used_today_cu: round2(usedToday),
+    daily_cu_alert_threshold: dailyAlertThreshold,
     used_7d_cu: round2(used7d),
     used_30d_cu: round2(used30d),
     total_all_time_cu: round2(totalAll),

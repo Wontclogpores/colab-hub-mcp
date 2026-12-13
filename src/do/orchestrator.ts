@@ -841,7 +841,295 @@ export class OrchestratorCore {
       };
     }
 
+    if (name === "list_caches") {
+      return this.handleListCaches(args, now);
+    }
+
+    if (name === "prune_caches") {
+      return this.handlePruneCaches(args, now);
+    }
+
     return { isError: true, data: { error: `Unknown MCP tool: ${name}` } };
+  }
+
+  private async handleListCaches(
+    args: Record<string, unknown>,
+    now: number
+  ): Promise<McpToolResult> {
+    const rawArea = typeof args.area === "string" ? args.area.trim().toLowerCase() : "models";
+    if (rawArea !== "models" && rawArea !== "corpora" && rawArea !== "all") {
+      return {
+        isError: true,
+        data: { error: `Parameter area '${rawArea}' tidak valid. Pilih: models, corpora, atau all.` },
+      };
+    }
+    const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern.trim() : undefined;
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+    if (!tok.ok) {
+      return { isError: true, data: { error: tok.message } };
+    }
+
+    const areasToScan: Array<"models" | "corpora"> =
+      rawArea === "all" ? ["models", "corpora"] : [rawArea];
+
+    try {
+      const folders: Record<string, string> = {};
+      const items: Array<{
+        name: string;
+        drive_id: string;
+        area: "models" | "corpora";
+        kind: "folder" | "file";
+        mime_type: string;
+        size_mb: number;
+        modified_time: string | null;
+        web_view_link: string | null;
+      }> = [];
+      let totalBytes = 0;
+
+      for (const areaKey of areasToScan) {
+        const folderId = await this.drive.resolveAreaFolderId(tok.accessToken, areaKey, now);
+        folders[areaKey] = folderId;
+        const files = await this.drive.listAllFolderChildren(tok.accessToken, folderId, {
+          pattern,
+        });
+        for (const f of files) {
+          const parsedSize = f.size ? Number(f.size) : 0;
+          const bytes = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
+          totalBytes += bytes;
+          const isFolder = f.mimeType === "application/vnd.google-apps.folder";
+          items.push({
+            name: f.name,
+            drive_id: f.id,
+            area: areaKey,
+            kind: isFolder ? "folder" : "file",
+            mime_type: f.mimeType,
+            size_mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
+            modified_time: f.modifiedTime ?? null,
+            web_view_link: f.webViewLink ?? null,
+          });
+        }
+      }
+
+      const totalMb = Math.round((totalBytes / (1024 * 1024)) * 100) / 100;
+      const totalGb = Math.round((totalBytes / (1024 * 1024 * 1024)) * 1000) / 1000;
+
+      return {
+        isError: false,
+        data: {
+          area: rawArea,
+          pattern: pattern ?? null,
+          folders,
+          count: items.length,
+          total_mb: totalMb,
+          total_gb: totalGb,
+          items,
+        },
+      };
+    } catch (err) {
+      reportWorkerError(err, { tool: "list_caches" });
+      return { isError: true, data: { error: String(err) } };
+    }
+  }
+
+  private async handlePruneCaches(
+    args: Record<string, unknown>,
+    now: number
+  ): Promise<McpToolResult> {
+    if (!Array.isArray(args.targets) || args.targets.length === 0) {
+      return {
+        isError: true,
+        data: { error: "Parameter targets wajib berupa array string minimal 1 item." },
+      };
+    }
+    if (args.targets.length > 100) {
+      return {
+        isError: true,
+        data: { error: "Maksimal 100 target per pemanggilan prune_caches." },
+      };
+    }
+
+    const normalizedTargets: string[] = [];
+    const seenRaw = new Set<string>();
+    for (const raw of args.targets) {
+      if (typeof raw !== "string" || !raw.trim()) {
+        return {
+          isError: true,
+          data: { error: "Setiap elemen di targets wajib berupa string non-kosong." },
+        };
+      }
+      const trimmed = raw.trim();
+      if (!seenRaw.has(trimmed)) {
+        seenRaw.add(trimmed);
+        normalizedTargets.push(trimmed);
+      }
+    }
+
+    const dryRun = args.dry_run === false ? false : true;
+    const confirmDelete = args.confirm_delete === true;
+
+    if (!dryRun && !confirmDelete) {
+      return {
+        isError: true,
+        data: {
+          error:
+            "Operasi penghapusan ditolak: confirm_delete: true wajib disertakan ketika dry_run: false.",
+          dry_run: false,
+          confirm_delete: false,
+          freed_mb: 0,
+        },
+      };
+    }
+
+    // Immediate path-traversal guard before any Drive API call
+    const traversalBlocked: Array<{ target: string; reason: string }> = [];
+    for (const t of normalizedTargets) {
+      if (t === "." || t === ".." || t.includes("/") || t.includes("\\") || t.includes("..")) {
+        traversalBlocked.push({
+          target: t,
+          reason: "Target mengandung karakter path traversal (/, \\, atau ..) dan ditolak.",
+        });
+      }
+    }
+    if (traversalBlocked.length > 0) {
+      return {
+        isError: true,
+        data: {
+          error:
+            "Permintaan ditolak: target mengandung path traversal dan hanya item langsung di dalam Colab-Hub/models/ yang diizinkan.",
+          dry_run: dryRun,
+          blocked: traversalBlocked,
+          trashed: [],
+          freed_mb: 0,
+        },
+      };
+    }
+
+    const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+    if (!tok.ok) {
+      return { isError: true, data: { error: tok.message } };
+    }
+
+    try {
+      const modelsFolderId = await this.drive.resolveAreaFolderId(tok.accessToken, "models", now);
+      const children = await this.drive.listAllFolderChildren(tok.accessToken, modelsFolderId);
+      const byId = new Map(children.map((f) => [f.id, f]));
+      const byName = new Map(children.map((f) => [f.name, f]));
+
+      const matchedById = new Map<string, (typeof children)[number]>();
+      const blocked: Array<{ target: string; drive_id?: string; reason: string }> = [];
+      const notFound: string[] = [];
+
+      for (const target of normalizedTargets) {
+        if (target === modelsFolderId) {
+          blocked.push({
+            target,
+            drive_id: modelsFolderId,
+            reason: "Tidak diizinkan menghapus folder akar Colab-Hub/models/.",
+          });
+          continue;
+        }
+
+        const direct = byId.get(target) ?? byName.get(target);
+        if (direct) {
+          let parents = direct.parents;
+          if (!Array.isArray(parents)) {
+            const meta = await this.drive.getDriveFileMeta(tok.accessToken, direct.id);
+            parents = meta?.parents;
+          }
+          if (!Array.isArray(parents) || !parents.includes(modelsFolderId)) {
+            blocked.push({
+              target,
+              drive_id: direct.id,
+              reason: `Verifikasi parent folder ID gagal: item '${direct.name}' bukan anak langsung Colab-Hub/models/.`,
+            });
+            continue;
+          }
+          matchedById.set(direct.id, direct);
+          continue;
+        }
+
+        // Not in models/ listing: check if it is a Drive ID belonging to another folder
+        const meta = await this.drive.getDriveFileMeta(tok.accessToken, target);
+        if (meta && !meta.trashed) {
+          if (Array.isArray(meta.parents) && meta.parents.includes(modelsFolderId)) {
+            matchedById.set(meta.id, meta);
+          } else {
+            blocked.push({
+              target,
+              drive_id: meta.id,
+              reason: `Akses ditolak: '${meta.name}' (${meta.id}) berada di luar folder Colab-Hub/models/ (verifikasi parent folder ID gagal).`,
+            });
+          }
+        } else {
+          notFound.push(target);
+        }
+      }
+
+      if (blocked.length > 0) {
+        return {
+          isError: true,
+          data: {
+            error:
+              "Permintaan dibatalkan demi keamanan: terdapat target di luar folder Colab-Hub/models/.",
+            models_folder_id: modelsFolderId,
+            dry_run: dryRun,
+            blocked,
+            not_found: notFound,
+            trashed: [],
+            freed_mb: 0,
+          },
+        };
+      }
+
+      const matched = Array.from(matchedById.values());
+      let totalBytes = 0;
+      const results: Array<{
+        drive_id: string;
+        name: string;
+        mime_type: string;
+        size_mb: number;
+        modified_time: string | null;
+        action: "would_trash" | "trashed";
+      }> = [];
+
+      for (const item of matched) {
+        const parsedSize = item.size ? Number(item.size) : 0;
+        const bytes = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
+        if (!dryRun) {
+          await this.drive.trashDriveFile(tok.accessToken, item.id);
+        }
+        totalBytes += bytes;
+        results.push({
+          drive_id: item.id,
+          name: item.name,
+          mime_type: item.mimeType,
+          size_mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
+          modified_time: item.modifiedTime ?? null,
+          action: dryRun ? "would_trash" : "trashed",
+        });
+      }
+
+      const freedMb = Math.round((totalBytes / (1024 * 1024)) * 100) / 100;
+      const freedGb = Math.round((totalBytes / (1024 * 1024 * 1024)) * 1000) / 1000;
+
+      return {
+        isError: false,
+        data: {
+          dry_run: dryRun,
+          models_folder_id: modelsFolderId,
+          items: results,
+          not_found: notFound,
+          freed_mb: freedMb,
+          freed_gb: freedGb,
+          message: dryRun
+            ? `DRY RUN: ${results.length} item (~${freedMb.toFixed(2)} MB) akan dipindahkan ke Drive Trash. Jalankan ulang dengan dry_run: false dan confirm_delete: true untuk mengeksekusi.`
+            : `${results.length} item (~${freedMb.toFixed(2)} MB) berhasil dipindahkan ke Drive Trash.`,
+        },
+      };
+    } catch (err) {
+      reportWorkerError(err, { tool: "prune_caches" });
+      return { isError: true, data: { error: String(err) } };
+    }
   }
 
   private sanitizeJobForMcp(job: JobRow): Record<string, unknown> {
