@@ -16,6 +16,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+try:
+    from corpus_utils import clean_shamela_text, filter_frontmatter_pages, stratified_sample_pages
+except ImportError:
+    from runner.corpus_utils import clean_shamela_text, filter_frontmatter_pages, stratified_sample_pages
+
 GLOBAL_FILENAME_BLACKLIST = frozenset(
     {
         "summary_for_gemini.md",
@@ -91,8 +96,13 @@ def compute_arabic_char_ratio(text: str) -> float:
     return round(arabic_chars / float(non_ws), 4)
 
 
-def sanitize_turats_text(text: str, min_arabic_ratio: Optional[float] = None) -> str:
-    """Strip YAML frontmatter, Markdown headers/metadata bullets, and OpenITI markup.
+def sanitize_turats_text(
+    text: str,
+    min_arabic_ratio: Optional[float] = None,
+    *,
+    clean_shamela: bool = True,
+) -> str:
+    """Strip YAML frontmatter, Markdown headers/metadata bullets, OpenITI markup, and Shamela footnotes.
 
     When `min_arabic_ratio` is provided (e.g. 0.55), drops lines whose Arabic character
     ratio falls below the threshold.
@@ -103,6 +113,8 @@ def sanitize_turats_text(text: str, min_arabic_ratio: Optional[float] = None) ->
     cleaned = _MD_HEADER_RE.sub("", cleaned)
     cleaned = _META_BULLET_RE.sub("", cleaned)
     cleaned = _OPENITI_TAG_RE.sub(" ", cleaned)
+    if clean_shamela:
+        cleaned = clean_shamela_text(cleaned)
 
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
     kept: List[str] = []
@@ -291,6 +303,8 @@ def discover_corpus_files(input_path: Path | str) -> List[Path]:
             if not _is_blacklisted_file(entry):
                 direct_files.append(entry)
 
+    fanin_subdirs = [sub for sub in subdirs if re.match(r"^source_\d+$", sub.name)]
+
     # Tier 1: Parquet
     parquets = [
         p
@@ -301,7 +315,10 @@ def discover_corpus_files(input_path: Path | str) -> List[Path]:
     ]
     if parquets:
         parquets.sort(key=lambda p: (0 if p.name.lower() == "corpus.parquet" else 1, p.name.lower()))
-        return parquets
+        fanin_nested: List[Path] = []
+        for sub in fanin_subdirs:
+            fanin_nested.extend(discover_corpus_files(sub))
+        return parquets + fanin_nested
 
     # Tier 2: JSONL
     jsonls = [
@@ -313,7 +330,10 @@ def discover_corpus_files(input_path: Path | str) -> List[Path]:
     ]
     if jsonls:
         jsonls.sort(key=lambda p: (0 if p.name.lower() == "corpus.jsonl" else 1, p.name.lower()))
-        return jsonls
+        fanin_nested = []
+        for sub in fanin_subdirs:
+            fanin_nested.extend(discover_corpus_files(sub))
+        return jsonls + fanin_nested
 
     # Tier 3: Text/Markdown + recurse into subdirectories (per source root)
     texts = [
@@ -515,6 +535,7 @@ def load_corpus_records(
     min_chars: int = 1,
     min_arabic_ratio: Optional[float] = None,
     sanitize: bool = True,
+    skip_frontmatter: bool = True,
 ) -> List[Dict[str, Any]]:
     """Load corpus records into the unified Zone 3 schema with deterministic deduplication.
 
@@ -701,7 +722,10 @@ def load_corpus_records(
                 "arabic_char_ratio": ar_ratio,
             }
         )
-        if max_pages is not None and max_pages > 0 and len(records) >= max_pages:
-            break
+
+    if skip_frontmatter:
+        records = filter_frontmatter_pages(records, group_key="book_id")
+    if max_pages is not None and max_pages > 0 and len(records) > max_pages:
+        records = stratified_sample_pages(records, max_pages, group_key="book_id")
 
     return records

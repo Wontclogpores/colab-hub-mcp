@@ -308,6 +308,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       formats: "('jsonl' | 'parquet' | 'markdown')[] (default ['jsonl', 'parquet', 'markdown'])",
       preserve_citations: "boolean (default true)",
       sort_books: "boolean (default true)",
+      strict_sources: "boolean (default false; raise ValueError when any drive_inputs source yields 0 records)",
     },
     outputs: [
       "corpus.jsonl",

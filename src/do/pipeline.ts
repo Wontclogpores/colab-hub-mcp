@@ -89,7 +89,11 @@ export function resolveStageDriveInput(sql: SqlStorageLike, job: JobRow): string
  * `$STAGE_N`, or `$JOB:<job_id>`), deduplicates in order, and persists the
  * resolved array back to `jobs.drive_inputs_json` before provisioning.
  */
-export function resolveStageDriveInputs(sql: SqlStorageLike, job: JobRow): string[] {
+export function resolveStageDriveInputs(
+  sql: SqlStorageLike,
+  job: JobRow,
+  excludeRef?: string | null
+): string[] {
   if (!job.drive_inputs_json) return [];
   let rawList: unknown;
   try {
@@ -101,6 +105,10 @@ export function resolveStageDriveInputs(sql: SqlStorageLike, job: JobRow): strin
 
   const resolved: string[] = [];
   const seen = new Set<string>();
+  if (excludeRef && excludeRef.trim()) {
+    const normEx = extractDriveIdFromUrl(excludeRef.trim()) ?? excludeRef.trim();
+    if (normEx) seen.add(normEx);
+  }
   for (const item of rawList) {
     if (typeof item !== "string" || !item.trim()) continue;
     const val = resolveSingleDriveRef(sql, job, item);

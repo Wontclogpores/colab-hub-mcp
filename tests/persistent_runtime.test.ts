@@ -548,11 +548,10 @@ describe("Persistent Runtime Pool, Manual Teardown, Watchdog & Kunci GPU", () =>
     expect(lockedRt.gpu_profile).toBe("l4");
     expect(tgMessages.some((m) => m.text.includes("Berhasil Dinyalakan &amp; Dikunci"))).toBe(true);
 
-    // Locked L4 runs a CPU job immediately without eviction or create_runtime!
+    // Locked L4 runs an implicit-CPU job immediately without eviction or create_runtime!
     const cpuOnLocked = await core.callMcpTool("submit_colab_job", {
       name: "QuickDL",
       recipe: "download_to_drive",
-      gpu_profile: "cpu",
       recipe_params: { urls: ["https://x"] },
     });
     const cpuJobId = (cpuOnLocked.data as { job_id: string }).job_id;
@@ -957,5 +956,42 @@ describe("Persistent Runtime Pool, Manual Teardown, Watchdog & Kunci GPU", () =>
     const jFb = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jFbId).one();
     expect(jFb.status).toBe("queued");
     expect(jFb.gpu_profile).toBe("t4");
+  });
+
+  it("11. respects explicit gpu_profile='cpu' (_explicit_gpu_profile=true) and never diverts to locked L4", async () => {
+    seedValidOAuth(store);
+    const { registerActiveRuntime } = await import("../src/do/runtime_pool");
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_l4",
+      gpu_profile: "l4",
+      pool: "gpu",
+      state: "idle",
+      current_job_id: null,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+    });
+
+    const core = makeCore();
+    const sub = await core.callMcpTool("submit_colab_job", {
+      name: "ExplicitCpuMerge",
+      recipe: "merge_corpora",
+      gpu_profile: "cpu",
+      drive_input: "drv_1",
+      drive_inputs: ["drv_1", "drv_2"],
+    });
+    expect(sub.isError).toBe(false);
+    const jobId = (sub.data as { job_id: string }).job_id;
+
+    now += 300;
+    await core.runAlarmTick();
+
+    const job = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    expect(job.gpu_profile).toBe("cpu");
+    expect(job.pool).toBe("cpu");
+    // Must provision a separate CPU runtime rather than reusing locked_l4
+    expect(createCalls).toBe(1);
+    expect(job.runtime_name).toBe("runtimes/rt_1");
+    expect(job.runtime_name).not.toBe("runtimes/locked_l4");
   });
 });

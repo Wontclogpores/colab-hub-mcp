@@ -127,6 +127,8 @@ export function buildBootstrapPython(
   lines.push("_dl('runner/reporting.py', '/tmp/colab_hub/runner/reporting.py')");
   lines.push("_dl('runner/corpus_loader.py', '/tmp/colab_hub/runner/corpus_loader.py')");
   lines.push("_dl('runner/arabic_text.py', '/tmp/colab_hub/runner/arabic_text.py')");
+  lines.push("_dl('runner/corpus_utils.py', '/tmp/colab_hub/runner/corpus_utils.py')");
+  lines.push("_dl('runner/plot_utils.py', '/tmp/colab_hub/runner/plot_utils.py')");
   lines.push(`_dl('recipes/${safeRecipe}.py', '/tmp/colab_hub/recipes/${safeRecipe}.py')`);
   lines.push("_dl('recipes/constraints/common.txt', '/tmp/colab_hub/recipes/constraints/common.txt', optional=True)");
   lines.push("_dl('recipes/constraints/ocr.txt', '/tmp/colab_hub/recipes/constraints/ocr.txt', optional=True)");

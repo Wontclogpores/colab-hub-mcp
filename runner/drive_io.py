@@ -422,17 +422,59 @@ class DriveIO:
             downloaded.append(self.download_file(target_meta["id"], input_dir / safe_target))
         return downloaded
 
+    @staticmethod
+    def normalize_drive_ref(raw_ref: str) -> str:
+        """Extract canonical Google Drive ID from URLs or return trimmed relative/ID ref."""
+        raw = str(raw_ref or "").strip()
+        if not raw:
+            return ""
+        m_folder = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
+        if m_folder:
+            return m_folder.group(1)
+        m_file = re.search(r"/file/d/([A-Za-z0-9_-]+)", raw)
+        if m_file:
+            return m_file.group(1)
+        m_id = re.search(r"[?&]id=([A-Za-z0-9_-]+)", raw)
+        if m_id and "drive.google.com" in raw:
+            return m_id.group(1)
+        return raw
+
+    @classmethod
+    def deduplicate_drive_refs(
+        cls,
+        drive_input: Optional[str],
+        drive_inputs: Sequence[str],
+    ) -> Tuple[Optional[str], List[str]]:
+        """Deduplicate `[drive_input, *drive_inputs]` in order using canonical Drive IDs."""
+        seen: set[str] = set()
+        primary: Optional[str] = None
+        if drive_input is not None and str(drive_input).strip():
+            primary = str(drive_input).strip()
+            norm_primary = cls.normalize_drive_ref(primary)
+            if norm_primary:
+                seen.add(norm_primary)
+
+        deduped: List[str] = []
+        for raw_ref in drive_inputs or []:
+            ref = str(raw_ref or "").strip()
+            if not ref:
+                continue
+            norm = cls.normalize_drive_ref(ref)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            deduped.append(ref)
+        return primary, deduped
+
     def resolve_and_download_inputs(
         self,
         drive_inputs: List[str],
         input_dir: Path,
     ) -> List[Path]:
-        """Download multiple Drive inputs into isolated source_XX/ subdirectories to prevent filename collisions."""
+        """Download unique Drive inputs into isolated source_XX/ subdirectories to prevent collisions."""
+        _, unique_inputs = self.deduplicate_drive_refs(None, drive_inputs)
         downloaded: List[Path] = []
-        for idx, raw_ref in enumerate(drive_inputs):
-            ref = str(raw_ref).strip()
-            if not ref:
-                continue
+        for idx, ref in enumerate(unique_inputs):
             sub_dir = input_dir / f"source_{idx + 1:02d}"
             sub_dir.mkdir(parents=True, exist_ok=True)
             downloaded.extend(self.resolve_and_download_input(ref, sub_dir))

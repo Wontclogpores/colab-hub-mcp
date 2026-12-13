@@ -342,6 +342,20 @@ export function isRuntimeCompatibleForJob(
     return true;
   }
 
+  // Respect explicit CPU profile: never divert a job with explicit gpu_profile="cpu"/"cpu_highram"
+  // (_explicit_gpu_profile === true) onto a GPU runtime (locked or standalone unlocked),
+  // unless only_existing_locked explicitly asked for the locked GPU or an unlocked GPU is
+  // shared with a waiting downstream GPU stage in the same pipeline.
+  if (
+    job.pool === "cpu" &&
+    rt.pool === "gpu" &&
+    params._explicit_gpu_profile === true &&
+    params._only_existing_locked !== true &&
+    (rt.locked === 1 || !hasWaitingDownstreamGpuStage(sql, job))
+  ) {
+    return false;
+  }
+
   // 2. Locked GPU: user explicitly locked this GPU to handle all incoming jobs immediately
   if (rt.locked === 1 && rt.pool === "gpu") {
     if (job.pool === "cpu") return true;

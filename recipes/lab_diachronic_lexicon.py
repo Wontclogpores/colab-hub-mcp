@@ -7,7 +7,9 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -15,12 +17,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from corpus_loader import load_corpus_records
+from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
-    configure_matplotlib_arabic_font,
-    format_arabic_label,
     render_report_pdf,
-    save_preview_chart,
-    shape_arabic_text,
     write_summary_markdown,
 )
 from uv_env import ensure_recipe_venv
@@ -963,53 +962,67 @@ def _render_diachronic_chart(
     all_cluster_rows: List[Dict[str, Any]],
     term_metrics: List[Dict[str, Any]],
     output_dir: Path,
+    *,
+    cache_dir: Optional[Path] = None,
+    report_progress: Any = None,
 ) -> Optional[Path]:
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-    except Exception:
+    except Exception as exc:
+        log_plot_failure("lab_diachronic_lexicon.import_matplotlib", exc, report_progress=report_progress)
         return None
 
-    configure_matplotlib_arabic_font()
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    try:
+        configure_arabic_matplotlib(cache_dir=cache_dir)
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
-    # Left: UMAP scatter of the primary (most frequent) term's induced senses
-    primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
-    if primary and primary["total_occurrences"] > 0:
-        p_term = primary["term"]
-        p_rows = [r for r in all_cluster_rows if r["term"] == p_term]
-        xs = [r["umap_x"] for r in p_rows]
-        ys = [r["umap_y"] for r in p_rows]
-        sids = [r["sense_id"] for r in p_rows]
-        scatter = axes[0].scatter(xs, ys, c=sids, cmap="tab10", alpha=0.8, s=26, edgecolors="none")
-        axes[0].set_title(format_arabic_label(f"UMAP Sense Clusters: {p_term}"))
-        axes[0].set_xlabel("Dim 1")
-        axes[0].set_ylabel("Dim 2")
-        try:
-            fig.colorbar(scatter, ax=axes[0], label="Sense ID", shrink=0.8)
-        except Exception:
-            pass
-    else:
-        axes[0].text(0.5, 0.5, "No occurrences matched", ha="center", va="center")
-        axes[0].set_title("UMAP Sense Clusters")
+        # Left: UMAP scatter of the primary (most frequent) term's induced senses
+        primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
+        if primary and primary["total_occurrences"] > 0:
+            p_term = primary["term"]
+            p_rows = [r for r in all_cluster_rows if r["term"] == p_term]
+            xs = [r["umap_x"] for r in p_rows]
+            ys = [r["umap_y"] for r in p_rows]
+            sids = [r["sense_id"] for r in p_rows]
+            scatter = axes[0].scatter(xs, ys, c=sids, cmap="tab10", alpha=0.8, s=26, edgecolors="none")
+            axes[0].set_title(ar(f"UMAP Sense Clusters: {p_term}"))
+            axes[0].set_xlabel("Dim 1")
+            axes[0].set_ylabel("Dim 2")
+            try:
+                fig.colorbar(scatter, ax=axes[0], label="Sense ID", shrink=0.8)
+            except Exception:
+                pass
+        else:
+            axes[0].text(0.5, 0.5, "No occurrences matched", ha="center", va="center")
+            axes[0].set_title("UMAP Sense Clusters")
 
-    # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
-    if term_metrics:
-        labels = [format_arabic_label(m["term"]) for m in term_metrics]
-        jsd_vals = [float(m["max_jsd"]) for m in term_metrics]
-        bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color="#2563eb")
-        axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
-        axes[1].set_xlabel("Max Jensen-Shannon Divergence (JSD)")
-        axes[1].set_title(format_arabic_label("Semantic Drift (JSD) per Target Term"))
-        for bar, val in zip(bars, jsd_vals[::-1]):
-            axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=8)
-    else:
-        axes[1].set_title("Semantic Drift (JSD)")
+        # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
+        if term_metrics:
+            labels = [ar(m["term"], max_len=28) for m in term_metrics]
+            jsd_vals = [float(m["max_jsd"]) for m in term_metrics]
+            bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color="#2563eb")
+            axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
+            axes[1].set_xlabel("Max Jensen-Shannon Divergence (JSD)")
+            axes[1].set_title(ar("Semantic Drift (JSD) per Target Term"))
+            for bar, val in zip(bars, jsd_vals[::-1]):
+                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=8)
+        else:
+            axes[1].set_title("Semantic Drift (JSD)")
 
-    fig.tight_layout()
-    return save_preview_chart(fig, output_dir, filename="preview_chart.png")
+        fig.tight_layout()
+        return save_figure_safely(
+            fig,
+            output_dir,
+            filename="preview_chart.png",
+            stage="lab_diachronic_lexicon.savefig",
+            report_progress=report_progress,
+        )
+    except Exception as exc:
+        log_plot_failure("lab_diachronic_lexicon._render_diachronic_chart", exc, report_progress=report_progress)
+        return None
 
 
 def run(
@@ -1043,9 +1056,10 @@ def run(
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
     camel_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    hf_synced = False
     if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
         ctx.report_progress(18, "Menyinkronkan cache CAMeLBERT-CA & HF dari ekosistem Meja A...")
-        ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir)
+        hf_synced = bool(ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir))
         ctx.drive_io.sync_cache_bundle("camel_data_bert", camel_cache_dir)
 
     ctx.report_progress(28, f"Mencari kemunculan {len(target_terms)} akar/lema target (group_by={group_by})...")
@@ -1109,8 +1123,18 @@ def run(
         encoding="utf-8",
     )
 
-    ctx.report_progress(84, "Merender grafik klaster UMAP + JSD RTL-safe & laporan PDF Meja E...")
-    chart_path = _render_diachronic_chart(all_cluster_rows, term_metrics, out_dir)
+    ctx.report_progress(84, "Merender grafik klaster UMAP + JSD (savefig)...")
+    t_chart = time.monotonic()
+    chart_path = _render_diachronic_chart(
+        all_cluster_rows,
+        term_metrics,
+        out_dir,
+        cache_dir=Path(ctx.cache_dir),
+        report_progress=ctx.report_progress,
+    )
+    chart_elapsed = time.monotonic() - t_chart
+    if hasattr(ctx, "log_stage"):
+        ctx.log_stage("chart_savefig", elapsed_s=chart_elapsed, cache_status="local_fonts")
 
     highlights: List[str] = [
         f"Analyzed {len(flat_occ)} occurrences across {len(target_terms)} target terms (group_by={group_by}, model={model_name}).",
@@ -1127,6 +1151,8 @@ def run(
                 f"Awwal Isti'mal: {aw['first_citation']} ({aw['first_group']}) — {aw['first_context'][:140]}"
             )
 
+    ctx.report_progress(88, "Merender laporan PDF Meja E (font lokal, timeout 60s)...")
+    t_pdf = time.monotonic()
     render_report_pdf(
         out_dir,
         title="Meja E — Diachronic Lexicon & Word Sense Induction",
@@ -1137,10 +1163,17 @@ def run(
         image_paths=[chart_path] if chart_path else None,
         rtl=True,
         cache_dir=Path(ctx.cache_dir),
+        allow_font_download=False,
+        timeout_sec=60.0,
+        log_fn=lambda m: sys.stdout.write(f"[lab_diachronic_lexicon] {m}\n"),
     )
+    pdf_elapsed = time.monotonic() - t_pdf
+    if hasattr(ctx, "log_stage"):
+        ctx.log_stage("pdf_render", elapsed_s=pdf_elapsed, cache_status="local_fonts")
 
-    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+    if not hf_synced and getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
         if hf_cache_dir.exists() and any(hf_cache_dir.rglob("*")):
+            ctx.report_progress(93, "Mengunggah cache HF ke Drive (.tar.zst)...")
             ctx.drive_io.upload_cache_bundle_atomic("lab_meja_a_hf", hf_cache_dir)
 
     write_summary_markdown(

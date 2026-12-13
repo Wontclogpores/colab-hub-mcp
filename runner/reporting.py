@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
+import sys
 import tempfile
 import textwrap
+import threading
+import time
+import traceback
 import unicodedata
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MAX_PREVIEW_CHART_BYTES = 200_000
 TARGET_COMPACT_CHART_BYTES = 58_000
@@ -95,13 +100,30 @@ def shape_arabic_text(text: str) -> str:
         return text
 
 
-def format_arabic_label(text: str) -> str:
-    """Format an Arabic or mixed label for Matplotlib rendering via arabic_reshaper + python-bidi."""
+def format_arabic_label(
+    text: str,
+    max_len: Optional[int] = None,
+    *,
+    max_chars: Optional[int] = None,
+) -> str:
+    """Format an Arabic or mixed label for Matplotlib rendering via plot_utils.ar()."""
     if not text:
         return ""
-    if _HAS_ARABIC_RE.search(text):
-        return shape_arabic_text(text)
-    return text
+    limit = max_len if max_len is not None else max_chars
+    try:
+        try:
+            import plot_utils  # type: ignore
+        except ImportError:
+            from runner import plot_utils  # type: ignore
+
+        return plot_utils.ar(text, max_len=limit)
+    except Exception:
+        s = str(text)
+        if limit is not None and limit > 0 and len(s) > limit:
+            s = s[:limit] if limit <= 3 else (s[: limit - 3].rstrip() + "...")
+        if _HAS_ARABIC_RE.search(s):
+            return shape_arabic_text(s)
+        return s
 
 
 def _downscale_png_with_pillow(path: Path, max_bytes: int) -> None:
@@ -143,27 +165,34 @@ def _optimize_png_with_pillow(path: Path, target_bytes: int) -> None:
         pass
 
 
-def configure_matplotlib_arabic_font(cache_dir: Optional[Path] = None) -> Optional[str]:
-    """Register an Arabic-capable TTF/OTF font with Matplotlib so reshaped RTL labels connect cleanly."""
-    font_path = find_arabic_font(cache_dir=cache_dir)
-    if font_path is None:
-        return None
+def configure_matplotlib_arabic_font(
+    cache_dir: Optional[Path] = None,
+    allow_download: bool = False,
+) -> Optional[str]:
+    """Register a local Arabic-capable TTF/OTF font with Matplotlib (Amiri -> DejaVu Sans)."""
+    font_path = find_arabic_font(cache_dir=cache_dir, allow_download=allow_download)
     try:
         import matplotlib  # type: ignore
         from matplotlib import font_manager  # type: ignore
 
-        font_manager.fontManager.addfont(str(font_path))
-        prop = font_manager.FontProperties(fname=str(font_path))
-        family = prop.get_name()
-        if family:
-            cur = list(matplotlib.rcParams.get("font.sans-serif") or [])
-            if family not in cur:
-                matplotlib.rcParams["font.sans-serif"] = [family, *cur]
-            matplotlib.rcParams["axes.unicode_minus"] = False
-            return family
+        family: Optional[str] = None
+        if font_path is not None:
+            font_manager.fontManager.addfont(str(font_path))
+            prop = font_manager.FontProperties(fname=str(font_path))
+            family = prop.get_name() or None
+
+        sans_serif: List[str] = ["Amiri", "DejaVu Sans"]
+        if family and family not in sans_serif:
+            if family.lower().startswith("amiri"):
+                sans_serif = ["Amiri", "DejaVu Sans"]
+            else:
+                sans_serif = [family, "Amiri", "DejaVu Sans"]
+        matplotlib.rcParams["font.family"] = "sans-serif"
+        matplotlib.rcParams["font.sans-serif"] = sans_serif
+        matplotlib.rcParams["axes.unicode_minus"] = False
+        return family or "Amiri"
     except Exception:
         return None
-    return None
 
 
 def save_preview_chart(
@@ -271,8 +300,12 @@ def _is_valid_font_file(path: Path) -> bool:
         return False
 
 
-def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = True) -> Optional[Path]:
-    """Locate a Unicode Arabic TrueType/OpenType font, downloading & caching Amiri/Noto if absent."""
+def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = False) -> Optional[Path]:
+    """Locate a local Unicode Arabic TrueType/OpenType font (Amiri -> Noto -> DejaVu Sans).
+
+    External URL fetching is disabled by default (`allow_download=False`) to prevent
+    runtime hangs during PDF/chart rendering.
+    """
     global _CACHED_ARABIC_FONT
     env_font = os.environ.get("COLAB_HUB_ARABIC_FONT", "").strip()
     if env_font:
@@ -363,6 +396,14 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Tr
     dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
     if _is_valid_font_file(dejavu):
         return dejavu
+    try:
+        import matplotlib  # type: ignore
+
+        mpl_dejavu = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if _is_valid_font_file(mpl_dejavu):
+            return mpl_dejavu
+    except Exception:
+        pass
     return None
 
 
@@ -463,72 +504,142 @@ def render_report_pdf(
     rtl: bool = False,
     cache_dir: Optional[Path] = None,
     image_captions: Optional[Dict[str, str]] = None,
+    allow_font_download: bool = False,
+    timeout_sec: float = 60.0,
+    log_fn: Optional[Callable[[str], None]] = None,
 ) -> Path:
-    """Render a multi-section PDF report using fpdf2 (HarfBuzz Arabic), Matplotlib PdfPages, or stdlib PDF-1.4 fallback."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    out_path = output_dir / filename
-    font_path = find_arabic_font(cache_dir=cache_dir, allow_download=rtl)
+    """Render a multi-section PDF report with local fonts and a strict timeout (default 60s)."""
+    logger = logging.getLogger("colab_hub.reporting")
 
-    if font_path is not None:
+    def _log(msg: str, *, is_error: bool = False) -> None:
+        if is_error:
+            logger.error(msg)
+        else:
+            logger.info(msg)
+        if callable(log_fn):
+            try:
+                log_fn(msg)
+            except Exception:
+                pass
         try:
-            if _render_pdf_fpdf2(out_path, title, sections, image_paths, rtl, font_path, image_captions=image_captions):
-                return out_path
+            stream = sys.stderr if is_error else sys.stdout
+            stream.write(msg if msg.endswith("\n") else msg + "\n")
+            stream.flush()
         except Exception:
             pass
 
-    try:
-        import matplotlib
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / filename
+    t0 = time.monotonic()
+    font_path = find_arabic_font(cache_dir=cache_dir, allow_download=allow_font_download)
+    _log(
+        f"[pdf_render] start filename={filename} timeout={timeout_sec:.1f}s "
+        f"rtl={rtl} font={font_path if font_path else 'none'}"
+    )
 
-        matplotlib.use("Agg")
-        matplotlib.rcParams["pdf.fonttype"] = 42
-        import matplotlib.image as mpimg  # type: ignore
-        import matplotlib.pyplot as plt  # type: ignore
-        from matplotlib.backends.backend_pdf import PdfPages  # type: ignore
-        from matplotlib.font_manager import FontProperties  # type: ignore
+    tmp_pdf = output_dir / f".{filename}.{os.getpid()}.tmp"
+    result_state: Dict[str, Any] = {"ok": False, "backend": None, "error": None}
 
-        font_prop = FontProperties(fname=str(font_path)) if font_path is not None else None
-        fmt = (lambda s: shape_arabic_text(s) if _HAS_ARABIC_RE.search(s) else s) if rtl else (lambda s: s)
-        fp_kw: Dict[str, Any] = {"fontproperties": font_prop} if font_prop is not None else {}
+    def _render_worker() -> None:
+        if font_path is not None:
+            try:
+                if _render_pdf_fpdf2(
+                    tmp_pdf, title, sections, image_paths, rtl, font_path, image_captions=image_captions
+                ):
+                    result_state["ok"] = True
+                    result_state["backend"] = "fpdf2"
+                    return
+            except Exception as exc:
+                _log(f"[pdf_render] fpdf2 failed: {exc!r}\n{traceback.format_exc()}", is_error=True)
 
-        with PdfPages(out_path) as pdf:
-            fig = plt.figure(figsize=(8.27, 11.69))
-            fig.text(0.08, 0.94, fmt(title), fontsize=16, fontweight="bold", va="top", **fp_kw)
-            y = 0.89
-            for heading, body in sections:
-                if y < 0.14:
-                    pdf.savefig(fig)
-                    plt.close(fig)
-                    fig = plt.figure(figsize=(8.27, 11.69))
-                    y = 0.94
-                fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top", **fp_kw)
-                y -= 0.03
-                for raw_line in body.splitlines():
-                    for chunk in textwrap.wrap(raw_line, width=90) or [""]:
-                        if y < 0.08:
-                            pdf.savefig(fig)
-                            plt.close(fig)
-                            fig = plt.figure(figsize=(8.27, 11.69))
-                            y = 0.94
-                        fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
-                        y -= 0.022
-                y -= 0.018
-            pdf.savefig(fig)
-            plt.close(fig)
+        try:
+            import matplotlib
 
-            for img_p in image_paths or []:
-                if not img_p.exists():
-                    continue
-                img = mpimg.imread(str(img_p))
-                fig_i, ax = plt.subplots(figsize=(8.27, 6.0))
-                ax.imshow(img)
-                ax.axis("off")
-                caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
-                ax.set_title(fmt(caption), fontsize=11, **fp_kw)
-                pdf.savefig(fig_i, bbox_inches="tight")
-                plt.close(fig_i)
-        return out_path
-    except Exception:
+            matplotlib.use("Agg")
+            matplotlib.rcParams["pdf.fonttype"] = 42
+            matplotlib.rcParams["font.family"] = "sans-serif"
+            matplotlib.rcParams["font.sans-serif"] = ["Amiri", "DejaVu Sans"]
+            import matplotlib.image as mpimg  # type: ignore
+            import matplotlib.pyplot as plt  # type: ignore
+            from matplotlib.backends.backend_pdf import PdfPages  # type: ignore
+            from matplotlib.font_manager import FontProperties  # type: ignore
+
+            font_prop = FontProperties(fname=str(font_path)) if font_path is not None else None
+            fmt = (lambda s: shape_arabic_text(s) if _HAS_ARABIC_RE.search(s) else s) if rtl else (lambda s: s)
+            fp_kw: Dict[str, Any] = {"fontproperties": font_prop} if font_prop is not None else {}
+
+            with PdfPages(tmp_pdf) as pdf:
+                fig = plt.figure(figsize=(8.27, 11.69))
+                fig.text(0.08, 0.94, fmt(title), fontsize=16, fontweight="bold", va="top", **fp_kw)
+                y = 0.89
+                for heading, body in sections:
+                    if y < 0.14:
+                        pdf.savefig(fig)
+                        plt.close(fig)
+                        fig = plt.figure(figsize=(8.27, 11.69))
+                        y = 0.94
+                    fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top", **fp_kw)
+                    y -= 0.03
+                    for raw_line in body.splitlines():
+                        for chunk in textwrap.wrap(raw_line, width=90) or [""]:
+                            if y < 0.08:
+                                pdf.savefig(fig)
+                                plt.close(fig)
+                                fig = plt.figure(figsize=(8.27, 11.69))
+                                y = 0.94
+                            fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
+                            y -= 0.022
+                    y -= 0.018
+                pdf.savefig(fig)
+                plt.close(fig)
+
+                for img_p in image_paths or []:
+                    if not img_p.exists():
+                        continue
+                    img = mpimg.imread(str(img_p))
+                    fig_i, ax = plt.subplots(figsize=(8.27, 6.0))
+                    ax.imshow(img)
+                    ax.axis("off")
+                    caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
+                    ax.set_title(fmt(caption), fontsize=11, **fp_kw)
+                    pdf.savefig(fig_i, bbox_inches="tight")
+                    plt.close(fig_i)
+            result_state["ok"] = True
+            result_state["backend"] = "matplotlib"
+        except Exception as exc:
+            result_state["error"] = exc
+            _log(f"[pdf_render] matplotlib PdfPages failed: {exc!r}\n{traceback.format_exc()}", is_error=True)
+
+    worker = threading.Thread(target=_render_worker, name="colab-hub-pdf-render", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.05, float(timeout_sec)))
+
+    if worker.is_alive():
+        elapsed = time.monotonic() - t0
+        _log(
+            f"[pdf_render] TIMEOUT after {elapsed:.2f}s (limit={timeout_sec:.1f}s) — "
+            f"falling back to minimal stdlib PDF",
+            is_error=True,
+        )
         return _write_minimal_pdf(out_path, title, sections)
+
+    if result_state["ok"] and tmp_pdf.exists():
+        tmp_pdf.replace(out_path)
+        elapsed = time.monotonic() - t0
+        _log(
+            f"[pdf_render] done backend={result_state['backend']} elapsed={elapsed:.2f}s "
+            f"bytes={out_path.stat().st_size}"
+        )
+        return out_path
+
+    if tmp_pdf.exists():
+        try:
+            tmp_pdf.unlink()
+        except OSError:
+            pass
+    elapsed = time.monotonic() - t0
+    _log(f"[pdf_render] fallback_minimal_pdf elapsed={elapsed:.2f}s")
+    return _write_minimal_pdf(out_path, title, sections)
 
 
 def write_summary_markdown(

@@ -3232,7 +3232,7 @@ export class OrchestratorCore {
 
     // Resolve $PREV_OUTPUT / $STAGE_N / $JOB:<id> or drive.google.com URL before provisioning
     const resolvedInput = resolveStageDriveInput(this.sql, job);
-    const resolvedInputs = resolveStageDriveInputs(this.sql, job);
+    const resolvedInputs = resolveStageDriveInputs(this.sql, job, resolvedInput);
 
     let parsedParams: Record<string, unknown> = {};
     try {

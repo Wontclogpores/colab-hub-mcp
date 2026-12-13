@@ -16,12 +16,11 @@ import numpy as np
 
 from arabic_text import normalize_for_lexical_matching
 from corpus_loader import load_corpus_records
+from corpus_utils import find_local_hf_model_cache
+from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure
 from reporting import (
-    configure_matplotlib_arabic_font,
-    format_arabic_label,
     render_report_pdf,
     save_preview_chart,
-    shape_arabic_text,
     write_summary_markdown,
 )
 from uv_env import ensure_recipe_venv
@@ -378,8 +377,11 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-os.environ["HF_HOME"] = cfg["hf_cache_dir"]
-os.environ["SENTENCE_TRANSFORMERS_HOME"] = cfg["hf_cache_dir"]
+hf_root = Path(cfg["hf_cache_dir"])
+os.environ["HF_HOME"] = str(hf_root)
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_root / "hub")
+os.environ["TRANSFORMERS_CACHE"] = str(hf_root / "hub")
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root / "sentence_transformers")
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = SentenceTransformer(cfg["model_name"], device=device)
@@ -494,14 +496,14 @@ def _render_alignment_matrix_chart(
     min_semantic_sim: float = DEFAULT_MIN_SEMANTIC_SIM,
     cache_dir: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Render an RTL-safe inter-book similarity matrix + score distribution chart via runner/reporting.py."""
+    """Render an RTL-safe inter-book similarity matrix + score distribution chart via runner/plot_utils.py."""
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
 
-        configure_matplotlib_arabic_font(cache_dir=cache_dir)
+        configure_arabic_matplotlib(cache_dir=cache_dir)
         top_books = books[:12] if books else ["(no books)"]
         idx_map = {b: i for i, b in enumerate(top_books)}
         size = len(top_books)
@@ -517,12 +519,12 @@ def _render_alignment_matrix_chart(
 
         fig, (ax_mat, ax_hist) = plt.subplots(1, 2, figsize=(11.5, 5.2))
         im = ax_mat.imshow(mat, cmap="YlOrRd", aspect="auto")
-        labels = [format_arabic_label(b, max_chars=28) for b in top_books]
+        labels = [ar(b, max_len=28) for b in top_books]
         ax_mat.set_xticks(range(size))
         ax_mat.set_yticks(range(size))
         ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
         ax_mat.set_yticklabels(labels, fontsize=8)
-        ax_mat.set_title(shape_arabic_text("Inter-Book Alignment Matrix"), fontsize=10)
+        ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=10)
         fig.colorbar(im, ax=ax_mat, label="Aligned Pairs", fraction=0.046, pad=0.04)
 
         scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
@@ -546,15 +548,9 @@ def _render_alignment_matrix_chart(
 
         fig.tight_layout()
         return save_preview_chart(fig, output_dir, filename="preview_chart.png")
-    except Exception:
-        # Minimal valid 1x1 PNG fallback when matplotlib is not installed in CI
-        out_path = output_dir / "preview_chart.png"
-        out_path.write_bytes(
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
-            b"\x00\x00\x00\x00IEND\xaeB`\x82"
-        )
-        return out_path
+    except Exception as exc:
+        log_plot_failure("lab_text_alignment._render_alignment_matrix_chart", exc)
+        return None
 
 
 def run(
@@ -601,7 +597,15 @@ def run(
 
     hf_cache_dir = Path(ctx.cache_dir) / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
-    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+    local_model_dir = find_local_hf_model_cache(
+        embedding_model, [hf_cache_dir, Path(ctx.cache_dir)]
+    )
+    if local_model_dir is not None:
+        ctx.report_progress(
+            18,
+            f"Cache lokal {embedding_model} ditemukan ({local_model_dir}) — melewati unduhan .tar.zst dari Drive.",
+        )
+    elif getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
         ctx.report_progress(18, "Menyinkronkan cache bge-m3 (.tar.zst) dari Google Drive...")
         ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir)
 
