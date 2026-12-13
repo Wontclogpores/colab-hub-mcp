@@ -63,6 +63,7 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
       default_gpu: "l4",
       fallback_policy: "smart_gpu",
       retention_mode: "persistent",
+      daily_cu_alert_threshold: null,
       updated_at: BASE_NOW,
     });
 
@@ -71,6 +72,7 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
       default_gpu: "l4",
       fallback_policy: "step_down_cpu",
       retention_mode: "persistent",
+      daily_cu_alert_threshold: null,
       updated_at: BASE_NOW + 1000,
     });
     expect(getComputePrefs(store.sql)).toEqual(p2);

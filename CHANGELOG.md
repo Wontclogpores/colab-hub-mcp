@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.0] — 2026-12-13 (Drive Cache Manager MCP Tools & Optional Non-Blocking Daily CU Alert)
+
+### Added
+- **Drive Cache Manager MCP Tools (`src/drive/client.ts`, `src/mcp/handler.ts`, `src/do/orchestrator.ts`):**
+  - **`list_caches`:** Lists cached `.tar.zst` archives, fine-tune adapters, and index caches inside `Drive:/Colab-Hub/models/` (and optionally `corpora/` via `area: 'models' | 'corpora' | 'all'`, default `'models'`), with optional case-insensitive `pattern` substring filter, returning `name`, `drive_id`, `size_mb`, `modified_time`, and total `total_mb` / `total_gb` used.
+  - **`prune_caches`:** Safely moves targeted cache files/folders inside `Drive:/Colab-Hub/models/` (matched by `drive_id` or exact filename) to Google Drive Trash via `PATCH { trashed: true }` (never permanent delete), returning total `freed_mb` / `freed_gb`. Defaults to `dry_run: true` and strictly requires `confirm_delete: true` when `dry_run: false`. Enforces fail-closed path-traversal checks and parent folder ID verification so nothing outside `Colab-Hub/models/` can ever be trashed.
+  - Extended `DriveClient` with paginated `listAllFolderChildren()`, `trashDriveFile()`, and `parents` metadata retrieval in `getDriveFileMeta()`.
+- **Optional Non-Blocking Daily CU Alert (`src/do/compute_prefs.ts`, `src/do/cu_ledger.ts`, `src/do/notifications.ts`):**
+  - Added optional `daily_cu_alert_threshold` preference (default `null` / completely disabled). When configured to a positive number via compute prefs, `maybeSendDailyCuAlert()` sends at most 1 informational Telegram notification per UTC day when daily estimated CU usage exceeds the threshold, without blocking jobs or shutting down active GPU runtimes.
+  - Added `used_today_cu` and `daily_cu_alert_threshold` to `CuUsageSummary` and wired `maybeSendDailyCuAlert()` into `runTelegramAndRemindersStep()`.
+- **Tests & Docs:**
+  - Added `tests/cache_manager.test.ts` covering `list_caches`, `prune_caches` (`dry_run`, `confirm_delete` guard, Drive Trash execution, path traversal & parent-folder protection), and non-blocking `cu_ledger` daily alert behavior; updated `tests/contract_recipes.test.ts`, `tests/orchestrator_mcp.test.ts`, and `tests/compute_prefs.test.ts`.
+  - Updated `docs/MCP_API.md`, `README.md`, `README.id.md`, and `CHANGELOG.md`.
+
+---
+
 ## [1.12.0] — 2026-12-13 (Zone 3 Turats Meja J: Qirāʾāt Acoustic Phonology & Classical Lahajāt Cartography)
 
 ### Added

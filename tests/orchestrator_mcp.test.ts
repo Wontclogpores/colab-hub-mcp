@@ -252,6 +252,8 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
       "control_job",
       "release_runtime",
       "lock_runtime",
+      "list_caches",
+      "prune_caches",
     ]);
   });
 

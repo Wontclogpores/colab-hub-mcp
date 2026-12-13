@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 28/28 Recipe Aktif, 12 MCP Tools)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 28/28 Recipe Aktif, 14 MCP Tools)
 
-Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (Vitest + Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, Zone 3 Turats Meja H Semitik Komparatif & *Ishtiqāq Akbar* v1.10, Meja I Kolasi Manuskrip & *Stemma Codicum* v1.11, Meja J Fonologi Akustik *Qirāʾāt* & Kartografi *Lahajāt* Klasik v1.12, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (Vitest + Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, Zone 3 Turats Meja H Semitik Komparatif & *Ishtiqāq Akbar* v1.10, Meja I Kolasi Manuskrip & *Stemma Codicum* v1.11, Meja J Fonologi Akustik *Qirāʾāt* & Kartografi *Lahajāt* Klasik v1.12, manajemen cache Drive `list_caches`/`prune_caches` & peringatan CU harian opsional non-blocking `daily_cu_alert_threshold` v1.13, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -112,7 +112,7 @@ Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/re
 | **[SECURITY.md](SECURITY.md)** | Model ancaman (*threat model*), isolasi secret, allowlist oportunistik `HF_TOKEN`, redaksi log, batas payload, dan pelaporan kerentanan. |
 | **[docs/SETUP.md](docs/SETUP.md)** | Panduan setup & deploy lengkap dari nol hingga aktif di Gemini Chat & Telegram. |
 | **[docs/USAGE.md](docs/USAGE.md)** | Panduan pemakaian sehari-hari, contoh prompt Gemini Chat per Zona, pipeline CPU→GPU, & kontrol Telegram. |
-| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 12 MCP tool, profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
+| **[docs/MCP_API.md](docs/MCP_API.md)** | Referensi teknis 14 MCP tool (termasuk `list_caches` & `prune_caches`), profil GPU Standard/HighMem, protokol Streamable HTTP, dan endpoint HTTP/webhook Worker. |
 | **[docs/RECIPES.md](docs/RECIPES.md)** | Referensi developer untuk 16 recipe (Wave 1 + Wave 2), `runner/workers/`, `RecipeContext`, `reporting.py`, cache `.tar.zst`, dan catatan lisensi runtime pihak ketiga. |
 | **[Design Spec v2.1](docs/superpowers/specs/2026-12-01-cloudflare-colab-mcp-design.md)** | Arsip spesifikasi arsitektur Wave 1 pasca-audit adversarial. |
 | **[Wave 2 Design Spec](docs/superpowers/specs/2026-12-01-colab-hub-wave2-design.md)** | Spesifikasi arsitektur Wave 2 untuk 7 recipe lanjutan & keputusan Builder Check. |

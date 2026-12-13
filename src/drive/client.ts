@@ -32,6 +32,7 @@ export interface DriveFileItem {
   modifiedTime?: string;
   webViewLink?: string;
   trashed?: boolean;
+  parents?: string[];
 }
 
 async function safeJson<T>(res: Response): Promise<T | null> {
@@ -442,12 +443,77 @@ export class DriveClient {
     fileId: string
   ): Promise<DriveFileItem | null> {
     const res = await this.fetchImpl(
-      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,trashed`,
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,trashed,parents,modifiedTime,webViewLink`,
       { headers: this.authHeaders(accessToken) }
     );
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`Drive meta HTTP ${res.status}`);
     return safeJson<DriveFileItem>(res);
+  }
+
+  async listAllFolderChildren(
+    accessToken: string,
+    folderId: string,
+    opts: { pattern?: string; maxPages?: number; timeoutMs?: number } = {}
+  ): Promise<DriveFileItem[]> {
+    const maxPages = Math.max(1, Math.min(20, Math.floor(opts.maxPages ?? 10)));
+    const q = `'${folderId}' in parents and trashed = false`;
+    const allFiles: DriveFileItem[] = [];
+    let pageToken: string | undefined;
+
+    for (let page = 0; page < maxPages; page++) {
+      const url =
+        `${DRIVE_API}/files?q=${encodeURIComponent(q)}` +
+        `&orderBy=modifiedTime%20desc&pageSize=100` +
+        `&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,parents)` +
+        (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
+
+      const controller = opts.timeoutMs ? new AbortController() : undefined;
+      const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs) : undefined;
+      try {
+        const res = await this.fetchImpl(url, {
+          headers: this.authHeaders(accessToken),
+          signal: controller?.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`Drive list HTTP ${res.status}`);
+        }
+        const data = await safeJson<{ files?: DriveFileItem[]; nextPageToken?: string }>(res);
+        if (data?.files?.length) {
+          allFiles.push(...data.files);
+        }
+        pageToken = data?.nextPageToken;
+        if (!pageToken) break;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    const pattern = opts.pattern?.trim().toLowerCase();
+    if (!pattern) return allFiles;
+    return allFiles.filter((f) => f.name.toLowerCase().includes(pattern));
+  }
+
+  async trashDriveFile(
+    accessToken: string,
+    fileId: string
+  ): Promise<{ id: string; trashed: boolean }> {
+    const res = await this.fetchImpl(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,trashed`,
+      {
+        method: "PATCH",
+        headers: this.authHeaders(accessToken, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ trashed: true }),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Drive trash HTTP ${res.status}`);
+    }
+    const data = await safeJson<{ id?: string; trashed?: boolean }>(res);
+    return {
+      id: data?.id ?? fileId,
+      trashed: data?.trashed ?? true,
+    };
   }
 
   async fetchDriveFileBytes(

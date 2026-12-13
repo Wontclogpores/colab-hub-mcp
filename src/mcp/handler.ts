@@ -293,6 +293,54 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "list_caches",
+    description:
+      "Lists cached model archives (.tar.zst), fine-tune adapters, and index caches inside Drive:/Colab-Hub/models/ (and optionally corpora/) with drive_id, size_mb, modified_time, and total GB used.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        area: {
+          type: "string",
+          enum: ["models", "corpora", "all"],
+          default: "models",
+          description: "Cache area to inspect: 'models' (default), 'corpora', or 'all'.",
+        },
+        pattern: {
+          type: "string",
+          description: "Optional case-insensitive substring filter on file/folder names.",
+        },
+      },
+    },
+  },
+  {
+    name: "prune_caches",
+    description:
+      "Safely moves targeted cache files/folders inside Drive:/Colab-Hub/models/ to Google Drive Trash (never permanent delete). Defaults to dry_run: true; requires confirm_delete: true when dry_run: false. Enforces strict parent folder ID verification so nothing outside Colab-Hub/models/ can ever be trashed.",
+    inputSchema: {
+      type: "object",
+      required: ["targets"],
+      properties: {
+        targets: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          items: { type: "string" },
+          description: "List of Drive file/folder IDs or exact names directly inside Colab-Hub/models/.",
+        },
+        dry_run: {
+          type: "boolean",
+          default: true,
+          description: "When true (default), previews items and space to be freed without trashing anything.",
+        },
+        confirm_delete: {
+          type: "boolean",
+          default: false,
+          description: "Must be explicitly set to true when dry_run is false.",
+        },
+      },
+    },
+  },
 ];
 
 const MCP_TOOLS_RESULT_JSON = JSON.stringify({ tools: MCP_TOOLS });
