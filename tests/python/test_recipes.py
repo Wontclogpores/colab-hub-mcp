@@ -173,6 +173,93 @@ class TestWave1Recipes(unittest.TestCase):
             os.environ.pop("JOB_SECRET", None)
             os.environ.pop("TELEGRAM_BOT_TOKEN", None)
 
+    def test_custom_script_syncs_canonical_job_output_and_lists_in_summary(self):
+        from unittest import mock
+        import custom_script
+
+        canonical_out = self.tmp_path / "canonical_job_output"
+        ctx, _, _ = make_ctx(
+            self.tmp_path,
+            params={
+                "custom_code": (
+                    "import json, pathlib\n"
+                    f"out = pathlib.Path({str(canonical_out)!r})\n"
+                    "out.mkdir(parents=True, exist_ok=True)\n"
+                    "for name in ('ms_a.md', 'ms_b.md', 'ms_c.md'):\n"
+                    "    (out / name).write_text('# ' + name, encoding='utf-8')\n"
+                    "(out / 'manifest.json').write_text(json.dumps({'count': 3}), encoding='utf-8')\n"
+                    "(out / 'nested').mkdir(exist_ok=True)\n"
+                    "(out / 'nested' / 'extra.md').write_text('nested', encoding='utf-8')\n"
+                )
+            },
+        )
+        with mock.patch.object(custom_script, "CANONICAL_OUTPUT_DIR", canonical_out):
+            custom_script.run(ctx)
+
+        for fname in ("ms_a.md", "ms_b.md", "ms_c.md", "manifest.json"):
+            self.assertTrue((ctx.output_dir / fname).exists(), f"missing {fname} in ctx.output_dir")
+        self.assertTrue((ctx.output_dir / "nested" / "extra.md").exists())
+        summary = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
+        self.assertNotIn("- (none)", summary)
+        for expected in ("ms_a.md", "ms_b.md", "ms_c.md", "manifest.json", "nested/extra.md"):
+            self.assertIn(expected, summary)
+
+    def test_custom_script_single_file_and_folder_input_consistent_paths(self):
+        import json
+        from unittest import mock
+        import custom_script
+
+        # Case 1: single file drive_input
+        canonical_in = self.tmp_path / "canonical_job_input_single"
+        ctx1, _, _ = make_ctx(
+            self.tmp_path / "case_single",
+            params={
+                "custom_code": (
+                    "import glob, json, os, pathlib\n"
+                    f"matches = sorted(glob.glob({str(canonical_in / '**' / '*.md')!r}, recursive=True))\n"
+                    "env_matches = sorted(str(p) for p in pathlib.Path(os.environ['JOB_INPUT_DIR']).rglob('*.md'))\n"
+                    "out = pathlib.Path(os.environ['JOB_OUTPUT_DIR']) / 'found.json'\n"
+                    "out.write_text(json.dumps({\n"
+                    "    'canonical': [pathlib.Path(m).name for m in matches],\n"
+                    "    'env': [pathlib.Path(m).name for m in env_matches],\n"
+                    "    'job_input_file': os.environ.get('JOB_INPUT_FILE'),\n"
+                    "}), encoding='utf-8')\n"
+                )
+            },
+        )
+        (ctx1.input_dir / "single_doc.md").write_text("# single", encoding="utf-8")
+        with mock.patch.object(custom_script, "CANONICAL_INPUT_DIR", canonical_in):
+            custom_script.run(ctx1)
+        data1 = json.loads((ctx1.output_dir / "found.json").read_text(encoding="utf-8"))
+        self.assertEqual(data1["canonical"], ["single_doc.md"])
+        self.assertEqual(data1["env"], ["single_doc.md"])
+        self.assertEqual(Path(data1["job_input_file"]).name, "single_doc.md")
+
+        # Case 2: folder drive_input with nested file
+        canonical_in2 = self.tmp_path / "canonical_job_input_folder"
+        ctx2, _, _ = make_ctx(
+            self.tmp_path / "case_folder",
+            params={
+                "custom_code": (
+                    "import glob, json, os, pathlib\n"
+                    f"matches = sorted(glob.glob({str(canonical_in2 / '**' / '*.md')!r}, recursive=True))\n"
+                    "out = pathlib.Path(os.environ['JOB_OUTPUT_DIR']) / 'found.json'\n"
+                    "out.write_text(json.dumps({\n"
+                    "    'canonical': [pathlib.Path(m).name for m in matches],\n"
+                    "    'has_job_input_file': 'JOB_INPUT_FILE' in os.environ,\n"
+                    "}), encoding='utf-8')\n"
+                )
+            },
+        )
+        (ctx2.input_dir / "a.md").write_text("# a", encoding="utf-8")
+        (ctx2.input_dir / "sub").mkdir()
+        (ctx2.input_dir / "sub" / "b.md").write_text("# b", encoding="utf-8")
+        with mock.patch.object(custom_script, "CANONICAL_INPUT_DIR", canonical_in2):
+            custom_script.run(ctx2)
+        data2 = json.loads((ctx2.output_dir / "found.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data2["canonical"]), ["a.md", "b.md"])
+        self.assertFalse(data2["has_job_input_file"])
+
     def test_e01_ocr_pins_transformers_v4_propagates_attribute_error_and_runs_script_file(self):
         import subprocess
         from unittest import mock

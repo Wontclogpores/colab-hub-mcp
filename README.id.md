@@ -72,7 +72,7 @@ Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 2: Dokumen & OCR** | `ocr_pdf_to_drive` | `t4` / `l4` | `Surya`/`Marker` (PDF Arab/RTL) + `Kraken` (manuskrip — Meja D) + checkpoint per file. |
 | **Zona 3: Riset Arab & Turats** | `shamela_bulk_export` | `cpu` (`t4` embed) | Tarik sopan Shamela MCP (`c=1`, jeda 1,0–1,5s, probe 3s, cap 300 hal) dengan checkpoint inkremental Drive (`partial_<book_id>.jsonl` + `_checkpoint.json` tiap 50 hal & tiap kitab), resume bebas duplikasi (`corpus.jsonl`, `corpus.parquet`, `book_<id>.md`), soft-slice `checkpoint_yield` (default 45m), plus `openiti` (`-ara1`) / `drive_dump` menjaga `[ج X / ص Y]`. |
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
-| | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
+| | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker, input otomatis di `/tmp/job_input/` (`JOB_INPUT_DIR`, plus `JOB_INPUT_FILE` untuk file tunggal), dan sinkronisasi/unggah otomatis `/tmp/job_output/` (`JOB_OUTPUT_DIR`). |
 
 ### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (22 Recipe)
 

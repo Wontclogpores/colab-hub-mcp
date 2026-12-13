@@ -44,8 +44,8 @@ Properti pada `ctx` (`RecipeContext`):
 | `ctx.job_id` | `str` | ID unik job (`job_...`). |
 | `ctx.recipe` | `str` | Nama recipe yang sedang berjalan. |
 | `ctx.params` | `dict` | Parameter job dari `submit_colab_job` (`recipe_params`). |
-| `ctx.input_dir` | `Path` | Folder `/tmp/job_input` yang sudah terisi file unduhan dari `drive_input`. |
-| `ctx.output_dir` | `Path` | Folder `/tmp/job_output` — **semua file di sini otomatis diunggah ke folder output Drive.** |
+| `ctx.input_dir` | `Path` | Folder input per-job (`/tmp/colab_hub_jobs/<job_id>/input`, dialiaskan ke `/tmp/job_input`) yang sudah terisi file/folder unduhan dari `drive_input`. |
+| `ctx.output_dir` | `Path` | Folder output per-job (`/tmp/colab_hub_jobs/<job_id>/output`, dialiaskan ke `/tmp/job_output`) — **semua file di sini atau di `/tmp/job_output` otomatis disinkronkan dan diunggah ke folder output Drive.** |
 | `ctx.cache_dir` | `Path` | Folder NVMe `/tmp/lab_cache` (`HF_HOME` & `CAMEL_TOOLS_DATA` sudah diarahkan ke sini). |
 | `ctx.drive_io` | `DriveIO` | Helper Drive (`sync_cache_bundle`, `upload_cache_bundle_atomic`, `download_file`, `upload_file_resumable`). |
 | `ctx.tokens` | `dict` | Token ephemeral opsional (`hf_token`, `shamela_mcp_url`, `shamela_mcp_token`). |
@@ -62,7 +62,7 @@ Properti pada `ctx` (`RecipeContext`):
 3. **[recipes/download_to_drive.py](../recipes/download_to_drive.py)** — `yt-dlp` (default 720p H.264/MP4 via `max_height`/`prefer_h264` + opsional `yt_metadata.json` chapters/heatmap/subtitles) & `aria2c` (`mode: "direct"`), mendukung `cookies_drive_id` dari `inbox/`, checkpoint per URL, dan `manifest.json`.
 4. **[recipes/ocr_pdf_to_drive.py](../recipes/ocr_pdf_to_drive.py)** — Mendukung `engine: "surya" | "marker" | "kraken"` dengan `uv venv` (constraints `-c recipes/constraints/ocr.txt` yang mem-pin `surya-ocr>=0.14.0,<0.18.0`; cabang Surya memakai adaptor Python API `FoundationPredictor` + `inspect.signature`, rendering PDF `pypdfium2`, `MODEL_CACHE_DIR`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, batch VRAM-aware seperti `PDF_BATCH_SIZE=4` / `DETECTOR_BATCH_SIZE=2` di GPU `<= 16.5 GiB` T4, serta fallback adaptif per-halaman & skala `1.5`/`1.25` saat CUDA OOM; Kraken via binary konsol terisolasi), sync cache OCR atomik ber-heartbeat ke Drive 5 TB, dan checkpoint per file.
 5. **[recipes/audio_lecture_pipeline.py](../recipes/audio_lecture_pipeline.py)** — `Faster-Whisper large-v3-turbo` (membundel `nvidia-cublas-cu12`/`nvidia-cudnn-cu12`, injeksi `LD_LIBRARY_PATH` lewat `runner/uv_env.py`, pra-konversi WAV 16kHz mono via `ffmpeg` + `wave`/`numpy` untuk bypass PyAV 16+, fallback CPU `int8` ketat khusus error shared-lib via `is_cuda_shared_lib_error`), opsional `demucs` (`denoise: true`), opsional `pyannote/speaker-diarization-3.1` (`diarize: true` + `HF_TOKEN`), ekspor `.transcript.md`, `.segments.json`, `.srt`, `.speakers.json`, dan `.apkg` Anki (`genanki`).
-6. **[recipes/custom_script.py](../recipes/custom_script.py)** — Menjalankan `params["custom_code"]` dalam subprocess dengan environment ter-sanitasi (nol secret Worker, tidak menerima `HF_TOKEN` oportunistik tanpa `needs_hf_token: true`; otomatis mewarisi `PYTHONPATH=/tmp/custom_modules` dan `JOB_INPUT_DIR`/`JOB_OUTPUT_DIR`/`LAB_CACHE_DIR`).
+6. **[recipes/custom_script.py](../recipes/custom_script.py)** — Menjalankan `params["custom_code"]` dalam subprocess dengan environment ter-sanitasi (nol secret Worker, tidak menerima `HF_TOKEN` oportunistik tanpa `needs_hf_token: true`; otomatis mewarisi `PYTHONPATH=/tmp/custom_modules`, `JOB_INPUT_DIR`, `JOB_OUTPUT_DIR`, `LAB_CACHE_DIR`, serta `JOB_INPUT_FILE` bila `drive_input` berupa file tunggal). Mengikat alias kanonik `/tmp/job_input/` dan `/tmp/job_output/` ke direktori per-job serta menyinkronkan `/tmp/job_output/` ke `ctx.output_dir` sebelum pembuatan `SUMMARY_FOR_GEMINI.md` dan unggah ke Drive.
 
 ---
 

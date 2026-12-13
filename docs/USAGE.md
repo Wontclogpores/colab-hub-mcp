@@ -44,6 +44,7 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
 ### Zona 4 — Eksperimen Bebas (`custom_script`) & Modul Pribadi
 - **Menjalankan skrip Python/GPU ad-hoc:**
   > "Jalankan `custom_script` di GPU `t4` untuk memproses file `inbox/corpus.jsonl` menggunakan Python, buat grafik distribusi frekuensi ke `/tmp/job_output/preview_chart.png` (≤ 1,5 MB), dan tulis ringkasan ke `/tmp/job_output/SUMMARY_FOR_GEMINI.md`."
+  - **Kontrak path & env `custom_script`:** `drive_input` (baik file tunggal maupun folder) selalu tersedia di `/tmp/job_input/` dan env `JOB_INPUT_DIR` (jika berupa file tunggal, path file tersebut juga diekspor di `JOB_INPUT_FILE`). Semua output yang ditulis ke `/tmp/job_output/` atau `$JOB_OUTPUT_DIR` (termasuk subdirektori) otomatis disinkronkan, dicatat di `SUMMARY_FOR_GEMINI.md`, dan diunggah ke Google Drive.
 - **Memakai ulang fungsi Python pribadi (`custom_modules/`):**
   Simpan file utilitas Anda (mis. `arabic_clean.py`) ke `Drive:/Colab-Hub/custom_modules/`. Setiap job otomatis mengunduhnya ke `/tmp/custom_modules/` dan menambahkannya ke `PYTHONPATH`, sehingga `custom_script` tinggal menulis `import arabic_clean`.
 

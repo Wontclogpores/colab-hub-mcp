@@ -334,8 +334,8 @@ def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
     summary_path = output_dir / "SUMMARY_FOR_GEMINI.md"
     if not summary_path.exists():
         files = [
-            f"- `{p.name}` ({p.stat().st_size} B)"
-            for p in sorted(output_dir.iterdir())
+            f"- `{p.relative_to(output_dir).as_posix()}` ({p.stat().st_size} B)"
+            for p in sorted(output_dir.rglob("*"))
             if p.is_file() and p.name != "_checkpoint.json"
         ]
         summary_path.write_text(
@@ -349,6 +349,64 @@ def _cap_summary_file(output_dir: Path, job_id: str, recipe: str) -> Path:
         capped = truncate_utf8_bytes(text, MAX_SUMMARY_BYTES, notice)
         summary_path.write_bytes(capped.encode("utf-8"))
     return summary_path
+
+
+def _bind_job_alias(alias_path: Path, target_dir: Path) -> bool:
+    """Bind canonical <work>/job_input or <work>/job_output symlink to per-job dir."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if alias_path.is_symlink() and alias_path.resolve() == target_dir.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        if alias_path.is_symlink() or alias_path.is_file():
+            alias_path.unlink()
+        elif alias_path.is_dir():
+            shutil.rmtree(alias_path, ignore_errors=True)
+        alias_path.symlink_to(target_dir, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
+def _sync_dir_into(src_dir: Path, dst_dir: Path) -> int:
+    """Copy files from a separate canonical dir (e.g. /tmp/job_output) into dst_dir."""
+    if not src_dir.exists() or not src_dir.is_dir():
+        return 0
+    try:
+        if src_dir.resolve() == dst_dir.resolve():
+            return 0
+    except OSError:
+        pass
+    copied = 0
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src_file in sorted(src_dir.rglob("*")):
+        if not src_file.is_file():
+            continue
+        rel = src_file.relative_to(src_dir)
+        dst_file = dst_dir / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if not dst_file.exists() or src_file.stat().st_mtime_ns > dst_file.stat().st_mtime_ns:
+            shutil.copy2(src_file, dst_file)
+            copied += 1
+    return copied
+
+
+def _cleanup_job_alias(alias_path: Path, target_dir: Path) -> None:
+    """Remove canonical alias symlink (or stale fallback dir) after job finishes."""
+    try:
+        if alias_path.is_symlink():
+            try:
+                points_here = alias_path.resolve() == target_dir.resolve()
+            except OSError:
+                points_here = os.readlink(alias_path) == str(target_dir)
+            if points_here:
+                alias_path.unlink()
+        elif alias_path.is_dir():
+            shutil.rmtree(alias_path, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def _load_recipe_module(recipe: str, recipes_dir: Path):
@@ -569,6 +627,11 @@ def run_job(
     for d in (input_dir, output_dir, cache_dir, custom_mod_dir):
         d.mkdir(parents=True, exist_ok=True)
 
+    job_input_alias = work / "job_input"
+    job_output_alias = work / "job_output"
+    _bind_job_alias(job_input_alias, input_dir)
+    _bind_job_alias(job_output_alias, output_dir)
+
     hf_cache_dir = cache_dir / "hf"
     hf_hub_dir = hf_cache_dir / "hub"
     st_cache_dir = hf_cache_dir / "sentence_transformers"
@@ -704,6 +767,7 @@ def run_job(
                 pass
             return
 
+        _sync_dir_into(job_output_alias, output_dir)
         _cap_summary_file(output_dir, job_id, recipe)
         report_progress(95, "Mengunggah hasil ke Google Drive...")
         uploaded = dio.upload_output_dir(output_dir)
@@ -820,6 +884,8 @@ def run_job(
                 sentry_mod.flush(timeout=5.0)
             except Exception:
                 pass
+        _cleanup_job_alias(job_input_alias, input_dir)
+        _cleanup_job_alias(job_output_alias, output_dir)
         shutil.rmtree(job_work_dir, ignore_errors=True)
         try:
             if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):

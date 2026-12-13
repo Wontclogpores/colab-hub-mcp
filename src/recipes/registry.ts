@@ -738,13 +738,13 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu", "cpu_highram", "t4", "t4_highmem", "l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
-      "Full Python escape hatch (<= 64 KB) with automatic PYTHONPATH=/tmp/custom_modules and automatic /tmp/job_output/ upload.",
+      "Full Python escape hatch (<= 64 KB) with automatic PYTHONPATH=/tmp/custom_modules, drive_input available at /tmp/job_input/ (env JOB_INPUT_DIR; single-file input also exported as JOB_INPUT_FILE), and automatic /tmp/job_output/ (env JOB_OUTPUT_DIR) upload.",
     params_schema: {
       custom_code: "string (required, <= 64 KB)",
       pip_packages: "string[] (optional)",
       needs_hf_token: "boolean (default false)",
     },
-    outputs: ["all files in /tmp/job_output/", "SUMMARY_FOR_GEMINI.md"],
+    outputs: ["all files in /tmp/job_output/ (or $JOB_OUTPUT_DIR)", "SUMMARY_FOR_GEMINI.md"],
     requires_hf_token_when: "needs_hf_token === true",
   },
   {

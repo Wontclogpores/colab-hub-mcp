@@ -578,6 +578,67 @@ class TestColabRunner(unittest.TestCase):
         self.assertIs(failed_wh.get("retryable"), False)
         self.assertIs(failed_wh.get("auto_resume"), False)
 
+    def test_runner_syncs_work_job_output_alias_and_cleans_up(self):
+        recipe_dir = Path(self.tmp.name) / "recipes_alias"
+        recipe_dir.mkdir()
+        work_root = Path(self.tmp.name) / "work_alias"
+        # Recipe writes to <work_root>/job_output directly (simulating /tmp/job_output)
+        (recipe_dir / "alias_writer.py").write_text(
+            "from pathlib import Path\n"
+            "def run(ctx):\n"
+            f"    out = Path({str(work_root / 'job_output')!r})\n"
+            "    out.mkdir(parents=True, exist_ok=True)\n"
+            "    (out / 'ms_a.md').write_text('# A', encoding='utf-8')\n"
+            "    (out / 'manifest.json').write_text('{\"ok\": true}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        cfg_path = Path(self.tmp.name) / "cfg_alias.json"
+        cfg_path.write_text(
+            json.dumps({
+                "job_id": "job_knxfs69p",
+                "job_secret": "sec_123",
+                "worker_base_url": self.base_url,
+                "recipe": "alias_writer",
+                "params": {},
+                "drive_input": None,
+                "drive_folder_ids": {
+                    "root": "f_root",
+                    "inbox": "f_inbox",
+                    "outputs": "f_out",
+                    "cache": "f_cache",
+                    "corpora": "f_corp",
+                    "models": "f_mod",
+                    "custom_modules": "f_cmod",
+                    "job_output": "f_job",
+                },
+                "resume_from_checkpoint": False,
+                "max_runtime_sec": 300,
+                "cache_hf_to_drive": False,
+                "recipe_repo_raw_url": "",
+            }),
+            encoding="utf-8",
+        )
+
+        colab_runner.run_job(
+            config_path=str(cfg_path),
+            recipes_dir=str(recipe_dir),
+            work_root=str(work_root),
+            drive_api_base=f"{self.base_url}/drive/v3",
+            drive_upload_base=f"{self.base_url}/upload/drive/v3",
+        )
+
+        uploaded_names = {f["name"] for f in self.state.uploaded_files}
+        self.assertIn("ms_a.md", uploaded_names)
+        self.assertIn("manifest.json", uploaded_names)
+        self.assertIn("SUMMARY_FOR_GEMINI.md", uploaded_names)
+        summary_bytes = next(f["bytes"] for f in self.state.uploaded_files if f["name"] == "SUMMARY_FOR_GEMINI.md")
+        summary_text = summary_bytes.decode("utf-8")
+        self.assertIn("ms_a.md", summary_text)
+        self.assertIn("manifest.json", summary_text)
+        self.assertNotIn("- (none)", summary_text)
+        self.assertFalse((work_root / "job_output").exists())
+        self.assertFalse((work_root / "job_input").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

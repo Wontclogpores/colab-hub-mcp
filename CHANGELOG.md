@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.1] — 2026-12-13 (Fix `custom_script` `/tmp/job_input/` & `/tmp/job_output/` Path Contract)
+
+### Fixed
+- **Canonical `/tmp/job_input/` & `/tmp/job_output/` Path Contract (`runner/colab_runner.py`, `recipes/custom_script.py`, `src/recipes/registry.ts`):**
+  - Bound `<work_root>/job_input` and `<work_root>/job_output` symlinks to per-job `input_dir`/`output_dir` in `colab_runner.py` (with automatic fallback directory sync before summary/upload and cleanup on teardown), fixing silent upload loss when scripts wrote directly to `/tmp/job_output/` instead of `$JOB_OUTPUT_DIR`.
+  - Updated `recipes/custom_script.py` to bind canonical `/tmp/job_input` & `/tmp/job_output` (symlink with copy fallback), sync `/tmp/job_output/` into `ctx.output_dir` before checking/generating `SUMMARY_FOR_GEMINI.md`, list output files recursively (`rglob("*")`) in both `custom_script.py` and `colab_runner.py::_cap_summary_file`, and export `JOB_INPUT_FILE` when `drive_input` resolves to a single file while keeping `/tmp/job_input/` and `JOB_INPUT_DIR` consistent for both single files and folders.
+  - Updated `list_capabilities` (`src/recipes/registry.ts`), `docs/RECIPES.md`, `docs/USAGE.md`, `README.md`, and `README.id.md` to document the `/tmp/job_input/`, `/tmp/job_output/`, `JOB_INPUT_DIR`, `JOB_INPUT_FILE`, and `JOB_OUTPUT_DIR` contract.
+  - Added regression tests in `tests/python/test_recipes.py` and `tests/python/test_colab_runner.py`.
+
+---
+
 ## [1.13.0] — 2026-12-13 (Drive Cache Manager MCP Tools & Optional Non-Blocking Daily CU Alert)
 
 ### Added
