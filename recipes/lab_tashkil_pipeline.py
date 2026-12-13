@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from corpus_loader import load_corpus_records
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -118,76 +119,22 @@ def _page_record_key(rec: Dict[str, Any], idx: int) -> str:
 
 
 def load_input_pages(input_dir: Path, max_pages: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Load pages from corpus.jsonl, partial_*.jsonl, book_*.md, or generic .md/.txt files."""
-    if not input_dir.exists():
-        return []
-
+    """Load pages via shared runner/corpus_loader.py (excludes partial_*.jsonl & SUMMARY_FOR_GEMINI.md)."""
+    records = load_corpus_records(input_dir, max_pages=max_pages, min_chars=1, sanitize=False)
     pages: List[Dict[str, Any]] = []
-    jsonl_files = sorted(
-        (
-            p
-            for p in input_dir.rglob("*.jsonl")
-            if p.is_file() and p.name != PARTIAL_FILENAME and not p.name.startswith("corpus_diacritized")
-        ),
-        key=lambda p: p.relative_to(input_dir).as_posix(),
-    )
-    for jf in jsonl_files:
-        for idx, line in enumerate(jf.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
-            raw = line.strip()
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            text = str(obj.get("text") or obj.get("body") or obj.get("content") or "").strip()
-            if not text:
-                continue
-            rec = dict(obj)
-            rec.setdefault("book_id", jf.stem)
-            rec.setdefault("title", str(rec.get("book_title") or rec["book_id"]))
-            rec.setdefault("page_id", idx)
-            rec["text"] = text
-            pages.append(rec)
-            if max_pages is not None and len(pages) >= max_pages:
-                return pages
-
-    if pages:
-        return pages
-
-    # Fallback: book_*.md or other markdown/txt files
-    md_files = sorted(
-        (
-            p
-            for p in input_dir.rglob("*")
-            if p.is_file()
-            and p.suffix.lower() in (".md", ".markdown", ".txt")
-            and p.name not in ("SUMMARY_FOR_GEMINI.md", "README.md")
-        ),
-        key=lambda p: (0 if p.name.startswith("book_") else 1, p.relative_to(input_dir).as_posix()),
-    )
-    page_marker_re = re.compile(r"\[ج\s*(\d+)\s*/\s*ص\s*(\d+)\]")
-    for mf in md_files:
-        raw = mf.read_text(encoding="utf-8", errors="ignore").strip()
-        if not raw:
-            continue
-        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 4]
-        for idx, blk in enumerate(blocks, start=1):
-            m = page_marker_re.search(blk)
-            pages.append(
-                {
-                    "book_id": mf.stem,
-                    "title": mf.stem,
-                    "juz": int(m.group(1)) if m else 1,
-                    "page": int(m.group(2)) if m else idx,
-                    "page_id": idx,
-                    "text": blk,
-                }
-            )
-            if max_pages is not None and len(pages) >= max_pages:
-                return pages
+    for idx, rec in enumerate(records, start=1):
+        pages.append(
+            {
+                "page_id": rec["page_id"],
+                "book_id": rec["book_id"],
+                "book_title": rec["book_title"],
+                "title": rec["book_title"],
+                "juz": rec["volume"] if rec["volume"] is not None else 1,
+                "page": rec["page"] if rec["page"] is not None else idx,
+                "citation": rec["citation"],
+                "text": rec["text"],
+            }
+        )
     return pages
 
 
@@ -296,6 +243,7 @@ from pathlib import Path
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 os.environ["HF_HOME"] = cfg["hf_cache_dir"]
 os.environ["CAMELTOOLS_DATA"] = cfg["camel_cache_dir"]
+os.environ["CAMEL_TOOLS_DATA"] = cfg["camel_cache_dir"]
 
 texts = cfg["texts"]
 engine = cfg["engine"]

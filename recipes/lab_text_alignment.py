@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -25,7 +26,10 @@ RECIPE_META = {
 }
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
+DEFAULT_MIN_NGRAM_CONTAINMENT = 0.45
 DEFAULT_MIN_SEMANTIC_SIM = 0.72
+DEFAULT_WINDOW_WORDS = 60
+DEFAULT_WINDOW_STRIDE = 30
 DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
@@ -64,7 +68,7 @@ def build_shingles(normalized_text: str, word_n: int = 3, char_n: int = 5) -> Se
 
     compact = normalized_text.replace(" ", "")
     if len(compact) >= char_n:
-        step = 1 if len(compact) <= 240 else 2
+        step = 1 if len(compact) <= 600 else 2
         for i in range(0, len(compact) - char_n + 1, step):
             shingles.add("c:" + compact[i : i + char_n])
     elif compact:
@@ -99,57 +103,121 @@ def jaccard_similarity(s1: Set[str], s2: Set[str]) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def containment_similarity(s1: Set[str], s2: Set[str]) -> float:
+    """Compute asymmetric n-gram containment |S1 ∩ S2| / max(1, min(|S1|, |S2|))."""
+    if not s1 or not s2:
+        return 0.0
+    inter = len(s1 & s2)
+    denom = max(1, min(len(s1), len(s2)))
+    return inter / denom
+
+
+def _sliding_windows(norm_text: str, window_words: int = DEFAULT_WINDOW_WORDS, stride: int = DEFAULT_WINDOW_STRIDE) -> List[str]:
+    words = norm_text.split()
+    if not words:
+        return []
+    if len(words) <= window_words:
+        return [norm_text]
+    wins: List[str] = []
+    for start in range(0, len(words), max(1, stride)):
+        seg = words[start : start + window_words]
+        if len(seg) < 8 and wins:
+            break
+        wins.append(" ".join(seg))
+        if start + window_words >= len(words):
+            break
+    return wins
+
+
+def compute_best_lexical_overlap(
+    text_a: str,
+    text_b: str,
+    *,
+    window_words: int = DEFAULT_WINDOW_WORDS,
+    stride: int = DEFAULT_WINDOW_STRIDE,
+) -> Tuple[float, float]:
+    """Compute peak (ngram_jaccard, ngram_containment) across full texts and sliding windows."""
+    norm_a = normalize_arabic_lexical(text_a)
+    norm_b = normalize_arabic_lexical(text_b)
+    if not norm_a or not norm_b:
+        return 0.0, 0.0
+    full_a = build_shingles(norm_a)
+    full_b = build_shingles(norm_b)
+    best_jac = jaccard_similarity(full_a, full_b)
+    best_cont = containment_similarity(full_a, full_b)
+
+    wins_a = _sliding_windows(norm_a, window_words=window_words, stride=stride)
+    wins_b = _sliding_windows(norm_b, window_words=window_words, stride=stride)
+    if len(wins_a) > 1 or len(wins_b) > 1:
+        sh_a = [build_shingles(w) for w in wins_a]
+        sh_b = [build_shingles(w) for w in wins_b]
+        for sa in sh_a:
+            for sb in sh_b:
+                j = jaccard_similarity(sa, sb)
+                c = containment_similarity(sa, sb)
+                if j > best_jac:
+                    best_jac = j
+                if c > best_cont:
+                    best_cont = c
+    return round(float(best_jac), 6), round(float(best_cont), 6)
+
+
 def detect_lexical_alignments_lsh(
     passages: List[Dict[str, Any]],
     min_jaccard: float = DEFAULT_MIN_NGRAM_JACCARD,
+    min_containment: float = DEFAULT_MIN_NGRAM_CONTAINMENT,
     cross_book_only: bool = True,
 ) -> Dict[Tuple[int, int], float]:
-    """Stage A: MinHash + LSH banding candidate generation with exact n-gram Jaccard verification."""
+    """Stage A: Sliding-window MinHash + LSH banding with two-level page aggregation & exact verification."""
     n = len(passages)
     if n < 2:
         return {}
 
     a, b = _minhash_params()
-    shingle_sets: List[Set[str]] = []
     buckets: Dict[Tuple[int, Tuple[int, ...]], List[int]] = defaultdict(list)
+    win_owner: List[int] = []
+    win_shingles: List[Set[str]] = []
 
     for idx, p in enumerate(passages):
         norm = normalize_arabic_lexical(p["text"])
-        sh = build_shingles(norm)
-        shingle_sets.append(sh)
-        if not sh:
-            continue
-        sig = compute_minhash_signature(sh, a, b)
-        for band in range(_LSH_BANDS):
-            start = band * _LSH_ROWS
-            band_key = (band, tuple(int(x) for x in sig[start : start + _LSH_ROWS]))
-            buckets[band_key].append(idx)
+        for wtxt in _sliding_windows(norm):
+            sh = build_shingles(wtxt)
+            if not sh:
+                continue
+            w_idx = len(win_owner)
+            win_owner.append(idx)
+            win_shingles.append(sh)
+            sig = compute_minhash_signature(sh, a, b)
+            for band in range(_LSH_BANDS):
+                start = band * _LSH_ROWS
+                band_key = (band, tuple(int(x) for x in sig[start : start + _LSH_ROWS]))
+                buckets[band_key].append(w_idx)
 
-    candidates: Set[Tuple[int, int]] = set()
+    candidate_page_pairs: Set[Tuple[int, int]] = set()
     for members in buckets.values():
         if len(members) < 2:
             continue
-        # Cap huge identical buckets to avoid quadratic explosion on boilerplate
         capped = members[:120]
         for i_pos in range(len(capped)):
-            i = capped[i_pos]
+            pi = win_owner[capped[i_pos]]
             for j_pos in range(i_pos + 1, len(capped)):
-                j = capped[j_pos]
-                pair = (i, j) if i < j else (j, i)
-                candidates.add(pair)
+                pj = win_owner[capped[j_pos]]
+                if pi == pj:
+                    continue
+                pair = (pi, pj) if pi < pj else (pj, pi)
+                candidate_page_pairs.add(pair)
 
-    # For small corpora (<= 200 passages), also verify exact pairs so high-recall tests never miss due to LSH variance
     if n <= 200:
         for i in range(n):
             for j in range(i + 1, n):
-                candidates.add((i, j))
+                candidate_page_pairs.add((i, j))
 
     matches: Dict[Tuple[int, int], float] = {}
-    for i, j in candidates:
+    for i, j in candidate_page_pairs:
         if cross_book_only and passages[i]["book_id"] == passages[j]["book_id"]:
             continue
-        jac = jaccard_similarity(shingle_sets[i], shingle_sets[j])
-        if jac >= min_jaccard:
+        jac, cont = compute_best_lexical_overlap(passages[i]["text"], passages[j]["text"])
+        if jac >= min_jaccard or cont >= min_containment:
             matches[(i, j)] = round(float(jac), 6)
     return matches
 
@@ -201,75 +269,21 @@ def _format_citation(rec: Dict[str, Any], fallback_idx: int) -> str:
 
 
 def load_multibook_corpus(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAGES) -> List[Dict[str, Any]]:
-    """Load multi-book passages from corpus.jsonl, partial_*.jsonl, parquet, or book_*.md across drive_inputs."""
-    if not input_dir.exists():
-        return []
+    """Load multi-book passages via shared runner/corpus_loader.py with strict format precedence."""
+    records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
-
-    jsonl_files = sorted(
-        (p for p in input_dir.rglob("*.jsonl") if p.is_file()),
-        key=lambda p: p.relative_to(input_dir).as_posix(),
-    )
-    for jf in jsonl_files:
-        for idx, line in enumerate(jf.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
-            if len(passages) >= max_passages:
-                return passages
-            raw = line.strip()
-            if not raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-            if len(text) < 10:
-                continue
-            bid = str(rec.get("book_id") or rec.get("doc_id") or jf.stem)
-            btitle = str(rec.get("book_title") or rec.get("title") or bid)
-            passages.append(
-                {
-                    "book_id": bid,
-                    "book_title": btitle,
-                    "juz": rec.get("juz") or rec.get("vol"),
-                    "page": rec.get("page") or rec.get("page_id") or idx,
-                    "citation": _format_citation({**rec, "book_id": bid, "book_title": btitle}, idx),
-                    "text": text[:2000],
-                }
-            )
-
-    if passages:
-        return passages
-
-    md_files = sorted(
-        (
-            p
-            for p in input_dir.rglob("*")
-            if p.is_file()
-            and p.suffix.lower() in (".md", ".markdown", ".txt")
-            and p.name not in ("SUMMARY_FOR_GEMINI.md", "README.md")
-        ),
-        key=lambda p: p.relative_to(input_dir).as_posix(),
-    )
-    for mf in md_files:
-        raw = mf.read_text(encoding="utf-8", errors="ignore").strip()
-        if not raw:
-            continue
-        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 12]
-        for idx, blk in enumerate(blocks, start=1):
-            if len(passages) >= max_passages:
-                return passages
-            passages.append(
-                {
-                    "book_id": mf.stem,
-                    "book_title": mf.stem,
-                    "juz": None,
-                    "page": idx,
-                    "citation": f"[{mf.stem}، #{idx}]",
-                    "text": blk[:2000],
-                }
-            )
+    for idx, rec in enumerate(records, start=1):
+        passages.append(
+            {
+                "page_id": rec["page_id"],
+                "book_id": rec["book_id"],
+                "book_title": rec["book_title"],
+                "juz": rec["volume"],
+                "page": rec["page"] if rec["page"] is not None else idx,
+                "citation": rec["citation"] or f"[{rec['book_title']}، #{idx}]",
+                "text": str(rec["text"])[:2000],
+            }
+        )
     return passages
 
 
@@ -360,6 +374,7 @@ def _write_parquet(records: List[Dict[str, Any]], parquet_path: Path) -> bool:
             "target_citation": "",
             "alignment_type": "none",
             "ngram_jaccard": 0.0,
+            "ngram_containment": 0.0,
             "semantic_sim": 0.0,
             "combined_score": 0.0,
             "source_text": "",
@@ -492,16 +507,21 @@ def run(
     all_pairs = set(lexical_hits.keys()) | set(semantic_hits.keys())
     alignments: List[Dict[str, Any]] = []
     for i, j in all_pairs:
-        jac = lexical_hits.get((i, j), 0.0)
+        p1, p2 = passages[i], passages[j]
+        # Mandatory lexical re-scoring on every Stage 1 & Stage 2 candidate (prevents 0.0 verbatim bug)
+        jac, cont = compute_best_lexical_overlap(p1["text"], p2["text"])
+        if (i, j) in lexical_hits and lexical_hits[(i, j)] > jac:
+            jac = lexical_hits[(i, j)]
         sem = semantic_hits.get((i, j), 0.0)
-        if jac >= min_ngram_jaccard and sem >= min_semantic_sim:
+        is_lexical = jac >= min_ngram_jaccard or cont >= DEFAULT_MIN_NGRAM_CONTAINMENT
+        if is_lexical and sem >= min_semantic_sim:
             kind = "both"
-        elif jac >= min_ngram_jaccard:
+        elif is_lexical:
             kind = "verbatim_lexical"
         else:
             kind = "semantic_paraphrase"
-        combined = round(max(jac, sem) + (0.15 * min(jac, sem)), 6)
-        p1, p2 = passages[i], passages[j]
+        lex_signal = max(jac, cont)
+        combined = round(max(lex_signal, sem) + (0.15 * min(lex_signal, sem)), 6)
         alignments.append(
             {
                 "source_book": p1["book_title"],
@@ -512,6 +532,7 @@ def run(
                 "target_citation": p2["citation"],
                 "alignment_type": kind,
                 "ngram_jaccard": jac,
+                "ngram_containment": cont,
                 "semantic_sim": sem,
                 "combined_score": combined,
                 "source_text": p1["text"],

@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -63,6 +64,69 @@ CLASSICAL_TURATS_LOCATIONS: Tuple[str, ...] = (
     "اليمن",
     "الحجاز",
     "العراق",
+    "بلخ",
+    "بغداد",
+)
+_CANONICAL_LOC_SET = frozenset(CLASSICAL_TURATS_LOCATIONS)
+
+NASAB_LEFT_BLOCKLIST = frozenset(
+    {
+        "حدثنا",
+        "حدثني",
+        "أخبرنا",
+        "أخبرني",
+        "أخبرتني",
+        "أنشدنا",
+        "أنشدني",
+        "قال",
+        "قالت",
+        "قول",
+        "روى",
+        "يروي",
+        "سمعت",
+        "غير",
+        "يا",
+        "لأبي",
+        "يوالي",
+        "فلان",
+        "فلانة",
+        "عن",
+        "من",
+        "إلى",
+        "على",
+        "في",
+        "بن",
+        "ابن",
+    }
+)
+
+_DANGLING_PERSON_TOKENS = frozenset({"أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد", "عبيد", "أم", "بنت", "ذو"})
+
+_THEOPHORIC_SECOND_PARTS = frozenset(
+    {
+        "الله",
+        "الرحمن",
+        "الرحيم",
+        "الملك",
+        "العزيز",
+        "الكريم",
+        "القادر",
+        "الصمد",
+        "الوهاب",
+        "الرزاق",
+        "الحميد",
+        "المجيد",
+        "الفتاح",
+        "الغني",
+        "اللطيف",
+        "الواحد",
+        "الحق",
+        "السلام",
+        "المطلب",
+        "مناف",
+        "شمس",
+        "القيس",
+    }
 )
 
 # Isnad transmission verbs
@@ -88,9 +152,12 @@ _ISNAD_RE = re.compile(
     rf"(?:\s+(?:عن|قال|أنشدني|حدثني|أخبرني)\s+(?P<source>{_AR_NAME_TOKEN}(?:\s+{_AR_NAME_TOKEN}){{0,3}}))?"
 )
 _KUNYAH_NASAB_RE = re.compile(
-    r"\b((?:أبو|أبي|أبا)\s+[\u0621-\u064A]{2,}(?:\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,})?"
+    r"(?:^|(?<=[\s،.؛:؟!\(\)]))("
+    r"(?:عبد|عبيد)\s+[\u0621-\u064A]{2,}(?:\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,})?"
+    r"|(?:أبو|أبي|أبا)\s+[\u0621-\u064A]{2,}(?:\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,})?"
     r"|[\u0621-\u064A]{2,}\s+(?:بن|ابن)\s+[\u0621-\u064A]{2,}"
-    r"|ابن\s+[\u0621-\u064A]{2,})\b"
+    r"|ابن\s+[\u0621-\u064A]{2,}"
+    r")(?=$|[\s،.؛:؟!\(\)])"
 )
 
 _STOP_NAME_WORDS = frozenset(
@@ -132,16 +199,21 @@ def strip_diacritics(text: str) -> str:
     return _HARAKAT_TATWIL_RE.sub("", text or "")
 
 
-def normalize_arabic_entity(name: str, entity_type: str = "PERSON") -> str:
-    """Normalize Arabic kunyah/nasab variants (أبي/أبا -> أبو, بن -> ابن at start) for canonical graph nodes."""
+def normalize_arabic_entity(
+    name: str,
+    entity_type: str = "PERSON",
+    corpus_loc_counts: Optional[Counter[str]] = None,
+) -> str:
+    """Normalize Arabic kunyah/nasab PERSON & corpus-backed LOC entities for canonical graph nodes."""
     s = strip_diacritics(name)
+    s = s.replace("##", "")
     s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
     s = _MULTI_SPACE_RE.sub(" ", s).strip()
     if not s:
         return ""
     tokens = s.split()
     # Trim trailing stop words accidentally captured by regex/NER
-    while tokens and tokens[-1] in _STOP_NAME_WORDS:
+    while tokens and (tokens[-1] in _STOP_NAME_WORDS or tokens[-1] in _DANGLING_PERSON_TOKENS):
         tokens.pop()
     while tokens and tokens[0] in _STOP_NAME_WORDS:
         tokens.pop(0)
@@ -149,17 +221,132 @@ def normalize_arabic_entity(name: str, entity_type: str = "PERSON") -> str:
         return ""
 
     if entity_type == "PERSON":
+        # Strip leading isnad verbs/particles accidentally attached to nasab patterns
+        while tokens and tokens[0] in NASAB_LEFT_BLOCKLIST:
+            tokens.pop(0)
+        if not tokens:
+            return ""
+        # Reject dangling single kunyah/nasab/theophoric tokens (e.g. standalone "أبو", "بن", "عبد")
+        if len(tokens) == 1 and (
+            tokens[0] in _DANGLING_PERSON_TOKENS
+            or tokens[0] in _THEOPHORIC_SECOND_PARTS
+            or tokens[0] in NASAB_LEFT_BLOCKLIST
+            or len(tokens[0]) < 3
+        ):
+            return ""
+        # Reject broken theophoric fragments ("الله بن أحمد", "الملك بن مروان") if not merged with عبد
+        if tokens[0] in _THEOPHORIC_SECOND_PARTS:
+            return ""
         if tokens[0] in ("أبي", "أبا", "ابي", "ابا", "ابو"):
             tokens[0] = "أبو"
         elif tokens[0] == "بن":
+            if len(tokens) < 2:
+                return ""
             tokens[0] = "ابن"
         # Normalize internal 'ابن' -> 'بن' between two names
         for idx in range(1, len(tokens) - 1):
             if tokens[idx] == "ابن":
                 tokens[idx] = "بن"
+        # Trim trailing dangling connector
+        while tokens and tokens[-1] in _DANGLING_PERSON_TOKENS:
+            tokens.pop()
+        if not tokens or (len(tokens) == 1 and tokens[0] in _DANGLING_PERSON_TOKENS):
+            return ""
         if len(tokens) > 4:
             tokens = tokens[:4]
+        return " ".join(tokens)
+
+    if entity_type == "LOC":
+        loc = " ".join(tokens)
+        if len(loc) < 3:
+            return ""
+        # Protect canonical city names starting with ب/ل/و/ف (e.g., بغداد, بخارى, بلخ, فاس)
+        if loc in _CANONICAL_LOC_SET:
+            return loc
+        # Corpus-backed conditional proclitic stripping (بـ/لـ/و/فـ/كـ)
+        if len(tokens) == 1 and len(loc) >= 4:
+            for pref in ("وب", "ول", "وف", "ب", "ل", "و", "ف", "ك"):
+                if loc.startswith(pref) and len(loc) - len(pref) >= 3:
+                    cand = loc[len(pref) :]
+                    if cand in _CANONICAL_LOC_SET or (
+                        corpus_loc_counts is not None and corpus_loc_counts.get(cand, 0) >= 2
+                    ):
+                        return cand
+                    if cand.startswith("ال") and len(cand) >= 5:
+                        cand_no_al = cand[2:]
+                        if cand_no_al in _CANONICAL_LOC_SET or (
+                            corpus_loc_counts is not None and corpus_loc_counts.get(cand_no_al, 0) >= 2
+                        ):
+                            return cand_no_al
+        return loc
+
     return " ".join(tokens)
+
+
+def snap_ner_spans_to_word_boundaries(
+    text: str,
+    raw_ents: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    """Snap subword WordPiece NER spans to Arabic word boundaries and merge adjacent same-type spans.
+
+    Prevents subword fragmentation (e.g. ببغداد -> بب + غداد, بقرطبة -> بقر + طبة,
+    خراسان -> خر + اسان) and repairs split theophoric compounds (عبد + الله بن أحمد).
+    """
+    if not raw_ents:
+        return []
+    is_ar = lambda ch: "\u0621" <= ch <= "\u064a" or ch == "\u0671" or ("\u064b" <= ch <= "\u065f")
+    n = len(text)
+
+    # Sort spans with valid offsets; keep offset-less spans separately
+    positioned: List[Tuple[int, int, str]] = []
+    fallback: List[Dict[str, str]] = []
+    for ent in raw_ents:
+        etype = str(ent.get("type") or "PERSON").upper()
+        start = ent.get("start")
+        end = ent.get("end")
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= n:
+            s, e = start, end
+            while s > 0 and is_ar(text[s - 1]):
+                s -= 1
+            while e < n and is_ar(text[e]):
+                e += 1
+            positioned.append((s, e, etype))
+        else:
+            w = str(ent.get("text") or "").replace("##", "").strip()
+            if w:
+                fallback.append({"text": w, "type": etype})
+
+    positioned.sort(key=lambda t: (t[0], t[1]))
+    merged: List[Tuple[int, int, str]] = []
+    for s, e, etype in positioned:
+        if merged and merged[-1][2] == etype and s <= merged[-1][1] + 1:
+            gap = text[merged[-1][1] : s]
+            if not gap or gap.isspace():
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e), etype)
+                continue
+        merged.append((s, e, etype))
+
+    snapped: List[Dict[str, str]] = []
+    for s, e, etype in merged:
+        span_text = text[s:e].strip()
+        if etype == "PERSON":
+            # Expand left for split theophoric prefix (عبد / عبيد before الله / الملك ...)
+            first_tok = strip_diacritics(span_text).split()[0] if span_text.split() else ""
+            if first_tok in _THEOPHORIC_SECOND_PARTS:
+                left_ctx = text[max(0, s - 12) : s]
+                m_abd = re.search(r"(?:^|\s)(عبد|عبيد)\s*$", strip_diacritics(left_ctx))
+                if m_abd:
+                    span_text = f"{m_abd.group(1)} {span_text}"
+            # Expand right if ending with dangling token (أبو / أبي / بن / عبد)
+            last_tok = strip_diacritics(span_text).split()[-1] if span_text.split() else ""
+            if last_tok in _DANGLING_PERSON_TOKENS:
+                right_ctx = text[e : min(n, e + 30)]
+                m_right = re.match(r"^\s+([\u0621-\u064A\u064B-\u065F]{2,})", right_ctx)
+                if m_right:
+                    span_text = f"{span_text} {m_right.group(1)}"
+        snapped.append({"text": span_text, "type": etype})
+
+    return snapped + fallback
 
 
 def extract_isnad_chains(text: str) -> List[Dict[str, str]]:
@@ -213,68 +400,19 @@ def _format_citation(rec: Dict[str, Any], fallback_idx: int) -> str:
 
 
 def load_corpus_passages(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAGES) -> List[Dict[str, Any]]:
-    if not input_dir.exists():
-        return []
+    """Load corpus passages via shared runner/corpus_loader.py with strict precedence."""
+    records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=8)
     passages: List[Dict[str, Any]] = []
-    jsonl_files = sorted(
-        (p for p in input_dir.rglob("*.jsonl") if p.is_file()),
-        key=lambda p: p.relative_to(input_dir).as_posix(),
-    )
-    for jf in jsonl_files:
-        for idx, line in enumerate(jf.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
-            if len(passages) >= max_passages:
-                return passages
-            raw = line.strip()
-            if not raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-            if not text:
-                continue
-            bid = str(rec.get("book_id") or rec.get("doc_id") or jf.stem)
-            btitle = str(rec.get("book_title") or rec.get("title") or bid)
-            passages.append(
-                {
-                    "book_id": bid,
-                    "book_title": btitle,
-                    "citation": _format_citation({**rec, "book_id": bid, "book_title": btitle}, idx),
-                    "text": text[:2000],
-                }
-            )
-    if passages:
-        return passages
-
-    md_files = sorted(
-        (
-            p
-            for p in input_dir.rglob("*")
-            if p.is_file()
-            and p.suffix.lower() in (".md", ".markdown", ".txt")
-            and p.name not in ("SUMMARY_FOR_GEMINI.md", "README.md")
-        ),
-        key=lambda p: p.relative_to(input_dir).as_posix(),
-    )
-    for mf in md_files:
-        raw = mf.read_text(encoding="utf-8", errors="ignore").strip()
-        if not raw:
-            continue
-        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 8]
-        for idx, blk in enumerate(blocks, start=1):
-            if len(passages) >= max_passages:
-                return passages
-            passages.append(
-                {
-                    "book_id": mf.stem,
-                    "book_title": mf.stem,
-                    "citation": f"[{mf.stem}، #{idx}]",
-                    "text": blk[:2000],
-                }
-            )
+    for rec in records:
+        passages.append(
+            {
+                "page_id": rec["page_id"],
+                "book_id": rec["book_id"],
+                "book_title": rec["book_title"],
+                "citation": rec["citation"] or f"[{rec['book_title']}، #{rec['page'] or 1}]",
+                "text": str(rec["text"])[:2000],
+            }
+        )
     return passages
 
 
@@ -306,9 +444,9 @@ for text in cfg["texts"]:
             grp = str(p.get("entity_group") or p.get("entity") or "").upper()
             word = str(p.get("word") or "").strip()
             if "PER" in grp:
-                ents.append({"text": word, "type": "PERSON"})
+                ents.append({"text": word, "type": "PERSON", "start": p.get("start"), "end": p.get("end")})
             elif "LOC" in grp:
-                ents.append({"text": word, "type": "LOC"})
+                ents.append({"text": word, "type": "LOC", "start": p.get("start"), "end": p.get("end")})
     except Exception:
         pass
     results.append(ents)
@@ -744,8 +882,20 @@ def run(
         if verb:
             edge_weights[key]["verbs"].add(verb)
 
-    total_isnad_chains = 0
+    # Pre-pass: count standalone LOC occurrences across snapped NER + rule-based hits for conditional proclitic stripping
+    corpus_loc_counts: Counter[str] = Counter()
+    snapped_batches: List[List[Dict[str, str]]] = []
     for passage, ner_ents in zip(passages, ner_batches):
+        snapped = snap_ner_spans_to_word_boundaries(passage["text"], ner_ents)
+        snapped_batches.append(snapped)
+        for ent in snapped:
+            if str(ent.get("type") or "").upper() == "LOC":
+                tok = strip_diacritics(str(ent.get("text") or "")).strip()
+                if tok:
+                    corpus_loc_counts[tok] += 1
+
+    total_isnad_chains = 0
+    for passage, ner_ents in zip(passages, snapped_batches):
         text = passage["text"]
         book = passage["book_title"]
         cit = passage["citation"]
@@ -759,7 +909,11 @@ def run(
             etype = str(ent.get("type") or "PERSON").upper()
             if etype == "LOC" and not include_locations:
                 continue
-            canon = normalize_arabic_entity(str(ent.get("text") or ""), etype)
+            canon = normalize_arabic_entity(
+                str(ent.get("text") or ""),
+                etype,
+                corpus_loc_counts=corpus_loc_counts,
+            )
             if not canon or len(canon) < 2:
                 continue
             _register_node(canon, etype, book, cit, excerpt)

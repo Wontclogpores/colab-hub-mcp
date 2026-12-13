@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -144,112 +145,26 @@ def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
 
 
 def load_corpus_passages(input_dir: Path, max_passages: int = 12_000) -> List[Dict[str, Any]]:
-    """Load Arabic corpus passages from JSONL, Parquet, OpenITI mARkdown, TXT, or Markdown."""
-    files = sorted(
-        p
-        for p in input_dir.rglob("*")
-        if p.is_file()
-        and (
-            p.suffix.lower() in CORPUS_EXTS
-            or p.suffix.lower() == ".parquet"
-            or p.name.endswith(".mARkdown")
-            or "mARkdown" in p.name
-        )
-    )
+    """Load Arabic corpus passages via shared runner/corpus_loader.py with strict precedence."""
+    records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
-    for f in files:
-        if len(passages) >= max_passages:
-            break
-        ext = f.suffix.lower()
-        if ext == ".jsonl":
-            for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                if len(passages) >= max_passages:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-                if not text:
-                    continue
-                book_id = str(rec.get("book_id") or f.stem)
-                book_title = str(rec.get("book_title") or rec.get("title") or book_id)
-                region = str(rec.get("region") or rec.get("geo") or rec.get("madhhab") or "unknown").strip() or "unknown"
-                passages.append(
-                    {
-                        "book_id": book_id,
-                        "book_title": book_title,
-                        "source_file": f.name,
-                        "citation": _format_citation(rec, book_title, f"{f.stem}:{idx + 1}"),
-                        "century_h": extract_hijri_century(rec, f.name),
-                        "death_ah": extract_death_ah(rec, f.name),
-                        "region": region,
-                        "text": text[:3000],
-                    }
-                )
-        elif ext == ".parquet":
-            rows: List[Dict[str, Any]] = []
-            try:
-                import polars as pl  # type: ignore[import-not-found]
-
-                df = pl.read_parquet(f)
-                rows = df.head(max_passages - len(passages)).to_dicts()
-            except Exception:
-                try:
-                    import pyarrow.parquet as pq  # type: ignore[import-not-found]
-
-                    rows = pq.read_table(f).to_pylist()[: max_passages - len(passages)]
-                except Exception:
-                    rows = []
-            for idx, rec in enumerate(rows):
-                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-                if not text:
-                    continue
-                book_id = str(rec.get("book_id") or f.stem)
-                book_title = str(rec.get("book_title") or rec.get("title") or book_id)
-                region = str(rec.get("region") or rec.get("geo") or "unknown").strip() or "unknown"
-                passages.append(
-                    {
-                        "book_id": book_id,
-                        "book_title": book_title,
-                        "source_file": f.name,
-                        "citation": _format_citation(rec, book_title, f"{f.stem}:{idx + 1}"),
-                        "century_h": extract_hijri_century(rec, f.name),
-                        "death_ah": extract_death_ah(rec, f.name),
-                        "region": region,
-                        "text": text[:3000],
-                    }
-                )
-        else:
-            raw = f.read_text(encoding="utf-8", errors="ignore")
-            fm, body = _parse_yaml_frontmatter(raw)
-            book_title = fm.get("title") or fm.get("book_title") or f.stem
-            region = fm.get("region") or fm.get("geo") or "unknown"
-            meta_rec: Dict[str, Any] = {}
-            for k in ("century_h", "death_ah", "year_h"):
-                if fm.get(k) and fm[k].isdigit():
-                    meta_rec[k] = int(fm[k])
-            cent = extract_hijri_century(meta_rec, f.name)
-            death_ah = extract_death_ah(meta_rec, f.name)
-            blocks = [b.strip() for b in re.split(r"\n\s*\n+", body) if len(b.strip()) >= 10]
-            for idx, blk in enumerate(blocks):
-                if len(passages) >= max_passages:
-                    break
-                passages.append(
-                    {
-                        "book_id": f.stem,
-                        "book_title": book_title,
-                        "source_file": f.name,
-                        "citation": _format_citation({}, book_title, f"ص {idx + 1}"),
-                        "century_h": cent,
-                        "death_ah": death_ah,
-                        "region": region,
-                        "text": blk[:3000],
-                    }
-                )
+    for rec in records:
+        cent = rec["century_h"]
+        passages.append(
+            {
+                "page_id": rec["page_id"],
+                "book_id": rec["book_id"],
+                "book_title": rec["book_title"],
+                "source_file": rec["source_file"],
+                "page": rec["page"],
+                "volume": rec["volume"],
+                "citation": rec["citation"] or f"[{rec['book_title']}، ص {rec['page'] or 1}]",
+                "century_h": cent,
+                "death_ah": (cent * 100) if isinstance(cent, int) and cent > 0 else None,
+                "region": "unknown",
+                "text": str(rec["text"])[:3000],
+            }
+        )
     return passages
 
 
@@ -273,7 +188,7 @@ def find_term_occurrences(
     cleaned_terms = [t.strip() for t in target_terms if isinstance(t, str) and t.strip()]
     term_norms = {t: normalize_arabic_root_key(t) for t in cleaned_terms}
     term_regexes = {t: build_root_regex(t) for t in cleaned_terms}
-    occ_by_term: Dict[str, List[Dict[str, Any]]] = {t: [] for t in cleaned_terms}
+    raw_by_term_group: Dict[str, Dict[str, List[Dict[str, Any]]]] = {t: defaultdict(list) for t in cleaned_terms}
 
     global_seq = 0
     for p in passages:
@@ -295,8 +210,6 @@ def find_term_occurrences(
                     analyzed_root = None
 
             for term in cleaned_terms:
-                if len(occ_by_term[term]) >= max_occurrences_per_term:
-                    continue
                 t_norm = term_norms[term]
                 matched = False
                 if analyzed_root and analyzed_root == t_norm:
@@ -309,13 +222,21 @@ def find_term_occurrences(
                 win_start = max(0, m.start() - 160)
                 win_end = min(len(text), m.end() + 160)
                 window_text = text[win_start:win_end]
-                occ_by_term[term].append(
+                kwic_start = max(0, m.start() - 100)
+                kwic_end = min(len(text), m.end() + 100)
+                kwic_snippet = (
+                    text[kwic_start : m.start()]
+                    + f"**{raw_tok}**"
+                    + text[m.end() : kwic_end]
+                ).strip()
+                raw_by_term_group[term][group_key].append(
                     {
                         "term": term,
                         "matched_token": raw_tok,
                         "char_start_in_window": m.start() - win_start,
                         "char_end_in_window": m.end() - win_start,
                         "context_window": window_text,
+                        "kwic_snippet": kwic_snippet,
                         "group_key": group_key,
                         "book_id": p.get("book_id", ""),
                         "book_title": p.get("book_title", ""),
@@ -327,6 +248,29 @@ def find_term_occurrences(
                     }
                 )
                 global_seq += 1
+
+    # Stratified round-robin sampling across group_keys so later books are never starved
+    occ_by_term: Dict[str, List[Dict[str, Any]]] = {}
+    for term in cleaned_terms:
+        g_map = raw_by_term_group[term]
+        g_keys = sorted(g_map.keys())
+        selected: List[Dict[str, Any]] = []
+        if g_keys:
+            cursors = {gk: 0 for gk in g_keys}
+            while len(selected) < max_occurrences_per_term:
+                progressed = False
+                for gk in g_keys:
+                    if len(selected) >= max_occurrences_per_term:
+                        break
+                    cur = cursors[gk]
+                    if cur < len(g_map[gk]):
+                        selected.append(g_map[gk][cur])
+                        cursors[gk] = cur + 1
+                        progressed = True
+                if not progressed:
+                    break
+        selected.sort(key=lambda r: int(r.get("seq_index", 0)))
+        occ_by_term[term] = selected
 
     return occ_by_term
 
@@ -412,6 +356,47 @@ def _kmeans_fallback(coords: np.ndarray, k: int, max_iter: int = 25) -> np.ndarr
     return labels
 
 
+def _merge_similar_sense_clusters(
+    embeddings: np.ndarray,
+    labels: np.ndarray,
+    cos_threshold: float = 0.85,
+) -> np.ndarray:
+    """Agglomeratively merge sense clusters whose embedding centroids have cosine similarity >= cos_threshold."""
+    out = np.asarray(labels, dtype=np.int32).copy()
+    embs = np.asarray(embeddings, dtype=np.float64)
+    if out.size == 0 or embs.shape[0] != out.size:
+        return out
+
+    while True:
+        cids = sorted({int(c) for c in out if int(c) >= 0})
+        if len(cids) <= 1:
+            break
+        centroids: Dict[int, np.ndarray] = {}
+        for cid in cids:
+            vec = embs[out == cid].mean(axis=0)
+            norm = float(np.linalg.norm(vec))
+            centroids[cid] = vec / norm if norm > 1e-12 else vec
+
+        best_pair: Optional[Tuple[float, int, int]] = None
+        for i in range(len(cids)):
+            for j in range(i + 1, len(cids)):
+                sim = float(np.dot(centroids[cids[i]], centroids[cids[j]]))
+                if sim >= cos_threshold and (best_pair is None or sim > best_pair[0]):
+                    best_pair = (sim, cids[i], cids[j])
+        if best_pair is None:
+            break
+        _, keep_cid, drop_cid = best_pair
+        out[out == drop_cid] = keep_cid
+
+    # Relabel non-negative cluster IDs contiguously 0..K-1
+    final_cids = sorted({int(c) for c in out if int(c) >= 0})
+    remap = {old: new for new, old in enumerate(final_cids)}
+    for idx in range(out.size):
+        if out[idx] >= 0:
+            out[idx] = remap[int(out[idx])]
+    return out
+
+
 def reduce_and_cluster_senses(
     embeddings: np.ndarray,
     min_cluster_size: int = DEFAULT_MIN_CLUSTER_SIZE,
@@ -434,8 +419,11 @@ def reduce_and_cluster_senses(
             "fallback_reason": "empty",
         }
 
-    eff_min = max(2, int(min_cluster_size))
-    if n < max(4, eff_min):
+    adaptive_min = max(2, int(min_cluster_size), int(0.03 * n))
+    if n >= 300:
+        adaptive_min = max(adaptive_min, 12)
+    eff_min = adaptive_min
+    if n < max(4, int(min_cluster_size)):
         coords = _pca_2d(embs)
         labels = np.zeros(n, dtype=np.int32)
         return coords, labels, {
@@ -475,7 +463,12 @@ def reduce_and_cluster_senses(
         try:
             import hdbscan  # type: ignore[import-not-found]
 
-            clusterer = hdbscan.HDBSCAN(min_cluster_size=eff_min, metric="euclidean")
+            clusterer = hdbscan.HDBSCAN(
+                min_cluster_size=eff_min,
+                metric="euclidean",
+                cluster_selection_method="eom",
+                cluster_selection_epsilon=0.15,
+            )
             raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
             if np.any(raw_labels >= 0):
                 labels = raw_labels
@@ -486,7 +479,11 @@ def reduce_and_cluster_senses(
             try:
                 from sklearn.cluster import HDBSCAN as SkHDBSCAN  # type: ignore[import-not-found]
 
-                clusterer = SkHDBSCAN(min_cluster_size=eff_min)
+                clusterer = SkHDBSCAN(
+                    min_cluster_size=eff_min,
+                    cluster_selection_method="eom",
+                    cluster_selection_epsilon=0.15,
+                )
                 raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
                 if np.any(raw_labels >= 0):
                     labels = raw_labels
@@ -505,6 +502,8 @@ def reduce_and_cluster_senses(
             k = max(2, min(5, n // eff_min))
             labels = _kmeans_fallback(coords, k=k)
             clusterer_used = "kmeans_fallback"
+
+    labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.85)
 
     return coords, labels, {
         "reducer": reducer_used,
@@ -645,6 +644,18 @@ def compute_term_drift_and_awwal_istimal(
         )
         eo = occurrences[earliest_idx]
         top_tokens = [tok for tok, _ in Counter(occurrences[i]["matched_token"] for i in idxs).most_common(5)]
+        kwic_ctx = eo.get("kwic_snippet")
+        if not kwic_ctx:
+            cw = str(eo.get("context_window") or "")
+            s0 = int(eo.get("char_start_in_window") or 0)
+            e0 = int(eo.get("char_end_in_window") or s0)
+            tok = str(eo.get("matched_token") or "")
+            if tok and 0 <= s0 < e0 <= len(cw):
+                lo = max(0, s0 - 100)
+                hi = min(len(cw), e0 + 100)
+                kwic_ctx = cw[lo:s0] + f"**{cw[s0:e0]}**" + cw[e0:hi]
+            else:
+                kwic_ctx = cw[:240]
         awwal_istimal.append(
             {
                 "sense_id": sid,
@@ -655,7 +666,7 @@ def compute_term_drift_and_awwal_istimal(
                 "first_century_h": eo.get("century_h"),
                 "first_death_ah": eo.get("death_ah"),
                 "first_citation": eo["citation"],
-                "first_context": eo["context_window"][:240],
+                "first_context": kwic_ctx[:260],
             }
         )
 

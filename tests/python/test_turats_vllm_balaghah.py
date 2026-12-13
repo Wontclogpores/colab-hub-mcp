@@ -91,7 +91,7 @@ class TestIsolatedVllmVenvAndWorker(unittest.TestCase):
         self.assertEqual(l4["tier"], "l4_24gb")
         self.assertEqual(l4["model_id"], "Qwen/Qwen2.5-14B-Instruct-AWQ")
         self.assertEqual(l4["quantization"], "awq_marlin")
-        self.assertEqual(l4["dtype"], "bfloat16")
+        self.assertEqual(l4["dtype"], "half")
 
         a100_40 = vllm_batch_worker.select_vllm_model_profile(40.0)
         self.assertEqual(a100_40["tier"], "a100_40gb")
@@ -459,11 +459,13 @@ class TestMejaFBalaghahRhetoric(unittest.TestCase):
             class _FakeMajazPopen:
                 def __init__(self, cmd, **kwargs):
                     cfg = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
+                    in_pages = json.loads(Path(cfg["pages_path"]).read_text(encoding="utf-8"))
+                    first_pid = in_pages[0]["page_id"] if in_pages else "jahiz_01"
                     out_jsonl = Path(cfg["output_jsonl"])
                     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
                     recs = [
                         {
-                            "page_id": "jahiz_01",
+                            "page_id": first_pid,
                             "parsed": {
                                 "has_majaz": True,
                                 "items": [

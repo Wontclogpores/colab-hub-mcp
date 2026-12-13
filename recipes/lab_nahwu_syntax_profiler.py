@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -35,12 +36,15 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[\.\!\؟\?\؛\n])\s+")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 # Classical Arabic grammatical particle lexicons (normalized)
-_SYART_PARTICLES = frozenset({
-    "ان", "اذا", "لو", "لولا", "لوما", "مهما", "متي", "اينما", "حيثما", "كيفما", "ايان", "اما",
+_SYART_PARTICLES_UNAMBIGUOUS = frozenset({
+    "اذا", "لو", "لولا", "لوما", "مهما", "متي", "اينما", "حيثما", "كيفما", "ايان", "اما",
 })
+_SYART_PARTICLES = _SYART_PARTICLES_UNAMBIGUOUS | frozenset({"ان"})
 _SYART_CONTEXT_PRONOUNS = frozenset({"من", "ما"})
 _ISTITHNA_PARTICLES = frozenset({"الا", "غير", "سوي", "سوى", "خلا", "عدا", "حاشا"})
 _HAL_MARKERS = frozenset({"و", "قد", "وقد", "بينما", "اذ", "اذما"})
+_OPENING_PARTICLE_UPOS = frozenset({"CCONJ", "SCONJ", "PART", "INTJ"})
+_OPENING_PARTICLE_TOKENS = frozenset({"و", "ف", "ثم", "قد", "وقد", "فقد", "لقد", "بل", "لكن", "ولكن", "اما", "واما", "فاما", "انما", "الا", "لا", "ما", "لم", "لن"})
 
 
 def normalize_arabic_token(text: str) -> str:
@@ -145,35 +149,26 @@ def load_corpus_sentences(
     input_dir: Path,
     max_sentences_per_book: int = DEFAULT_MAX_SENTENCES_PER_BOOK,
 ) -> List[Dict[str, Any]]:
-    """Load corpus sentences grouped with book/author/century metadata and [ج / ص] citations."""
-    files = sorted(
-        p
-        for p in input_dir.rglob("*")
-        if p.is_file()
-        and (
-            p.suffix.lower() in CORPUS_EXTS
-            or p.suffix.lower() == ".parquet"
-            or p.name.endswith(".mARkdown")
-            or "mARkdown" in p.name
-        )
-    )
+    """Load corpus sentences via shared runner/corpus_loader.py with strict format precedence."""
+    records = load_corpus_records(input_dir, min_chars=6)
     sentences: List[Dict[str, Any]] = []
     per_book_count: Counter[str] = Counter()
 
-    def _add_passage(rec: Dict[str, Any], text: str, fname: str, stem: str, idx: int) -> None:
-        book_id = str(rec.get("book_id") or stem)
-        book_title = str(rec.get("book_title") or rec.get("title") or book_id)
+    for rec in records:
+        book_id = str(rec["book_id"])
         if per_book_count[book_id] >= max_sentences_per_book:
-            return
-        author = str(rec.get("author") or rec.get("author_name") or "unknown_author").strip() or "unknown_author"
-        cent = extract_hijri_century(rec, fname)
-        citation = _format_citation(rec, book_title, f"{stem}:{idx + 1}")
-        for s_text in split_arabic_sentences(text):
+            continue
+        book_title = str(rec["book_title"])
+        author = str(rec["author"] or "unknown_author")
+        cent = rec["century_h"]
+        citation = str(rec["citation"] or f"[{book_title}، #{rec['page'] or 1}]")
+        for s_text in split_arabic_sentences(str(rec["text"])):
             if per_book_count[book_id] >= max_sentences_per_book:
                 break
             per_book_count[book_id] += 1
             sentences.append(
                 {
+                    "page_id": rec["page_id"],
                     "book_id": book_id,
                     "book_title": book_title,
                     "author": author,
@@ -182,53 +177,6 @@ def load_corpus_sentences(
                     "text": s_text,
                 }
             )
-
-    for f in files:
-        ext = f.suffix.lower()
-        if ext == ".jsonl":
-            for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-                if text:
-                    _add_passage(rec, text, f.name, f.stem, idx)
-        elif ext == ".parquet":
-            rows: List[Dict[str, Any]] = []
-            try:
-                import polars as pl  # type: ignore[import-not-found]
-
-                rows = pl.read_parquet(f).to_dicts()
-            except Exception:
-                try:
-                    import pyarrow.parquet as pq  # type: ignore[import-not-found]
-
-                    rows = pq.read_table(f).to_pylist()
-                except Exception:
-                    rows = []
-            for idx, rec in enumerate(rows):
-                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-                if text:
-                    _add_passage(rec, text, f.name, f.stem, idx)
-        else:
-            raw = f.read_text(encoding="utf-8", errors="ignore")
-            fm, body = _parse_yaml_frontmatter(raw)
-            meta_rec: Dict[str, Any] = {
-                "book_id": f.stem,
-                "book_title": fm.get("title") or fm.get("book_title") or f.stem,
-                "author": fm.get("author") or "unknown_author",
-            }
-            for k in ("century_h", "death_ah", "year_h"):
-                if fm.get(k) and fm[k].isdigit():
-                    meta_rec[k] = int(fm[k])
-            blocks = [b.strip() for b in re.split(r"\n\s*\n+", body) if len(b.strip()) >= 6]
-            for idx, blk in enumerate(blocks):
-                _add_passage(meta_rec, blk, f.name, f.stem, idx)
-
     return sentences
 
 
@@ -282,11 +230,23 @@ def classify_jumlah_type(words: Sequence[Dict[str, Any]]) -> str:
     if root_upos in ("NOUN", "PROPN", "PRON", "ADJ", "NUM", "ADP", "ADV"):
         return "ismiyyah"
 
-    # Fallback on first content token
-    first_upos = str(content[0].get("upos") or "").upper()
+    # Skip opening particles/conjunctions (و، ف، قد، وقد، ثم، إن، بل...) before inspecting substantive POS
+    substantive = [
+        w
+        for w in content
+        if str(w.get("upos") or "").upper() not in _OPENING_PARTICLE_UPOS
+        and normalize_arabic_token(str(w.get("text") or "")) not in _OPENING_PARTICLE_TOKENS
+    ]
+    first_tok = substantive[0] if substantive else content[0]
+    first_upos = str(first_tok.get("upos") or "").upper()
     if first_upos in ("VERB", "AUX"):
         return "filiyyah"
-    if first_upos in ("NOUN", "PROPN", "PRON", "ADJ", "NUM"):
+    if first_upos in ("NOUN", "PROPN", "PRON", "ADJ", "NUM", "ADP", "ADV"):
+        return "ismiyyah"
+    # Final fallback: check if any VERB exists as primary predicate
+    if any(str(w.get("upos") or "").upper() in ("VERB", "AUX") for w in substantive):
+        return "filiyyah"
+    if any(str(w.get("upos") or "").upper() in ("NOUN", "PROPN", "ADJ") for w in substantive):
         return "ismiyyah"
     return "other"
 
@@ -349,22 +309,41 @@ def detect_constructions(
 
     hits: List[Dict[str, Any]] = []
 
-    # 1. Syart (Conditional clauses)
+    # 1. Syart (Conditional clauses) — hamza-preserving check for إِنْ vs أَنْ masdariyyah
+    has_syart_clause = False
     if "syart" in enabled_set:
         syart_hit = None
         for w in words:
+            raw_no_harakat = _HARAKAT_TATWIL_RE.sub("", str(w.get("text") or "")).strip()
             norm = normalize_arabic_token(str(w.get("lemma") or w.get("text") or ""))
             dep = _base_deprel(str(w.get("deprel") or ""))
             head = by_id.get(int(w.get("head") or 0))
             head_dep = _base_deprel(str(head.get("deprel") or "")) if head else ""
-            if norm in _SYART_PARTICLES and (dep in ("mark", "advmod", "cc", "dep") or head_dep == "advcl"):
+            # Reject complement clauses (ccomp / xcomp) — e.g. "فلا يلبث أن ينزل"
+            if head_dep in ("ccomp", "xcomp"):
+                continue
+            # Reject explicit أَنْ masdariyyah (alif with upper hamza)
+            if raw_no_harakat in ("أن", "بأن", "لأن", "كأن", "فأن", "وأن"):
+                continue
+            if norm == "ان":
+                # Require hamza-below إن (or bare ان) with strict conditional structure (mark + advcl)
+                if raw_no_harakat in ("إن", "وإن", "فإن", "لئن", "ان") and dep == "mark" and head_dep == "advcl":
+                    syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": str(w.get("text") or "")}
+                    break
+            elif norm in _SYART_PARTICLES_UNAMBIGUOUS and dep in ("mark", "advmod", "cc", "dep") and head_dep in ("advcl", "root", "conj", ""):
                 syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": str(w.get("text") or "")}
                 break
-            if norm in _SYART_CONTEXT_PRONOUNS and head_dep == "advcl" and dep in ("nsubj", "obj", "mark"):
+            elif norm in _SYART_CONTEXT_PRONOUNS and head_dep == "advcl" and dep in ("nsubj", "obj", "mark"):
                 syart_hit = {"type": "syart", "subtype": "ism_syart", "trigger": str(w.get("text") or "")}
                 break
         if syart_hit:
+            has_syart_clause = True
             hits.append(syart_hit)
+    else:
+        has_syart_clause = any(
+            normalize_arabic_token(str(w.get("text") or "")) in _SYART_PARTICLES_UNAMBIGUOUS
+            for w in words
+        )
 
     # 2. Hal (Circumstantial clause / accusative participle)
     if "hal" in enabled_set:
@@ -374,25 +353,47 @@ def detect_constructions(
             upos = str(w.get("upos") or "").upper()
             wid = int(w.get("id") or 0)
             head = by_id.get(int(w.get("head") or 0))
+            w_text_clean = _HARAKAT_TATWIL_RE.sub("", str(w.get("text") or "")).strip()
             if dep == "advcl" and head and wid > int(head.get("id") or 0):
-                # Check for waw al-hal or circumstantial participle/imperfect verb without syart marker
+                # Reject sequential فـ-clauses (e.g. فنغني) and syart clauses
+                if w_text_clean.startswith("ف") and len(w_text_clean) >= 4:
+                    continue
                 c_norms = {normalize_arabic_token(str(c.get("text") or "")) for c in children_of.get(wid, [])}
-                if not (c_norms & _SYART_PARTICLES):
-                    subtype = "waw_al_hal" if (c_norms & _HAL_MARKERS) else "hal_clause"
-                    hal_hit = {"type": "hal", "subtype": subtype, "trigger": str(w.get("text") or "")}
+                if c_norms & _SYART_PARTICLES:
+                    continue
+                if c_norms & _HAL_MARKERS:
+                    hal_hit = {"type": "hal", "subtype": "waw_al_hal", "trigger": str(w.get("text") or "")}
                     break
-            if dep == "xcomp" and upos in ("ADJ", "NOUN", "VERB") and head and str(head.get("upos") or "").upper() == "VERB":
+                # Without explicit waw al-hal, require imperfect verb (ي/ت/ن/أ prefix) or participial ADJ
+                feats = str(w.get("feats") or "")
+                is_imperfect = (
+                    "Aspect=Imp" in feats
+                    or (upos == "VERB" and len(w_text_clean) >= 4 and w_text_clean[0] in ("ي", "ت", "ن", "أ"))
+                )
+                if upos == "ADJ" or is_imperfect:
+                    hal_hit = {"type": "hal", "subtype": "hal_clause", "trigger": str(w.get("text") or "")}
+                    break
+            if dep == "xcomp" and upos in ("ADJ", "NOUN") and head and str(head.get("upos") or "").upper() == "VERB":
                 hal_hit = {"type": "hal", "subtype": "hal_mufrad", "trigger": str(w.get("text") or "")}
                 break
         if hal_hit:
             hits.append(hal_hit)
 
-    # 3. Istithna (Exception constructions)
+    # 3. Istithna (Exception constructions) — exclude short negation idhafah like "غير مزوّد"
     if "istithna" in enabled_set:
+        content_len = sum(1 for tok in words if str(tok.get("upos") or "").upper() not in ("PUNCT", "SYM"))
         for w in words:
             norm = normalize_arabic_token(str(w.get("text") or ""))
             lemma_norm = normalize_arabic_token(str(w.get("lemma") or ""))
+            wid = int(w.get("id") or 0)
             if norm in _ISTITHNA_PARTICLES or lemma_norm in _ISTITHNA_PARTICLES:
+                if norm in ("غير", "سوي", "سوى") or lemma_norm in ("غير", "سوي", "سوى"):
+                    # Exclude short negation idhafah without mustatsna minhu (e.g. "غير مزوّد")
+                    if wid <= 2 or content_len <= 4:
+                        continue
+                    head = by_id.get(int(w.get("head") or 0))
+                    if head and _base_deprel(str(w.get("deprel") or "")) in ("amod", "nmod"):
+                        continue
                 hits.append(
                     {
                         "type": "istithna",
@@ -403,7 +404,7 @@ def detect_constructions(
                 break
 
     # 4. Taqdim wa Ta'khir (Fronting: obj/obl before verb, or khabar before mubtada)
-    if "taqdim" in enabled_set:
+    if "taqdim" in enabled_set and not has_syart_clause:
         for w in words:
             dep = _base_deprel(str(w.get("deprel") or ""))
             wid = int(w.get("id") or 0)
@@ -422,14 +423,20 @@ def detect_constructions(
                 )
                 break
             if dep == "obl" and head_upos == "VERB" and wid < hid:
-                hits.append(
-                    {
-                        "type": "taqdim",
-                        "subtype": "obl_before_verb",
-                        "trigger": f"{w.get('text', '')} -> {head.get('text', '')}",
-                    }
+                # Require explicit prepositional `case` child on obl (jar wa majrur muqaddam)
+                has_case_child = any(
+                    _base_deprel(str(c.get("deprel") or "")) == "case"
+                    for c in children_of.get(wid, [])
                 )
-                break
+                if has_case_child:
+                    hits.append(
+                        {
+                            "type": "taqdim",
+                            "subtype": "obl_before_verb",
+                            "trigger": f"{w.get('text', '')} -> {head.get('text', '')}",
+                        }
+                    )
+                    break
             # Khabar muqaddam: nominal/prepositional root precedes its nsubj (mubtada mu'akhkhar)
             if (
                 dep == "nsubj"
@@ -461,7 +468,8 @@ def profile_parsed_sentences(
         grouped[resolve_group_key(ps, group_by)].append(ps)
 
     profile_rows: List[Dict[str, Any]] = []
-    constructions_out: List[Dict[str, Any]] = []
+    # Stratified per-group buckets so constructions.jsonl is evenly balanced across all books/groups
+    constructions_by_type_group: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     construction_type_counts: Counter[str] = Counter()
     global_jumlah: Counter[str] = Counter()
     global_mdds: List[float] = []
@@ -511,21 +519,19 @@ def profile_parsed_sentences(
             for h in hits:
                 ctype = h["type"]
                 c_counts[ctype] += 1
-                if construction_type_counts[ctype] < max_examples_per_construction:
-                    construction_type_counts[ctype] += 1
-                    constructions_out.append(
-                        {
-                            "construction_type": ctype,
-                            "subtype": h.get("subtype", ""),
-                            "trigger": h.get("trigger", ""),
-                            "group_key": g_key,
-                            "book_title": item.get("book_title", ""),
-                            "author": item.get("author", ""),
-                            "century_h": item.get("century_h"),
-                            "citation": item.get("citation", ""),
-                            "sentence": item.get("text", ""),
-                        }
-                    )
+                constructions_by_type_group[ctype][g_key].append(
+                    {
+                        "construction_type": ctype,
+                        "subtype": h.get("subtype", ""),
+                        "trigger": h.get("trigger", ""),
+                        "group_key": g_key,
+                        "book_title": item.get("book_title", ""),
+                        "author": item.get("author", ""),
+                        "century_h": item.get("century_h"),
+                        "citation": item.get("citation", ""),
+                        "sentence": item.get("text", ""),
+                    }
+                )
 
         n_sent = max(1, sum(j_counts.values()))
         n_classified = j_counts["filiyyah"] + j_counts["ismiyyah"]
@@ -553,6 +559,28 @@ def profile_parsed_sentences(
             row[f"ud_{rel}_count"] = ud_counts[rel]
             row[f"ud_{rel}_ratio"] = round(ud_counts[rel] / denom_tok, 4)
         profile_rows.append(row)
+
+    # Round-robin stratified selection across group_keys up to max_examples_per_construction per type
+    constructions_out: List[Dict[str, Any]] = []
+    for ctype in sorted(constructions_by_type_group.keys()):
+        g_buckets = constructions_by_type_group[ctype]
+        g_keys = sorted(g_buckets.keys(), key=_sort_key)
+        cursors = {gk: 0 for gk in g_keys}
+        taken = 0
+        while taken < max_examples_per_construction:
+            progressed = False
+            for gk in g_keys:
+                if taken >= max_examples_per_construction:
+                    break
+                cur = cursors[gk]
+                if cur < len(g_buckets[gk]):
+                    constructions_out.append(g_buckets[gk][cur])
+                    cursors[gk] = cur + 1
+                    taken += 1
+                    progressed = True
+            if not progressed:
+                break
+        construction_type_counts[ctype] = taken
 
     total_classified = global_jumlah["filiyyah"] + global_jumlah["ismiyyah"]
     summary = {

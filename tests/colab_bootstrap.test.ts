@@ -340,6 +340,7 @@ describe("Base64 detached bootstrap generator", () => {
     });
 
     expect(py).toContain("_dl('runner/reporting.py', '/tmp/colab_hub/runner/reporting.py')");
+    expect(py).toContain("_dl('runner/corpus_loader.py', '/tmp/colab_hub/runner/corpus_loader.py')");
     expect(py).toContain(
       "_dl('recipes/constraints/data_crunch.txt', '/tmp/colab_hub/recipes/constraints/data_crunch.txt', optional=True)"
     );

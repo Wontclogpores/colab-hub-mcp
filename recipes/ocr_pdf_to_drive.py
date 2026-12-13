@@ -37,11 +37,11 @@ def _select_vram_profile():
         if torch.cuda.is_available():
             total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
             if total_gb <= 16.5:
-                return 4, 2, 8
-            return 8, 4, 16
+                return 4, 8, 8
+            return 8, 16, 16
     except Exception:
         pass
-    return 4, 2, 8
+    return 4, 8, 8
 
 
 PDF_BATCH_SIZE, DEFAULT_DET_BATCH, DEFAULT_REC_BATCH = _select_vram_profile()
@@ -154,6 +154,14 @@ def load_surya():
     return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
 
 
+def _arabic_char_ratio(txt: str) -> float:
+    non_ws = sum(1 for c in (txt or "") if not c.isspace())
+    if non_ws == 0:
+        return 0.0
+    ar = sum(1 for c in (txt or "") if "\u0600" <= c <= "\u06ff")
+    return round(ar / float(non_ws), 4)
+
+
 def run_surya_pages(ocr_ctx, images, target_langs, start_page: int = 1):
     if ocr_ctx[0] == "v2":
         det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
@@ -172,17 +180,28 @@ def run_surya_pages(ocr_ctx, images, target_langs, start_page: int = 1):
     for offset, pred in enumerate(preds):
         page_idx = start_page + offset
         lines = [ln.text for ln in getattr(pred, "text_lines", []) if getattr(ln, "text", "").strip()]
-        results.append({"page": page_idx, "text": "\n".join(lines).strip(), "lines": lines})
+        joined = "\n".join(lines).strip()
+        results.append(
+            {
+                "page": page_idx,
+                "text": joined,
+                "lines": lines,
+                "arabic_char_ratio": _arabic_char_ratio(joined),
+            }
+        )
     return results
 
 
 def run_surya_pages_with_oom_fallback(ocr_ctx, path: Path, images, target_langs, start_page: int = 1):
-    try:
-        return run_surya_pages(ocr_ctx, images, target_langs, start_page=start_page)
-    except Exception as exc:
-        if not _is_cuda_oom(exc):
-            raise
-        _clear_cuda_cache()
+    for det_bs in (None, 4, 2):
+        if det_bs is not None:
+            os.environ["DETECTOR_BATCH_SIZE"] = str(det_bs)
+        try:
+            return run_surya_pages(ocr_ctx, images, target_langs, start_page=start_page)
+        except Exception as exc:
+            if not _is_cuda_oom(exc):
+                raise
+            _clear_cuda_cache()
 
     results = []
     for offset, img in enumerate(images):
@@ -248,6 +267,7 @@ def _build_ocr_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> Dict
     # surya-ocr >=0.14,<0.18 downloads Datalab checkpoints into MODEL_CACHE_DIR
     env["MODEL_CACHE_DIR"] = str(cache_hf_dir / "surya_models")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    env.setdefault("DETECTOR_BATCH_SIZE", "8")
     if hf_token:
         env["HF_TOKEN"] = hf_token
     ld_path = build_cuda_ld_library_path(py_bin, env)

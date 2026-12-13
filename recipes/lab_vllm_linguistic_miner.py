@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, write_summary_markdown
 from uv_env import (
     ensure_vllm_venv,
@@ -303,137 +304,81 @@ def _extract_century(rec: Dict[str, Any], filename: str) -> Optional[int]:
     return None
 
 
-def load_corpus_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> List[Dict[str, Any]]:
-    """Load pages/passages from JSONL, Parquet, Markdown, or plain-text Turats files."""
-    files = sorted(
-        p for p in input_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in CORPUS_EXTS
-    )
-    pages: List[Dict[str, Any]] = []
-    limit = max(1, int(max_pages))
+def _split_long_page_text(text: str, max_chars: int = 2400) -> List[str]:
+    """Split overly long Arabic pages (>2400 chars) on paragraph/sentence boundaries."""
+    if len(text) <= max_chars:
+        return [text]
+    chunks: List[str] = []
+    remaining = text
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        cut = -1
+        floor = int(max_chars * 0.65)
+        for sep in ("\n\n", "\n", "۔", ".", "؟", "!", "؛", "،", " "):
+            pos = window.rfind(sep)
+            if pos >= floor:
+                cut = pos + len(sep)
+                break
+        if cut <= 0:
+            cut = max_chars
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks or [text[:max_chars]]
 
-    for fp in files:
+
+def load_corpus_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> List[Dict[str, Any]]:
+    """Load pages via shared corpus_loader with globally unique composite page_ids."""
+    limit = max(1, int(max_pages))
+    records = load_corpus_records(input_dir, max_pages=limit, min_chars=10)
+    pages: List[Dict[str, Any]] = []
+    for rec in records:
+        sub_texts = _split_long_page_text(str(rec.get("text") or ""), max_chars=2400)
+        if len(sub_texts) == 1:
+            pages.append(rec)
+        else:
+            base_pid = str(rec["page_id"])
+            for sub_idx, sub_txt in enumerate(sub_texts):
+                suffix = chr(ord("a") + sub_idx) if sub_idx < 26 else f"p{sub_idx + 1}"
+                sub_rec = dict(rec)
+                sub_rec["page_id"] = f"{base_pid}#{suffix}"
+                sub_rec["text"] = sub_txt
+                pages.append(sub_rec)
+                if len(pages) >= limit:
+                    break
         if len(pages) >= limit:
             break
-        suffix = fp.suffix.lower()
-        rel_name = str(fp.relative_to(input_dir))
-        default_book = fp.stem
+    return pages[:limit]
 
-        if suffix == ".jsonl":
-            with fp.open("r", encoding="utf-8", errors="replace") as fh:
-                for line_idx, line in enumerate(fh, start=1):
-                    if len(pages) >= limit:
-                        break
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        rec = json.loads(s)
-                    except Exception:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    text = str(rec.get("text") or rec.get("content") or rec.get("body") or "").strip()
-                    if len(text) < 10:
-                        continue
-                    book_title = str(rec.get("book_title") or rec.get("title") or rec.get("book") or default_book)
-                    author = str(rec.get("author") or rec.get("author_name") or "")
-                    chapter = str(rec.get("chapter") or rec.get("bab") or rec.get("section") or "")
-                    pid = str(rec.get("page_id") or rec.get("id") or f"{fp.stem}_p{line_idx:05d}")
-                    pages.append(
-                        {
-                            "page_id": pid,
-                            "book_title": book_title,
-                            "author": author,
-                            "century_h": _extract_century(rec, fp.name),
-                            "chapter": chapter,
-                            "citation": _format_citation(rec, book_title, pid),
-                            "source_file": rel_name,
-                            "text": text[:6000],
-                        }
-                    )
-        elif suffix == ".parquet":
-            try:
-                import pyarrow.parquet as pq  # type: ignore[import-not-found]
 
-                tbl = pq.read_table(fp)
-                for row_idx, rec in enumerate(tbl.to_pylist(), start=1):
-                    if len(pages) >= limit:
-                        break
-                    text = str(rec.get("text") or rec.get("content") or rec.get("body") or "").strip()
-                    if len(text) < 10:
-                        continue
-                    book_title = str(rec.get("book_title") or rec.get("title") or default_book)
-                    author = str(rec.get("author") or "")
-                    chapter = str(rec.get("chapter") or rec.get("bab") or "")
-                    pid = str(rec.get("page_id") or rec.get("id") or f"{fp.stem}_r{row_idx:05d}")
-                    pages.append(
-                        {
-                            "page_id": pid,
-                            "book_title": book_title,
-                            "author": author,
-                            "century_h": _extract_century(rec, fp.name),
-                            "chapter": chapter,
-                            "citation": _format_citation(rec, book_title, pid),
-                            "source_file": rel_name,
-                            "text": text[:6000],
-                        }
-                    )
-            except Exception:
-                continue
-        else:
-            raw = fp.read_text(encoding="utf-8", errors="replace")
-            meta, body = _parse_yaml_frontmatter(raw)
-            book_title = meta.get("title") or meta.get("book_title") or default_book
-            author = meta.get("author") or ""
-            century = _extract_century(meta, fp.name)
-            # Split into page-sized chunks (~1800 chars) on paragraph boundaries
-            paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", body) if p.strip()]
-            buf: List[str] = []
-            buf_len = 0
-            chunk_idx = 0
-            current_chapter = ""
-            for para in paragraphs:
-                if para.startswith("#"):
-                    current_chapter = para.lstrip("#").strip()[:120]
-                if buf and buf_len + len(para) > 1800:
-                    chunk_idx += 1
-                    pid = f"{fp.stem}_c{chunk_idx:04d}"
-                    pages.append(
-                        {
-                            "page_id": pid,
-                            "book_title": book_title,
-                            "author": author,
-                            "century_h": century,
-                            "chapter": current_chapter,
-                            "citation": f"[{book_title}، قطعة {chunk_idx}]",
-                            "source_file": rel_name,
-                            "text": "\n".join(buf)[:6000],
-                        }
-                    )
-                    if len(pages) >= limit:
-                        break
-                    buf = []
-                    buf_len = 0
-                buf.append(para)
-                buf_len += len(para)
-            if buf and len(pages) < limit:
-                chunk_idx += 1
-                pid = f"{fp.stem}_c{chunk_idx:04d}"
-                pages.append(
-                    {
-                        "page_id": pid,
-                        "book_title": book_title,
-                        "author": author,
-                        "century_h": century,
-                        "chapter": current_chapter,
-                        "citation": f"[{book_title}، قطعة {chunk_idx}]",
-                        "source_file": rel_name,
-                        "text": "\n".join(buf)[:6000],
-                    }
-                )
-
-    return pages
+def _hydrate_checkpoint_from_drive(
+    ctx: Any,
+    output_jsonl: Path,
+    ckpt_name: str,
+) -> bool:
+    """Download existing checkpoint JSONL from Drive checkpoints/outputs folder when resuming."""
+    if output_jsonl.exists() and output_jsonl.stat().st_size > 0:
+        return True
+    drive_io = getattr(ctx, "drive_io", None)
+    if drive_io is None or not hasattr(drive_io, "list_files") or not hasattr(drive_io, "download_file"):
+        return False
+    folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
+    for key in ("checkpoints", "outputs", "job_output"):
+        parent_id = folder_ids.get(key)
+        if not parent_id:
+            continue
+        try:
+            matches = drive_io.list_files(parent_id, name_equals=ckpt_name, page_size=5)
+            if matches:
+                file_id = str(matches[0]["id"])
+                drive_io.download_file(file_id, output_jsonl)
+                return output_jsonl.exists() and output_jsonl.stat().st_size > 0
+        except Exception:
+            continue
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +531,7 @@ def aggregate_extractions(
                     valid_pages += 1
                 else:
                     invalid_pages += 1
+                    continue
 
                 items = parsed.get("items") if isinstance(parsed, dict) and isinstance(parsed.get("items"), list) else None
                 if items is not None:
@@ -734,6 +680,11 @@ def run(ctx: Any) -> None:
     )
 
     output_jsonl = ctx.output_dir / "extractions.jsonl"
+    _hydrate_checkpoint_from_drive(
+        ctx,
+        output_jsonl,
+        f"{getattr(ctx, 'job_id', 'job')}_extractions_ckpt.jsonl",
+    )
     pages_path = ctx.output_dir / "_miner_pages_input.json"
     pages_path.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
 

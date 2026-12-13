@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from corpus_loader import load_corpus_records
 from reporting import (
     render_report_pdf,
     save_preview_chart,
@@ -82,7 +83,18 @@ _ARABIC_STOPWORDS = frozenset(
     }
 )
 
-_NEGATION_PARTICLES = frozenset({"لا", "ما", "لم", "لن", "ليس", "ليست", "غير", "بلا", "دون"})
+_NEGATION_PARTICLES = frozenset({"لا", "لم", "لن", "ليس", "ليست", "غير", "بلا", "دون"})
+_CLAUSE_INITIAL_PARTICLES = frozenset({"و", "ف", "ثم", "بل", "لكن", "ولكن"})
+_HIGH_HOMOGRAPH_ANTONYM_PAIRS = frozenset(
+    {
+        frozenset({"ذكر", "انثي"}),
+        frozenset({"قديم", "حديث"}),
+    }
+)
+_POETRY_LINE_RE = re.compile(r"(?:\.{3,}|\*{3,}|\t{2,}|={3,}|//\s*من\s+)")
+_SAJ_INFLECTIONAL_1CHAR = frozenset({"ا", "ي", "و", "ه", "ت", "ن", "م", "ك"})
+_SAJ_PRONOMINAL_2CHAR = frozenset({"ها", "هم", "هن", "كم", "نا", "تم", "تن", "ون", "ين"})
+_MUDHARAAH_PREFIXES = frozenset({"ي", "ت", "ن", "ا"})
 
 # Classical Arabic antonym pairs grouped by semantic axis (normalized orthographic stems)
 # Format: (axis_name, positive_pole_stems, negative_pole_stems)
@@ -96,7 +108,7 @@ CLASSICAL_ANTONYM_AXES: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...]
     ("rich_poor", ("غني", "اغنياء", "ثراء", "يسار", "كثرة", "كثير", "كثيرا", "زيادة", "ربح", "نفع"), ("فقر", "فقير", "فقراء", "فاقة", "قلة", "قليل", "قليلا", "نقص", "خسارة", "ضر")),
     ("high_low", ("سماء", "علو", "عالي", "اعلي", "رفعة", "صعود", "عز", "عزة", "كبير", "عظيم"), ("ارض", "سفل", "سافل", "اسفل", "ضعة", "هبوط", "ذل", "ذلة", "صغير", "حقير")),
     ("open_hidden", ("ظاهر", "علان", "علانية", "جهر", "بادي", "مكشوف", "شهادة"), ("باطن", "سر", "اسرار", "خفي", "خفاء", "مكتوم", "غيب")),
-    ("near_far", ("قريب", "قرب", "دنو", "وصل", "وصال", "اجتماع", "جمع", "اقبال", "دخول"), ("بعيد", "بعد", "ناي", "فصل", "هجر", "فراق", "تفريق", "ادبار", "خروج")),
+    ("near_far", ("قريب", "قرب", "دنو", "وصل", "وصال", "اجتماع", "جمع", "اقبال", "دخول"), ("بعيد", "ابعد", "تباعد", "تبتعد", "ناي", "فصل", "هجر", "فراق", "تفريق", "ادبار", "خروج")),
     ("start_end", ("اول", "بداية", "مبدا", "قديم", "تقديم", "سابق"), ("اخر", "نهاية", "ختام", "حديث", "تاخير", "لاحق")),
     ("awake_sleep", ("يقظة", "ايقاظ", "يقظان", "سهر", "قيام", "حركة"), ("نوم", "رقود", "راقد", "نائم", "سبات", "قعود", "سكون")),
     ("give_withhold", ("اعطي", "عطاء", "كرم", "جود", "انفاق", "سخاء", "احل", "يحل", "حلال"), ("منع", "بخل", "امساك", "شح", "حرم", "يحرم", "حرام")),
@@ -214,9 +226,23 @@ def extract_fashilah_rhyme(word: str) -> str:
     return w[-2:] if len(w) >= 2 else w
 
 
+def _filter_prose_lines_for_saj(text: str) -> str:
+    """Exclude poetry verse lines (hemistich separators like `...`, `***`, `\t\t`) before prose Saj' analysis."""
+    prose_lines: List[str] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if _POETRY_LINE_RE.search(s):
+            continue
+        prose_lines.append(s)
+    return "\n".join(prose_lines)
+
+
 def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
     """Detect Saj' (rhymed prose fawashil) density and extract rhyming clause chains."""
-    raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text or "") if c.strip()]
+    prose_text = _filter_prose_lines_for_saj(text)
+    raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(prose_text) if c.strip()]
     clauses: List[Tuple[str, str, str]] = []  # (clause_text, last_word_norm, rhyme_key)
     for cl in raw_clauses:
         words = tokenize_arabic_words(cl)
@@ -239,10 +265,24 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
     while i < total_clauses:
         j = i + 1
         rhyme_i = clauses[i][2]
+        word_i = clauses[i][1]
         while j < total_clauses:
             rhyme_j = clauses[j][2]
-            # Match either 2-char rhyme (mad+rawiyy) or same final rawiyy when >= 2 chars
-            if rhyme_j == rhyme_i or (len(rhyme_i) >= 2 and len(rhyme_j) >= 2 and rhyme_i[-1] == rhyme_j[-1] and rhyme_i[-1] not in ("ا", "ي", "و", "ه")):
+            word_j = clauses[j][1]
+            # Exact 2-char rhyme match (exclude pure pronominal suffix pairs like عليهم/منهم)
+            exact_2 = rhyme_j == rhyme_i and not (
+                rhyme_i in _SAJ_PRONOMINAL_2CHAR and word_i.endswith(rhyme_i) and word_j.endswith(rhyme_j)
+            )
+            # 1-consonant final rawiyy fallback: forbid weak letters & common inflectional/pronominal suffixes
+            single_1 = (
+                len(rhyme_i) >= 2
+                and len(rhyme_j) >= 2
+                and rhyme_i[-1] == rhyme_j[-1]
+                and rhyme_i[-1] not in _SAJ_INFLECTIONAL_1CHAR
+                and rhyme_i not in _SAJ_PRONOMINAL_2CHAR
+                and rhyme_j not in _SAJ_PRONOMINAL_2CHAR
+            )
+            if exact_2 or single_1:
                 j += 1
             else:
                 break
@@ -281,15 +321,20 @@ def _strip_article_only(w: str) -> str:
     return w
 
 
+_RAW_ARABIC_WORD_RE = re.compile(r"[\u0621-\u064A\u0671\u064B-\u065F\u0670]+")
+
+
 def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
     """Detect Jinas Tamm (homograph/paronomasia), Jinas Naqis (consonantal edit distance), and Jinas Qalb (anagram)."""
     sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text or "") if s.strip()]
     tamm_hits: List[Dict[str, Any]] = []
     naqis_hits: List[Dict[str, Any]] = []
+    lexical_repetition_count = 0
     seen_pairs: set[Tuple[str, str, str]] = set()
 
     for sent in sentences:
-        words = tokenize_arabic_words(sent)
+        raw_words = [m.group(0) for m in _RAW_ARABIC_WORD_RE.finditer(sent)]
+        words = [normalize_arabic(rw) for rw in raw_words]
         if len(words) < 2:
             continue
         for idx, w1 in enumerate(words):
@@ -298,6 +343,7 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
             s1 = _strip_article_only(w1)
             if len(s1) < 3 or s1 in _ARABIC_STOPWORDS:
                 continue
+            raw_w1 = raw_words[idx]
 
             end_j = min(len(words), idx + window_size + 1)
             for jdx in range(idx + 1, end_j):
@@ -307,23 +353,29 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
                 s2 = _strip_article_only(w2)
                 if len(s2) < 3 or s2 in _ARABIC_STOPWORDS:
                     continue
+                raw_w2 = raw_words[jdx]
 
                 pair_key = (min(s1, s2), max(s1, s2), sent[:40])
                 if pair_key in seen_pairs:
                     continue
 
-                # 1. Jinas Tamm: identical consonantal skeleton (allowing definite article Al- difference,
-                # e.g., الساعة / ساعة, or repeated homonym in different syntactic slot)
-                if s1 == s2 and (w1 != w2 or jdx - idx >= 2):
-                    # Avoid trivial immediate reduplication ("قال قال")
-                    if jdx - idx == 1 and w1 == w2:
+                # 1. Jinas Tamm: require morphological/article contrast (w1 != w2, e.g. الساعة / ساعة)
+                # OR explicit harakat contrast (e.g. البِرّ / البُرّ). Plain identical repetition is tracked separately.
+                if s1 == s2:
+                    has_harakat_contrast = (
+                        bool(_HARAKAT_TATWIL_RE.search(raw_w1))
+                        and bool(_HARAKAT_TATWIL_RE.search(raw_w2))
+                        and raw_w1 != raw_w2
+                    )
+                    if w1 == w2 and not has_harakat_contrast:
+                        lexical_repetition_count += 1
                         continue
                     seen_pairs.add(pair_key)
                     tamm_hits.append(
                         {
                             "subtype": "jinas_tamm",
-                            "word_a": w1,
-                            "word_b": w2,
+                            "word_a": raw_w1 if has_harakat_contrast else w1,
+                            "word_b": raw_w2 if has_harakat_contrast else w2,
                             "edit_distance": 0,
                             "context": sent[:180],
                         }
@@ -344,11 +396,20 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
                     )
                     continue
 
-                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 (len >= 3) or <= 2 (len >= 5),
-                # excluding trivial inflectional prefix/suffix only (e.g. كتاب / كتابه, علم / وعلم)
+                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 (len >= 3),
+                # excluding trivial inflectional prefix/suffix and mudhara'ah conjugations (يقول / تقول)
                 if abs(len(s1) - len(s2)) <= 1:
                     dist = _levenshtein_distance(s1, s2)
                     if dist == 1 and min(len(s1), len(s2)) >= 3:
+                        # Exclude same-root mudhara'ah prefix alternation (ي/ت/ن/ا + identical stem)
+                        if (
+                            len(s1) == len(s2)
+                            and len(s1) >= 4
+                            and s1[1:] == s2[1:]
+                            and s1[0] in _MUDHARAAH_PREFIXES
+                            and s2[0] in _MUDHARAAH_PREFIXES
+                        ):
+                            continue
                         # Exclude single-letter conjunction prefix only (e.g., علم / وعلم)
                         if (s1[1:] == s2 and s1[0] in ("و", "ف", "ب", "ل", "ك")) or (
                             s2[1:] == s1 and s2[0] in ("و", "ف", "ب", "ل", "ك")
@@ -374,6 +435,7 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
         "jinas_tamm_count": len(tamm_hits),
         "jinas_naqis_count": len(naqis_hits),
         "jinas_total": len(tamm_hits) + len(naqis_hits),
+        "lexical_repetition_count": lexical_repetition_count,
         "tamm_examples": tamm_hits,
         "naqis_examples": naqis_hits,
     }
@@ -400,7 +462,7 @@ def _match_antonym_axis(word: str) -> Optional[Tuple[str, int, str]]:
     return None
 
 
-def detect_tibaq_and_muqabalah(text: str) -> Dict[str, Any]:
+def detect_tibaq_and_muqabalah(text: str, max_window_words: int = 24) -> Dict[str, Any]:
     """Detect Tibaq Ijab (antonym pairs), Tibaq Salb (negation contrast), and Muqabalah (2+ paired contrasts)."""
     sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text or "") if s.strip()]
     tibaq_hits: List[Dict[str, Any]] = []
@@ -412,7 +474,7 @@ def detect_tibaq_and_muqabalah(text: str) -> Dict[str, Any]:
         if len(words) < 2:
             continue
 
-        # 1. Tibaq Ijab via classical antonym lexicon & semantic axis poles
+        # 1. Tibaq Ijab via classical antonym lexicon within local window (<= max_window_words)
         pos_by_axis: Dict[str, List[Tuple[int, str, str]]] = defaultdict(list)
         neg_by_axis: Dict[str, List[Tuple[int, str, str]]] = defaultdict(list)
         for idx, w in enumerate(words):
@@ -425,10 +487,23 @@ def detect_tibaq_and_muqabalah(text: str) -> Dict[str, Any]:
             else:
                 neg_by_axis[ax].append((idx, w, stem))
 
-        sent_pairs: List[Dict[str, Any]] = []
+        sent_pairs: List[Tuple[int, int, Dict[str, Any]]] = []
         for ax in set(pos_by_axis.keys()) & set(neg_by_axis.keys()):
-            p_item = pos_by_axis[ax][0]
-            n_item = neg_by_axis[ax][0]
+            best_pair: Optional[Tuple[int, Tuple[int, str, str], Tuple[int, str, str]]] = None
+            for p_item in pos_by_axis[ax]:
+                for n_item in neg_by_axis[ax]:
+                    dist = abs(p_item[0] - n_item[0])
+                    max_allowed = (
+                        8
+                        if frozenset({p_item[2], n_item[2]}) in _HIGH_HOMOGRAPH_ANTONYM_PAIRS
+                        else max_window_words
+                    )
+                    if dist <= max_allowed:
+                        if best_pair is None or dist < best_pair[0]:
+                            best_pair = (dist, p_item, n_item)
+            if best_pair is None:
+                continue
+            _dist, p_item, n_item = best_pair
             axis_activation[ax] += 1
             pair_info = {
                 "subtype": "tibaq_ijab",
@@ -437,45 +512,60 @@ def detect_tibaq_and_muqabalah(text: str) -> Dict[str, Any]:
                 "word_b": n_item[1],
                 "context": sent[:180],
             }
-            sent_pairs.append(pair_info)
+            sent_pairs.append((min(p_item[0], n_item[0]), max(p_item[0], n_item[0]), pair_info))
             tibaq_hits.append(pair_info)
 
-        # 2. Tibaq Salb: same lexical stem appears both affirmed and negated in same sentence
-        affirmed: Dict[str, str] = {}
-        negated: Dict[str, str] = {}
+        # 2. Tibaq Salb: same lexical stem appears both affirmed and negated within local window.
+        # Exclude ambiguous mawshulah `ما` ("قال ما قال"); only allow `ما` at clause start.
+        affirmed: Dict[str, Tuple[int, str]] = {}
+        negated: Dict[str, Tuple[int, str]] = {}
         for idx, w in enumerate(words):
-            if w in _NEGATION_PARTICLES:
+            if w in _NEGATION_PARTICLES or w == "ما":
                 continue
             stem = strip_light_affixes(w)
             if len(stem) < 3 or stem in _ARABIC_STOPWORDS:
                 continue
             prev_w = words[idx - 1] if idx > 0 else ""
-            if prev_w in _NEGATION_PARTICLES:
-                negated.setdefault(stem, f"{prev_w} {w}")
+            is_neg = prev_w in _NEGATION_PARTICLES
+            if not is_neg and prev_w == "ما":
+                prev2 = words[idx - 2] if idx > 1 else ""
+                # Only treat `ما` as negation if clause-initial (not `verb ما verb` mawshulah)
+                if idx == 1 or prev2 in _CLAUSE_INITIAL_PARTICLES:
+                    is_neg = True
+            if is_neg:
+                negated.setdefault(stem, (idx, f"{prev_w} {w}"))
             else:
-                affirmed.setdefault(stem, w)
+                affirmed.setdefault(stem, (idx, w))
 
         for stem in set(affirmed.keys()) & set(negated.keys()):
+            a_idx, a_w = affirmed[stem]
+            n_idx, n_w = negated[stem]
+            if abs(a_idx - n_idx) > max_window_words:
+                continue
             pair_info = {
                 "subtype": "tibaq_salb",
                 "axis": "polarity_negation",
-                "word_a": affirmed[stem],
-                "word_b": negated[stem],
+                "word_a": a_w,
+                "word_b": n_w,
                 "context": sent[:180],
             }
-            sent_pairs.append(pair_info)
+            sent_pairs.append((min(a_idx, n_idx), max(a_idx, n_idx), pair_info))
             tibaq_hits.append(pair_info)
 
-        # 3. Muqabalah: 2 or more distinct antonym/contrast pairs in the same sentence
+        # 3. Muqabalah: 2 or more distinct antonym/contrast pairs within the same local window
         if len(sent_pairs) >= 2:
-            muqabalah_hits.append(
-                {
-                    "subtype": "muqabalah",
-                    "pair_count": len(sent_pairs),
-                    "pairs": [(p["word_a"], p["word_b"]) for p in sent_pairs],
-                    "context": sent[:220],
-                }
-            )
+            sent_pairs.sort(key=lambda t: t[0])
+            lo_span = sent_pairs[0][0]
+            hi_span = max(t[1] for t in sent_pairs)
+            if hi_span - lo_span <= max_window_words:
+                muqabalah_hits.append(
+                    {
+                        "subtype": "muqabalah",
+                        "pair_count": len(sent_pairs),
+                        "pairs": [(t[2]["word_a"], t[2]["word_b"]) for t in sent_pairs],
+                        "context": sent[:220],
+                    }
+                )
 
     return {
         "tibaq_count": len(tibaq_hits),
@@ -607,6 +697,26 @@ def _run_majaz_vllm_stage(
     worker_script = resolve_worker_script_path("vllm_batch_worker.py")
 
     majaz_jsonl = ctx.output_dir / "_majaz_raw.jsonl"
+    majaz_ckpt_name = f"{getattr(ctx, 'job_id', 'job')}_majaz_ckpt.jsonl"
+    drive_io = getattr(ctx, "drive_io", None)
+    if (
+        not (majaz_jsonl.exists() and majaz_jsonl.stat().st_size > 0)
+        and drive_io is not None
+        and hasattr(drive_io, "list_files")
+        and hasattr(drive_io, "download_file")
+    ):
+        folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
+        for fkey in ("checkpoints", "outputs", "job_output"):
+            pid_folder = folder_ids.get(fkey)
+            if not pid_folder:
+                continue
+            try:
+                matches = drive_io.list_files(pid_folder, name_equals=majaz_ckpt_name, page_size=5)
+                if matches:
+                    drive_io.download_file(str(matches[0]["id"]), majaz_jsonl)
+                    break
+            except Exception:
+                continue
     pages_path = ctx.output_dir / "_balaghah_pages_input.json"
     pages_path.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
 
@@ -671,6 +781,19 @@ def _run_majaz_vllm_stage(
                             )
                         except Exception:
                             pass
+                    if drive_io is not None and majaz_jsonl.exists() and hasattr(drive_io, "upload_file_resumable"):
+                        folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
+                        parent_id = folder_ids.get("checkpoints") or folder_ids.get("outputs")
+                        if parent_id:
+                            try:
+                                drive_io.upload_file_resumable(
+                                    majaz_jsonl,
+                                    parent_id=parent_id,
+                                    name=majaz_ckpt_name,
+                                    mime_type="application/x-ndjson",
+                                )
+                            except Exception:
+                                pass
             elif line:
                 stderr_lines.append(line)
                 if len(stderr_lines) > 80:
@@ -695,6 +818,8 @@ def _run_majaz_vllm_stage(
                 try:
                     rec = json.loads(s)
                 except Exception:
+                    continue
+                if rec.get("schema_error") is not None:
                     continue
                 pid = str(rec.get("page_id") or "")
                 parsed = rec.get("parsed")
@@ -757,105 +882,16 @@ def _format_citation(rec: Dict[str, Any], book_title: str, fallback_id: str) -> 
 
 
 def load_balaghah_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> List[Dict[str, Any]]:
-    files = sorted(
-        p for p in input_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in CORPUS_EXTS
-    )
-    pages: List[Dict[str, Any]] = []
+    """Load pages via shared corpus_loader with globally unique composite page_ids."""
     limit = max(1, int(max_pages))
-
-    for fp in files:
-        if len(pages) >= limit:
-            break
-        suffix = fp.suffix.lower()
-        default_book = fp.stem
-        if suffix == ".jsonl":
-            with fp.open("r", encoding="utf-8", errors="replace") as fh:
-                for line_idx, line in enumerate(fh, start=1):
-                    if len(pages) >= limit:
-                        break
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        rec = json.loads(s)
-                    except Exception:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    text = str(rec.get("text") or rec.get("content") or rec.get("body") or "").strip()
-                    if len(text) < 10:
-                        continue
-                    book_title = str(rec.get("book_title") or rec.get("title") or rec.get("book") or default_book)
-                    chapter = str(rec.get("chapter") or rec.get("bab") or rec.get("section") or f"{book_title} #{(line_idx - 1) // 10 + 1}")
-                    pid = str(rec.get("page_id") or rec.get("id") or f"{fp.stem}_p{line_idx:05d}")
-                    pages.append(
-                        {
-                            "page_id": pid,
-                            "book_title": book_title,
-                            "author": str(rec.get("author") or rec.get("author_name") or ""),
-                            "century_h": _extract_century(rec, fp.name),
-                            "chapter": chapter,
-                            "citation": _format_citation(rec, book_title, pid),
-                            "text": text[:6000],
-                        }
-                    )
-        elif suffix == ".parquet":
-            try:
-                import pyarrow.parquet as pq  # type: ignore[import-not-found]
-
-                for row_idx, rec in enumerate(pq.read_table(fp).to_pylist(), start=1):
-                    if len(pages) >= limit:
-                        break
-                    text = str(rec.get("text") or rec.get("content") or rec.get("body") or "").strip()
-                    if len(text) < 10:
-                        continue
-                    book_title = str(rec.get("book_title") or rec.get("title") or default_book)
-                    chapter = str(rec.get("chapter") or rec.get("bab") or f"{book_title} #{(row_idx - 1) // 10 + 1}")
-                    pid = str(rec.get("page_id") or rec.get("id") or f"{fp.stem}_r{row_idx:05d}")
-                    pages.append(
-                        {
-                            "page_id": pid,
-                            "book_title": book_title,
-                            "author": str(rec.get("author") or ""),
-                            "century_h": _extract_century(rec, fp.name),
-                            "chapter": chapter,
-                            "citation": _format_citation(rec, book_title, pid),
-                            "text": text[:6000],
-                        }
-                    )
-            except Exception:
-                continue
-        else:
-            raw = fp.read_text(encoding="utf-8", errors="replace")
-            meta, body = _parse_yaml_frontmatter(raw)
-            book_title = meta.get("title") or meta.get("book_title") or default_book
-            author = meta.get("author") or ""
-            century = _extract_century(meta, fp.name)
-            paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", body) if p.strip()]
-            current_chapter = book_title
-            chunk_idx = 0
-            for para in paragraphs:
-                if len(pages) >= limit:
-                    break
-                if para.startswith("#"):
-                    current_chapter = para.lstrip("#").strip()[:100]
-                    continue
-                if len(para) < 10:
-                    continue
-                chunk_idx += 1
-                pid = f"{fp.stem}_c{chunk_idx:04d}"
-                pages.append(
-                    {
-                        "page_id": pid,
-                        "book_title": book_title,
-                        "author": author,
-                        "century_h": century,
-                        "chapter": current_chapter,
-                        "citation": f"[{book_title}، {current_chapter} #{chunk_idx}]",
-                        "text": para[:6000],
-                    }
-                )
+    records = load_corpus_records(input_dir, max_pages=limit, min_chars=10)
+    pages: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(records, start=1):
+        out = dict(rec)
+        if not out.get("chapter"):
+            out["chapter"] = f"{out.get('book_title') or 'unknown'} #{(idx - 1) // 10 + 1}"
+        out["text"] = str(out.get("text") or "")[:2400]
+        pages.append(out)
     return pages
 
 
@@ -950,6 +986,7 @@ def _write_rhetoric_parquet(rows: List[Dict[str, Any]], out_path: Path) -> bool:
             "istiarah_count": 0,
             "tasybih_count": 0,
             "kinayah_count": 0,
+            "majaz_mursal_count": 0,
             "majaz_total": 0,
             "majaz_per_100w": 0.0,
             "masnu_score": 0.0,
@@ -1144,6 +1181,7 @@ def run(ctx: Any) -> None:
                 "istiarah_count": majaz_counts["istiarah"],
                 "tasybih_count": majaz_counts["tasybih"],
                 "kinayah_count": majaz_counts["kinayah"],
+                "majaz_mursal_count": majaz_counts["majaz_mursal"],
                 "majaz_total": majaz_total,
                 "majaz_per_100w": majaz_per_100w,
                 "masnu_score": style["masnu_score"],

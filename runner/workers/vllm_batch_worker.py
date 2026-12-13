@@ -132,9 +132,12 @@ def select_vllm_model_profile(
 
     model_id = req or default_model
     quantization = infer_quantization_from_model_id(model_id)
-    if tier == "t4_16gb" and quantization == "awq_marlin":
-        # Turing (sm_75) lacks Marlin kernels; fall back to standard awq kernel
+    if tier in ("t4_16gb", "low_vram") and quantization == "awq_marlin":
+        # Turing (sm_75) and low-VRAM environments lack Marlin kernels; fall back to standard awq
         quantization = "awq"
+    if quantization in ("awq", "awq_marlin", "gptq", "gptq_marlin"):
+        # AWQ/GPTQ weights are FP16; awq_marlin rejects bfloat16 on several vLLM versions
+        dtype = "half"
 
     return {
         "tier": tier,
@@ -147,6 +150,86 @@ def select_vllm_model_profile(
         "max_num_seqs": max_num_seqs,
         "enforce_eager": tier in ("t4_16gb", "low_vram"),
     }
+
+
+def _count_prompt_tokens(text: str, tokenizer: Any = None) -> int:
+    """Count token length using tokenizer.encode() when available, else conservative Arabic heuristic."""
+    if not text:
+        return 0
+    if tokenizer is not None and hasattr(tokenizer, "encode"):
+        try:
+            return len(tokenizer.encode(text))
+        except Exception:
+            pass
+    # Conservative Classical Arabic estimate (~1.35 chars/token on Qwen2.5 BPE)
+    return max(1, int(len(text) / 1.35) + 1)
+
+
+def _trim_at_boundary(text: str, max_chars: int) -> str:
+    """Trim `text` to at most `max_chars` cleanly at a sentence or whitespace boundary."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars]
+    # Prefer sentence boundary in the last 25% of clipped window
+    floor = int(max_chars * 0.75)
+    for sep in ("\n", "۔", ".", "؟", "!", "؛", "،"):
+        pos = clipped.rfind(sep)
+        if pos >= floor:
+            return clipped[: pos + 1].rstrip()
+    ws = clipped.rfind(" ")
+    if ws >= floor:
+        return clipped[:ws].rstrip()
+    return clipped.rstrip()
+
+
+def truncate_text_for_prompt_budget(
+    system_prompt: str,
+    user_prompt_template: str,
+    page: Dict[str, Any],
+    *,
+    max_model_len: int,
+    max_tokens: int,
+    tokenizer: Any = None,
+    safety_margin: int = 64,
+) -> Tuple[str, str, bool]:
+    """Build chat prompt guaranteed to fit within `max_model_len - max_tokens - safety_margin`.
+
+    Returns `(chat_prompt, fitted_text, was_truncated)`.
+    """
+    budget = max(128, int(max_model_len) - int(max_tokens) - int(safety_margin))
+    raw_text = str(page.get("text") or "")
+
+    def _render(txt: str) -> str:
+        user_msg = user_prompt_template.format(
+            text=txt,
+            book_title=str(page.get("book_title") or ""),
+            author=str(page.get("author") or ""),
+            citation=str(page.get("citation") or ""),
+            page_id=str(page.get("page_id") or ""),
+        )
+        return build_chat_prompt(system_prompt, user_msg, tokenizer=tokenizer)
+
+    prompt = _render(raw_text)
+    if _count_prompt_tokens(prompt, tokenizer=tokenizer) <= budget:
+        return prompt, raw_text, False
+
+    # Binary search on character length so final prompt stays strictly <= budget
+    lo, hi = 0, len(raw_text)
+    best_text = ""
+    best_prompt = _render("")
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate_text = _trim_at_boundary(raw_text, mid)
+        candidate_prompt = _render(candidate_text)
+        if _count_prompt_tokens(candidate_prompt, tokenizer=tokenizer) <= budget:
+            best_text = candidate_text
+            best_prompt = candidate_prompt
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_prompt, best_text, True
 
 
 def build_chat_prompt(
@@ -390,14 +473,15 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     for chunk_idx, chunk in enumerate(chunks, start=1):
         prompts = []
         for page in chunk:
-            user_msg = user_prompt_template.format(
-                text=str(page.get("text") or ""),
-                book_title=str(page.get("book_title") or ""),
-                author=str(page.get("author") or ""),
-                citation=str(page.get("citation") or ""),
-                page_id=str(page.get("page_id") or ""),
+            chat_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
+                system_prompt=system_prompt,
+                user_prompt_template=user_prompt_template,
+                page=page,
+                max_model_len=profile["max_model_len"],
+                max_tokens=max_tokens,
+                tokenizer=tokenizer,
             )
-            prompts.append(build_chat_prompt(system_prompt, user_msg, tokenizer=tokenizer))
+            prompts.append(chat_prompt)
 
         outputs = llm.generate(prompts, sampling_params)
 

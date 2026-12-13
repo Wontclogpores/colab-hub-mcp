@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from corpus_loader import load_corpus_records
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -22,7 +23,46 @@ RECIPE_META = {
 
 CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
 IGNORED_CAMEL_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"})
+CAMEL_ROOT_PLACEHOLDER_MAP: Dict[str, str] = {
+    "ق#ل": "قول",
+    "#نن": "أنن",
+    "عل#": "علو",
+    "#صل": "أصل",
+    "ك#ن": "كون",
+    "س#ر": "سير",
+    "ج#ء": "جيء",
+    "ر#ي": "رأي",
+    "ش#ء": "شيء",
+    "#خذ": "أخذ",
+    "#كل": "أكل",
+    "#مر": "أمر",
+    "#من": "أمن",
+    "#تي": "أتي",
+    "دع#": "دعو",
+    "بن#": "بني",
+    "هد#": "هدي",
+    "رم#": "رمي",
+    "قض#": "قضي",
+    "رض#": "رضو",
+    "سم#": "سمو",
+    "نج#": "نجو",
+}
+_CONTENT_POS_SET = frozenset({"noun", "verb", "adj", "noun_prop", "adj_comp", "verb_pseudo"})
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
+
+
+def normalize_camel_root(raw_root: str) -> str:
+    """Normalize CAMeL Tools '#' weak/hamza root placeholders to standard Arabic dictionary roots."""
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", (raw_root or "").replace(".", "")).strip()
+    if not cleaned:
+        return ""
+    if cleaned in CAMEL_ROOT_PLACEHOLDER_MAP:
+        return CAMEL_ROOT_PLACEHOLDER_MAP[cleaned]
+    if "#" in cleaned:
+        if cleaned.startswith("#"):
+            return "أ" + cleaned[1:].replace("#", "و")
+        return cleaned.replace("#", "و")
+    return cleaned
 
 
 def is_valid_arabic_root(raw_root: str) -> bool:
@@ -71,55 +111,25 @@ def _format_citation(rec: Dict[str, Any], fallback_id: str) -> str:
 
 
 def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict[str, Any]]:
-    """Load Arabic corpus passages from JSONL, OpenITI mARkdown, TXT, or Markdown."""
-    files = sorted(
-        p for p in input_dir.rglob("*")
-        if p.is_file() and (p.suffix.lower() in CORPUS_EXTS or p.name.endswith(".mARkdown") or "mARkdown" in p.name)
-    )
+    """Load Arabic corpus passages via shared runner/corpus_loader.py with strict format precedence."""
+    records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
-    for f in files:
-        if len(passages) >= max_passages:
-            break
-        ext = f.suffix.lower()
-        if ext == ".jsonl":
-            for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                if len(passages) >= max_passages:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-                if not text:
-                    continue
-                passages.append(
-                    {
-                        "doc_id": str(rec.get("book_id") or f.stem),
-                        "source_file": f.name,
-                        "citation": _format_citation(rec, f"{f.stem}:{idx + 1}"),
-                        "century_h": extract_hijri_century(rec, f.name),
-                        "text": text[:2000],
-                    }
-                )
-        else:
-            raw = f.read_text(encoding="utf-8", errors="ignore")
-            cent = extract_hijri_century({}, f.name)
-            blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if len(b.strip()) >= 12]
-            for idx, blk in enumerate(blocks):
-                if len(passages) >= max_passages:
-                    break
-                passages.append(
-                    {
-                        "doc_id": f.stem,
-                        "source_file": f.name,
-                        "citation": f"{f.stem}#{idx + 1}",
-                        "century_h": cent,
-                        "text": blk[:2000],
-                    }
-                )
+    for rec in records:
+        passages.append(
+            {
+                "page_id": rec["page_id"],
+                "doc_id": rec["book_id"],
+                "book_title": rec["book_title"],
+                "chapter": rec["chapter"],
+                "source_file": rec["source_file"],
+                "citation": _format_citation(
+                    {"vol": rec["volume"], "page": rec["page"]},
+                    rec["page_id"],
+                ),
+                "century_h": rec["century_h"],
+                "text": str(rec["text"])[:2000],
+            }
+        )
     return passages
 
 
@@ -148,7 +158,24 @@ def _norm_ar(s: str) -> str:
 
 
 _IGNORED_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"})
+_CONTENT_POS = frozenset({"noun", "verb", "adj", "noun_prop", "adj_comp", "verb_pseudo"})
+_PLACEHOLDER_ROOT_MAP = {
+    "ق#ل": "قول", "#نن": "أنن", "عل#": "علو", "#صل": "أصل", "ك#ن": "كون",
+    "س#ر": "سير", "ج#ء": "جيء", "ر#ي": "رأي", "ش#ء": "شيء", "#خذ": "أخذ",
+    "#كل": "أكل", "#مر": "أمر", "#من": "أمن", "#تي": "أتي", "دع#": "دعو",
+    "بن#": "بني", "هد#": "هدي", "رم#": "رمي", "قض#": "قضي", "رض#": "رضو",
+    "سم#": "سمو", "نج#": "نجو",
+}
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
+
+
+def _norm_camel_root(raw_root: str) -> str:
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", (raw_root or "").replace(".", "")).strip()
+    if cleaned in _PLACEHOLDER_ROOT_MAP:
+        return _PLACEHOLDER_ROOT_MAP[cleaned]
+    if "#" in cleaned:
+        return ("أ" + cleaned[1:].replace("#", "و")) if cleaned.startswith("#") else cleaned.replace("#", "و")
+    return _norm_ar(cleaned)
 
 
 def _is_valid_root(r: str) -> bool:
@@ -221,6 +248,8 @@ if stage == "morphology":
 
     matched = []
     root_freq = Counter()
+    content_root_freq = Counter()
+    function_root_freq = Counter()
     pos_freq = Counter()
 
     for p in passages:
@@ -234,12 +263,16 @@ if stage == "morphology":
                 for dw in disambig_out:
                     if dw.analyses:
                         a = dw.analyses[0].analysis
-                        r = _norm_ar(str(a.get("root") or "").replace(".", ""))
+                        r = _norm_camel_root(str(a.get("root") or ""))
                         l = _norm_ar(str(a.get("lex") or ""))
                         pos = str(a.get("pos") or "unk")
                         if _is_valid_root(r):
                             roots.append(r)
                             root_freq[r] += 1
+                            if pos in _CONTENT_POS:
+                                content_root_freq[r] += 1
+                            else:
+                                function_root_freq[r] += 1
                         if l and l.upper() not in _IGNORED_ROOTS:
                             lemmas.append(l)
                         pos_counts[pos] += 1
@@ -252,6 +285,7 @@ if stage == "morphology":
                 if len(nt) >= 3 and _is_valid_root(nt):
                     roots.append(nt)
                     root_freq[nt] += 1
+                    content_root_freq[nt] += 1
 
         is_hit = True
         if target_root:
@@ -279,6 +313,8 @@ if stage == "morphology":
         "matched_count": len(matched),
         "disambiguator_used": disambig_mode if disambig is not None else "surface_fallback",
         "top_roots": root_freq.most_common(25),
+        "top_content_roots": content_root_freq.most_common(25),
+        "top_function_roots": function_root_freq.most_common(15),
         "pos_distribution": dict(pos_freq.most_common(15)),
         "matched": matched,
         "highlights": highlights,

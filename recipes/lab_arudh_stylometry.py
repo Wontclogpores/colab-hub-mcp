@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -173,7 +174,11 @@ _POETRY_CUE_RE = re.compile(
     r"(?:قال\s+الشاعر|قول\s+الشاعر|الشاعر\s*:|قال\s*:|قوله\s*:|قولهم\s*:|"
     r"كقوله|كقول|ومنه\s+قول|أنشد|ينشد|البيت\s*:|الشاهد\s*:|في\s+شعره|قول\s+أبي|قال\s+أبو)"
 )
-_PROSE_START_RE = re.compile(r"^(?:الباب|الفصل|المبحث|المسألة|القاعدة|انظر|راجع|حاشية|المصدر|صفحة|النتيجة)\b")
+_PROSE_START_RE = re.compile(
+    r"^(?:[-–—•*\s\d\u0660-\u0669|]*)(?:باب|الباب|فصل|الفصل|المبحث|المسألة|القاعدة|انظر|راجع|حاشية|المصدر|صفحة|النتيجة|قال|حدثنا|حدثني|أخبرنا|أخبرني|روى|سمعت)\b"
+)
+_SHAMELA_METER_TAG_RE = re.compile(r"(?://\s*من\s+[^/\n]+//|\[\s*من\s+[^\]]+\])")
+_OCR_TABLE_PIPE_RE = re.compile(r"\|[\d\u0660-\u0669]{2,}")
 
 
 def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
@@ -392,10 +397,25 @@ def parse_byt5_arudh_output(raw: str) -> Dict[str, Any]:
 
 
 def _extract_rawi(text: str) -> str:
-    """Extract the rhyming consonant (rawi) from pure Arabic letters, ignoring digits/Latin/ishba'."""
-    letters = ARABIC_LETTER_RE.findall(text or "")
+    """Extract the rhyming consonant (rawi) after stripping Shamela meter tags and washl letters."""
+    cleaned = _SHAMELA_METER_TAG_RE.sub(" ", text or "")
+    cleaned = re.sub(r"[\(\)\[\]\{\}«»]", " ", cleaned)
+    words = ARABIC_WORD_RE.findall(cleaned)
+    if not words:
+        return ""
+    last_word = words[-1]
+    stripped_pronominal = False
+    # Strip trailing pronominal washl suffixes (ها / هم / هن / كم / نا) if base stem has >= 2 letters
+    for suf in ("ها", "هم", "هن", "كم", "نا"):
+        if last_word.endswith(suf) and len(last_word) - len(suf) >= 2:
+            last_word = last_word[: -len(suf)]
+            stripped_pronominal = True
+            break
+    letters = ARABIC_LETTER_RE.findall(last_word)
     if not letters:
         return ""
+    if stripped_pronominal:
+        return letters[-1]
     # Strip trailing weak ithlaq vowel (alif/waw/ya/alif-maqsura) or ha' al-sakt/wasl
     if len(letters) >= 2 and letters[-1] in WEAK_ITHLAQ_LETTERS:
         if len(letters) >= 3 and letters[-1] == "ا" and letters[-2] == "ه" and letters[-3] not in WEAK_ITHLAQ_LETTERS:
@@ -486,9 +506,9 @@ def _infer_midpoint_split(text: str) -> Optional[Tuple[str, str, str, str, str, 
     return best
 
 
-def scan_arabic_verse(line: str) -> Dict[str, Any]:
+def scan_arabic_verse(line: str, allow_midpoint_infer: bool = True) -> Dict[str, Any]:
     """Scan a single Arabic poetic line (split into sadr + ajuz hemistichs) with calibrated confidence."""
-    raw = (line or "").strip()
+    raw = _SHAMELA_METER_TAG_RE.sub(" ", (line or "")).strip()
     sadr, ajuz, was_split = split_hemistichs(raw)
     vocalized_ratio = _compute_vocalized_ratio(raw)
     discarded_ratio = _compute_discarded_ratio(raw)
@@ -508,7 +528,7 @@ def scan_arabic_verse(line: str) -> Dict[str, Any]:
         bahr, raw_score = _match_bahr(p_sadr)
         evaluation_mode = "single_hemistich"
 
-        if 36 <= len(p_sadr) <= 58:
+        if allow_midpoint_infer and 36 <= len(p_sadr) <= 58:
             inferred = _infer_midpoint_split(sadr)
             if inferred is not None and inferred[5] > raw_score:
                 sadr, ajuz, p_sadr, p_ajuz, bahr, raw_score = inferred
@@ -520,7 +540,7 @@ def scan_arabic_verse(line: str) -> Dict[str, Any]:
     if evaluation_mode == "split_hemistich":
         mode_factor = 1.0
     elif evaluation_mode == "midpoint_inferred":
-        mode_factor = 0.97
+        mode_factor = 0.95
     else:
         mode_factor = 0.85 + 0.07 * vocalized_ratio
 
@@ -531,6 +551,12 @@ def scan_arabic_verse(line: str) -> Dict[str, Any]:
             noise_penalty += 0.12
 
     calibrated_conf = round(max(0.0, min(1.0, raw_score * voc_factor * mode_factor - noise_penalty)), 4)
+    scansion_reliability = "high_vocalized" if vocalized_ratio >= 0.35 else "low_unvocalized_heuristic"
+    # Cap degenerate unvocalized binary strings (almost all '1's, e.g. '11111111111111110')
+    pat_bits = (p_sadr + p_ajuz)
+    zero_ratio = (pat_bits.count("0") / len(pat_bits)) if pat_bits else 0.0
+    if vocalized_ratio < 0.35 and zero_ratio < 0.15 and calibrated_conf > 0.50:
+        calibrated_conf = 0.50
 
     kitabah = f"{k_sadr} *** {k_ajuz}" if k_ajuz else k_sadr
     full_pat = f"{p_sadr} {p_ajuz}".strip()
@@ -547,6 +573,7 @@ def scan_arabic_verse(line: str) -> Dict[str, Any]:
         "confidence": calibrated_conf,
         "vocalized_ratio": vocalized_ratio,
         "evaluation_mode": evaluation_mode,
+        "scansion_reliability": scansion_reliability,
     }
 
 
@@ -567,6 +594,10 @@ def sanitize_line(line: str, preserve_hemistich_sep: bool = True) -> Optional[st
         return None
     if re.match(r"^(?:صفحة|ص)\s*[\d\u0660-\u0669]+\s*$", s):
         return None
+    if _OCR_TABLE_PIPE_RE.search(s):
+        return None
+    # Strip Shamela / editor meter annotations like `// من الطويل //` or `[من الطويل]`
+    s = _SHAMELA_METER_TAG_RE.sub(" ", s).strip()
 
     # Strip blockquote markers, Markdown links, HTML tags, inline emphasis
     s = re.sub(r"^>\s*", "", s)
@@ -670,6 +701,8 @@ def extract_candidate_verses(sanitized_lines: List[str]) -> List[str]:
 
         if _PROSE_START_RE.match(text_to_check):
             continue
+        if _OCR_TABLE_PIPE_RE.search(text_to_check):
+            continue
 
         sadr, ajuz, was_split = split_hemistichs(text_to_check)
         words = ARABIC_WORD_RE.findall(text_to_check)
@@ -692,14 +725,14 @@ def extract_candidate_verses(sanitized_lines: List[str]) -> List[str]:
                     candidates.append(text_to_check)
                     cue_window = 0
         else:
+            # In mixed_prose, disable midpoint_inferred unless explicit poetry cue + high confidence
+            if not had_cue:
+                continue
             total_beats = len(p_s)
             if not (20 <= total_beats <= 56):
                 continue
-            scanned = scan_arabic_verse(text_to_check)
-            if had_cue and 4 <= len(words) <= 16 and scanned["confidence"] >= 0.58:
-                candidates.append(text_to_check)
-                cue_window = 0
-            elif not had_cue and 5 <= len(words) <= 14 and scanned["confidence"] >= 0.72:
+            scanned = scan_arabic_verse(text_to_check, allow_midpoint_infer=False)
+            if 4 <= len(words) <= 16 and scanned["confidence"] >= 0.80:
                 candidates.append(text_to_check)
                 cue_window = 0
 
@@ -781,8 +814,10 @@ def compute_burrows_delta(
     docs: Dict[str, str],
     function_words: Optional[List[str]] = None,
     n_mfw: int = 100,
+    metric: str = "cosine_delta",
+    chunk_size: int = 2500,
 ) -> Dict[str, Any]:
-    """Compute Burrows' Delta (z-score Manhattan distance) across Arabic documents."""
+    """Compute Würzburg Cosine Delta (default) or Classic Burrows' Delta with 2,500-word chunk median aggregation."""
     if len(docs) < 2:
         raise ValueError("Stylometry memerlukan minimal 2 dokumen untuk dibandingkan.")
 
@@ -792,43 +827,71 @@ def compute_burrows_delta(
     for toks in tokenized.values():
         corpus_counts.update(toks)
 
-    fw_list = list(function_words or DEFAULT_HURUF_MAANI)
+    fw_list = list(dict.fromkeys(function_words or DEFAULT_HURUF_MAANI))
     mfw = [w for w, _ in corpus_counts.most_common(max(10, n_mfw))]
     features = list(dict.fromkeys(fw_list + mfw))
     features = [f for f in features if corpus_counts[f] > 0]
     if not features:
         features = list(corpus_counts.keys())[:20]
 
-    # Relative frequencies per document
-    rel_freqs: Dict[str, Dict[str, float]] = {}
-    for name, toks in tokenized.items():
-        total = max(1, len(toks))
-        c = Counter(toks)
-        rel_freqs[name] = {f: c[f] / total for f in features}
+    # Build chunks (2500 words each; if shorter than chunk_size, keep whole doc as 1 chunk)
+    doc_chunks: Dict[str, List[List[str]]] = {}
+    all_chunk_freqs: List[Dict[str, float]] = []
+    for name in doc_names:
+        toks = tokenized[name]
+        if len(toks) >= chunk_size * 2:
+            chunks = [toks[i : i + chunk_size] for i in range(0, len(toks) - chunk_size // 2, chunk_size)]
+        else:
+            chunks = [toks]
+        doc_chunks[name] = chunks
+        for ch in chunks:
+            tot = max(1, len(ch))
+            c = Counter(ch)
+            all_chunk_freqs.append({f: c[f] / tot for f in features})
 
-    # Feature means & stds across corpus
     means: Dict[str, float] = {}
     stds: Dict[str, float] = {}
     for f in features:
-        vals = [rel_freqs[n][f] for n in doc_names]
-        mu = sum(vals) / len(vals)
+        vals = [cf[f] for cf in all_chunk_freqs]
+        mu = sum(vals) / max(1, len(vals))
         var = sum((v - mu) ** 2 for v in vals) / max(1, len(vals))
         means[f] = mu
         stds[f] = math.sqrt(var) if var > 1e-12 else 1.0
 
-    zscores = {
-        n: {f: (rel_freqs[n][f] - means[f]) / stds[f] for f in features}
-        for n in doc_names
-    }
+    chunk_zvecs: Dict[str, List[List[float]]] = {}
+    for name in doc_names:
+        zlist: List[List[float]] = []
+        for ch in doc_chunks[name]:
+            tot = max(1, len(ch))
+            c = Counter(ch)
+            zlist.append([(c[f] / tot - means[f]) / stds[f] for f in features])
+        chunk_zvecs[name] = zlist
+
+    def _pair_dist(va: List[float], vb: List[float]) -> float:
+        if metric == "classic_delta":
+            return sum(abs(x - y) for x, y in zip(va, vb)) / max(1, len(va))
+        # Würzburg Cosine Delta: 1 - cosine_similarity(z_a, z_b)
+        na = math.sqrt(sum(x * x for x in va))
+        nb = math.sqrt(sum(y * y for y in vb))
+        if na <= 1e-12 or nb <= 1e-12:
+            return 0.0
+        cos = sum(x * y for x, y in zip(va, vb)) / (na * nb)
+        return max(0.0, min(2.0, 1.0 - cos))
 
     dist_matrix: Dict[str, Dict[str, float]] = {n: {} for n in doc_names}
     for a in doc_names:
         for b in doc_names:
-            delta = sum(abs(zscores[a][f] - zscores[b][f]) for f in features) / max(1, len(features))
-            dist_matrix[a][b] = round(delta, 4)
+            if a == b:
+                dist_matrix[a][b] = 0.0
+                continue
+            pair_vals = sorted(_pair_dist(va, vb) for va in chunk_zvecs[a] for vb in chunk_zvecs[b])
+            mid = len(pair_vals) // 2
+            med = pair_vals[mid] if len(pair_vals) % 2 == 1 else 0.5 * (pair_vals[mid - 1] + pair_vals[mid])
+            dist_matrix[a][b] = round(med, 4)
 
     return {
         "documents": doc_names,
+        "metric": metric,
         "feature_count": len(features),
         "distance_matrix": dist_matrix,
         "top_function_words": [
@@ -1008,42 +1071,20 @@ def _strip_md_metadata(text: str) -> str:
 
 
 def _load_documents(input_dir: Path) -> Dict[str, str]:
-    docs: Dict[str, str] = {}
-    all_files = sorted(
-        p for p in input_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in (".txt", ".md", ".jsonl")
-        and p.name != "SUMMARY_FOR_GEMINI.md"
-    )
-    text_md_files = [p for p in all_files if p.suffix.lower() in (".txt", ".md")]
-    jsonl_files = [p for p in all_files if p.suffix.lower() == ".jsonl"]
-
-    for p in text_md_files:
-        rel = p.relative_to(input_dir)
-        label = f"{rel.parent.name}__{p.stem}" if len(rel.parts) > 1 else p.stem
-        raw = p.read_text(encoding="utf-8", errors="ignore")
-        docs[label] = _strip_md_metadata(raw) if p.suffix.lower() == ".md" else raw
-
-    # Skip combined corpus.jsonl if per-book .md/.txt files are already loaded (prevents double-counting)
-    if not text_md_files:
-        for p in jsonl_files:
-            grouped: Dict[str, List[str]] = {}
-            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if not ln.strip():
-                    continue
-                try:
-                    rec = json.loads(ln)
-                except Exception:
-                    continue
-                txt = str(rec.get("text") or "").strip()
-                if not txt:
-                    continue
-                bid = str(rec.get("book_id") or p.stem)
-                grouped.setdefault(f"book_{bid}" if bid != p.stem else p.stem, []).append(txt)
-            for label, parts in grouped.items():
-                docs[label] = "\n".join(parts)
-
-    return docs
+    """Load per-book documents via shared runner/corpus_loader.py (prevents multi-ingestion)."""
+    records = load_corpus_records(input_dir, min_chars=1, sanitize=False)
+    grouped: Dict[str, List[str]] = {}
+    for rec in records:
+        bid = str(rec.get("book_id") or "")
+        btitle = str(rec.get("book_title") or "")
+        if btitle and btitle != bid:
+            label = btitle
+        elif bid.isdigit():
+            label = f"book_{bid}"
+        else:
+            label = btitle or bid or "unknown"
+        grouped.setdefault(label, []).append(str(rec.get("text") or ""))
+    return {label: "\n".join(parts) for label, parts in grouped.items()}
 
 
 def run(ctx: Any) -> None:
