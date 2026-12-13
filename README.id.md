@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 24/24 Recipe Aktif, 12 MCP Tools)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 25/25 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **24 recipe** (6 Wave 1 + 18 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**293 test:** 129 Vitest + 164 Python `unittest` termasuk Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (termasuk Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan opsi `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -74,12 +74,13 @@ Seluruh **24 recipe** (6 Wave 1 + 18 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (16 Recipe)
+### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (19 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
 | **Zona 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Analisis video multimodal terisolasi multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) dengan modul worker terekstrak (`runner/workers/video_{audio,vision,omni}_worker.py`): `Faster-Whisper large-v3-turbo` + sampler keyframe 3-lapis VFR-safe (scene + heartbeat + deictic trigger AR/ID/EN ber-cooldown 6s) + pluggable backend (`slides_ocr` Surya `>=0.14,<0.18` + opsional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B di L4/A100) dengan konsistensi bahasa output VLM/Omni, resume checkpoint lintas-VM, guard auto-upload cache GPU 2.5 GB (`cache_upload_large`), dan temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). |
 | | `media_restore_upscale` | `l4` / `a100` | `spandrel` Real-ESRGAN (upscale GPU 2×/4× bertile), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate`, + pratinjau Before/After `preview_chart.png`. |
+| | `hyperframes_render` | `l4` / `t4_highmem` | Pipeline video panjang HyperFrames 2-stage (`audio_only` FireRedTTS3 Base/Instruct + word timings -> `snapshot_qa` pratinjau <=256 KB -> `render_mp4` segmen ber-`checkpoint_yield` + `ffprobe`). |
 | **Zona 2: Penerbitan & Data** | `publish_document` | `cpu` | Typesetting Arab RTL PDF/EPUB via `Typst` (default cepat), `XeLaTeX` (Amiri/Scheherazade), & `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Analitik multi-GB CSV/Parquet/JSONL/Excel via `DuckDB`, `Polars`, & `Matplotlib` RTL-safe (`output.parquet`, `report.pdf`, `preview_chart.png`). *(Terverifikasi live di Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Gabung banyak sumber (OCR PDF, Shamela, OpenITI, Markdown) jadi 1 Vault Obsidian siap pakai dengan peta makna GPU (`BAAI/bge-m3`), tautan lintas-buku `[[wikilink]]`, `02_Peta_Tema/`, JSON Canvas (`00_Peta_Visual.canvas`), pengaturan Arab RTL `.obsidian/`, arsip `.zip`, dan mode `update` snapshot aman tanpa menyentuh catatan pribadi. |

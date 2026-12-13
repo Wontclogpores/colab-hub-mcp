@@ -573,4 +573,92 @@ describe("Recipe Validator & Pipeline Module", () => {
     );
     expect(validUpdate.ok).toBe(true);
   });
+
+  it("validates hyperframes_render slug, enums, path-traversal, and 2-stage GPU guards", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: false };
+
+    // Missing or traversal project_id rejected
+    expect(
+      validateAndNormalizeSubmission(
+        { name: "HF Bad", recipe: "hyperframes_render", recipe_params: { project_id: "../etc" } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Unsafe scene_overrides rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          name: "HF Bad Override",
+          recipe: "hyperframes_render",
+          recipe_params: {
+            project_id: "vid_01",
+            scene_overrides: { "../evil.js": "alert(1)" },
+          },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // audio_only + FireRedTTS3 rejects CPU profile
+    const cpuAudio = validateAndNormalizeSubmission(
+      {
+        name: "HF Audio CPU",
+        recipe: "hyperframes_render",
+        gpu_profile: "cpu_highram",
+        recipe_params: {
+          project_id: "vid_01",
+          mode: "audio_only",
+          tts: { engine: "fireredtts3", variant: "base", language: "id" },
+        },
+      },
+      opts
+    );
+    expect(cpuAudio.ok).toBe(false);
+
+    // Valid 2-stage locked t4_highmem pipeline (Stage 0 audio_only -> Stage 1 snapshot_qa)
+    const twoStage = validateAndNormalizeSubmission(
+      {
+        name: "HF 2-Stage",
+        stages: [
+          {
+            name: "Stage 0 Audio",
+            recipe: "hyperframes_render",
+            gpu_profile: "t4_highmem",
+            fallback_policy: "strict",
+            retention_mode: "persistent",
+            params: {
+              project_id: "sejarah_nusantara_01",
+              mode: "audio_only",
+              tts: {
+                engine: "fireredtts3",
+                variant: "base",
+                attention: "sdpa",
+                dtype: "auto",
+                language: "id",
+              },
+              bgm: { source: "prebuilt_assets", duck_db: -14 },
+            },
+          },
+          {
+            name: "Stage 1a QA",
+            recipe: "hyperframes_render",
+            gpu_profile: "t4_highmem",
+            fallback_policy: "strict",
+            retention_mode: "persistent",
+            drive_inputs: ["fld_bundle_123", "$STAGE_0"],
+            params: {
+              project_id: "sejarah_nusantara_01",
+              mode: "snapshot_qa",
+              project_source: "drive_bundle",
+              snapshot_times: [1.5, 10.0, 25.0],
+              workers: 4,
+            },
+          },
+        ],
+      },
+      opts
+    );
+    expect(twoStage.ok).toBe(true);
+  });
 });

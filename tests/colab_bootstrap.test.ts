@@ -405,5 +405,22 @@ describe("Base64 detached bootstrap generator", () => {
     expect(pyObs).toContain("_dl('runner/obsidian_semantics.py', '/tmp/colab_hub/runner/obsidian_semantics.py')");
     expect(pyObs).toContain("_dl('runner/obsidian_render.py', '/tmp/colab_hub/runner/obsidian_render.py')");
     expect(pyOther).not.toContain("runner/obsidian_");
+
+    // hyperframes_render must download runner/node_env.py and runner/workers/fireredtts3_worker.py
+    const pyHf = buildBootstrapPython(
+      { ...baseCfg, recipe: "hyperframes_render", params: { project_id: "demo_video", mode: "snapshot_qa" } },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyHf).toContain("_dl('runner/node_env.py', '/tmp/colab_hub/runner/node_env.py')");
+    expect(pyHf).toContain("_dl('runner/workers/fireredtts3_worker.py', '/tmp/colab_hub/runner/workers/fireredtts3_worker.py')");
+    expect(pyOther).not.toContain("runner/node_env.py");
+    expect(pyOther).not.toContain("fireredtts3_worker.py");
+
+    // bootstrap_hub must also download runner/node_env.py for hyperframes_env warming
+    const pyBoot = buildBootstrapPython(
+      { ...baseCfg, recipe: "bootstrap_hub", params: { warm_caches: ["hyperframes_env"] } },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyBoot).toContain("_dl('runner/node_env.py', '/tmp/colab_hub/runner/node_env.py')");
   });
 });

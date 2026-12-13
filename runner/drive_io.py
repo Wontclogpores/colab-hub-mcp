@@ -472,11 +472,27 @@ class DriveIO:
         if m_url:
             raw = m_url.group(1)
 
-        known_areas = ("inbox", "outputs", "cache", "corpora", "models", "custom_modules")
+        known_areas = (
+            "inbox",
+            "outputs",
+            "cache",
+            "corpora",
+            "models",
+            "custom_modules",
+            "assets",
+            "video_projects",
+        )
         parts = [p for p in raw.strip("/").split("/") if p]
         target_meta: Optional[Dict[str, Any]] = None
         if len(parts) >= 1 and parts[0] in known_areas:
-            cur_parent = self.drive_folder_ids[parts[0]]
+            if parts[0] in self.drive_folder_ids:
+                cur_parent = self.drive_folder_ids[parts[0]]
+            else:
+                root_id = self.drive_folder_ids.get("root")
+                if not root_id:
+                    raise KeyError(f"Drive folder ID untuk '{parts[0]}' dan 'root' tidak tersedia.")
+                cur_parent = self.ensure_subfolder(root_id, parts[0])
+                self.drive_folder_ids[parts[0]] = cur_parent
             if len(parts) == 1:
                 target_meta = {
                     "id": cur_parent,
@@ -779,3 +795,50 @@ class DriveIO:
             replace_existing=True,
             preserve_subdirs=True,
         )
+
+    # ------------------------------------------------------------------
+    # HyperFrames persistent assets & video_projects helpers
+    # ------------------------------------------------------------------
+    def ensure_assets_tree(self) -> Dict[str, str]:
+        """Ensure Drive:/Colab-Hub/assets/ and standard subfolders exist."""
+        root_id = self.drive_folder_ids["root"]
+        assets_id = self.drive_folder_ids.get("assets") or self.ensure_subfolder(root_id, "assets")
+        self.drive_folder_ids["assets"] = assets_id
+        tree: Dict[str, str] = {"assets": assets_id}
+        for sub in ("templates", "voices", "models", "audio", "fonts", "references"):
+            tree[sub] = self.ensure_subfolder(assets_id, sub)
+        return tree
+
+    def ensure_video_project_dirs(self, project_id: str) -> Dict[str, str]:
+        """Ensure Drive:/Colab-Hub/video_projects/<project_id>/ and stage subfolders exist."""
+        clean_id = (project_id or "").strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", clean_id):
+            raise ValueError(
+                f"project_id tidak valid ('{project_id}'). Wajib slug [a-z0-9_-], maks 80 karakter."
+            )
+        root_id = self.drive_folder_ids["root"]
+        vp_root = self.drive_folder_ids.get("video_projects") or self.ensure_subfolder(
+            root_id, "video_projects"
+        )
+        self.drive_folder_ids["video_projects"] = vp_root
+        proj_id = self.ensure_subfolder(vp_root, clean_id)
+        dirs: Dict[str, str] = {
+            "video_projects": vp_root,
+            "project": proj_id,
+        }
+        for sub in ("bundle", "custom_scenes", "audio", "snapshots", "segments", "renders"):
+            dirs[sub] = self.ensure_subfolder(proj_id, sub)
+        return dirs
+
+    def sync_assets_dir(
+        self,
+        subpath: str,
+        dest_dir: Path,
+        max_files: int = 5000,
+    ) -> List[Path]:
+        """Recursively sync a folder under Drive:/Colab-Hub/assets/<subpath> into dest_dir."""
+        cleaned_parts = [p for p in (subpath or "").strip("/").split("/") if p]
+        if any(p in (".", "..") or "\\" in p for p in cleaned_parts):
+            raise ValueError(f"subpath assets tidak valid: '{subpath}'")
+        ref = "assets/" + "/".join(cleaned_parts) if cleaned_parts else "assets"
+        return self.download_folder_recursive(ref, dest_dir, max_files=max_files)

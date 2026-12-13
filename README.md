@@ -76,9 +76,9 @@ Every invariant below is implemented in code, covered by automated tests (Vitest
 
 ---
 
-## Capabilities: All 20 Live Recipes Across 4 Zones
+## Capabilities: All 25 Live Recipes Across 4 Zones
 
-All **24 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 18 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
+All **25 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave 1 + 19 Wave 2) are implemented, unit-tested in CI, and marked `runnable: true`.
 
 ### Wave 1 — Core Infrastructure, Media, OCR & Turats Extraction (6 Recipes)
 
@@ -91,12 +91,13 @@ All **24 recipes** in [src/recipes/registry.ts](src/recipes/registry.ts) (6 Wave
 | **Zone 4: Setup & Escape Hatch** | `bootstrap_hub` | `cpu` | Day-0 initializer: verifies all 6 `Drive:/Colab-Hub/` folders, pre-warms atomic `.tar.zst` caches (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), and optionally fetches `OpenITI_metadata_light.csv`. |
 | | `custom_script` | Any | Sandboxed Python escape hatch (`<= 64 KB`, stripped env, auto-mounts `Drive:/Colab-Hub/custom_modules/` onto `PYTHONPATH`, auto-uploads `/tmp/job_output/`). |
 
-### Wave 2 — Multimodal Video, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (16 Recipes)
+### Wave 2 — Multimodal Video, HyperFrames Production, Big Data, Arabic Publishing, Obsidian Knowledge Vaults, Turats Research Suite, Restoration & Fine-Tuning (19 Recipes)
 
 | Zone | Recipe | Default Profile | Implemented Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Zone 1: Media & Video** | `video_multimodal_intel` | `l4` (`t4`–`a100`) | Isolated multi-venv (`/tmp/venv_audio`, `/tmp/venv_vision`, `/tmp/venv_omni`) with extracted `runner/workers/video_{audio,vision,omni}_worker.py`: `Faster-Whisper large-v3-turbo` ASR + 3-layer VFR-safe smart keyframe sampler (scene + heartbeat + 6s-cooldown AR/ID/EN deictic triggers) + pluggable backend (`slides_ocr` Surya `>=0.14,<0.18` + optional Tashkeel, `scene_vlm` Qwen2.5-VL-7B, `hybrid` router, `omni` Qwen2.5-Omni-7B on L4/A100) with language-locked VLM/Omni prompts, true cross-VM checkpoint resume, 2.5 GB GPU auto-cache upload guard (`cache_upload_large` override), and temporal alignment (`multimodal_full.md`, `multimodal_timeline.json`, `keyframes/`, `preview_chart.png`, `report.pdf`). |
 | | `media_restore_upscale` | `l4` / `a100` | Modern PyTorch/Python 3.12 `spandrel` Real-ESRGAN (2×/4× tiled GPU upscaling), `spandrel-extra-arches` CodeFormer face restore, Practical-RIFE / `ffmpeg minterpolate` video interpolation, and Before/After `preview_chart.png`. |
+| | `hyperframes_render` | `l4` / `t4_highmem` | 2-stage HyperFrames long-form video pipeline (`audio_only` FireRedTTS3 Base/Instruct + word timings -> `snapshot_qa` <=256 KB preview -> `render_mp4` segmented GPU render + `checkpoint_yield` + `ffprobe` verify). |
 | **Zone 2: Publishing & Data** | `publish_document` | `cpu` | Publication-grade Arabic RTL PDF/EPUB typesetting via `Typst` (default, fast HarfBuzz RTL), `XeLaTeX` (Amiri/Scheherazade New), and `Pandoc`. |
 | | `data_crunch` | `cpu_highram` / `cpu` | Multi-GB CSV/TSV/Parquet/JSONL/Excel analytics via `DuckDB`, `Polars`, and RTL-safe `Matplotlib` (`output.parquet`, `profile.json`, `report.pdf`, `preview_chart.png`). *(Live-verified on Colab Pro)* |
 | | `obsidian_vault_builder` | `t4` / `l4` | Multi-source Obsidian Vault builder combining OCR PDF Markdown, Shamela JSONL, OpenITI `-ara1`, and plain text into one unified vault with GPU `BAAI/bge-m3` cross-book `[[wikilinks]]`, topic hubs (`02_Peta_Tema/`), JSON Canvas v1.0 (`00_Peta_Visual.canvas`), Arabic RTL `.obsidian/` config, optional `.zip`, and safe non-destructive `update` snapshots. |

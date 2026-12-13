@@ -107,6 +107,36 @@ export interface AlarmAdapter {
 export interface McpToolResult {
   isError: boolean;
   data: unknown;
+  imageBlock?: {
+    data: string;
+    mimeType: string;
+  };
+}
+
+export const MAX_IMAGE_ARTIFACT_BYTES = 262_144; // 256 KB ceiling for Worker CPU safety (<10ms)
+const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+
+function inferImageMime(filename: string, mimeType: string): string | null {
+  const lowMime = (mimeType || "").toLowerCase().split(";")[0]!.trim();
+  if (ALLOWED_IMAGE_MIMES.has(lowMime)) return lowMime;
+  const lowName = (filename || "").toLowerCase();
+  if (lowName.endsWith(".png")) return "image/png";
+  if (lowName.endsWith(".jpg") || lowName.endsWith(".jpeg")) return "image/jpeg";
+  if (lowName.endsWith(".webp")) return "image/webp";
+  return null;
+}
+
+function bytesToBase64Chunked(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 const REAUTH_ALERT_DEBOUNCE_MS = 3_600_000;
@@ -247,6 +277,7 @@ const VALID_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
 export const OPPORTUNISTIC_HF_TOKEN_RECIPES: ReadonlySet<string> = new Set([
   "audio_lecture_pipeline",
   "video_multimodal_intel",
+  "hyperframes_render",
   "ocr_pdf_to_drive",
   "obsidian_vault_builder",
   "lab_morphology_semantics",
@@ -1038,6 +1069,70 @@ export class OrchestratorCore {
         if (matchedSize === null && meta.size && Number.isFinite(Number(meta.size))) {
           matchedSize = Number(meta.size);
         }
+      }
+
+      const asImage = args.as_image === true;
+      if (asImage) {
+        const imageMime = inferImageMime(matchedName, matchedMime);
+        if (!imageMime) {
+          return {
+            isError: true,
+            data: {
+              error: `File '${matchedName}' (${matchedMime || "unknown"}) bukan gambar PNG/JPEG/WebP yang didukung untuk as_image: true.`,
+              file_id: targetFileId,
+              filename: matchedName,
+              mime_type: matchedMime,
+            },
+          };
+        }
+        // Guard 1: reject oversized images BEFORE fetching body to keep Worker CPU < 10ms
+        if (matchedSize !== null && matchedSize > MAX_IMAGE_ARTIFACT_BYTES) {
+          return {
+            isError: true,
+            data: {
+              error: `Gambar '${matchedName}' berukuran ${matchedSize} byte melebihi batas as_image (${MAX_IMAGE_ARTIFACT_BYTES} byte / 256 KB). Gunakan link Drive atau Telegram preview.`,
+              file_id: targetFileId,
+              filename: matchedName,
+              size_bytes: matchedSize,
+              max_image_bytes: MAX_IMAGE_ARTIFACT_BYTES,
+            },
+          };
+        }
+        const imgSlice = await this.drive.readDriveFileSlice(tok.accessToken, targetFileId, {
+          offsetBytes: 0,
+          maxBytes: MAX_IMAGE_ARTIFACT_BYTES + 1,
+          timeoutMs: 8000,
+        });
+        const actualTotal = imgSlice.totalBytes ?? imgSlice.bytes.byteLength;
+        if (actualTotal > MAX_IMAGE_ARTIFACT_BYTES || imgSlice.bytes.byteLength > MAX_IMAGE_ARTIFACT_BYTES) {
+          return {
+            isError: true,
+            data: {
+              error: `Gambar '${matchedName}' berukuran ${actualTotal} byte melebihi batas as_image (${MAX_IMAGE_ARTIFACT_BYTES} byte / 256 KB).`,
+              file_id: targetFileId,
+              filename: matchedName,
+              size_bytes: actualTotal,
+              max_image_bytes: MAX_IMAGE_ARTIFACT_BYTES,
+            },
+          };
+        }
+        // Guard 2 & 3: chunked Base64 encoding placed ONLY in imageBlock (never inside result.data)
+        const base64Data = bytesToBase64Chunked(imgSlice.bytes);
+        return {
+          isError: false,
+          data: {
+            job_id: jobId,
+            file_id: targetFileId,
+            filename: matchedName,
+            mime_type: imageMime,
+            size_bytes: imgSlice.bytes.byteLength,
+            as_image: true,
+          },
+          imageBlock: {
+            data: base64Data,
+            mimeType: imageMime,
+          },
+        };
       }
 
       if (isBinaryArtifactMeta(matchedName, matchedMime)) {

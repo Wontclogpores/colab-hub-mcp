@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.8.0] — 2026-12-13 (Zone 1 Media: HyperFrames Long-Form Video Production Pipeline & FireRedTTS3 2-Stage Architecture)
+
+### Added
+- **Node.js + HyperFrames + Chromium Cache Manager (`runner/node_env.py`):**
+  - Bootstraps Node.js `22.23.4`, pinned `hyperframes@0.10.18`, `chrome-headless-shell`, and Ubuntu 24.04 shared libraries into `/tmp/hyperframes_env` with atomic Drive `.tar.zst` caching (`hyperframes_env.tar.zst`).
+- **Isolated FireRedTTS3 Worker (`runner/workers/fireredtts3_worker.py`):**
+  - Dedicated subprocess worker guaranteeing 100% CUDA VRAM release (0% usage) before ASR transcription or Chromium rendering on `t4_highmem` (16 GB VRAM) and `l4` (24 GB VRAM).
+  - Automatic GPU compute-capability guard: patches upstream hardcoded `flash_attention_2` + `bfloat16` to `sdpa` + `float16` on Turing GPUs (`sm_75` / T4) while preserving `bf16` + `flash_attention_2` on Ampere/Ada/Hopper (`sm_80+`).
+  - Enforces `Base` variant + reference audio cloning for Indonesian (`id`) and Arabic (`ar`), while supporting `Instruct` voice design for English (`en`).
+- **Zone 1 Recipe `hyperframes_render` (`recipes/hyperframes_render.py`, `recipes/constraints/hyperframes_render.txt`):**
+  - Supports `drive_bundle` and `template_manifest` project sources across 3 sequential modes: `audio_only` (Stage 0), `snapshot_qa` (Stage 1a, compressed contact sheet `preview_chart.png <= 256 KB`), and `render_mp4` (Stage 1b, segmented chunking with `checkpoint_yield` soft-slice, FFmpeg concat/mux, and `ffprobe` verification).
+  - Enforces Strict Output-Dir Verification (fail-fast) so jobs never mark `completed` with only `SUMMARY_FOR_GEMINI.md`.
+- **First-Class Drive Trees & Warm Caches (`runner/drive_io.py`, `recipes/bootstrap_hub.py`):**
+  - Added `ensure_assets_tree()`, `ensure_video_project_dirs(project_id)`, and `sync_assets_dir()` for `Drive:/Colab-Hub/assets/` and `Drive:/Colab-Hub/video_projects/<project_id>/`.
+  - Added `hyperframes_env`, `tts_fireredtts3`, and `musicgen_small` to `WARM_CACHE_SPECS` in `bootstrap_hub.py`.
+- **Worker Registry, Validator, GPU Guard, Telegram Label & MCP Image Preview (`src/`):**
+  - Registered `hyperframes_render` (25/25 runnable recipes) in `src/recipes/registry.ts`, strict validation in `src/recipes/validator.ts`, conditional bootstrap downloads in `src/colab/bootstrap.ts`, CUDA-only guard for FireRedTTS3 in `src/do/compute_prefs.ts`, opportunistic HF allowlist in `src/do/orchestrator.ts`, and Telegram label `🎬 Render Video HyperFrames` in `src/telegram/webhook.ts`.
+  - Added optional `as_image?: boolean` to `read_drive_artifact` (`src/do/orchestrator.ts`, `src/mcp/handler.ts`) with a strict `<= 256 KB` pre-fetch size guard, chunked Base64 encoding, and zero duplication into `structuredContent` to keep Cloudflare Worker CPU `< 10ms`.
+- **Starter Template & Tests (`assets/templates/roblox_3d/`, `tests/`):**
+  - Added procedural 3D starter template `assets/templates/roblox_3d/` and comprehensive TypeScript + Python unit tests (`tests/python/test_hyperframes_render.py`, `tests/validator_pipeline.test.ts`, `tests/colab_bootstrap.test.ts`, `tests/orchestrator_mcp.test.ts`, `tests/crypto_registry.test.ts`).
+
+---
+
 ## [1.7.0] — 2026-12-09 (Zone 3 Turats Meja K & Meja F: Isolated vLLM Linguistic Miner & Hybrid Balaghah/Badi' Rhetoric Lab)
 
 ### Added

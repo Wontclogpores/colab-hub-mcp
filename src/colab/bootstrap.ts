@@ -161,6 +161,14 @@ export function buildBootstrapPython(
     lines.push("_dl('recipes/constraints/vllm.txt', '/tmp/colab_hub/recipes/constraints/vllm.txt', optional=True)");
   }
 
+  if (safeRecipe === "hyperframes_render" || safeRecipe === "bootstrap_hub") {
+    lines.push("_dl('runner/node_env.py', '/tmp/colab_hub/runner/node_env.py')");
+  }
+  if (safeRecipe === "hyperframes_render") {
+    lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
+    lines.push("_dl('runner/workers/fireredtts3_worker.py', '/tmp/colab_hub/runner/workers/fireredtts3_worker.py')");
+  }
+
   if (hasGh) {
     lines.push("del _gh_tok");
   }

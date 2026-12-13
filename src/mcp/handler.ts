@@ -176,7 +176,7 @@ export const MCP_TOOLS = [
   {
     name: "read_drive_artifact",
     description:
-      "Reads a text/JSON/JSONL/CSV/Markdown artifact (e.g. analysis.json, index_manifest.json, profile.json) from a job's Drive output folder using HTTP Range slicing. Rejects pure binary files and returns truncated, total_bytes, and next_offset.",
+      "Reads a text/JSON/JSONL/CSV/Markdown artifact (e.g. analysis.json, index_manifest.json, profile.json) from a job's Drive output folder using HTTP Range slicing. Set as_image: true to return a compressed PNG/JPEG/WebP image (<= 256 KB, e.g. preview_chart.png) as an MCP image content block.",
     inputSchema: {
       type: "object",
       required: ["job_id"],
@@ -200,6 +200,11 @@ export const MCP_TOOLS = [
           minimum: 1,
           maximum: 65536,
           default: 32768,
+        },
+        as_image: {
+          type: "boolean",
+          default: false,
+          description: "When true, returns a compressed PNG/JPEG/WebP image (<= 256 KB) as an MCP image content block.",
         },
       },
     },
@@ -387,9 +392,19 @@ export async function handleMcpRequest(
         ? (params.arguments as Record<string, unknown>)
         : {};
     const result = await executor.callMcpTool(toolName, toolArgs);
+    const content: Array<Record<string, unknown>> = [
+      { type: "text", text: JSON.stringify(result.data, null, 2) },
+    ];
+    if (result.imageBlock) {
+      content.push({
+        type: "image",
+        data: result.imageBlock.data,
+        mimeType: result.imageBlock.mimeType,
+      });
+    }
     return jsonRpcOk(id, {
       isError: result.isError,
-      content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }],
+      content,
       structuredContent: result.data,
     });
   }

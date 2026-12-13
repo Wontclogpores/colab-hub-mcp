@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HyperFrames Roblox 3D Starter</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 1080px;
+      height: 1920px;
+      overflow: hidden;
+      background: #0d1324;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #ffffff;
+    }
+    #stage {
+      position: relative;
+      width: 1080px;
+      height: 1920px;
+      overflow: hidden;
+    }
+    #gl-canvas {
+      position: absolute;
+      inset: 0;
+      width: 1080px;
+      height: 1920px;
+      display: block;
+    }
+    .hud-top {
+      position: absolute;
+      top: 96px;
+      left: 56px;
+      right: 56px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 20px 28px;
+      border-radius: 22px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 2px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(8px);
+    }
+    .badge {
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: #fbbf24;
+      text-transform: uppercase;
+    }
+    .timer {
+      font-size: 26px;
+      font-variant-numeric: tabular-nums;
+      color: #e2e8f0;
+    }
+    .caption-box {
+      position: absolute;
+      bottom: 240px;
+      left: 64px;
+      right: 64px;
+      padding: 28px 36px;
+      border-radius: 26px;
+      background: rgba(10, 15, 28, 0.84);
+      border: 3px solid rgba(56, 189, 248, 0.55);
+      text-align: center;
+    }
+    #caption-title {
+      font-size: 46px;
+      font-weight: 900;
+      line-height: 1.22;
+      color: #f8fafc;
+      text-shadow: 0 4px 18px rgba(0, 0, 0, 0.65);
+    }
+    #caption-sub {
+      margin-top: 14px;
+      font-size: 30px;
+      font-weight: 600;
+      color: #93c5fd;
+    }
+  </style>
+</head>
+<body>
+  <div
+    id="stage"
+    data-composition-id="roblox_3d_main"
+    data-start="0"
+    data-duration="30"
+    data-width="1080"
+    data-height="1920"
+    data-fps="30"
+  >
+    <canvas id="gl-canvas" width="1080" height="1920"></canvas>
+    <div class="hud-top">
+      <div class="badge" id="hud-badge">ROBLOX 3D</div>
+      <div class="timer" id="hud-timer">00:00</div>
+    </div>
+    <div class="caption-box">
+      <div id="caption-title">HyperFrames Procedural 3D</div>
+      <div id="caption-sub">Seekable Deterministic Stage</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const stage = document.getElementById("stage");
+      const canvas = document.getElementById("gl-canvas");
+      const ctx = canvas.getContext("2d");
+      const badgeEl = document.getElementById("hud-badge");
+      const timerEl = document.getElementById("hud-timer");
+      const titleEl = document.getElementById("caption-title");
+      const subEl = document.getElementById("caption-sub");
+
+      let manifest = {
+        title: "HyperFrames Procedural 3D",
+        badge: "ROBLOX 3D",
+        acts: [
+          { id: "act_00", start_sec: 0, end_sec: 10, headline: "Opening Hook", subtitle: "Stud Grid & R15 Rig" },
+          { id: "act_01", start_sec: 10, end_sec: 20, headline: "Core Insight", subtitle: "Synced with Stage 0 Audio" },
+          { id: "act_02", start_sec: 20, end_sec: 30, headline: "Closing CTA", subtitle: "Rendered on Colab GPU" }
+        ]
+      };
+
+      async function loadJsonSafe(url) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) return await res.json();
+        } catch (_) {}
+        return null;
+      }
+
+      function drawStudFloor(t) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, "#0f172a");
+        grad.addColorStop(0.55, "#1e3a5f");
+        grad.addColorStop(1, "#0b1120");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+
+        // Procedural Roblox-style perspective stud blocks (deterministic for any seek time t)
+        const offset = (t * 140) % 96;
+        ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+        for (let row = 0; row < 14; row++) {
+          const y = 960 + row * 72 + (offset * 0.5);
+          for (let col = 0; col < 12; col++) {
+            const x = 40 + col * 92 + ((row % 2) * 24);
+            ctx.beginPath();
+            ctx.ellipse(x, y, 22, 10, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // Minimalist procedural R15 block character bobbing smoothly with seek time t
+        const bob = Math.sin(t * 3.2) * 18;
+        const cx = w / 2;
+        const cy = 860 + bob;
+        // Torso
+        ctx.fillStyle = "#3b82f6";
+        ctx.fillRect(cx - 72, cy - 80, 144, 170);
+        // Head
+        ctx.fillStyle = "#facc15";
+        ctx.fillRect(cx - 50, cy - 190, 100, 96);
+        // Eyes
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(cx - 24, cy - 155, 14, 18);
+        ctx.fillRect(cx + 10, cy - 155, 14, 18);
+        // Arms
+        ctx.fillStyle = "#facc15";
+        ctx.fillRect(cx - 122, cy - 76 + Math.sin(t * 4) * 12, 42, 145);
+        ctx.fillRect(cx + 80, cy - 76 - Math.sin(t * 4) * 12, 42, 145);
+        // Legs
+        ctx.fillStyle = "#16a34a";
+        ctx.fillRect(cx - 66, cy + 96, 58, 150);
+        ctx.fillRect(cx + 8, cy + 96, 58, 150);
+      }
+
+      function renderAt(timeSec) {
+        const t = Math.max(0, Number(timeSec) || 0);
+        drawStudFloor(t);
+        const mm = String(Math.floor(t / 60)).padStart(2, "0");
+        const ss = String(Math.floor(t % 60)).padStart(2, "0");
+        timerEl.textContent = mm + ":" + ss;
+        badgeEl.textContent = manifest.badge || "ROBLOX 3D";
+
+        const acts = Array.isArray(manifest.acts) ? manifest.acts : [];
+        let active = acts[0] || null;
+        for (const a of acts) {
+          if (t >= (a.start_sec || 0) && t < (a.end_sec || 99999)) {
+            active = a;
+            break;
+          }
+        }
+        titleEl.textContent = (active && (active.headline || active.text)) || manifest.title || "HyperFrames";
+        subEl.textContent = (active && active.subtitle) || "";
+      }
+
+      window.__hyperframesSeek = renderAt;
+      window.addEventListener("hyperframes:seek", function (ev) {
+        renderAt(ev && ev.detail ? ev.detail.time : 0);
+      });
+
+      Promise.all([loadJsonSafe("project_manifest.json"), loadJsonSafe("timings.json")]).then(
+        function ([m, timings]) {
+          if (m && typeof m === "object") manifest = Object.assign({}, manifest, m);
+          if (timings && typeof timings.total_duration_sec === "number" && timings.total_duration_sec > 0) {
+            stage.setAttribute("data-duration", String(Math.ceil(timings.total_duration_sec)));
+            if (Array.isArray(timings.acts) && timings.acts.length > 0 && Array.isArray(manifest.acts)) {
+              manifest.acts = manifest.acts.map(function (act, idx) {
+                const ta = timings.acts[idx];
+                return ta ? Object.assign({}, act, { start_sec: ta.start_sec, end_sec: ta.end_sec }) : act;
+              });
+            }
+          }
+          renderAt(0);
+        }
+      );
+    })();
+  </script>
+</body>
+</html>

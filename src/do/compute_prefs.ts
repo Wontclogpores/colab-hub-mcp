@@ -45,6 +45,37 @@ export type VideoVisualMode = (typeof VIDEO_VISUAL_MODES)[number];
 export const VIDEO_SAMPLING_STRATEGIES = ["smart_hybrid", "scene_only", "interval"] as const;
 export type VideoSamplingStrategy = (typeof VIDEO_SAMPLING_STRATEGIES)[number];
 
+export const HYPERFRAMES_MODES = ["audio_only", "snapshot_qa", "render_mp4"] as const;
+export type HyperFramesMode = (typeof HYPERFRAMES_MODES)[number];
+
+export const HYPERFRAMES_SOURCES = ["drive_bundle", "template_manifest"] as const;
+export type HyperFramesSource = (typeof HYPERFRAMES_SOURCES)[number];
+
+export const HYPERFRAMES_RESOLUTIONS = ["portrait", "landscape", "square", "from_project"] as const;
+export const HYPERFRAMES_QUALITIES = ["draft", "looks", "delivery"] as const;
+export const HYPERFRAMES_CHUNK_STRATEGIES = ["by_seconds", "by_composition", "single"] as const;
+export const HYPERFRAMES_TTS_ENGINES = ["fireredtts3", "prebuilt_assets", "edge_tts"] as const;
+export const HYPERFRAMES_BGM_SOURCES = ["prebuilt_assets", "musicgen", "drive_asset", "none"] as const;
+
+export function resolveHyperFramesMode(params?: Record<string, unknown>): string {
+  const raw = params?.mode;
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim().toLowerCase();
+  }
+  return "snapshot_qa";
+}
+
+export function resolveHyperFramesTtsEngine(params?: Record<string, unknown>): string {
+  const tts = params?.tts;
+  if (tts && typeof tts === "object" && !Array.isArray(tts)) {
+    const eng = (tts as Record<string, unknown>).engine;
+    if (typeof eng === "string" && eng.trim()) {
+      return eng.trim().toLowerCase();
+    }
+  }
+  return "fireredtts3";
+}
+
 export function resolveVideoVisualMode(params?: Record<string, unknown>): string {
   const raw = params?.visual_mode;
   if (typeof raw === "string" && raw.trim()) {
@@ -74,6 +105,11 @@ export function isCudaOnlyJob(recipe: string, params?: Record<string, unknown>):
     const mode = resolveVideoVisualMode(params);
     return mode === "scene_vlm" || mode === "hybrid" || mode === "omni";
   }
+  if (recipe === "hyperframes_render") {
+    const mode = resolveHyperFramesMode(params);
+    const engine = resolveHyperFramesTtsEngine(params);
+    return mode === "audio_only" && engine === "fireredtts3";
+  }
   return false;
 }
 
@@ -98,6 +134,16 @@ export function getFallbackExhaustedHint(
         `Mode visual '${mode}' pada video_multimodal_intel memerlukan GPU CUDA (T4/L4/A100) ` +
         `dan memblokir step-down ke CPU agar tidak hang. ` +
         `Jika kuota GPU habis, beralihlah ke 'audio_lecture_pipeline' atau gunakan visual_mode: 'slides_ocr'.`
+      );
+    }
+  }
+  if (recipe === "hyperframes_render") {
+    const mode = resolveHyperFramesMode(params);
+    const engine = resolveHyperFramesTtsEngine(params);
+    if (mode === "audio_only" && engine === "fireredtts3") {
+      return (
+        `Mode 'audio_only' dengan FireRedTTS3 pada hyperframes_render memerlukan GPU CUDA (L4 atau t4_highmem) ` +
+        `dan memblokir step-down ke CPU. Gunakan profil 'l4' / 't4_highmem', atau beralih ke tts.engine: 'edge_tts' / 'prebuilt_assets'.`
       );
     }
   }

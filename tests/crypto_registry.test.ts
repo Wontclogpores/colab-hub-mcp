@@ -42,10 +42,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 24 recipes across 4 zones with all 24/24 recipes runnable", () => {
+  it("lists all 25 recipes across 4 zones with all 25/25 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(24);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(24);
+    expect(all.recipes).toHaveLength(25);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(25);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
@@ -67,6 +67,18 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("lab_acoustic_phonetics")?.runnable).toBe(true);
     expect(getRecipe("lab_arudh_stylometry")?.runnable).toBe(true);
     expect(getRecipe("media_restore_upscale")?.runnable).toBe(true);
+    expect(getRecipe("hyperframes_render")?.runnable).toBe(true);
+    expect(getRecipe("hyperframes_render")?.zone).toBe("media");
+    expect(getRecipe("hyperframes_render")?.default_gpu_profile).toBe("l4");
+    expect(getRecipe("hyperframes_render")?.recommended_profiles).toEqual([
+      "l4",
+      "l4_highmem",
+      "t4_highmem",
+      "g4",
+      "a100",
+      "cpu_highram",
+    ]);
+    expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has("hyperframes_render")).toBe(true);
     expect(getRecipe("finetune_model")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.default_gpu_profile).toBe("l4");

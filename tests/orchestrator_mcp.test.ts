@@ -656,8 +656,117 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     expect(pagedData.recent_jobs[0]!.job_id).not.toBe(okJobId);
   });
 
-  it("includes obsidian_vault_builder in opportunistic HF_TOKEN allowlist", () => {
+  it("includes obsidian_vault_builder and hyperframes_render in opportunistic HF_TOKEN allowlist", () => {
     expect(shouldInjectHfTokenForJob({ recipe: "obsidian_vault_builder", needs_hf_token: 0 })).toBe(true);
+    expect(shouldInjectHfTokenForJob({ recipe: "hyperframes_render", needs_hf_token: 0 })).toBe(true);
     expect(shouldInjectHfTokenForJob({ recipe: "custom_script", needs_hf_token: 0 })).toBe(false);
+  });
+
+  it("supports read_drive_artifact as_image (<= 256 KB) returning MCP image content block and rejects > 256 KB", async () => {
+    seedValidOAuth(store);
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    const origFetch = mockFetchHandler;
+    mockFetchHandler = async (url, init) => {
+      if (url.includes("/drive/v3/files/f_img_ok") && url.includes("alt=media")) {
+        return new Response(pngBytes, {
+          status: 206,
+          headers: {
+            "Content-Type": "image/png",
+            "Content-Range": `bytes 0-${pngBytes.byteLength - 1}/${pngBytes.byteLength}`,
+          },
+        });
+      }
+      if (url.includes("/drive/v3/files/f_img_ok")) {
+        return new Response(
+          JSON.stringify({
+            id: "f_img_ok",
+            name: "preview_chart.png",
+            mimeType: "image/png",
+            size: String(pngBytes.byteLength),
+            trashed: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.includes("/drive/v3/files/f_img_big")) {
+        return new Response(
+          JSON.stringify({
+            id: "f_img_big",
+            name: "huge.png",
+            mimeType: "image/png",
+            size: String(300_000),
+            trashed: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    const core = makeCore();
+    store.sql.exec(
+      `INSERT INTO jobs (id, name, recipe, gpu_profile, pool, request_id, status, params_json, drive_output_folder, drive_output_folder_id, result_files_json, max_runtime_sec, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "job_hf_img",
+      "HF QA",
+      "hyperframes_render",
+      "l4",
+      "gpu",
+      "req_hf_img",
+      "completed",
+      "{}",
+      "2026-12-13_hf_qa",
+      "fld_out_hf",
+      JSON.stringify([
+        { name: "preview_chart.png", drive_id: "f_img_ok", size_bytes: pngBytes.byteLength },
+        { name: "huge.png", drive_id: "f_img_big", size_bytes: 300_000 },
+      ]),
+      5400,
+      BASE_NOW
+    );
+
+    const okRes = await core.callMcpTool("read_drive_artifact", {
+      job_id: "job_hf_img",
+      filename: "preview_chart.png",
+      as_image: true,
+    });
+    expect(okRes.isError).toBe(false);
+    expect(okRes.imageBlock?.mimeType).toBe("image/png");
+    expect(okRes.imageBlock?.data).toBeTruthy();
+    // Base64 must NOT leak into structured data (CPU guard)
+    expect((okRes.data as Record<string, unknown>).data).toBeUndefined();
+
+    // Verify handleMcpRequest emits MCP image content block alongside text metadata
+    const mcpReq = new Request(`https://hub.example.workers.dev/mcp/${env.MCP_PATH_SECRET}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: {
+          name: "read_drive_artifact",
+          arguments: { job_id: "job_hf_img", filename: "preview_chart.png", as_image: true },
+        },
+      }),
+    });
+    const mcpHttp = await handleMcpRequest(mcpReq, env, core, env.MCP_PATH_SECRET);
+    const mcpJson = (await mcpHttp.json()) as {
+      result: { content: Array<{ type: string; mimeType?: string; data?: string }> };
+    };
+    expect(mcpJson.result.content).toHaveLength(2);
+    expect(mcpJson.result.content[0]!.type).toBe("text");
+    expect(mcpJson.result.content[1]!.type).toBe("image");
+    expect(mcpJson.result.content[1]!.mimeType).toBe("image/png");
+
+    // Oversized image (> 256 KB) must be rejected before body fetch
+    const bigRes = await core.callMcpTool("read_drive_artifact", {
+      job_id: "job_hf_img",
+      filename: "huge.png",
+      as_image: true,
+    });
+    expect(bigRes.isError).toBe(true);
+    expect(String((bigRes.data as { error: string }).error)).toContain("256 KB");
+    mockFetchHandler = origFetch;
   });
 });

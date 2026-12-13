@@ -108,6 +108,7 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   obsidian_vault_builder: "🗺️ Buat Vault Obsidian",
   audio_lecture_pipeline: "🎙️ Transkrip Audio",
   media_restore_upscale: "✨ Jernihkan Media",
+  hyperframes_render: "🎬 Render Video HyperFrames",
   publish_document: "📖 Cetak PDF Rapi",
   data_crunch: "📊 Olah Data Tabel",
   shamela_bulk_export: "📚 Ambil Kitab",

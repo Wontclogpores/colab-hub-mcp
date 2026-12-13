@@ -9,6 +9,13 @@ import {
 import type { DefaultGpuPref } from "../do/compute_prefs";
 import {
   getFallbackExhaustedHint,
+  HYPERFRAMES_BGM_SOURCES,
+  HYPERFRAMES_CHUNK_STRATEGIES,
+  HYPERFRAMES_MODES,
+  HYPERFRAMES_QUALITIES,
+  HYPERFRAMES_RESOLUTIONS,
+  HYPERFRAMES_SOURCES,
+  HYPERFRAMES_TTS_ENGINES,
   isCpuProfile,
   isCudaOnlyJob,
   isHighVramOnlyJob,
@@ -513,6 +520,295 @@ export function validateAndNormalizeSubmission(
           ok: false,
           isError: true,
           error: `Stage ${i}: gpu_profile '${rawGpu}' ditolak. ${hint ?? "Gunakan profil GPU (t4/l4/a100)."}`,
+        };
+      }
+    }
+
+    if (recipeName === "hyperframes_render") {
+      if (
+        typeof params.project_id !== "string" ||
+        !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(params.project_id.trim())
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: hyperframes_render memerlukan project_id berupa slug [a-z0-9_-] (1-80 karakter, anti-path-traversal).`,
+        };
+      }
+      if (params.project_source !== undefined && params.project_source !== null) {
+        if (
+          typeof params.project_source !== "string" ||
+          !(HYPERFRAMES_SOURCES as readonly string[]).includes(params.project_source)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: project_source '${String(params.project_source)}' tidak valid. Pilihan: ${HYPERFRAMES_SOURCES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.mode !== undefined && params.mode !== null) {
+        if (
+          typeof params.mode !== "string" ||
+          !(HYPERFRAMES_MODES as readonly string[]).includes(params.mode)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: mode '${String(params.mode)}' tidak valid. Pilihan: ${HYPERFRAMES_MODES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.template_id !== undefined && params.template_id !== null) {
+        if (
+          typeof params.template_id !== "string" ||
+          !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(params.template_id.trim())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: template_id harus berupa slug alfanumerik aman (1-64 karakter).`,
+          };
+        }
+      }
+      if (params.resolution !== undefined && params.resolution !== null) {
+        if (
+          typeof params.resolution !== "string" ||
+          !(HYPERFRAMES_RESOLUTIONS as readonly string[]).includes(params.resolution)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: resolution '${String(params.resolution)}' tidak valid. Pilihan: ${HYPERFRAMES_RESOLUTIONS.join(", ")}.`,
+          };
+        }
+      }
+      if (params.fps !== undefined && params.fps !== null) {
+        if (typeof params.fps !== "number" || ![24, 30, 60].includes(params.fps)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: fps harus salah satu dari 24, 30, atau 60.`,
+          };
+        }
+      }
+      if (params.quality !== undefined && params.quality !== null) {
+        if (
+          typeof params.quality !== "string" ||
+          !(HYPERFRAMES_QUALITIES as readonly string[]).includes(params.quality)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: quality '${String(params.quality)}' tidak valid. Pilihan: ${HYPERFRAMES_QUALITIES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.chunk_strategy !== undefined && params.chunk_strategy !== null) {
+        if (
+          typeof params.chunk_strategy !== "string" ||
+          !(HYPERFRAMES_CHUNK_STRATEGIES as readonly string[]).includes(params.chunk_strategy)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: chunk_strategy '${String(params.chunk_strategy)}' tidak valid. Pilihan: ${HYPERFRAMES_CHUNK_STRATEGIES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.segment_seconds !== undefined && params.segment_seconds !== null) {
+        if (
+          typeof params.segment_seconds !== "number" ||
+          !Number.isInteger(params.segment_seconds) ||
+          params.segment_seconds < 10 ||
+          params.segment_seconds > 1800
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: segment_seconds harus bilangan bulat antara 10 dan 1800.`,
+          };
+        }
+      }
+      if (params.soft_slice_minutes !== undefined && params.soft_slice_minutes !== null) {
+        if (
+          typeof params.soft_slice_minutes !== "number" ||
+          !Number.isInteger(params.soft_slice_minutes) ||
+          params.soft_slice_minutes < 0 ||
+          params.soft_slice_minutes > 180
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: soft_slice_minutes harus bilangan bulat antara 0 dan 180.`,
+          };
+        }
+      }
+      if (params.workers !== undefined && params.workers !== null) {
+        if (
+          typeof params.workers !== "number" ||
+          !Number.isInteger(params.workers) ||
+          params.workers < 1 ||
+          params.workers > 24
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: workers harus bilangan bulat antara 1 dan 24.`,
+          };
+        }
+      }
+      if (
+        params.run_check_gate !== undefined &&
+        params.run_check_gate !== null &&
+        typeof params.run_check_gate !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: run_check_gate harus berupa boolean.`,
+        };
+      }
+      if (
+        params.transcribe_vo !== undefined &&
+        params.transcribe_vo !== null &&
+        typeof params.transcribe_vo !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: transcribe_vo harus berupa boolean.`,
+        };
+      }
+      if (params.scenario_manifest !== undefined && params.scenario_manifest !== null) {
+        if (typeof params.scenario_manifest !== "object" || Array.isArray(params.scenario_manifest)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: scenario_manifest harus berupa object JSON.`,
+          };
+        }
+      }
+      if (params.scene_overrides !== undefined && params.scene_overrides !== null) {
+        if (typeof params.scene_overrides !== "object" || Array.isArray(params.scene_overrides)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: scene_overrides harus berupa Record<string, string>.`,
+          };
+        }
+        for (const [k, v] of Object.entries(params.scene_overrides as Record<string, unknown>)) {
+          if (
+            typeof v !== "string" ||
+            !k.trim() ||
+            k.startsWith("/") ||
+            k.startsWith("\\") ||
+            k.includes("..")
+          ) {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: scene_overrides key '${k}' tidak aman atau nilainya bukan string.`,
+            };
+          }
+        }
+      }
+      if (params.tts !== undefined && params.tts !== null) {
+        if (typeof params.tts !== "object" || Array.isArray(params.tts)) {
+          return { ok: false, isError: true, error: `Stage ${i}: tts harus berupa object.` };
+        }
+        const ttsObj = params.tts as Record<string, unknown>;
+        if (
+          ttsObj.engine !== undefined &&
+          (typeof ttsObj.engine !== "string" ||
+            !(HYPERFRAMES_TTS_ENGINES as readonly string[]).includes(ttsObj.engine))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.engine '${String(ttsObj.engine)}' tidak valid. Pilihan: ${HYPERFRAMES_TTS_ENGINES.join(", ")}.`,
+          };
+        }
+        if (
+          ttsObj.variant !== undefined &&
+          (typeof ttsObj.variant !== "string" || !["base", "instruct"].includes(ttsObj.variant))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.variant tidak valid. Pilihan: base, instruct.`,
+          };
+        }
+        if (
+          ttsObj.dtype !== undefined &&
+          (typeof ttsObj.dtype !== "string" ||
+            !["auto", "bf16", "fp32", "int8"].includes(ttsObj.dtype))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.dtype tidak valid. Pilihan: auto, bf16, fp32, int8.`,
+          };
+        }
+        if (
+          ttsObj.attention !== undefined &&
+          (typeof ttsObj.attention !== "string" ||
+            !["auto", "sdpa", "flash_attention"].includes(ttsObj.attention))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.attention tidak valid. Pilihan: auto, sdpa, flash_attention.`,
+          };
+        }
+        if (
+          ttsObj.language !== undefined &&
+          (typeof ttsObj.language !== "string" ||
+            !["id", "en", "ar", "auto"].includes(ttsObj.language))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.language tidak valid. Pilihan: id, en, ar, auto.`,
+          };
+        }
+      }
+      if (params.bgm !== undefined && params.bgm !== null) {
+        if (typeof params.bgm !== "object" || Array.isArray(params.bgm)) {
+          return { ok: false, isError: true, error: `Stage ${i}: bgm harus berupa object.` };
+        }
+        const bgmObj = params.bgm as Record<string, unknown>;
+        if (
+          bgmObj.source !== undefined &&
+          (typeof bgmObj.source !== "string" ||
+            !(HYPERFRAMES_BGM_SOURCES as readonly string[]).includes(bgmObj.source))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: bgm.source '${String(bgmObj.source)}' tidak valid. Pilihan: ${HYPERFRAMES_BGM_SOURCES.join(", ")}.`,
+          };
+        }
+      }
+      if (params.snapshot_times !== undefined && params.snapshot_times !== null) {
+        if (
+          !Array.isArray(params.snapshot_times) ||
+          params.snapshot_times.length > 50 ||
+          params.snapshot_times.some((t) => typeof t !== "number" || !Number.isFinite(t) || t < 0)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: snapshot_times harus array maksimal 50 angka non-negatif.`,
+          };
+        }
+      }
+      if (isCudaOnlyJob(recipeName, params) && isCpuProfile(rawGpu)) {
+        const hint = getFallbackExhaustedHint(recipeName, params);
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: gpu_profile '${rawGpu}' ditolak. ${hint ?? "Gunakan profil GPU (l4/t4_highmem)."}`,
         };
       }
     }

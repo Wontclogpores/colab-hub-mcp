@@ -1,0 +1,18 @@
+{
+  "title": "Sejarah Singkat Nusantara",
+  "badge": "EXPLAINER 3D",
+  "acts": [
+    {
+      "id": "act_00",
+      "headline": "Tahukah Kamu?",
+      "subtitle": "Babak 1 — Pembuka",
+      "narration": "Tahukah kamu bahwa jalur rempah Nusantara telah menghubungkan dunia selama ribuan tahun?"
+    },
+    {
+      "id": "act_01",
+      "headline": "Jalur Maritim Global",
+      "subtitle": "Babak 2 — Inti",
+      "narration": "Pelaut ulung dari berbagai kepulauan menavigasi samudra luas hanya dengan bintang dan angin musim."
+    }
+  ]
+}

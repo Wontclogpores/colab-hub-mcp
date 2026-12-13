@@ -57,6 +57,24 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "constraints": "vllm.txt",
         "packages": ["vllm", "pydantic", "huggingface_hub", "jsonschema"],
     },
+    "hyperframes_env": {
+        "bundle": "hyperframes_env",
+        "kind": "node_env",
+        "cli_version": "0.10.18",
+    },
+    "tts_fireredtts3": {
+        "bundle": "tts_fireredtts3",
+        "kind": "fireredtts3",
+        "repo_id": "FireRedTeam/FireRedTTS3",
+        "fasttext_url": "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz",
+        "packages": ["huggingface_hub"],
+    },
+    "musicgen_small": {
+        "bundle": "audio_musicgen_small",
+        "kind": "hf_repo",
+        "repo_id": "facebook/musicgen-small",
+        "packages": ["huggingface_hub"],
+    },
 }
 
 
@@ -156,6 +174,45 @@ def _warm_uv_venv(
     )
 
 
+def _warm_node_env(
+    spec: Dict[str, Any],
+    target_dir: Path,
+) -> None:
+    """Warm Node.js 22+, pinned HyperFrames CLI, and chrome-headless-shell into target_dir."""
+    from node_env import DEFAULT_HYPERFRAMES_VERSION, ensure_hyperframes_env
+
+    cli_version = str(spec.get("cli_version") or DEFAULT_HYPERFRAMES_VERSION)
+    ensure_hyperframes_env(
+        drive_io=None,
+        env_dir=target_dir,
+        cli_version=cli_version,
+        upload_on_miss=False,
+    )
+
+
+def _warm_fireredtts3(
+    cache_name: str,
+    spec: Dict[str, Any],
+    target_dir: Path,
+    hf_token: str = "",
+) -> None:
+    """Download FireRedTTS3 (Base + Instruct + RedAE + CAM++) and FastText lid.176.ftz into target_dir."""
+    repo_id = str(spec.get("repo_id") or "FireRedTeam/FireRedTTS3")
+    _warm_hf_repos(cache_name, [repo_id], target_dir, hf_token=hf_token)
+
+    # Also store local snapshot symlink/export for direct model_dir loading and FastText lid.176.ftz
+    ft_url = str(
+        spec.get("fasttext_url")
+        or "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz"
+    )
+    ft_dst = target_dir / "fasttext" / "lid.176.ftz"
+    ft_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not ft_dst.exists():
+        req = urllib.request.Request(ft_url, headers={"User-Agent": "ColabHubRunner/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            ft_dst.write_bytes(resp.read())
+
+
 def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     """Warm a single named cache into local cache_dir and upload atomic .tar.zst bundle to Drive when supported."""
     key = name.strip().lower()
@@ -183,6 +240,10 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
         _warm_surya_models(key, sub, hf_token=hf_token)
     elif spec.get("kind") == "uv_venv":
         _warm_uv_venv(key, spec, sub)
+    elif spec.get("kind") == "node_env":
+        _warm_node_env(spec, sub)
+    elif spec.get("kind") == "fireredtts3":
+        _warm_fireredtts3(key, spec, sub, hf_token=hf_token)
     else:
         repo_ids = list(spec.get("repo_ids") or ([spec["repo_id"]] if spec.get("repo_id") else []))
         _warm_hf_repos(key, repo_ids, sub, hf_token=hf_token)
@@ -210,6 +271,23 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
 def run(ctx: Any) -> None:
     ctx.report_progress(10, "Memverifikasi struktur direktori Colab-Hub di Google Drive...")
     folders = dict(ctx.drive_io.drive_folder_ids)
+    # Ensure first-class HyperFrames Drive trees (assets/ & video_projects/) exist
+    if hasattr(ctx.drive_io, "ensure_assets_tree") and folders.get("root"):
+        try:
+            assets_tree = ctx.drive_io.ensure_assets_tree()
+            folders["assets"] = assets_tree.get("assets", folders.get("assets", ""))
+            folders["assets_subfolders"] = sorted(k for k in assets_tree.keys() if k != "assets")
+        except Exception as exc:
+            folders["assets_error"] = str(exc)
+    if hasattr(ctx.drive_io, "ensure_subfolder") and folders.get("root"):
+        try:
+            vp_id = folders.get("video_projects") or ctx.drive_io.ensure_subfolder(
+                folders["root"], "video_projects"
+            )
+            folders["video_projects"] = vp_id
+            ctx.drive_io.drive_folder_ids["video_projects"] = vp_id
+        except Exception as exc:
+            folders["video_projects_error"] = str(exc)
     warm_caches: List[str] = list(ctx.params.get("warm_caches") or [])
     fetch_openiti = bool(ctx.params.get("fetch_openiti_meta", False))
 
