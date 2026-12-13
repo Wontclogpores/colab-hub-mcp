@@ -110,6 +110,9 @@ export function isCudaOnlyJob(recipe: string, params?: Record<string, unknown>):
     const engine = resolveHyperFramesTtsEngine(params);
     return mode === "audio_only" && engine === "fireredtts3";
   }
+  if (recipe === "lab_tahqiq_stemma") {
+    return params?.enable_llm_ocr_cleanup === true;
+  }
   return false;
 }
 
@@ -146,6 +149,12 @@ export function getFallbackExhaustedHint(
         `dan memblokir step-down ke CPU. Gunakan profil 'l4' / 't4_highmem', atau beralih ke tts.engine: 'edge_tts' / 'prebuilt_assets'.`
       );
     }
+  }
+  if (recipe === "lab_tahqiq_stemma" && params?.enable_llm_ocr_cleanup === true) {
+    return (
+      `Mode enable_llm_ocr_cleanup pada lab_tahqiq_stemma memerlukan GPU L4 atau A100 untuk /tmp/venv_vllm ` +
+      `dan memblokir step-down ke CPU/T4. Gunakan profil 'l4' / 'a100', atau set enable_llm_ocr_cleanup: false untuk berjalan di CPU.`
+    );
   }
   return null;
 }

@@ -181,6 +181,7 @@ export function validateAndNormalizeSubmission(
         error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: ${GPU_PROFILES.join(", ")}.`,
       };
     }
+    let effectiveGpu: GpuProfile = rawGpu;
 
     const rawFallback = s.fallback_policy ?? args.fallback_policy;
     if (rawFallback !== undefined && rawFallback !== null && !isValidFallbackPolicy(rawFallback)) {
@@ -1393,6 +1394,129 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "lab_tahqiq_stemma") {
+      const hasDriveInput =
+        (typeof s.drive_input === "string" && s.drive_input.trim().length > 0) ||
+        (normalizedDriveInputs !== undefined && normalizedDriveInputs.length > 0) ||
+        i > 0;
+      if (!hasDriveInput) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: lab_tahqiq_stemma memerlukan drive_input atau drive_inputs (2-15 saksi naskah .md/.txt/.jsonl).`,
+        };
+      }
+
+      if (params.base_witness !== undefined && params.base_witness !== null) {
+        if (typeof params.base_witness !== "string" || !params.base_witness.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: base_witness harus berupa string non-kosong (nama file atau siglum).`,
+          };
+        }
+      }
+
+      if (params.witness_labels !== undefined && params.witness_labels !== null) {
+        if (
+          typeof params.witness_labels !== "object" ||
+          Array.isArray(params.witness_labels)
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: witness_labels harus berupa objek pemetaan filename -> siglum.`,
+          };
+        }
+        const entries = Object.entries(params.witness_labels as Record<string, unknown>);
+        if (entries.length > 15) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: witness_labels maksimal 15 saksi naskah.`,
+          };
+        }
+        for (const [k, v] of entries) {
+          if (!k.trim() || typeof v !== "string" || !v.trim()) {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: setiap entri witness_labels harus memiliki key dan nilai siglum string non-kosong.`,
+            };
+          }
+        }
+      }
+
+      if (
+        params.normalize_orthography !== undefined &&
+        params.normalize_orthography !== null &&
+        typeof params.normalize_orthography !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: normalize_orthography harus berupa boolean.`,
+        };
+      }
+
+      if (
+        params.enable_llm_ocr_cleanup !== undefined &&
+        params.enable_llm_ocr_cleanup !== null &&
+        typeof params.enable_llm_ocr_cleanup !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: enable_llm_ocr_cleanup harus berupa boolean.`,
+        };
+      }
+
+      if (params.enable_llm_ocr_cleanup === true) {
+        const llmCapableGpus: readonly GpuProfile[] = ["l4", "l4_highmem", "g4", "a100", "a100_highmem"];
+        if (!explicitGpu && !llmCapableGpus.includes(effectiveGpu)) {
+          effectiveGpu = "l4";
+        } else if (!llmCapableGpus.includes(effectiveGpu)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: enable_llm_ocr_cleanup pada lab_tahqiq_stemma memerlukan GPU 'l4' atau 'a100' (bukan '${effectiveGpu}').`,
+          };
+        }
+      }
+
+      if (params.export_apparatus_format !== undefined && params.export_apparatus_format !== null) {
+        const validFormats = ["typst", "xelatex", "markdown"];
+        if (
+          !Array.isArray(params.export_apparatus_format) ||
+          params.export_apparatus_format.length === 0 ||
+          params.export_apparatus_format.some(
+            (fmt) => typeof fmt !== "string" || !validFormats.includes(fmt.trim().toLowerCase())
+          )
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: export_apparatus_format harus array non-kosong dari: ${validFormats.join(", ")}.`,
+          };
+        }
+      }
+
+      if (params.max_sections !== undefined && params.max_sections !== null) {
+        if (
+          typeof params.max_sections !== "number" ||
+          !Number.isInteger(params.max_sections) ||
+          params.max_sections < 1 ||
+          params.max_sections > 5000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_sections harus bilangan bulat antara 1 dan 5000.`,
+          };
+        }
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );
@@ -1419,8 +1543,8 @@ export function validateAndNormalizeSubmission(
 
     const maxMin =
       typeof s.max_runtime_minutes === "number" ? s.max_runtime_minutes : defaultMin;
-    if (isHighCostGpuProfile(rawGpu)) {
-      highCostReasons.push(`Stage ${i} menggunakan GPU ${formatGpuProfileLabel(rawGpu)}`);
+    if (isHighCostGpuProfile(effectiveGpu)) {
+      highCostReasons.push(`Stage ${i} menggunakan GPU ${formatGpuProfileLabel(effectiveGpu)}`);
     }
     if (maxMin > HIGH_COST_RUNTIME_MINUTES) {
       highCostReasons.push(`Stage ${i} berdurasi maks ${maxMin} menit (> ${HIGH_COST_RUNTIME_MINUTES}m)`);
@@ -1429,7 +1553,7 @@ export function validateAndNormalizeSubmission(
     normalizedStages.push({
       name: typeof s.name === "string" && s.name.trim() ? s.name.trim() : `${jobName} #${i + 1}`,
       recipe: recipeName,
-      gpu_profile: rawGpu,
+      gpu_profile: effectiveGpu,
       params,
       custom_code: customCode,
       needs_hf_token: needsHf,

@@ -105,6 +105,31 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     expect(fs.readFileSync(constraintPath, "utf8")).toContain("panphon");
   });
 
+  it("enforces Meja I (lab_tahqiq_stemma) contract, constraints file, and recommended profiles", () => {
+    const mejaI = RECIPES.find((r) => r.name === "lab_tahqiq_stemma");
+    expect(mejaI).toBeDefined();
+    expect(mejaI!.zone).toBe("turats");
+    expect(mejaI!.wave).toBe(2);
+    expect(mejaI!.runnable).toBe(true);
+    expect(mejaI!.default_gpu_profile).toBe("cpu");
+    expect(mejaI!.recommended_profiles).toEqual(["cpu", "cpu_highram", "t4", "l4", "a100"]);
+    expect(Object.keys(mejaI!.params_schema).sort()).toEqual([
+      "base_witness",
+      "enable_llm_ocr_cleanup",
+      "export_apparatus_format",
+      "max_sections",
+      "needs_hf_token",
+      "normalize_orthography",
+      "witness_labels",
+    ]);
+    const constraintPath = path.join(RECIPES_DIR, "constraints", "lab_tahqiq_stemma.txt");
+    expect(fs.existsSync(constraintPath)).toBe(true);
+    const constraintTxt = fs.readFileSync(constraintPath, "utf8");
+    expect(constraintTxt).toContain("scipy");
+    expect(constraintTxt).toContain("networkx");
+    expect(constraintTxt).toContain("rapidfuzz");
+  });
+
   it("keeps MCP_TOOLS submit_colab_job schema aligned with GPU_PROFILES and OrchestratorCore tools", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name).sort();
     expect(toolNames).toEqual([

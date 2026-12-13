@@ -638,6 +638,40 @@ export const RECIPES: readonly RecipeDefinition[] = [
     ],
     requires_hf_token_when: "needs_hf_token === true",
   },
+  {
+    name: "lab_tahqiq_stemma",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "cpu",
+    recommended_profiles: ["cpu", "cpu_highram", "t4", "l4", "a100"],
+    description:
+      "Meja I (Kolasi Manuskrip, Klasifikasi Varian Taḥqīq, Rekonstruksi Stemma Codicum & Draf Ḥāshiyat al-Taḥqīq): Penyelarasan 2-15 saksi naskah (.md/.txt/.jsonl), klasifikasi taṣḥīf/taḥrīf/saqṭ (homoeoteleuton)/ziyādah/ibdāl, pohon Neighbor-Joining/UPGMA (.nwk/.graphml), dan ekspor edisi kritis Typst/Markdown/XeLaTeX.",
+    params_schema: {
+      base_witness: "string (optional, filename or siglum of base manuscript al-umm; defaults to longest/first witness)",
+      witness_labels: "Record<string, string> (optional, filename-to-Arabic-siglum map e.g. {'ms_top.md': 'أ', 'ms_cairo.md': 'ب'})",
+      normalize_orthography: "boolean (default true, ignore hamzah/alif maqsurah/harakat during alignment while preserving raw text in apparatus)",
+      enable_llm_ocr_cleanup: "boolean (default false; optional contextual OCR cleanup via /tmp/venv_vllm, requires GPU l4/a100)",
+      export_apparatus_format: "('typst' | 'xelatex' | 'markdown')[] (default ['typst', 'markdown'])",
+      max_sections: "number (1-5000, default 500)",
+      needs_hf_token: "boolean (default false, for gated HF models when enable_llm_ocr_cleanup is true)",
+    },
+    outputs: [
+      "collation_table.parquet",
+      "variants.jsonl",
+      "stemma.nwk",
+      "stemma.graphml",
+      "stemma_metrics.json",
+      "critical_edition.md",
+      "critical_edition.typ",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 4: AI Training & Open Experimentation
   {

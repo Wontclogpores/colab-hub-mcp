@@ -293,6 +293,7 @@ export const OPPORTUNISTIC_HF_TOKEN_RECIPES: ReadonlySet<string> = new Set([
   "lab_vllm_linguistic_miner",
   "lab_balaghah_rhetoric",
   "lab_comparative_semitic",
+  "lab_tahqiq_stemma",
   "finetune_model",
   "bootstrap_hub",
 ]);
