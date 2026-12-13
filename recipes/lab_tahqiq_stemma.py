@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import math
 import os
 import re
@@ -20,13 +21,32 @@ from arabic_text import (
     normalize_arabic_orthography,
     strip_tashkil,
 )
-from corpus_loader import ANALYTIC_PARQUET_EXCLUSIONS, GLOBAL_FILENAME_BLACKLIST
+from corpus_loader import (
+    ANALYTIC_JSONL_EXCLUSIONS,
+    ANALYTIC_PARQUET_EXCLUSIONS,
+    GLOBAL_FILENAME_BLACKLIST,
+)
+try:
+    from corpus_utils import clean_shamela_text
+except ImportError:
+    from runner.corpus_utils import clean_shamela_text
+try:
+    from plot_utils import (
+        ar,
+        configure_arabic_matplotlib,
+        log_plot_failure,
+        save_figure_safely,
+    )
+except ImportError:
+    from runner.plot_utils import (
+        ar,
+        configure_arabic_matplotlib,
+        log_plot_failure,
+        save_figure_safely,
+    )
 from reporting import (
     MAX_SUMMARY_BYTES,
-    configure_matplotlib_arabic_font,
-    format_arabic_label,
     render_report_pdf,
-    save_preview_chart,
     truncate_utf8_bytes,
     write_summary_markdown,
 )
@@ -36,6 +56,8 @@ from uv_env import (
     resolve_constraints_path,
     resolve_worker_script_path,
 )
+
+_LOGGER = logging.getLogger("colab_hub.lab_tahqiq_stemma")
 
 RECIPE_META = {
     "name": "lab_tahqiq_stemma",
@@ -69,6 +91,19 @@ MAX_SECTIONS_LIMIT = 5000
 VALID_APPARATUS_FORMATS = ("typst", "xelatex", "markdown")
 DEFAULT_APPARATUS_FORMATS = ["typst", "markdown"]
 WITNESS_FILE_EXTS = (".md", ".txt", ".jsonl")
+WITNESS_DENYLIST_NAMES = frozenset(
+    {
+        "error_log.txt",
+        "summary_for_gemini.md",
+        "readme.md",
+        "index_manifest.json",
+        "manifest.json",
+        "bootstrap_report.json",
+        "_checkpoint.json",
+    }
+)
+DEFAULT_PARAGRAPH_SIM_THRESHOLD = 0.45
+MAX_SUMMARY_SAMPLE_CHARS = 220
 
 # Philological variant weights (Lachmannian shared-error signal strength)
 VARIANT_WEIGHTS: Dict[str, float] = {
@@ -135,6 +170,24 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SECTION_SPLIT_RE = re.compile(r"(?:\n\s*\n+|\n(?=#{1,6}\s)|\n---+\s*\n)")
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 _ARABIC_CHAR_RE = re.compile(r"[\u0621-\u064A]")
+_HTML_SUP_RE = re.compile(r"<sup\b[^>]*>(.*?)</sup>", re.IGNORECASE | re.DOTALL)
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_ANY_TAG_RE = re.compile(r"<[^>]+>")
+_STANDALONE_PAGE_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:---\s*)?(Page\s+\d+|PageV\d+P\d+)(?:\s*---)?\s*$",
+    re.IGNORECASE,
+)
+_INLINE_PAGE_MARKER_RE = re.compile(
+    r"\[?\b(Page\s+\d+|PageV\d+P\d+)\b\]?",
+    re.IGNORECASE,
+)
+_PAGE_OR_NUMERIC_TOKEN_RE = re.compile(
+    r"^(?:Page\s*\d+|p\.?\s*\d+|PageV\d+P\d+|\d+)$",
+    re.IGNORECASE,
+)
+_LATIN_OR_URL_RE = re.compile(
+    r"(https?://[^\s\])<>]+|www\.[^\s\])<>]+|[A-Za-z][A-Za-z0-9_./:@?&=%+-]*(?:\s+[A-Za-z0-9_./:@?&=%+-]+)*)"
+)
 
 # Optional vLLM OCR cleanup prompt & schema (reuses /tmp/venv_vllm worker from v1.7+)
 OCR_CLEANUP_SYSTEM_PROMPT = (
@@ -161,11 +214,68 @@ OCR_CLEANUP_JSON_SCHEMA: Dict[str, Any] = {
 # ---------------------------------------------------------------------------
 
 
+def _strip_inline_markup_for_alignment(text: str) -> str:
+    """Remove HTML tags (like <sup>...</sup> and <br>) before rasm or orthography comparison."""
+    if not text:
+        return ""
+    cleaned = _HTML_SUP_RE.sub("", text)
+    cleaned = _HTML_BR_RE.sub(" ", cleaned)
+    return _HTML_ANY_TAG_RE.sub("", cleaned)
+
+
+def _is_non_arabic_or_page_marker(text: str) -> bool:
+    """Return True if text is empty, a page/numeric marker, or contains no Arabic letters."""
+    stripped = _PUNCT_EDGE_RE.sub("", _strip_inline_markup_for_alignment(text or "")).strip()
+    if not stripped:
+        return True
+    if _PAGE_OR_NUMERIC_TOKEN_RE.match(stripped):
+        return True
+    return not bool(_ARABIC_CHAR_RE.search(stripped))
+
+
+def preprocess_witness_markup(text: str) -> Tuple[str, List[str]]:
+    """Clean Shamela noise, extract Page N markers to margin metadata, and normalize <br>/<sup> tags."""
+    if not text:
+        return "", []
+    cleaned = clean_shamela_text(text)
+    page_markers: List[str] = []
+    kept_lines: List[str] = []
+
+    for line in cleaned.splitlines():
+        m_line = _STANDALONE_PAGE_LINE_RE.match(line)
+        if m_line:
+            marker = _WHITESPACE_RE.sub(" ", m_line.group(1)).strip()
+            if marker and marker not in page_markers:
+                page_markers.append(marker)
+            continue
+
+        def _collect_inline(m: re.Match[str]) -> str:
+            marker = _WHITESPACE_RE.sub(" ", m.group(1)).strip()
+            if marker and marker not in page_markers:
+                page_markers.append(marker)
+            return " "
+
+        line_clean = _INLINE_PAGE_MARKER_RE.sub(_collect_inline, line)
+        line_clean = re.sub(r"\s*<br\s*/?>\s*", "<br> ", line_clean, flags=re.IGNORECASE)
+        line_clean = re.sub(
+            r"\s*<sup\b[^>]*>(.*?)</sup>",
+            r"<sup>\1</sup>",
+            line_clean,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        line_clean = re.sub(r"[ \t]+", " ", line_clean).strip()
+        if line_clean:
+            kept_lines.append(line_clean)
+
+    return "\n".join(kept_lines), page_markers
+
+
 def extract_rasm(text: str) -> str:
     """Convert Arabic text into its dotless skeletal rasm (kerangka huruf tanpa titik)."""
     if not text:
         return ""
-    stripped = strip_tashkil(text, strip_tatwil=True)
+    no_markup = _strip_inline_markup_for_alignment(text)
+    stripped = strip_tashkil(no_markup, strip_tatwil=True)
     cleaned = _PUNCT_EDGE_RE.sub("", stripped)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     return cleaned.translate(_RASM_TABLE)
@@ -175,7 +285,8 @@ def normalize_token_for_alignment(token: str, *, normalize_orthography: bool = T
     """Return alignment comparison key for a token without mutating the original surface form."""
     if not token:
         return ""
-    core = _PUNCT_EDGE_RE.sub("", token)
+    no_markup = _strip_inline_markup_for_alignment(token)
+    core = _PUNCT_EDGE_RE.sub("", no_markup)
     if not core:
         return ""
     if not normalize_orthography:
@@ -310,6 +421,16 @@ def classify_variant(
             "edit_distance": 0,
         }
 
+    # Ignore non-Arabic/page metadata differences (e.g. "Page 50" vs "Page 51")
+    if _is_non_arabic_or_page_marker(base_reading) and _is_non_arabic_or_page_marker(witness_reading):
+        return {
+            "variant_type": "identical",
+            "sub_label": "ignored_metadata",
+            "rasm_base": rasm_base,
+            "rasm_witness": rasm_wit,
+            "edit_distance": 0,
+        }
+
     # 1. Saqt (omission)
     if base_norm and not wit_norm:
         before_norm = [k for _, k in tokenize_arabic_section(context_before, normalize_orthography=normalize_orthography)]
@@ -333,8 +454,8 @@ def classify_variant(
             "edit_distance": len(rasm_wit),
         }
 
-    # 3. Tashif (identical dotless rasm, different diacritical dots)
-    if len(base_norm) == len(wit_norm) and rasm_base and rasm_base == rasm_wit:
+    # 3. Tashif (identical dotless rasm, different diacritical dots — never falls into taqdim_wa_takhir)
+    if rasm_base and rasm_base == rasm_wit:
         return {
             "variant_type": "tashif",
             "sub_label": "ijam",
@@ -343,7 +464,7 @@ def classify_variant(
             "edit_distance": 0,
         }
 
-    # 4. Taqdim wa-ta'khir (transposition of multi-word phrase)
+    # 4. Taqdim wa-ta'khir (strict: >= 2 tokens and identical token multiset with different order)
     if len(base_norm) >= 2 and len(base_norm) == len(wit_norm) and Counter(base_norm) == Counter(wit_norm):
         return {
             "variant_type": "ibdal_taqdim",
@@ -353,12 +474,14 @@ def classify_variant(
             "edit_distance": levenshtein_distance(rasm_base, rasm_wit),
         }
 
-    # 5. Tahrif (small skeletal rasm divergence: edit distance <= 2, comparable length)
+    # 5. Tahrif (small skeletal rasm divergence on Arabic words: edit distance <= 2, comparable length)
     dist = levenshtein_distance(rasm_base, rasm_wit)
     len_diff = abs(len(rasm_base) - len(rasm_wit))
     max_len = max(len(rasm_base), len(rasm_wit), 1)
     if (
-        len(base_norm) == len(wit_norm)
+        _ARABIC_CHAR_RE.search(base_reading)
+        and _ARABIC_CHAR_RE.search(witness_reading)
+        and len(base_norm) == len(wit_norm)
         and dist <= 2
         and len_diff <= 2
         and max_len >= 2
@@ -372,17 +495,10 @@ def classify_variant(
             "edit_distance": dist,
         }
 
-    # 6. Ibdal / lexical substitution (or multi-word transposition with partial overlap)
-    sub_label = "ibdal"
-    if len(base_norm) >= 2 and len(wit_norm) >= 2:
-        set_b, set_w = set(base_norm), set(wit_norm)
-        overlap = len(set_b & set_w) / max(len(set_b | set_w), 1)
-        if overlap >= 0.6:
-            sub_label = "taqdim_wa_takhir"
-
+    # 6. Ibdal (lexical substitution)
     return {
         "variant_type": "ibdal_taqdim",
-        "sub_label": sub_label,
+        "sub_label": "ibdal",
         "rasm_base": rasm_base,
         "rasm_witness": rasm_wit,
         "edit_distance": dist,
@@ -394,33 +510,74 @@ def classify_variant(
 # ---------------------------------------------------------------------------
 
 
-def _split_text_into_sections(text: str, max_sections: int) -> List[str]:
+def _is_denied_witness_file(path: Path, input_dir: Path) -> bool:
+    """Reject system/log/analytic files so they are never loaded as phantom witnesses."""
+    name_low = path.name.lower()
+    if path.name.startswith(".") or path.name.startswith("_"):
+        return True
+    try:
+        rel_parts = path.relative_to(input_dir).parts
+        if any(part.startswith(".") or part.startswith("_") for part in rel_parts):
+            return True
+    except ValueError:
+        pass
+    if path.suffix.lower() == ".log":
+        return True
+    if (
+        name_low in WITNESS_DENYLIST_NAMES
+        or name_low in GLOBAL_FILENAME_BLACKLIST
+        or name_low in ANALYTIC_PARQUET_EXCLUSIONS
+        or name_low in ANALYTIC_JSONL_EXCLUSIONS
+    ):
+        return True
+    return False
+
+
+def _split_text_into_sections(
+    text: str,
+    max_sections: int,
+    *,
+    preprocess_markup: bool = True,
+) -> Tuple[List[str], List[List[str]]]:
     raw_parts = _SECTION_SPLIT_RE.split(text.strip()) if text.strip() else []
     sections: List[str] = []
+    margin_pages: List[List[str]] = []
     for part in raw_parts:
         cleaned = part.strip()
         if not cleaned:
             continue
-        # Strip pure markdown horizontal rule markers or empty headers
         lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
         if not lines:
             continue
-        # Remove leading '#' heading symbols for collation while keeping text
         normalized_lines = [_MARKDOWN_HEADING_RE.sub("", ln).strip() for ln in lines]
-        joined = " ".join(ln for ln in normalized_lines if ln)
+        joined_raw = "\n".join(ln for ln in normalized_lines if ln)
+        if not joined_raw:
+            continue
+        if preprocess_markup:
+            joined_raw, page_markers = preprocess_witness_markup(joined_raw)
+        else:
+            page_markers = []
+        joined = _WHITESPACE_RE.sub(" ", joined_raw).strip()
         if joined:
             sections.append(joined)
+            margin_pages.append(page_markers)
         if len(sections) >= max_sections:
             break
-    return sections
+    return sections, margin_pages
 
 
-def _read_witness_file(path: Path, max_sections: int) -> Tuple[List[str], List[str]]:
-    """Read `.md`, `.txt`, or `.jsonl` (including Kraken/Surya OCR JSONL) into `(sections, citations)`."""
+def _read_witness_file(
+    path: Path,
+    max_sections: int,
+    *,
+    preprocess_markup: bool = True,
+) -> Tuple[List[str], List[str], List[List[str]]]:
+    """Read `.md`, `.txt`, or `.jsonl` (including Kraken/Surya OCR JSONL) into `(sections, citations, margin_pages)`."""
     ext = path.suffix.lower()
     if ext == ".jsonl":
         sections: List[str] = []
         citations: List[str] = []
+        margin_pages: List[List[str]] = []
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh, start=1):
                 line = line.strip()
@@ -443,20 +600,29 @@ def _read_witness_file(path: Path, max_sections: int) -> Tuple[List[str], List[s
                 if not isinstance(txt, str) or not txt.strip():
                     continue
                 page_ref = rec.get("page") or rec.get("page_number") or rec.get("folio") or idx
-                sub_secs = _split_text_into_sections(txt, max_sections - len(sections))
+                sub_secs, sub_pages = _split_text_into_sections(
+                    txt,
+                    max_sections - len(sections),
+                    preprocess_markup=preprocess_markup,
+                )
                 for s_idx, sec in enumerate(sub_secs, start=1):
                     sections.append(sec)
                     citations.append(f"p.{page_ref}" if len(sub_secs) == 1 else f"p.{page_ref}.{s_idx}")
+                    margin_pages.append(sub_pages[s_idx - 1] if s_idx - 1 < len(sub_pages) else [])
                     if len(sections) >= max_sections:
                         break
                 if len(sections) >= max_sections:
                     break
-        return sections, citations
+        return sections, citations, margin_pages
 
     raw_text = path.read_text(encoding="utf-8", errors="replace")
-    sections = _split_text_into_sections(raw_text, max_sections)
+    sections, margin_pages = _split_text_into_sections(
+        raw_text,
+        max_sections,
+        preprocess_markup=preprocess_markup,
+    )
     citations = [f"§{i + 1}" for i in range(len(sections))]
-    return sections, citations
+    return sections, citations, margin_pages
 
 
 def load_witnesses(
@@ -465,20 +631,38 @@ def load_witnesses(
     witness_labels: Optional[Dict[str, str]] = None,
     base_witness: Optional[str] = None,
     max_sections: int = DEFAULT_MAX_SECTIONS,
+    preprocess_markup: bool = True,
+    report_progress: Any = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Discover 2..15 manuscript witness files, assign sigla, and select base witness (al-umm)."""
+    """Discover 2..15 manuscript witness files, enforce whitelist/denylist, assign sigla, and select base witness."""
     labels_map = {str(k).strip(): str(v).strip() for k, v in (witness_labels or {}).items() if str(v).strip()}
     candidates: List[Path] = []
     if input_dir.exists():
         for p in sorted(input_dir.rglob("*")):
             if not p.is_file():
                 continue
-            if p.name.startswith(".") or p.name.lower() in GLOBAL_FILENAME_BLACKLIST:
+            if _is_denied_witness_file(p, input_dir):
+                _LOGGER.warning("Ignoring denied system/log file: %s", p.name)
                 continue
-            if p.name.lower() in ANALYTIC_PARQUET_EXCLUSIONS:
+            if p.suffix.lower() not in WITNESS_FILE_EXTS:
                 continue
-            if p.suffix.lower() in WITNESS_FILE_EXTS:
-                candidates.append(p)
+            if labels_map:
+                rel = str(p.relative_to(input_dir)).replace("\\", "/")
+                is_whitelisted = (
+                    p.name in labels_map
+                    or rel in labels_map
+                    or p.stem in labels_map
+                )
+                if not is_whitelisted:
+                    msg = f"Mengabaikan file di luar whitelist witness_labels: {rel}"
+                    _LOGGER.warning(msg)
+                    if callable(report_progress):
+                        try:
+                            report_progress(None, msg, level="warn")
+                        except Exception:
+                            pass
+                    continue
+            candidates.append(p)
 
     if len(candidates) < MIN_WITNESSES:
         raise ValueError(
@@ -520,7 +704,11 @@ def load_witnesses(
             siglum = f"ن{idx + 1}"
         used_sigla.add(siglum)
 
-        sections, citations = _read_witness_file(p, max_sections=max_sections)
+        sections, citations, margin_pages = _read_witness_file(
+            p,
+            max_sections=max_sections,
+            preprocess_markup=preprocess_markup,
+        )
         word_count = sum(len(_WHITESPACE_RE.split(s.strip())) for s in sections if s.strip())
         witnesses.append(
             {
@@ -531,6 +719,7 @@ def load_witnesses(
                 "path": str(p),
                 "sections": sections,
                 "citations": citations,
+                "margin_pages": margin_pages,
                 "word_count": word_count,
             }
         )
@@ -649,6 +838,346 @@ def _anchor_align_pair(
     return compact
 
 
+def _paragraph_rasm_tokens(text: str) -> List[str]:
+    toks = tokenize_arabic_section(text, normalize_orthography=True)
+    return [extract_rasm(raw) for raw, _ in toks if extract_rasm(raw)]
+
+
+def paragraph_rasm_similarity(
+    para_a: str,
+    para_b: str,
+    *,
+    tokens_a: Optional[Sequence[str]] = None,
+    tokens_b: Optional[Sequence[str]] = None,
+    counter_a: Optional[Counter[str]] = None,
+    counter_b: Optional[Counter[str]] = None,
+) -> float:
+    """Compute skeletal rasm similarity between two paragraphs in [0.0, 1.0]."""
+    ta = list(tokens_a) if tokens_a is not None else _paragraph_rasm_tokens(para_a)
+    tb = list(tokens_b) if tokens_b is not None else _paragraph_rasm_tokens(para_b)
+    if not ta or not tb:
+        return 0.0
+    ca = counter_a if counter_a is not None else Counter(ta)
+    cb = counter_b if counter_b is not None else Counter(tb)
+    overlap = sum((ca & cb).values())
+    dice = (2.0 * overlap) / float(len(ta) + len(tb))
+    if dice < 0.30:
+        return dice
+    return float(difflib.SequenceMatcher(None, ta, tb, autojunk=False).ratio())
+
+
+def _needleman_wunsch_paragraphs(
+    base_paras: Sequence[str],
+    wit_paras: Sequence[str],
+    *,
+    threshold: float = DEFAULT_PARAGRAPH_SIM_THRESHOLD,
+    gap_penalty: float = -0.20,
+) -> List[Tuple[Optional[int], Optional[int]]]:
+    """Align witness paragraphs to base paragraphs via Needleman-Wunsch using rasm similarity."""
+    m, n = len(base_paras), len(wit_paras)
+    if m == 0 and n == 0:
+        return []
+    if m == 0:
+        return [(None, j) for j in range(n)]
+    if n == 0:
+        return [(i, None) for i in range(m)]
+
+    base_toks = [_paragraph_rasm_tokens(p) for p in base_paras]
+    wit_toks = [_paragraph_rasm_tokens(p) for p in wit_paras]
+    base_cnts = [Counter(t) for t in base_toks]
+    wit_cnts = [Counter(t) for t in wit_toks]
+
+    dp = np.zeros((m + 1, n + 1), dtype=float)
+    bt = np.zeros((m + 1, n + 1), dtype=np.int8)  # 1: diag, 2: up (del), 3: left (ins)
+    for i in range(1, m + 1):
+        dp[i, 0] = i * gap_penalty
+        bt[i, 0] = 2
+    for j in range(1, n + 1):
+        dp[0, j] = j * gap_penalty
+        bt[0, j] = 3
+
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            sim = paragraph_rasm_similarity(
+                base_paras[i - 1],
+                wit_paras[j - 1],
+                tokens_a=base_toks[i - 1],
+                tokens_b=wit_toks[j - 1],
+                counter_a=base_cnts[i - 1],
+                counter_b=wit_cnts[j - 1],
+            )
+            match_score = sim if sim >= threshold else -1.0
+            diag = dp[i - 1, j - 1] + match_score
+            up = dp[i - 1, j] + gap_penalty
+            left = dp[i, j - 1] + gap_penalty
+            if diag >= up and diag >= left:
+                dp[i, j] = diag
+                bt[i, j] = 1
+            elif up >= left:
+                dp[i, j] = up
+                bt[i, j] = 2
+            else:
+                dp[i, j] = left
+                bt[i, j] = 3
+
+    aligned: List[Tuple[Optional[int], Optional[int]]] = []
+    i, j = m, n
+    while i > 0 or j > 0:
+        move = int(bt[i, j])
+        if move == 1:
+            sim = paragraph_rasm_similarity(
+                base_paras[i - 1],
+                wit_paras[j - 1],
+                tokens_a=base_toks[i - 1],
+                tokens_b=wit_toks[j - 1],
+                counter_a=base_cnts[i - 1],
+                counter_b=wit_cnts[j - 1],
+            )
+            if sim >= threshold:
+                aligned.append((i - 1, j - 1))
+            else:
+                # Below threshold: treat as gap pair rather than misaligned drift
+                aligned.append((None, j - 1))
+                aligned.append((i - 1, None))
+            i -= 1
+            j -= 1
+        elif move == 2:
+            aligned.append((i - 1, None))
+            i -= 1
+        else:
+            aligned.append((None, j - 1))
+            j -= 1
+
+    aligned.reverse()
+    return aligned
+
+
+def align_paragraphs_macro(
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+    *,
+    similarity_threshold: float = DEFAULT_PARAGRAPH_SIM_THRESHOLD,
+) -> List[Dict[str, Any]]:
+    """Stage 1 (Macro-Alignment): Align paragraph sequences across all witnesses onto base slots."""
+    by_sig = {w["siglum"]: w for w in witnesses}
+    base_w = by_sig[base_siglum]
+    base_secs: List[str] = list(base_w.get("sections", []))
+    base_cites: List[str] = list(base_w.get("citations", []))
+    base_pages: List[List[str]] = list(base_w.get("margin_pages", []))
+    other_sigla = [w["siglum"] for w in witnesses if w["siglum"] != base_siglum]
+
+    n_base = len(base_secs)
+    base_slot_wit_idx: Dict[int, Dict[str, Optional[int]]] = {
+        i: {s: None for s in other_sigla} for i in range(n_base)
+    }
+    insertions_before: Dict[int, List[Tuple[str, int, str]]] = defaultdict(list)
+
+    for sig in other_sigla:
+        wit_secs: List[str] = list(by_sig[sig].get("sections", []))
+        pairs = _needleman_wunsch_paragraphs(
+            base_secs,
+            wit_secs,
+            threshold=similarity_threshold,
+        )
+        pending_ins: List[Tuple[int, str]] = []
+        for b_idx, w_idx in pairs:
+            if b_idx is None and w_idx is not None:
+                pending_ins.append((w_idx, wit_secs[w_idx]))
+            elif b_idx is not None:
+                for ins_w_idx, ins_txt in pending_ins:
+                    insertions_before[b_idx].append((sig, ins_w_idx, ins_txt))
+                pending_ins.clear()
+                base_slot_wit_idx[b_idx][sig] = w_idx
+        for ins_w_idx, ins_txt in pending_ins:
+            insertions_before[n_base].append((sig, ins_w_idx, ins_txt))
+
+    slots: List[Dict[str, Any]] = []
+
+    def _emit_ziyadah_slots(anchor_pos: int) -> None:
+        items = insertions_before.get(anchor_pos, [])
+        if not items:
+            return
+        groups: List[Dict[str, Any]] = []
+        for sig, w_idx, txt in items:
+            placed = False
+            for grp in groups:
+                if sig not in grp["witness_texts"] and paragraph_rasm_similarity(grp["rep_text"], txt) >= similarity_threshold:
+                    grp["witness_texts"][sig] = txt
+                    grp["witness_indices"][sig] = w_idx
+                    placed = True
+                    break
+            if not placed:
+                groups.append(
+                    {
+                        "rep_text": txt,
+                        "witness_texts": {sig: txt},
+                        "witness_indices": {sig: w_idx},
+                    }
+                )
+        for grp in groups:
+            slots.append(
+                {
+                    "base_idx": None,
+                    "base_text": "",
+                    "citation": f"§{anchor_pos + 1}+",
+                    "margin_pages": [],
+                    "witness_texts": {s: grp["witness_texts"].get(s) for s in other_sigla},
+                    "witness_indices": {s: grp["witness_indices"].get(s) for s in other_sigla},
+                    "is_paragraph_ziyadah": True,
+                }
+            )
+
+    for b_idx in range(n_base):
+        _emit_ziyadah_slots(b_idx)
+        wit_texts: Dict[str, Optional[str]] = {}
+        wit_indices: Dict[str, Optional[int]] = {}
+        slot_pages = list(base_pages[b_idx]) if b_idx < len(base_pages) else []
+        for sig in other_sigla:
+            w_idx = base_slot_wit_idx[b_idx][sig]
+            wit_indices[sig] = w_idx
+            if w_idx is not None:
+                wit_secs = by_sig[sig].get("sections", [])
+                wit_texts[sig] = wit_secs[w_idx] if w_idx < len(wit_secs) else None
+                w_pages = by_sig[sig].get("margin_pages", [])
+                if w_idx < len(w_pages):
+                    for mp in w_pages[w_idx]:
+                        if mp not in slot_pages:
+                            slot_pages.append(mp)
+            else:
+                wit_texts[sig] = None
+        slots.append(
+            {
+                "base_idx": b_idx,
+                "base_text": base_secs[b_idx],
+                "citation": base_cites[b_idx] if b_idx < len(base_cites) else f"§{b_idx + 1}",
+                "margin_pages": slot_pages,
+                "witness_texts": wit_texts,
+                "witness_indices": wit_indices,
+                "is_paragraph_ziyadah": False,
+            }
+        )
+    _emit_ziyadah_slots(n_base)
+    return slots
+
+
+def _subalign_replace_by_rasm(
+    base_slice: Sequence[Tuple[str, str]],
+    wit_slice: Sequence[Tuple[str, str]],
+    i_offset: int,
+    j_offset: int,
+) -> List[Tuple[str, int, int, int, int]]:
+    """Stage 2 micro-refinement: split multi-word replace spans into 1-to-1 word alignments using rasm."""
+    len_b = len(base_slice)
+    len_w = len(wit_slice)
+    if len_b == 0 and len_w == 0:
+        return []
+    if len_b == 0:
+        return [("insert", i_offset, i_offset, j_offset, j_offset + len_w)]
+    if len_w == 0:
+        return [("delete", i_offset, i_offset + len_b, j_offset, j_offset)]
+    if len_b == 1 and len_w == 1:
+        return [("replace", i_offset, i_offset + 1, j_offset, j_offset + 1)]
+
+    base_keys = [k for _, k in base_slice]
+    wit_keys = [k for _, k in wit_slice]
+    if len_b == len_w and len_b >= 2 and Counter(base_keys) == Counter(wit_keys):
+        return [("replace", i_offset, i_offset + len_b, j_offset, j_offset + len_w)]
+
+    rasm_b = [extract_rasm(raw) for raw, _ in base_slice]
+    rasm_w = [extract_rasm(raw) for raw, _ in wit_slice]
+
+    if max(len_b, len_w) > 120:
+        sm = difflib.SequenceMatcher(None, rasm_b, rasm_w, autojunk=False)
+        out_ops: List[Tuple[str, int, int, int, int]] = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    b_i = i_offset + i1 + k
+                    w_j = j_offset + j1 + k
+                    op_tag = "equal" if base_keys[i1 + k] == wit_keys[j1 + k] else "replace"
+                    out_ops.append((op_tag, b_i, b_i + 1, w_j, w_j + 1))
+            elif tag == "replace":
+                out_ops.extend(
+                    _subalign_replace_by_rasm(
+                        base_slice[i1:i2],
+                        wit_slice[j1:j2],
+                        i_offset + i1,
+                        j_offset + j1,
+                    )
+                )
+            elif tag == "delete":
+                out_ops.append(("delete", i_offset + i1, i_offset + i2, j_offset + j1, j_offset + j1))
+            else:
+                out_ops.append(("insert", i_offset + i1, i_offset + i1, j_offset + j1, j_offset + j2))
+        return out_ops
+
+    gap_pen = -0.8
+    dp = np.zeros((len_b + 1, len_w + 1), dtype=float)
+    bt = np.zeros((len_b + 1, len_w + 1), dtype=np.int8)
+    for u in range(1, len_b + 1):
+        dp[u, 0] = u * gap_pen
+        bt[u, 0] = 2
+    for v in range(1, len_w + 1):
+        dp[0, v] = v * gap_pen
+        bt[0, v] = 3
+
+    for u in range(1, len_b + 1):
+        rb = rasm_b[u - 1]
+        kb = base_keys[u - 1]
+        for v in range(1, len_w + 1):
+            rw = rasm_w[v - 1]
+            kw = wit_keys[v - 1]
+            if kb == kw:
+                sub_score = 3.0
+            elif rb and rb == rw:
+                sub_score = 2.5
+            else:
+                max_l = max(len(rb), len(rw), 1)
+                if max_l >= 2 and levenshtein_distance(rb, rw) <= 2:
+                    sub_score = 1.0
+                else:
+                    sub_score = -0.5
+
+            diag = dp[u - 1, v - 1] + sub_score
+            up = dp[u - 1, v] + gap_pen
+            left = dp[u, v - 1] + gap_pen
+            if diag >= up and diag >= left:
+                dp[u, v] = diag
+                bt[u, v] = 1
+            elif up >= left:
+                dp[u, v] = up
+                bt[u, v] = 2
+            else:
+                dp[u, v] = left
+                bt[u, v] = 3
+
+    raw_ops: List[Tuple[str, int, int, int, int]] = []
+    u, v = len_b, len_w
+    while u > 0 or v > 0:
+        move = int(bt[u, v])
+        if move == 1:
+            op_tag = "equal" if base_keys[u - 1] == wit_keys[v - 1] else "replace"
+            raw_ops.append((op_tag, i_offset + u - 1, i_offset + u, j_offset + v - 1, j_offset + v))
+            u -= 1
+            v -= 1
+        elif move == 2:
+            raw_ops.append(("delete", i_offset + u - 1, i_offset + u, j_offset + v, j_offset + v))
+            u -= 1
+        else:
+            raw_ops.append(("insert", i_offset + u, i_offset + u, j_offset + v - 1, j_offset + v))
+            v -= 1
+    raw_ops.reverse()
+
+    coalesced: List[Tuple[str, int, int, int, int]] = []
+    for op in raw_ops:
+        if coalesced and op[0] in ("delete", "insert", "equal") and coalesced[-1][0] == op[0]:
+            prev = coalesced[-1]
+            coalesced[-1] = (op[0], prev[1], op[2], prev[3], op[4])
+        else:
+            coalesced.append(op)
+    return coalesced
+
+
 def _align_section_multi_witness(
     section_idx: int,
     base_siglum: str,
@@ -665,6 +1194,7 @@ def _align_section_multi_witness(
     """
     n_base = len(base_tokens)
     base_keys = [k for _, k in base_tokens]
+    base_rasm_keys = [extract_rasm(raw) or k for raw, k in base_tokens]
     other_sigla = list(other_witness_tokens.keys())
 
     # Collect per-witness non-equal spans on base coordinates:
@@ -677,8 +1207,30 @@ def _align_section_multi_witness(
     for sig in other_sigla:
         w_toks = other_witness_tokens[sig]
         w_keys = [k for _, k in w_toks]
-        opcodes = _anchor_align_pair(base_keys, w_keys)
+        w_rasm_keys = [extract_rasm(raw) or k for raw, k in w_toks]
+        opcodes = _anchor_align_pair(base_rasm_keys, w_rasm_keys)
+        refined_ops: List[Tuple[str, int, int, int, int]] = []
         for tag, i1, i2, j1, j2 in opcodes:
+            if tag == "equal":
+                # Surface tokens may differ in ijam dots (tashif) even when rasm keys match
+                for k in range(i2 - i1):
+                    bi = i1 + k
+                    wj = j1 + k
+                    if base_keys[bi] != w_keys[wj]:
+                        refined_ops.append(("replace", bi, bi + 1, wj, wj + 1))
+            elif tag == "replace" and ((i2 - i1) > 1 or (j2 - j1) > 1):
+                refined_ops.extend(
+                    _subalign_replace_by_rasm(
+                        base_tokens[i1:i2],
+                        w_toks[j1:j2],
+                        i1,
+                        j1,
+                    )
+                )
+            else:
+                refined_ops.append((tag, i1, i2, j1, j2))
+
+        for tag, i1, i2, j1, j2 in refined_ops:
             if tag == "equal":
                 continue
             wit_text = " ".join(raw for raw, _ in w_toks[j1:j2])
@@ -688,26 +1240,53 @@ def _align_section_multi_witness(
                 edits_by_witness[sig].append((i1, i2, wit_text))
                 raw_intervals.append((i1, i2))
 
-    # Merge overlapping base intervals across witnesses into disjoint variant windows
+    # Isolate long saqt deletions (> 5 tokens) when they overlap smaller edits of other witnesses
+    long_saqt_events: List[Tuple[int, int, str]] = []
+    short_intervals: List[Tuple[int, int]] = []
+    all_short_edits = [
+        (e_s, e_e)
+        for sig in other_sigla
+        for e_s, e_e, e_txt in edits_by_witness[sig]
+        if e_txt or (e_e - e_s) <= 5
+    ]
+
+    for sig in other_sigla:
+        kept_edits: List[Tuple[int, int, str]] = []
+        for e_s, e_e, e_txt in edits_by_witness[sig]:
+            is_long_del = (not e_txt) and ((e_e - e_s) > 5)
+            overlaps_other = is_long_del and any(
+                o_s < e_e and o_e > e_s and not (o_s == e_s and o_e == e_e)
+                for o_s, o_e in all_short_edits
+            )
+            if overlaps_other:
+                long_saqt_events.append((e_s, e_e, sig))
+            else:
+                kept_edits.append((e_s, e_e, e_txt))
+                short_intervals.append((e_s, e_e))
+        edits_by_witness[sig] = kept_edits
+
+    # Merge overlapping short base intervals across witnesses into disjoint variant windows
     merged_intervals: List[Tuple[int, int]] = []
-    for start, end in sorted(raw_intervals):
+    for start, end in sorted(short_intervals):
         if not merged_intervals or start >= merged_intervals[-1][1]:
             merged_intervals.append((start, end))
         else:
             prev_s, prev_e = merged_intervals[-1]
             merged_intervals[-1] = (prev_s, max(prev_e, end))
 
-    # Build a lookup from witness -> map of merged interval -> reconstructed witness reading
+    # Build a lookup from witness -> map of merged interval -> (reconstructed reading, optional local edit sub-span)
     interval_readings: Dict[Tuple[int, int], Dict[str, str]] = {}
+    interval_local_spans: Dict[Tuple[int, int], Dict[str, Tuple[int, int, str]]] = {}
     for iv_s, iv_e in merged_intervals:
         per_wit: Dict[str, str] = {}
+        local_spans: Dict[str, Tuple[int, int, str]] = {}
         for sig in other_sigla:
-            # Reconstruct what witness `sig` reads across `[iv_s, iv_e)`
             sig_edits = [e for e in edits_by_witness[sig] if e[0] < iv_e and e[1] > iv_s]
             if not sig_edits:
-                # Witness agrees identically with base on this entire merged window
                 per_wit[sig] = " ".join(raw for raw, _ in base_tokens[iv_s:iv_e])
                 continue
+            if len(sig_edits) == 1 and (sig_edits[0][0] > iv_s or sig_edits[0][1] < iv_e):
+                local_spans[sig] = sig_edits[0]
             pieces: List[str] = []
             cursor = iv_s
             for e_s, e_e, e_txt in sorted(sig_edits):
@@ -720,6 +1299,18 @@ def _align_section_multi_witness(
                 pieces.extend(raw for raw, _ in base_tokens[cursor:iv_e])
             per_wit[sig] = " ".join(pieces).strip()
         interval_readings[(iv_s, iv_e)] = per_wit
+        interval_local_spans[(iv_s, iv_e)] = local_spans
+
+    long_saqt_by_pos: Dict[int, List[Tuple[int, int, str]]] = defaultdict(list)
+    for ls_s, ls_e, ls_sig in long_saqt_events:
+        long_saqt_by_pos[ls_s].append((ls_s, ls_e, ls_sig))
+
+    def _covering_long_saqt(tok_start: int, tok_end: int) -> set[str]:
+        covered: set[str] = set()
+        for ls_s, ls_e, ls_sig in long_saqt_events:
+            if ls_s <= tok_start and tok_end <= ls_e:
+                covered.add(ls_sig)
+        return covered
 
     def _make_locus(
         tok_start: int,
@@ -727,22 +1318,48 @@ def _align_section_multi_witness(
         base_reading: str,
         wit_readings: Dict[str, str],
         is_variant: bool,
+        *,
+        local_spans: Optional[Dict[str, Tuple[int, int, str]]] = None,
+        render_base_in_text: bool = True,
     ) -> Dict[str, Any]:
         ctx_before = " ".join(raw for raw, _ in base_tokens[max(0, tok_start - 3) : tok_start])
         ctx_after = " ".join(raw for raw, _ in base_tokens[tok_end : min(n_base, tok_end + 3)])
+        covered_sigs = _covering_long_saqt(tok_start, tok_end) if render_base_in_text else set()
         readings_all: Dict[str, str] = {base_siglum: base_reading}
         classifications: Dict[str, Dict[str, Any]] = {}
         for sig in other_sigla:
             w_read = wit_readings.get(sig, base_reading)
             readings_all[sig] = w_read
+            if sig in covered_sigs:
+                classifications[sig] = {
+                    "variant_type": "identical",
+                    "sub_label": "covered_by_long_saqt",
+                    "rasm_base": extract_rasm(base_reading),
+                    "rasm_witness": "",
+                    "edit_distance": 0,
+                }
+                continue
             if is_variant:
-                classifications[sig] = classify_variant(
-                    base_reading,
-                    w_read,
-                    normalize_orthography=normalize_orthography,
-                    context_before=ctx_before,
-                    context_after=ctx_after,
-                )
+                if local_spans and sig in local_spans:
+                    e_s, e_e, e_txt = local_spans[sig]
+                    sub_base = " ".join(raw for raw, _ in base_tokens[e_s:e_e])
+                    sub_before = " ".join(raw for raw, _ in base_tokens[max(0, e_s - 3) : e_s])
+                    sub_after = " ".join(raw for raw, _ in base_tokens[e_e : min(n_base, e_e + 3)])
+                    classifications[sig] = classify_variant(
+                        sub_base,
+                        e_txt,
+                        normalize_orthography=normalize_orthography,
+                        context_before=sub_before,
+                        context_after=sub_after,
+                    )
+                else:
+                    classifications[sig] = classify_variant(
+                        base_reading,
+                        w_read,
+                        normalize_orthography=normalize_orthography,
+                        context_before=ctx_before,
+                        context_after=ctx_after,
+                    )
             else:
                 classifications[sig] = {
                     "variant_type": "identical",
@@ -764,9 +1381,10 @@ def _align_section_multi_witness(
             "is_variant": actual_variant,
             "context_before": ctx_before,
             "context_after": ctx_after,
+            "render_base_in_text": render_base_in_text,
         }
 
-    # Walk base coordinates [0..n_base] emitting insertions, equal spans, and variant windows in order
+    # Walk base coordinates [0..n_base] emitting long saqt markers, insertions, equal spans, and variant windows in order
     loci: List[Dict[str, Any]] = []
     iv_map = {s: e for s, e in merged_intervals}
     pos = 0
@@ -788,6 +1406,24 @@ def _align_section_multi_witness(
             eq_start = up_to
 
     while pos < n_base:
+        if pos in long_saqt_by_pos:
+            _flush_equal(pos)
+            by_span: Dict[Tuple[int, int], set[str]] = defaultdict(set)
+            for ls_s, ls_e, ls_sig in long_saqt_by_pos[pos]:
+                by_span[(ls_s, ls_e)].add(ls_sig)
+            for (ls_s, ls_e), saqt_sigs in sorted(by_span.items()):
+                span_txt = " ".join(raw for raw, _ in base_tokens[ls_s:ls_e])
+                ls_readings = {sig: ("" if sig in saqt_sigs else span_txt) for sig in other_sigla}
+                loci.append(
+                    _make_locus(
+                        ls_s,
+                        ls_e,
+                        span_txt,
+                        ls_readings,
+                        is_variant=True,
+                        render_base_in_text=False,
+                    )
+                )
         if pos in insertions_at:
             _flush_equal(pos)
             ins_readings = {sig: insertions_at[pos].get(sig, "") for sig in other_sigla}
@@ -796,7 +1432,16 @@ def _align_section_multi_witness(
             _flush_equal(pos)
             iv_end = iv_map[pos]
             base_txt = " ".join(raw for raw, _ in base_tokens[pos:iv_end])
-            loci.append(_make_locus(pos, iv_end, base_txt, interval_readings[(pos, iv_end)], is_variant=True))
+            loci.append(
+                _make_locus(
+                    pos,
+                    iv_end,
+                    base_txt,
+                    interval_readings[(pos, iv_end)],
+                    is_variant=True,
+                    local_spans=interval_local_spans.get((pos, iv_end)),
+                )
+            )
             pos = iv_end
             eq_start = iv_end
         else:
@@ -815,29 +1460,114 @@ def collate_witnesses(
     base_siglum: str,
     *,
     normalize_orthography: bool = True,
+    paragraph_similarity_threshold: float = DEFAULT_PARAGRAPH_SIM_THRESHOLD,
 ) -> List[Dict[str, Any]]:
-    """Run anchor-based multi-sequence collation across all sections of all witnesses."""
-    by_sig = {w["siglum"]: w for w in witnesses}
-    base_w = by_sig[base_siglum]
+    """Run 2-stage (macro paragraph + micro word) multi-sequence collation across all witnesses."""
     other_sigla = [w["siglum"] for w in witnesses if w["siglum"] != base_siglum]
+    aligned_slots = align_paragraphs_macro(
+        witnesses,
+        base_siglum,
+        similarity_threshold=paragraph_similarity_threshold,
+    )
 
-    n_sections = max(len(w["sections"]) for w in witnesses) if witnesses else 0
     all_loci: List[Dict[str, Any]] = []
     locus_counter = 1
 
-    for sec_idx in range(n_sections):
-        base_text = base_w["sections"][sec_idx] if sec_idx < len(base_w["sections"]) else ""
-        citation = (
-            base_w["citations"][sec_idx]
-            if sec_idx < len(base_w["citations"])
-            else f"§{sec_idx + 1}"
-        )
+    for sec_idx, slot in enumerate(aligned_slots):
+        citation = slot["citation"]
+        margin_pages = slot.get("margin_pages", [])
+        base_text = slot["base_text"]
+
+        if slot.get("is_paragraph_ziyadah"):
+            readings_all: Dict[str, str] = {base_siglum: ""}
+            classifications: Dict[str, Dict[str, Any]] = {}
+            for sig in other_sigla:
+                w_txt = slot["witness_texts"].get(sig) or ""
+                readings_all[sig] = w_txt
+                classifications[sig] = classify_variant(
+                    "",
+                    w_txt,
+                    normalize_orthography=normalize_orthography,
+                )
+            loc = {
+                "section_idx": sec_idx,
+                "citation": citation,
+                "margin_pages": margin_pages,
+                "token_start": 0,
+                "token_end": 0,
+                "base_siglum": base_siglum,
+                "base_reading": "",
+                "readings": readings_all,
+                "classifications": classifications,
+                "is_variant": any(c["variant_type"] != "identical" for c in classifications.values()),
+                "context_before": "",
+                "context_after": "",
+                "render_base_in_text": True,
+                "locus_id": f"L{locus_counter:05d}",
+            }
+            loc["apparatus_note"] = format_apparatus_note(loc) if loc["is_variant"] else ""
+            locus_counter += 1
+            all_loci.append(loc)
+            continue
+
         base_toks = tokenize_arabic_section(base_text, normalize_orthography=normalize_orthography)
-        other_toks: Dict[str, List[Tuple[str, str]]] = {}
-        for sig in other_sigla:
-            w = by_sig[sig]
-            w_text = w["sections"][sec_idx] if sec_idx < len(w["sections"]) else ""
-            other_toks[sig] = tokenize_arabic_section(w_text, normalize_orthography=normalize_orthography)
+        present_sigla = [sig for sig in other_sigla if slot["witness_texts"].get(sig) is not None]
+        saqt_para_sigla = [sig for sig in other_sigla if slot["witness_texts"].get(sig) is None]
+
+        if saqt_para_sigla:
+            para_readings: Dict[str, str] = {base_siglum: base_text}
+            para_cls: Dict[str, Dict[str, Any]] = {}
+            rasm_base_full = extract_rasm(base_text)
+            for sig in other_sigla:
+                if sig in saqt_para_sigla:
+                    para_readings[sig] = ""
+                    para_cls[sig] = {
+                        "variant_type": "saqt",
+                        "sub_label": "paragraph_saqt",
+                        "rasm_base": rasm_base_full,
+                        "rasm_witness": "",
+                        "edit_distance": len(rasm_base_full),
+                    }
+                else:
+                    para_readings[sig] = base_text
+                    para_cls[sig] = {
+                        "variant_type": "identical",
+                        "sub_label": "",
+                        "rasm_base": rasm_base_full,
+                        "rasm_witness": rasm_base_full,
+                        "edit_distance": 0,
+                    }
+            para_loc = {
+                "section_idx": sec_idx,
+                "citation": citation,
+                "margin_pages": margin_pages,
+                "token_start": 0,
+                "token_end": len(base_toks),
+                "base_siglum": base_siglum,
+                "base_reading": base_text,
+                "readings": para_readings,
+                "classifications": para_cls,
+                "is_variant": True,
+                "is_paragraph_saqt": True,
+                "context_before": "",
+                "context_after": "",
+                "render_base_in_text": (len(present_sigla) == 0),
+                "locus_id": f"L{locus_counter:05d}",
+            }
+            para_loc["apparatus_note"] = format_apparatus_note(para_loc)
+            locus_counter += 1
+            all_loci.append(para_loc)
+
+            if not present_sigla:
+                continue
+
+        other_toks: Dict[str, List[Tuple[str, str]]] = {
+            sig: tokenize_arabic_section(
+                slot["witness_texts"][sig] or "",
+                normalize_orthography=normalize_orthography,
+            )
+            for sig in present_sigla
+        }
 
         sec_loci = _align_section_multi_witness(
             sec_idx,
@@ -848,6 +1578,17 @@ def collate_witnesses(
             citation=citation,
         )
         for loc in sec_loci:
+            loc["margin_pages"] = margin_pages
+            for sig in saqt_para_sigla:
+                loc["readings"][sig] = ""
+                loc["classifications"][sig] = {
+                    "variant_type": "identical",
+                    "sub_label": "covered_by_paragraph_saqt",
+                    "rasm_base": extract_rasm(loc["base_reading"]),
+                    "rasm_witness": "",
+                    "edit_distance": 0,
+                }
+            loc["is_variant"] = any(c["variant_type"] != "identical" for c in loc["classifications"].values())
             loc["locus_id"] = f"L{locus_counter:05d}"
             loc["apparatus_note"] = format_apparatus_note(loc) if loc["is_variant"] else ""
             locus_counter += 1
@@ -862,18 +1603,20 @@ def collate_witnesses(
 
 
 def format_apparatus_note(locus: Dict[str, Any]) -> str:
-    """Format a standard Arabic critical apparatus note (ḥāshiyat al-taḥqīq).
+    """Format a standard Arabic critical apparatus note (ḥāshiyat al-taḥqīq) with lemma.
 
     Examples:
-    - `في (ب): «بنت»، وفي (ج): «ثبت»`
-    - `في (ب): «بنت»، وفي (د) سقط [انتقال نظر]`
-    - `زاد في (ب): «رحمه الله»`
+    - `في (ب): «مفرح» بدل «مفرج» [تصحيف].`
+    - `في (ب): «بنت» بدل «نبت» [تصحيف]، وفي (ج): «ثبت» بدل «نبت» [تصحيف].`
+    - `في (د) سقط [انتقال نظر].`
+    - `في (ب) سقط فقرة كاملة.`
+    - `زاد في (ب): «رحمه الله».`
     """
     base_sig = locus["base_siglum"]
+    base_lemma = _strip_inline_markup_for_alignment(str(locus.get("base_reading") or "")).strip()
     classifications: Dict[str, Dict[str, Any]] = locus["classifications"]
     readings: Dict[str, str] = locus["readings"]
 
-    # Group witnesses sharing the exact same variant reading and variant_type
     groups: List[Tuple[str, str, str, List[str]]] = []
     group_map: Dict[Tuple[str, str, str], List[str]] = {}
     for sig, cls in classifications.items():
@@ -883,7 +1626,7 @@ def format_apparatus_note(locus: Dict[str, Any]) -> str:
         if vtype == "identical":
             continue
         sub = cls.get("sub_label", "")
-        raw_read = readings.get(sig, "")
+        raw_read = _strip_inline_markup_for_alignment(str(readings.get(sig, ""))).strip()
         key = (vtype, sub, raw_read)
         if key not in group_map:
             group_map[key] = []
@@ -895,17 +1638,24 @@ def format_apparatus_note(locus: Dict[str, Any]) -> str:
         sig_str = "، ".join(f"({s})" for s in sig_list)
         prefix = "وفي" if idx > 0 else "في"
         if vtype == "saqt":
-            tag = " [انتقال نظر]" if sub == "homoeoteleuton" else ""
-            parts.append(f"{prefix} {sig_str} سقط{tag}")
+            if sub == "paragraph_saqt":
+                parts.append(f"{prefix} {sig_str} سقط فقرة كاملة")
+            else:
+                tag = " [انتقال نظر]" if sub == "homoeoteleuton" else ""
+                parts.append(f"{prefix} {sig_str} سقط{tag}")
         elif vtype == "ziyadah":
             z_prefix = "وزاد في" if idx > 0 else "زاد في"
             parts.append(f"{z_prefix} {sig_str}: «{raw_read}»")
         else:
             ar_tag = VARIANT_ARABIC_LABELS.get(vtype, "")
             tag_str = f" [{ar_tag}]" if ar_tag else ""
-            parts.append(f"{prefix} {sig_str}: «{raw_read}»{tag_str}")
+            if base_lemma:
+                parts.append(f"{prefix} {sig_str}: «{raw_read}» بدل «{base_lemma}»{tag_str}")
+            else:
+                parts.append(f"{prefix} {sig_str}: «{raw_read}»{tag_str}")
 
-    return "، ".join(parts)
+    joined = "، ".join(parts)
+    return f"{joined}." if joined and not joined.endswith(".") else joined
 
 
 def _escape_typst(text: str) -> str:
@@ -913,6 +1663,66 @@ def _escape_typst(text: str) -> str:
     for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
         out = out.replace(ch, f"\\{ch}")
     return out
+
+
+def _format_text_for_typst(text: str) -> str:
+    """Convert <br>/<sup> to Typst syntax and wrap Latin/URLs with `#text(dir: ltr)[...]`."""
+    if not text:
+        return ""
+    tokens: List[str] = []
+    # Split on <br>, <sup>...</sup>, and Latin/URL spans
+    pattern = re.compile(
+        r"(<br\s*/?>|<sup\b[^>]*>.*?</sup>|https?://[^\s\])<>]+|www\.[^\s\])<>]+|[A-Za-z][A-Za-z0-9_./:@?&=%+-]*(?:\s+[A-Za-z0-9_./:@?&=%+-]+)*)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            tokens.append(_escape_typst(text[pos : m.start()]))
+        tok = m.group(0)
+        low = tok.lower()
+        if low.startswith("<br"):
+            tokens.append("#linebreak()")
+        elif low.startswith("<sup"):
+            inner_m = _HTML_SUP_RE.match(tok)
+            inner = inner_m.group(1).strip() if inner_m else ""
+            tokens.append(f"#super[{_escape_typst(inner)}]")
+        else:
+            tokens.append(f"#text(dir: ltr)[{_escape_typst(tok)}]")
+        pos = m.end()
+    if pos < len(text):
+        tokens.append(_escape_typst(text[pos:]))
+    return "".join(tokens)
+
+
+def _format_text_for_markdown(text: str) -> str:
+    if not text:
+        return ""
+    out = _HTML_BR_RE.sub("  \n", text)
+    out = _HTML_SUP_RE.sub(r"^\1", out)
+    return out
+
+
+def _format_text_for_latex(text: str) -> str:
+    if not text:
+        return ""
+    parts: List[str] = []
+    pattern = re.compile(r"(<br\s*/?>|<sup\b[^>]*>.*?</sup>)", re.IGNORECASE | re.DOTALL)
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            parts.append(_escape_latex(text[pos : m.start()]))
+        tok = m.group(0)
+        if tok.lower().startswith("<br"):
+            parts.append(r"\\ ")
+        else:
+            inner_m = _HTML_SUP_RE.match(tok)
+            inner = inner_m.group(1).strip() if inner_m else ""
+            parts.append(rf"\textsuperscript{{{_escape_latex(inner)}}}")
+        pos = m.end()
+    if pos < len(text):
+        parts.append(_escape_latex(text[pos:]))
+    return "".join(parts)
 
 
 def _escape_latex(text: str) -> str:
@@ -960,22 +1770,25 @@ def render_critical_edition_markdown(
     for sec_idx in sorted(by_sec.keys()):
         sec_loci = by_sec[sec_idx]
         citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
+        margin_pages = sec_loci[0].get("margin_pages", []) if sec_loci else []
         chunks: List[str] = []
         for loc in sec_loci:
-            base_txt = loc["base_reading"]
+            base_txt = loc["base_reading"] if loc.get("render_base_in_text", True) else ""
             if loc["is_variant"] and loc.get("apparatus_note"):
                 marker = f"[^{fn_idx}]"
                 if base_txt:
-                    chunks.append(f"{base_txt}{marker}")
+                    chunks.append(f"{_format_text_for_markdown(base_txt)}{marker}")
                 else:
                     chunks.append(marker)
-                footnotes.append(f"{marker}: ({citation}) {loc['apparatus_note']}.")
+                note_clean = loc["apparatus_note"].rstrip(".")
+                footnotes.append(f"{marker}: ({citation}) {note_clean}.")
                 fn_idx += 1
             elif base_txt:
-                chunks.append(base_txt)
+                chunks.append(_format_text_for_markdown(base_txt))
         para = " ".join(chunks).strip()
         if para:
-            lines.append(f"### {citation}")
+            hdr = f"### {citation}" + (f" ({', '.join(margin_pages)})" if margin_pages else "")
+            lines.append(hdr)
             lines.append("")
             lines.append(para)
             lines.append("")
@@ -1014,7 +1827,7 @@ def render_critical_edition_typst(
     for w in witnesses:
         role = "الأم" if w["siglum"] == base_siglum else "نسخة مقابلة"
         out.append(
-            f"- *({_escape_typst(w['siglum'])})*: {_escape_typst(w['filename'])} ({_escape_typst(role)}، {w['word_count']} كلمة)"
+            f"- *({_escape_typst(w['siglum'])})*: #text(dir: ltr)[{_escape_typst(w['filename'])}] ({_escape_typst(role)}، {w['word_count']} كلمة)"
         )
 
     out.extend(["", "= المتن المحقق", ""])
@@ -1022,20 +1835,23 @@ def render_critical_edition_typst(
     for sec_idx in sorted(by_sec.keys()):
         sec_loci = by_sec[sec_idx]
         citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
+        margin_pages = sec_loci[0].get("margin_pages", []) if sec_loci else []
         chunks: List[str] = []
+        if margin_pages:
+            chunks.append(f"#text(dir: ltr, size: 9pt, fill: luma(110))[[{_escape_typst(', '.join(margin_pages))}]]")
         for loc in sec_loci:
-            base_txt = loc["base_reading"]
+            base_txt = loc["base_reading"] if loc.get("render_base_in_text", True) else ""
             if loc["is_variant"] and loc.get("apparatus_note"):
-                fn_note = _escape_typst(loc["apparatus_note"])
+                fn_note = _format_text_for_typst(loc["apparatus_note"])
                 if base_txt:
-                    chunks.append(f"{_escape_typst(base_txt)}#footnote[{fn_note}]")
+                    chunks.append(f"{_format_text_for_typst(base_txt)}#footnote[{fn_note}]")
                 else:
                     chunks.append(f"#footnote[{fn_note}]")
             elif base_txt:
-                chunks.append(_escape_typst(base_txt))
+                chunks.append(_format_text_for_typst(base_txt))
         para = " ".join(chunks).strip()
         if para:
-            out.append(f"== {_escape_typst(citation)}")
+            out.append(f"== {_format_text_for_typst(citation)}")
             out.append(para)
             out.append("")
 
@@ -1078,15 +1894,15 @@ def render_critical_edition_xelatex(
         citation = sec_loci[0].get("citation", f"§{sec_idx + 1}") if sec_loci else f"§{sec_idx + 1}"
         chunks: List[str] = []
         for loc in sec_loci:
-            base_txt = loc["base_reading"]
+            base_txt = loc["base_reading"] if loc.get("render_base_in_text", True) else ""
             if loc["is_variant"] and loc.get("apparatus_note"):
-                fn_note = _escape_latex(loc["apparatus_note"])
+                fn_note = _format_text_for_latex(loc["apparatus_note"])
                 if base_txt:
-                    chunks.append(rf"{_escape_latex(base_txt)}\footnote{{{fn_note}}}")
+                    chunks.append(rf"{_format_text_for_latex(base_txt)}\footnote{{{fn_note}}}")
                 else:
                     chunks.append(rf"\footnote{{{fn_note}}}")
             elif base_txt:
-                chunks.append(_escape_latex(base_txt))
+                chunks.append(_format_text_for_latex(base_txt))
         para = " ".join(chunks).strip()
         if para:
             out.append(rf"\subsection*{{{_escape_latex(citation)}}}")
@@ -1138,8 +1954,14 @@ def compute_stemma_distance_matrix(
             for loc in variant_loci:
                 base_sig = loc["base_siglum"]
                 cls_map = loc["classifications"]
-                wi = 0.0 if si == base_sig else _locus_weight(cls_map.get(si, {}))
-                wj = 0.0 if sj == base_sig else _locus_weight(cls_map.get(sj, {}))
+                ci = cls_map.get(si, {})
+                cj = cls_map.get(sj, {})
+                if ci.get("sub_label") in ("covered_by_paragraph_saqt", "covered_by_long_saqt", "ignored_metadata"):
+                    continue
+                if cj.get("sub_label") in ("covered_by_paragraph_saqt", "covered_by_long_saqt", "ignored_metadata"):
+                    continue
+                wi = 0.0 if si == base_sig else _locus_weight(ci)
+                wj = 0.0 if sj == base_sig else _locus_weight(cj)
                 locus_w = max(wi, wj)
                 if locus_w <= 0.0:
                     # Neither witness innovates relative to base at this locus
@@ -1497,6 +2319,20 @@ def _write_parquet(rows: List[Dict[str, Any]], fallback_row: Dict[str, Any], pat
         return False
 
 
+def _truncate_summary_line(line: str, max_chars: int = MAX_SUMMARY_SAMPLE_CHARS) -> str:
+    """Truncate a summary line to <= max_chars characters without cutting mid-word when possible."""
+    if len(line) <= max_chars:
+        return line
+    if max_chars <= 3:
+        return line[:max_chars]
+    cut_limit = max_chars - 3
+    prefix = line[:cut_limit]
+    last_space = prefix.rfind(" ")
+    if last_space > cut_limit // 2:
+        prefix = prefix[:last_space]
+    return prefix.rstrip(" ،؛:,.") + "..."
+
+
 def _render_stemma_chart(
     nodes: List[Dict[str, Any]],
     edges: List[Tuple[str, str, float]],
@@ -1513,7 +2349,7 @@ def _render_stemma_chart(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        configure_matplotlib_arabic_font(cache_dir=cache_dir)
+        configure_arabic_matplotlib(cache_dir=cache_dir)
 
         fig, (ax_tree, ax_bar) = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=115)
         fig.patch.set_facecolor("#FAF8F5")
@@ -1575,13 +2411,13 @@ def _render_stemma_chart(
             x, y = pos_x.get(nid, 0.0), pos_y.get(nid, 0.0)
             if nd["is_internal"]:
                 ax_tree.scatter([x], [y], s=55, color="#CBD5E0", edgecolors="#2D3748", zorder=4)
-                lbl = "Ω" if nid == "archetype" else nid.replace("hyparchetype_", "α")
+                lbl = ar("الأصل") if nid == "archetype" else nid.replace("hyparchetype_", "H")
                 ax_tree.text(x, y + max_d * 0.04, lbl, fontsize=8.5, ha="center", va="bottom", color="#2D3748")
             else:
                 is_base = nd["siglum"] == base_siglum
                 color = "#2B6CB0" if is_base else "#2F855A"
                 ax_tree.scatter([x], [y], s=140, color=color, edgecolors="#1A202C", zorder=5)
-                sig_lbl = format_arabic_label(f"({nd['siglum']})" + (" ★" if is_base else ""))
+                sig_lbl = ar(f"({nd['siglum']})" + (" [الأم]" if is_base else ""))
                 ax_tree.text(
                     x,
                     y - max_d * 0.07,
@@ -1593,7 +2429,7 @@ def _render_stemma_chart(
                     color="#1A202C",
                 )
 
-        ax_tree.set_title(format_arabic_label("Stemma Codicum — شجرة النسخ"), fontsize=11, fontweight="bold")
+        ax_tree.set_title(ar("شجرة النسخ (Stemma Codicum)"), fontsize=11, fontweight="bold")
         ax_tree.set_xlim(-0.7, max(len(leaf_order) - 0.3, 1.0))
         ax_tree.set_ylim(-max_d * 0.22, max_d * 1.18)
         ax_tree.axis("off")
@@ -1617,24 +2453,25 @@ def _render_stemma_chart(
                 x_idx,
                 vals,
                 bottom=bottom,
-                label=format_arabic_label(f"{VARIANT_ARABIC_LABELS[vt]} ({vt})"),
+                label=ar(f"{VARIANT_ARABIC_LABELS[vt]} ({vt})"),
                 color=colors[vt],
                 width=0.58,
             )
             bottom += vals
 
         ax_bar.set_xticks(x_idx)
-        ax_bar.set_xticklabels([format_arabic_label(f"({s})") for s in witness_sigs], fontsize=10)
+        ax_bar.set_xticklabels([ar(f"({s})") for s in witness_sigs], fontsize=10)
         ax_bar.set_ylabel("Variant Count", fontsize=9)
-        ax_bar.set_title(format_arabic_label("توزيع الفروق الفيلولوجية"), fontsize=11, fontweight="bold")
+        ax_bar.set_title(ar("توزيع الفروق الفيلولوجية"), fontsize=11, fontweight="bold")
         ax_bar.legend(fontsize=7.5, loc="upper right", frameon=True)
         ax_bar.grid(axis="y", linestyle="--", alpha=0.35)
 
         plt.tight_layout()
-        saved = save_preview_chart(fig, output_dir, filename="preview_chart.png", max_bytes=200_000)
+        saved = save_figure_safely(fig, output_dir, filename="preview_chart.png", max_bytes=200_000, stage="lab_tahqiq_stemma._render_stemma_chart")
         plt.close(fig)
         return saved
-    except Exception:
+    except Exception as exc:
+        log_plot_failure("lab_tahqiq_stemma._render_stemma_chart", exc)
         # Minimal valid PNG fallback using Pillow when matplotlib is unavailable
         try:
             from PIL import Image, ImageDraw  # type: ignore
@@ -1664,6 +2501,7 @@ def run(ctx: Any) -> None:
     base_witness_param = params.get("base_witness")
     witness_labels = params.get("witness_labels") if isinstance(params.get("witness_labels"), dict) else None
     normalize_orthography = bool(params.get("normalize_orthography", True))
+    preprocess_markup = bool(params.get("preprocess_markup", True))
     enable_llm_ocr_cleanup = bool(params.get("enable_llm_ocr_cleanup", False))
     raw_formats = params.get("export_apparatus_format")
     if isinstance(raw_formats, list) and raw_formats:
@@ -1691,6 +2529,8 @@ def run(ctx: Any) -> None:
         witness_labels=witness_labels,
         base_witness=base_witness_param,
         max_sections=max_sections,
+        preprocess_markup=preprocess_markup,
+        report_progress=ctx.report_progress,
     )
 
     ocr_cleanup_meta: Dict[str, Any] = {"enabled": enable_llm_ocr_cleanup, "applied": False}
@@ -1877,7 +2717,7 @@ def run(ctx: Any) -> None:
     ]
 
     sample_apparatus = [
-        f"- `{loc['locus_id']}` ({loc['citation']}): {loc['apparatus_note']}"
+        _truncate_summary_line(f"- `{loc['locus_id']}` ({loc['citation']}): {loc['apparatus_note']}", MAX_SUMMARY_SAMPLE_CHARS)
         for loc in variant_loci[:20]
         if loc.get("apparatus_note")
     ]

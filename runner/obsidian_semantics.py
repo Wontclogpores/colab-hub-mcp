@@ -11,7 +11,9 @@ from typing import Callable, Dict, List, Optional, Union
 
 import numpy as np
 
-from obsidian_ingest import SectionRecord, sanitize_obsidian_slug
+from obsidian_ingest import SectionRecord, sanitize_obsidian_slug, sanitize_turats_title
+
+DEFAULT_MIN_LINK_SIM = 0.72
 
 _GENERIC_SECTION_TITLE_RE = re.compile(
     r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]",
@@ -27,6 +29,8 @@ _THEME_STOPWORDS = frozenset(
         "فإن", "وإن", "ولا", "وما", "وقد", "فقد", "ولم", "فلم", "ولكن", "ليس", "غير", "عند",
         "بين", "بعد", "قبل", "مع", "كل", "بعض", "أنه", "أنها", "إنه", "إنها", "لما", "إذا",
         "اذا", "حيث", "أبو", "أبي", "ابن", "حدثنا", "الحارث", "همام", "عيسى", "هشام",
+        # Turats religious/structural boilerplate stopwords
+        "الله", "تعالى", "تعالي", "رحمه", "صلى", "صلي", "عليه", "وسلم", "قوله", "بيتا", "باب", "فصل",
         "bagian", "halaman", "page", "section", "chunk", "yang", "dan", "dari", "untuk", "dengan",
         "this", "that", "with", "from", "have", "were", "their", "about",
     }
@@ -154,9 +158,11 @@ def build_cross_book_links(
     embeddings: np.ndarray,
     note_stems: Dict[str, str],
     top_k: int = 5,
-    min_similarity: float = 0.55,
+    min_similarity: float = DEFAULT_MIN_LINK_SIM,
+    min_link_sim: Optional[float] = None,
 ) -> Dict[str, List[RelatedLink]]:
     """Build top-K cosine similarity links across distinct books (falling back to non-adjacent sections if 1 book)."""
+    threshold = float(min_link_sim) if min_link_sim is not None else float(min_similarity)
     n = len(sections)
     result: Dict[str, List[RelatedLink]] = {s.section_uid: [] for s in sections}
     if n < 2 or embeddings.size == 0:
@@ -179,7 +185,7 @@ def build_cross_book_links(
                 if abs(tgt.section_index - src.section_index) <= 1:
                     continue
             score = float(row[j])
-            if score >= min_similarity:
+            if score >= threshold:
                 candidates.append((score, j))
         candidates.sort(key=lambda x: x[0], reverse=True)
         links: List[RelatedLink] = []
@@ -236,6 +242,14 @@ def _book_mean_center(sections: List[SectionRecord], embeddings: np.ndarray) -> 
     return _l2_normalize(centered)
 
 
+def _is_stopword_token(tok: str) -> bool:
+    low = tok.lower()
+    if low in _THEME_STOPWORDS:
+        return True
+    norm = low.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي")
+    return norm in _THEME_STOPWORDS
+
+
 def _extract_ctfidf_theme_label(
     member_indices: List[int],
     sections: List[SectionRecord],
@@ -249,8 +263,7 @@ def _extract_ctfidf_theme_label(
         raw = f"{sections[idx].section_title} {sections[idx].text[:2500]}"
         clean = _DIACRITICS_RE.sub("", raw)
         for tok in _KEYPHRASE_TOKEN_RE.findall(clean):
-            low = tok.lower()
-            if low in _THEME_STOPWORDS:
+            if _is_stopword_token(tok):
                 continue
             cluster_tf[tok] += 1
     if not cluster_tf:
@@ -320,7 +333,7 @@ def cluster_sections_into_themes(
     doc_freq: Counter[str] = Counter()
     for sec in sections:
         clean = _DIACRITICS_RE.sub("", f"{sec.section_title} {sec.text[:2500]}")
-        seen_in_doc = {t for t in _KEYPHRASE_TOKEN_RE.findall(clean) if t.lower() not in _THEME_STOPWORDS}
+        seen_in_doc = {t for t in _KEYPHRASE_TOKEN_RE.findall(clean) if not _is_stopword_token(t)}
         doc_freq.update(seen_in_doc)
 
     clusters: List[ThemeCluster] = []
@@ -340,8 +353,10 @@ def cluster_sections_into_themes(
         sims = cluster_vecs @ centroid
         rep_idx = member_indices[int(np.argmax(sims))]
         rep_sec = sections[rep_idx]
-        candidate_heading = rep_sec.section_title.strip()
-        is_generic = (not candidate_heading) or bool(_GENERIC_SECTION_TITLE_RE.search(candidate_heading))
+        candidate_heading = sanitize_turats_title(rep_sec.section_title.strip())
+        heading_tokens = _KEYPHRASE_TOKEN_RE.findall(_DIACRITICS_RE.sub("", candidate_heading))
+        only_stopwords = bool(heading_tokens) and all(_is_stopword_token(t) for t in heading_tokens)
+        is_generic = (not candidate_heading) or only_stopwords or bool(_GENERIC_SECTION_TITLE_RE.search(candidate_heading))
         if is_generic:
             raw_label = _extract_ctfidf_theme_label(
                 member_indices=member_indices,

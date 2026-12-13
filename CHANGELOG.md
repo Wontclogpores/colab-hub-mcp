@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.3] — 2026-12-13 (Paket 2 Recipe Hardening: `lab_tahqiq_stemma`, `lab_text_alignment` & `obsidian_vault_builder`)
+
+### Fixed
+- **Meja I — `lab_tahqiq_stemma` (`recipes/lab_tahqiq_stemma.py`):**
+  - **Witness Whitelist & System Denylist:** Enforces strict `witness_labels` whitelisting when provided (logging warnings for excluded files) and rejects `ERROR_LOG.txt`, `SUMMARY_FOR_GEMINI.md`, `*.log`, `_*`, and analytic outputs via `_is_denied_witness_file()`.
+  - **2-Stage Alignment:** Stage 1 (`align_paragraphs_macro` + `_needleman_wunsch_paragraphs`) aligns witness paragraphs by skeletal *rasm* similarity (`>= 0.45`) with `None` gaps on omitted (*saqṭ*) paragraphs to prevent paragraph-index drift; Stage 2 (`_align_section_multi_witness` + `_subalign_replace_by_rasm`) aligns tokens on *rasm* keys and refines multi-word diff blocks into per-word loci while isolating long *saqṭ* spans.
+  - **Strict Philological Classification & Markup Preprocessor:** `preprocess_witness_markup()` applies `corpus_utils.clean_shamela_text()`, extracts `Page N` markers to margin metadata, and normalizes `<br>`/`<sup>` tags. `classify_variant()` ignores `Page N`/non-Arabic metadata, guarantees `rasm(base) == rasm(witness)` classifies as `tashif` (never `taqdim_wa_takhir`), and restricts `taqdim_wa_takhir` to exact multi-word permutations (`>= 2` tokens).
+  - **Stemma, Typst, Chart & Summary:** Excludes structural/metadata markers from stemma distance matrix; formats `#footnote[...]` with standard *taḥqīq* lemma (`بدل «...»`); converts `<br>`/`<sup>` to `#linebreak()`/`#super[...]` and wraps URLs/Latin in `#text(dir: ltr)[...]` in Typst; replaces tofu-prone chart symbols with `plot_utils.ar()` labels; caps `SUMMARY_FOR_GEMINI.md` sample lines at 220 chars.
+- **Intertextuality — `lab_text_alignment` (`recipes/lab_text_alignment.py`):**
+  - Added `split_into_paragraph_windows()` (120-word sliding windows with 30-word overlap) in `load_multibook_corpus()` and lowered `DEFAULT_MIN_SEMANTIC_SIM` to `0.72` for cross-book paraphrase detection.
+  - Always computes actual cosine `semantic_sim` for Stage 1 MinHash pairs instead of leaving `0.0`.
+  - Added horizontal grouped bar chart (`Jaccard` vs `Semantic Sim`) fallback for 1–5 aligned pairs using `plot_utils.ar()` and `save_figure_safely()`.
+- **Obsidian Vault Builder (`recipes/obsidian_vault_builder.py`, `runner/obsidian_ingest.py`, `runner/obsidian_semantics.py`, `runner/obsidian_render.py`):**
+  - Expanded `_ARABIC_CHAPTER_HEADING_RE` to capture `^(باب|فصل|كتاب|مقدمة|المسألة|مسألة|مبحث|تنبيه|فائدة|خاتمة)\b`.
+  - Added `sanitize_turats_title()` and updated `sanitize_obsidian_slug()` to strip Arabic-Indic footnote digits (`[\u0660-\u0669]+`) and punctuation (`[:؟.،]+`).
+  - Added Turats boilerplate stopwords (`الله`, `تعالى`, `رحمه`, `صلى`, `عليه`, `وسلم`, `قال`, `قوله`, `بيتا`, `باب`, `فصل`) to c-TF-IDF theme naming, raised default `min_link_sim` to `0.72`, added `cssclasses: ["colab-hub-rtl"]` to `00_Peta_Utama.md`, `02_Peta_Tema/*.md`, and `_Peta_*.md`, and migrated `_generate_preview_chart()` to `plot_utils.ar()` & `save_figure_safely()`.
+- **Tests:** Added `tests/python/test_paket2_recipe_fixes.py` (including a 3-witness synthetic `lab_tahqiq_stemma` benchmark with 2–3 middle *saqṭ* paragraphs and 50 *taṣḥīf* words achieving 100% recall, 0 alignment drift, and 0 ghost witnesses).
+
+---
+
 ## [1.13.2] — 2026-12-13 (Shared Infrastructure Hardening: `merge_corpora`, Corpus Preprocessing, RTL Plotting & Runtime Bottlenecks)
 
 ### Added

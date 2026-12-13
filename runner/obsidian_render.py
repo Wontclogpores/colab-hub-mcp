@@ -423,12 +423,14 @@ def render_vault(
             (book_dir / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         # Per-book map
+        rtl_line = ['cssclasses: ["colab-hub-rtl"]'] if rtl else []
         bmap_lines = [
             "---",
             'generated_by: "colab-hub"',
             f'book_slug: "{_yaml_escape(book.book_slug)}"',
             f'book_title: "{_yaml_escape(book.book_title)}"',
             f'author: "{_yaml_escape(book.author)}"',
+            *rtl_line,
             "tags: [peta-buku]",
             "---",
             "",
@@ -452,12 +454,14 @@ def render_vault(
     # 2. Write 02_Peta_Tema/ hubs
     tema_dir = vault_dir / "02_Peta_Tema"
     tema_dir.mkdir(parents=True, exist_ok=True)
+    rtl_frontmatter_line = ['cssclasses: ["colab-hub-rtl"]'] if rtl else []
     for t in themes:
         t_lines = [
             "---",
             'generated_by: "colab-hub"',
             f"theme_id: {t.theme_id}",
             f'theme_label: "{_yaml_escape(t.label)}"',
+            *rtl_frontmatter_line,
             "tags: [peta-tema]",
             "---",
             "",
@@ -496,6 +500,7 @@ def render_vault(
         "---",
         'generated_by: "colab-hub"',
         f'vault_name: "{_yaml_escape(vault_name)}"',
+        *rtl_frontmatter_line,
         "tags: [peta-utama]",
         "---",
         "",

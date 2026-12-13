@@ -16,11 +16,10 @@ import numpy as np
 
 from arabic_text import normalize_for_lexical_matching
 from corpus_loader import load_corpus_records
-from corpus_utils import find_local_hf_model_cache
-from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure
+from corpus_utils import clean_shamela_text, find_local_hf_model_cache
+from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
     render_report_pdf,
-    save_preview_chart,
     write_summary_markdown,
 )
 from uv_env import ensure_recipe_venv
@@ -34,11 +33,13 @@ RECIPE_META = {
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
 DEFAULT_MIN_NGRAM_CONTAINMENT = 0.45
-DEFAULT_MIN_SEMANTIC_SIM = 0.78
+DEFAULT_MIN_SEMANTIC_SIM = 0.72
 DEFAULT_MATCH_MODE = "or"
 DEFAULT_MAX_PAIRS_PER_PASSAGE = 5
 DEFAULT_WINDOW_WORDS = 60
 DEFAULT_WINDOW_STRIDE = 30
+DEFAULT_PASSAGE_WINDOW_WORDS = 120
+DEFAULT_PASSAGE_OVERLAP_WORDS = 30
 DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
@@ -343,12 +344,69 @@ def _format_citation(rec: Dict[str, Any], fallback_idx: int) -> str:
     return f"[{book}، #{fallback_idx}]"
 
 
-def load_multibook_corpus(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAGES) -> List[Dict[str, Any]]:
-    """Load multi-book passages via shared runner/corpus_loader.py with Maqamah/sentence boundary chunking."""
+def split_into_paragraph_windows(
+    text: str,
+    *,
+    window_words: int = DEFAULT_PASSAGE_WINDOW_WORDS,
+    overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
+) -> List[str]:
+    """Split a page/document into sliding-window paragraph chunks (100-150 words, ~30-word overlap)."""
+    cleaned = clean_shamela_text(text or "")
+    if not cleaned:
+        return []
+
+    win_size = max(50, int(window_words))
+    overlap = max(0, min(int(overlap_words), win_size - 1))
+    stride = max(1, win_size - overlap)
+
+    # First split on Maqamah/chapter headings or blank lines
+    sections = chunk_on_maqamah_and_sentence_boundaries(cleaned, max_chars=4000)
+    paragraphs: List[str] = []
+    for sec in sections:
+        for para in re.split(r"\n\s*\n+", sec):
+            p = para.strip()
+            if p:
+                paragraphs.append(p)
+    if not paragraphs:
+        paragraphs = [cleaned]
+
+    # Fast path: short page/section fits in a single window
+    total_words = sum(len(p.split()) for p in paragraphs)
+    if total_words <= win_size:
+        return ["\n\n".join(paragraphs)]
+
+    # Build sliding windows over word stream while respecting paragraph breaks when possible
+    all_words = " ".join(paragraphs).split()
+    windows: List[str] = []
+    start = 0
+    while start < len(all_words):
+        end = min(len(all_words), start + win_size)
+        seg = all_words[start:end]
+        if len(seg) < 15 and windows:
+            break
+        windows.append(" ".join(seg))
+        if end >= len(all_words):
+            break
+        start += stride
+    return windows or [cleaned]
+
+
+def load_multibook_corpus(
+    input_dir: Path,
+    max_passages: int = DEFAULT_MAX_PASSAGES,
+    *,
+    window_words: int = DEFAULT_PASSAGE_WINDOW_WORDS,
+    overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
+) -> List[Dict[str, Any]]:
+    """Load multi-book passages via shared runner/corpus_loader.py with sliding-window paragraph chunking."""
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
     for idx, rec in enumerate(records, start=1):
-        sub_chunks = chunk_on_maqamah_and_sentence_boundaries(str(rec["text"]), max_chars=2000)
+        sub_chunks = split_into_paragraph_windows(
+            str(rec["text"]),
+            window_words=window_words,
+            overlap_words=overlap_words,
+        )
         for sub_idx, chunk_txt in enumerate(sub_chunks):
             pid = rec["page_id"] if len(sub_chunks) == 1 else f"{rec['page_id']}#s{sub_idx + 1}"
             passages.append(
@@ -496,7 +554,11 @@ def _render_alignment_matrix_chart(
     min_semantic_sim: float = DEFAULT_MIN_SEMANTIC_SIM,
     cache_dir: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Render an RTL-safe inter-book similarity matrix + score distribution chart via runner/plot_utils.py."""
+    """Render an RTL-safe inter-book similarity chart via runner/plot_utils.py.
+
+    Uses a horizontal grouped bar chart (Jaccard vs Semantic) when 1..5 pairs exist,
+    so small pair counts never collapse into a degenerate/empty matrix.
+    """
     try:
         import matplotlib
 
@@ -504,6 +566,66 @@ def _render_alignment_matrix_chart(
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
 
         configure_arabic_matplotlib(cache_dir=cache_dir)
+
+        if 1 <= len(alignments) <= 5:
+            fig, ax = plt.subplots(figsize=(10.5, max(3.6, 1.4 + 0.85 * len(alignments))))
+            y_pos = np.arange(len(alignments))
+            bar_h = 0.34
+            jac_vals = [float(a.get("ngram_jaccard") or 0.0) for a in alignments]
+            sem_vals = [float(a.get("semantic_sim") or 0.0) for a in alignments]
+            pair_labels = [
+                ar(
+                    f"{a.get('source_book', '')} <-> {a.get('target_book', '')} ({a.get('source_citation', '')})",
+                    max_len=40,
+                )
+                for a in alignments
+            ]
+
+            ax.barh(y_pos + bar_h / 2, jac_vals[::-1], height=bar_h, color="#3b82f6", label="Jaccard (Lexical)")
+            ax.barh(y_pos - bar_h / 2, sem_vals[::-1], height=bar_h, color="#10b981", label="Semantic Sim")
+            ax.axvline(
+                max(0.0, float(min_semantic_sim)),
+                color="#dc2626",
+                linestyle="--",
+                linewidth=1.3,
+                label=f"min_semantic_sim={min_semantic_sim:.2f}",
+            )
+            ax.set_yticks(y_pos)
+            ax.set_yticklabels(pair_labels[::-1], fontsize=8.5)
+            ax.set_xlim(0.0, 1.08)
+            ax.set_xlabel("Similarity Score")
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11)
+            ax.legend(fontsize=8, loc="lower right")
+            ax.grid(axis="x", linestyle="--", alpha=0.35)
+            fig.tight_layout()
+            return save_figure_safely(
+                fig,
+                output_dir,
+                filename="preview_chart.png",
+                stage="lab_text_alignment._render_alignment_matrix_chart",
+            )
+
+        if not alignments:
+            fig, ax = plt.subplots(figsize=(8.0, 3.8))
+            ax.text(
+                0.5,
+                0.5,
+                ar("لم يتم العثور على أزواج تناص تتجاوز العتبة المحددة"),
+                ha="center",
+                va="center",
+                fontsize=11,
+                transform=ax.transAxes,
+            )
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11)
+            ax.axis("off")
+            fig.tight_layout()
+            return save_figure_safely(
+                fig,
+                output_dir,
+                filename="preview_chart.png",
+                stage="lab_text_alignment._render_alignment_matrix_chart",
+            )
+
         top_books = books[:12] if books else ["(no books)"]
         idx_map = {b: i for i, b in enumerate(top_books)}
         size = len(top_books)
@@ -528,10 +650,7 @@ def _render_alignment_matrix_chart(
         fig.colorbar(im, ax=ax_mat, label="Aligned Pairs", fraction=0.046, pad=0.04)
 
         scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
-        if scores:
-            ax_hist.hist(scores, bins=min(20, max(5, len(scores))), color="#2563eb", alpha=0.85, edgecolor="white")
-        else:
-            ax_hist.text(0.5, 0.5, "No aligned pairs", ha="center", va="center", transform=ax_hist.transAxes)
+        ax_hist.hist(scores, bins=min(20, max(5, len(scores))), color="#2563eb", alpha=0.85, edgecolor="white")
         ax_hist.axvline(
             max(0.0, float(min_semantic_sim)),
             color="#dc2626",
@@ -547,7 +666,12 @@ def _render_alignment_matrix_chart(
         ax_hist.legend(fontsize=8, loc="upper left")
 
         fig.tight_layout()
-        return save_preview_chart(fig, output_dir, filename="preview_chart.png")
+        return save_figure_safely(
+            fig,
+            output_dir,
+            filename="preview_chart.png",
+            stage="lab_text_alignment._render_alignment_matrix_chart",
+        )
     except Exception as exc:
         log_plot_failure("lab_text_alignment._render_alignment_matrix_chart", exc)
         return None
@@ -586,12 +710,27 @@ def run(
     )
     embedding_model = str(ctx.params.get("embedding_model") or DEFAULT_EMBEDDING_MODEL).strip()
     max_passages = max(2, min(15_000, int(ctx.params.get("max_passages") or DEFAULT_MAX_PASSAGES)))
+    window_words = int(
+        ctx.params.get("window_words")
+        if ctx.params.get("window_words") is not None
+        else DEFAULT_PASSAGE_WINDOW_WORDS
+    )
+    overlap_words = int(
+        ctx.params.get("overlap_words")
+        if ctx.params.get("overlap_words") is not None
+        else DEFAULT_PASSAGE_OVERLAP_WORDS
+    )
 
     if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
     ctx.report_progress(10, "Memuat korpus multi-kitab untuk deteksi intertekstualitas...")
-    passages = load_multibook_corpus(ctx.input_dir, max_passages=max_passages)
+    passages = load_multibook_corpus(
+        ctx.input_dir,
+        max_passages=max_passages,
+        window_words=window_words,
+        overlap_words=overlap_words,
+    )
     if len(passages) < 2:
         raise FileNotFoundError("Korpus minimal memerlukan 2 paragraf/halaman untuk analisis text alignment.")
 
@@ -627,6 +766,7 @@ def run(
     )
 
     all_pairs = set(lexical_hits.keys()) | set(semantic_hits.keys())
+    norm_vecs = _l2_normalize(embeddings) if getattr(embeddings, "size", 0) > 0 else np.zeros((0, 0), dtype=np.float32)
     alignments: List[Dict[str, Any]] = []
     for i, j in all_pairs:
         p1, p2 = passages[i], passages[j]
@@ -634,7 +774,12 @@ def run(
         jac, cont = compute_best_lexical_overlap(p1["text"], p2["text"])
         if (i, j) in lexical_hits and lexical_hits[(i, j)] > jac:
             jac = lexical_hits[(i, j)]
-        sem = semantic_hits.get((i, j), 0.0)
+        if (i, j) in semantic_hits:
+            sem = semantic_hits[(i, j)]
+        elif norm_vecs.size > 0 and i < norm_vecs.shape[0] and j < norm_vecs.shape[0]:
+            sem = round(float(np.dot(norm_vecs[i], norm_vecs[j])), 6)
+        else:
+            sem = 0.0
         is_lexical = jac >= min_ngram_jaccard or cont >= DEFAULT_MIN_NGRAM_CONTAINMENT
         is_semantic = sem >= min_semantic_sim
         if match_mode == "and" and not (is_lexical and is_semantic):
@@ -646,7 +791,8 @@ def run(
         else:
             kind = "semantic_paraphrase"
         lex_signal = max(jac, cont)
-        combined = round(max(lex_signal, sem) + (0.15 * min(lex_signal, sem)), 6)
+        sem_pos = max(0.0, sem)
+        combined = round(max(lex_signal, sem_pos) + (0.15 * min(lex_signal, sem_pos)), 6)
         alignments.append(
             {
                 "source_page_id": p1["page_id"],

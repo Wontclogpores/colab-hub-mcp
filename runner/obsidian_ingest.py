@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from corpus_utils import clean_shamela_text
+except ImportError:
+    from runner.corpus_utils import clean_shamela_text
+
 IGNORED_FILENAMES = frozenset(
     {
         "SUMMARY_FOR_GEMINI.md",
@@ -20,6 +25,8 @@ IGNORED_FILENAMES = frozenset(
 )
 
 _ILLEGAL_SLUG_RE = re.compile(r'[/\\:*?"<>|^#\[\]\x00-\x1f]')
+_ARABIC_FOOTNOTE_DIGITS_RE = re.compile(r"[\u0660-\u0669]+")
+_TITLE_STRIP_PUNCT_RE = re.compile(r"[:؟.،]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _PAGE_MARKER_RE = re.compile(
@@ -31,7 +38,7 @@ _OPENITI_MILESTONE_RE = re.compile(r"^###\s+\|+\s*(.+?)\s*$")
 _OPENITI_PAGE_RE = re.compile(r"PageV(\d+)P(\d+)")
 _FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?", re.DOTALL)
 _ARABIC_CHAPTER_HEADING_RE = re.compile(
-    r"^\s*(?:المقامة\s+[^\n]{2,60}|المجلس\s+[^\n]{2,60}|الباب\s+[^\n]{2,60}|باب\s+[^\n]{2,60}|فصل\s+[^\n]{2,60})\s*$"
+    r"^\s*(?:المقامة|المجلس|الباب|باب|فصل|كتاب|مقدمة|المسألة|مسألة|مبحث|تنبيه|فائدة|خاتمة)(?:\b|(?=\s|[:：\-–—.\u060C\u061F]|$))[^\n]{0,80}\s*$"
 )
 
 
@@ -58,9 +65,18 @@ class BookDocument:
     sections: List[SectionRecord] = field(default_factory=list)
 
 
+def sanitize_turats_title(raw: str) -> str:
+    """Strip Arabic-Indic footnote digits ([\u0660-\u0669]+) and title punctuation (:؟.،) cleanly."""
+    cleaned = _ARABIC_FOOTNOTE_DIGITS_RE.sub("", str(raw or ""))
+    cleaned = _TITLE_STRIP_PUNCT_RE.sub(" ", cleaned)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
 def sanitize_obsidian_slug(raw: str, fallback: str = "item", max_len: int = 80) -> str:
     """Sanitize a string into an OS-safe and Obsidian-wikilink-safe slug bounded by UTF-8 byte length."""
-    cleaned = _ILLEGAL_SLUG_RE.sub(" ", str(raw or ""))
+    cleaned = _ARABIC_FOOTNOTE_DIGITS_RE.sub("", str(raw or ""))
+    cleaned = _TITLE_STRIP_PUNCT_RE.sub(" ", cleaned)
+    cleaned = _ILLEGAL_SLUG_RE.sub(" ", cleaned)
     cleaned = _WHITESPACE_RE.sub("_", cleaned).strip("._- ")
     if not cleaned:
         return fallback
@@ -216,7 +232,7 @@ def _ingest_shamela_jsonl(
         part_num = 1
 
         for r in rows:
-            txt = str(r.get("text") or "").strip()
+            txt = clean_shamela_text(str(r.get("text") or "").strip())
             if not txt:
                 continue
             juz = r.get("juz") or r.get("vol") or 1
@@ -224,7 +240,7 @@ def _ingest_shamela_jsonl(
             cite = f"[ج {juz} / ص {page}]"
             entry = f"### {cite}\n{txt}"
             first_line = txt.splitlines()[0].strip() if txt.splitlines() else ""
-            detected_heading = first_line if _ARABIC_CHAPTER_HEADING_RE.match(first_line) else ""
+            detected_heading = sanitize_turats_title(first_line) if _ARABIC_CHAPTER_HEADING_RE.match(first_line) else ""
             if split_strategy == "pages":
                 block_title = detected_heading or f"Halaman {cite}"
                 raw_blocks.append((block_title, [cite], entry))
@@ -307,14 +323,14 @@ def _ingest_markdown(
                 if cur_lines:
                     raw_blocks.append((cur_title, [], "\n".join(cur_lines)))
                     cur_lines = []
-                cur_title = hm.group(2).strip()
+                cur_title = sanitize_turats_title(hm.group(2).strip()) or hm.group(2).strip()
                 cur_lines.append(line)
                 continue
             if _ARABIC_CHAPTER_HEADING_RE.match(line.strip()):
                 if cur_lines:
                     raw_blocks.append((cur_title, [], "\n".join(cur_lines)))
                     cur_lines = []
-                cur_title = line.strip()
+                cur_title = sanitize_turats_title(line.strip()) or line.strip()
                 cur_lines.append(f"## {cur_title}")
                 continue
         cur_lines.append(line)
@@ -399,13 +415,30 @@ def _ingest_txt(
     path: Path,
     max_section_chars: int,
     used_slugs: set[str],
+    split_strategy: str = "auto",
 ) -> Optional[BookDocument]:
     raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     if not raw:
         return None
     title = path.stem
     slug = _unique_slug(sanitize_obsidian_slug(title, fallback=path.stem), used_slugs)
-    raw_blocks = [(title, [], raw)]
+    raw_blocks: List[Tuple[str, List[str], str]] = []
+    if split_strategy in ("auto", "headings"):
+        cur_title = title
+        cur_lines: List[str] = []
+        for line in raw.splitlines():
+            if _ARABIC_CHAPTER_HEADING_RE.match(line.strip()):
+                if cur_lines:
+                    raw_blocks.append((cur_title, [], "\n".join(cur_lines)))
+                    cur_lines = []
+                cur_title = sanitize_turats_title(line.strip()) or line.strip()
+                cur_lines.append(f"## {cur_title}")
+            else:
+                cur_lines.append(line)
+        if cur_lines:
+            raw_blocks.append((cur_title, [], "\n".join(cur_lines)))
+    if not raw_blocks:
+        raw_blocks = [(title, [], raw)]
     sections = _make_sections_from_blocks(slug, title, "", "text", raw_blocks, max_section_chars)
     if not sections:
         return None
@@ -495,7 +528,7 @@ def ingest_sources(
                 if doc:
                     books.append(doc)
             elif ext == ".txt":
-                doc = _ingest_txt(f, max_section_chars, used_slugs)
+                doc = _ingest_txt(f, max_section_chars, used_slugs, split_strategy=split_strategy)
                 if doc:
                     books.append(doc)
     return books

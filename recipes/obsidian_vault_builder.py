@@ -15,14 +15,23 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+try:
+    from corpus_utils import find_local_hf_model_cache
+except ImportError:
+    from runner.corpus_utils import find_local_hf_model_cache
 from obsidian_ingest import BookDocument, SectionRecord, ingest_sources, sanitize_obsidian_slug
 from obsidian_render import load_existing_vault_for_update, render_vault
 from obsidian_semantics import (
+    DEFAULT_MIN_LINK_SIM,
     ThemeCluster,
     build_cross_book_links,
     cluster_sections_into_themes,
     compute_or_load_embeddings,
 )
+try:
+    from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
+except ImportError:
+    from runner.plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import truncate_utf8_bytes
 from uv_env import ensure_recipe_venv
 
@@ -132,26 +141,24 @@ def _generate_preview_chart(
     themes: List[ThemeCluster],
     link_count: int,
     related_links: Optional[Dict[str, List[Any]]] = None,
+    cache_dir: Optional[Path] = None,
 ) -> None:
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        import reporting as _reporting
 
-        _reporting.configure_matplotlib_arabic_font()
+        configure_arabic_matplotlib(cache_dir=cache_dir)
 
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.6), dpi=120)
         fig.suptitle(
-            _reporting.format_arabic_label(
-                f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)"
-            ),
+            ar(f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)"),
             fontsize=11,
         )
 
         shown_books = books[:10]
-        book_labels = [_reporting.format_arabic_label((b.book_title or b.book_slug)[:24]) for b in shown_books]
+        book_labels = [ar(b.book_title or b.book_slug, max_len=24) for b in shown_books]
         if related_links and len(shown_books) >= 2 and link_count > 0:
             slug_to_idx = {b.book_slug: i for i, b in enumerate(shown_books)}
             uid_to_slug = {s.section_uid: b.book_slug for b in shown_books for s in b.sections}
@@ -170,26 +177,34 @@ def _generate_preview_chart(
             ax1.set_yticks(range(len(shown_books)))
             ax1.set_xticklabels(book_labels, rotation=25, ha="right", fontsize=8)
             ax1.set_yticklabels(book_labels, fontsize=8)
-            ax1.set_title("Cross-Book Link Matrix")
+            ax1.set_title(ar("Cross-Book Link Matrix"))
             fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
         else:
             book_counts = [len(b.sections) for b in shown_books]
             ax1.barh(book_labels[::-1], book_counts[::-1], color="#3b82f6")
-            ax1.set_title("Sections per Book")
+            ax1.set_title(ar("Sections per Book"))
             ax1.set_xlabel("Sections")
 
         theme_labels = [
-            _reporting.format_arabic_label(f"T{t.theme_id}: {t.label[:20]}")
+            ar(f"T{t.theme_id}: {t.label}", max_len=24)
             for t in themes[:10]
         ]
         theme_counts = [len(t.member_uids) for t in themes[:10]]
         ax2.barh(theme_labels[::-1], theme_counts[::-1], color="#8b5cf6")
-        ax2.set_title("Sections per Theme")
+        ax2.set_title(ar("Sections per Theme"))
         ax2.set_xlabel("Sections")
 
         fig.tight_layout()
-        _reporting.save_preview_chart(fig, out_path.parent, filename=out_path.name)
-    except Exception:
+        saved = save_figure_safely(
+            fig,
+            out_path.parent,
+            filename=out_path.name,
+            stage="obsidian_vault_builder._generate_preview_chart",
+        )
+        if saved is None:
+            _write_fallback_png(out_path)
+    except Exception as exc:
+        log_plot_failure("obsidian_vault_builder._generate_preview_chart", exc)
         _write_fallback_png(out_path)
 
 
@@ -203,7 +218,10 @@ def run(ctx: Any) -> None:
     max_section_chars = int(ctx.params.get("max_section_chars", 8000) or 8000)
     num_themes = ctx.params.get("num_themes", "auto")
     top_k_links = int(ctx.params.get("top_k_links", 5) or 5)
-    min_similarity = float(ctx.params.get("min_similarity", 0.55) if ctx.params.get("min_similarity") is not None else 0.55)
+    raw_min_link = ctx.params.get("min_link_sim")
+    if raw_min_link is None:
+        raw_min_link = ctx.params.get("min_similarity")
+    min_similarity = float(raw_min_link if raw_min_link is not None else DEFAULT_MIN_LINK_SIM)
     embedding_model = str(ctx.params.get("embedding_model", "BAAI/bge-m3") or "BAAI/bge-m3").strip()
     export_zip = bool(ctx.params.get("export_zip", True))
     rtl = bool(ctx.params.get("rtl", True))
@@ -219,7 +237,9 @@ def run(ctx: Any) -> None:
         hf_cache_dir.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HOME"] = str(hf_cache_dir)
         os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_cache_dir)
-        ctx.drive_io.sync_cache_bundle("obsidian_bge_m3_hf", hf_cache_dir)
+        local_cached = find_local_hf_model_cache(embedding_model, [hf_cache_dir, ctx.cache_dir])
+        if local_cached is None:
+            ctx.drive_io.sync_cache_bundle("obsidian_bge_m3_hf", hf_cache_dir)
 
     work_tmp = Path(tempfile.mkdtemp(prefix="colab_hub_obsidian_"))
     try:
@@ -330,6 +350,7 @@ def run(ctx: Any) -> None:
             themes=themes,
             link_count=stats["link_count"],
             related_links=related_links,
+            cache_dir=getattr(ctx, "cache_dir", None),
         )
 
         summary_lines = [
