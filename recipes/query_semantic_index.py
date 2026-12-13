@@ -17,6 +17,10 @@ import numpy as np
 from arabic_text import strip_tashkil
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
+try:
+    from drive_io import hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import hf_model_bundle_name
 
 RECIPE_META = {
     "name": "query_semantic_index",
@@ -618,10 +622,17 @@ def run(ctx: Any) -> None:
     hf_cache_dir = Path(ctx.cache_dir) / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
     if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
-        ctx.report_progress(22, "Menyinkronkan cache model embedding & reranker (.tar.zst) dari Drive...")
-        ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir)
-        if use_reranker:
-            ctx.drive_io.sync_cache_bundle("bge_reranker_v2_m3_hf", hf_cache_dir)
+        emb_bundle = hf_model_bundle_name(embedding_model)
+        rerank_bundle = hf_model_bundle_name(reranker_model)
+        ctx.report_progress(22, f"Menyinkronkan cache {emb_bundle} (.tar.zst) dari Drive...")
+        if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+            ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir)
+            if use_reranker:
+                ctx.drive_io.sync_hf_model_cache(reranker_model, hf_cache_dir)
+        else:
+            ctx.drive_io.sync_cache_bundle(emb_bundle, hf_cache_dir)
+            if use_reranker:
+                ctx.drive_io.sync_cache_bundle(rerank_bundle, hf_cache_dir)
 
     ctx.report_progress(45, f"Menjalankan {len(queries)} query semantik (top_k={top_k}, reranker={use_reranker})...")
     result = run_semantic_queries(

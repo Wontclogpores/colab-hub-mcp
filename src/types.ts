@@ -208,6 +208,11 @@ export interface JobRow {
   started_at: number | null;
   last_heartbeat_at: number | null;
   finished_at: number | null;
+  phase?: string | null;
+  cache_sync_bytes?: number | null;
+  cache_sync_total_bytes?: number | null;
+  cache_sync_throughput_mbps?: number | null;
+  cache_sync_last_progress_at?: number | null;
 }
 
 export interface JobLogRow {

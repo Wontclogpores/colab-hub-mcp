@@ -76,6 +76,18 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "repo_id": "facebook/musicgen-small",
         "packages": ["huggingface_hub"],
     },
+    "bge_m3": {
+        "bundle": "bge-m3",
+        "kind": "hf_repo",
+        "repo_id": "BAAI/bge-m3",
+        "packages": ["huggingface_hub"],
+    },
+    "camelbert_ca": {
+        "bundle": "camelbert-ca",
+        "kind": "hf_repo",
+        "repo_id": "CAMeL-Lab/bert-base-arabic-camelbert-ca",
+        "packages": ["huggingface_hub"],
+    },
 }
 
 

@@ -30,6 +30,7 @@ export const CLEANUP_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as
 export const START_WATCHDOG_MS = 90_000;
 export const STARTUP_GRACE_MS = 180_000;
 export const HEARTBEAT_WATCHDOG_MS = 600_000;
+export const CACHE_SYNC_STALL_WATCHDOG_MS = 180_000;
 export const DAY_6_MS = 6 * 86_400_000;
 export const PROVISION_COOLDOWN_UNTIL_KEY = "provision_cooldown_until";
 export const PROVISION_COOLDOWN_STREAK_KEY = "provision_cooldown_streak";
@@ -527,20 +528,29 @@ export function computeNextAlarmAt(
     .one().t;
   push(startingAt);
 
-  // 4. Running watchdogs (hard deadline, 3m startup grace, 10m heartbeat watchdog)
+  // 4. Running watchdogs (hard deadline, 3m startup grace, 10m heartbeat watchdog, 180s cache_sync stall)
   const runningRows = sql
     .exec<{
       started_at: number | null;
       last_heartbeat_at: number | null;
       max_runtime_sec: number;
       created_at: number;
+      phase: string | null;
+      cache_sync_last_progress_at: number | null;
     }>(
-      `SELECT started_at, last_heartbeat_at, max_runtime_sec, created_at
+      `SELECT started_at, last_heartbeat_at, max_runtime_sec, created_at, phase, cache_sync_last_progress_at
        FROM jobs WHERE status = 'running'`
     )
     .toArray();
   for (const r of runningRows) {
     const start = r.started_at ?? r.created_at;
+    if (r.phase === "cache_sync") {
+      if (authValid) {
+        const lastProgress = r.cache_sync_last_progress_at ?? r.last_heartbeat_at ?? start;
+        push(lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS);
+      }
+      continue;
+    }
     push(start + r.max_runtime_sec * 1000);
     // Heartbeat & startup-grace probes require valid Google OAuth; pause when expired to prevent spin loops
     if (authValid) {

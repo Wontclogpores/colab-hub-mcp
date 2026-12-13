@@ -13,6 +13,10 @@ from typing import Any, Dict, List, Optional
 from corpus_loader import load_corpus_records
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
+try:
+    from drive_io import hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import hf_model_bundle_name
 
 RECIPE_META = {
     "name": "lab_morphology_semantics",
@@ -638,11 +642,16 @@ def run(ctx: Any) -> None:
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
     camel_bundle = f"camel_data_{disambiguator}"
+    hf_bundle = hf_model_bundle_name(embedding_model)
+    hf_synced = False
     if ctx.cache_hf_to_drive and ctx.drive_io:
-        ctx.report_progress(10, f"Menyinkronkan cache {camel_bundle} & HF dari Google Drive...")
+        ctx.report_progress(10, f"Menyinkronkan cache {camel_bundle} & {hf_bundle} dari Google Drive...")
         ctx.drive_io.sync_cache_bundle(camel_bundle, ctx.cache_dir / "camel")
         if mode in ("full", "semantics"):
-            ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", ctx.cache_dir / "hf")
+            if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+                hf_synced = bool(ctx.drive_io.sync_hf_model_cache(embedding_model, ctx.cache_dir / "hf"))
+            else:
+                hf_synced = bool(ctx.drive_io.sync_cache_bundle(hf_bundle, ctx.cache_dir / "hf"))
 
     packages = [
         "camel-tools",
@@ -757,8 +766,11 @@ def run(ctx: Any) -> None:
     if ctx.cache_hf_to_drive and ctx.drive_io:
         if (ctx.cache_dir / "camel").exists():
             ctx.drive_io.upload_cache_bundle_atomic(camel_bundle, ctx.cache_dir / "camel")
-        if mode in ("full", "semantics") and (ctx.cache_dir / "hf").exists():
-            ctx.drive_io.upload_cache_bundle_atomic("lab_meja_a_hf", ctx.cache_dir / "hf")
+        if mode in ("full", "semantics") and not hf_synced and (ctx.cache_dir / "hf").exists():
+            if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+                ctx.drive_io.upload_hf_model_cache_atomic(embedding_model, ctx.cache_dir / "hf")
+            else:
+                ctx.drive_io.upload_cache_bundle_atomic(hf_bundle, ctx.cache_dir / "hf")
 
     write_summary_markdown(
         ctx.output_dir,

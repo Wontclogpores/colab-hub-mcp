@@ -3,7 +3,11 @@ import { createMockSqlStorage, type MockDoSqlite } from "./helpers/sqlite_do";
 import { initSchema } from "../src/do/schema";
 import { OrchestratorCore } from "../src/do/orchestrator";
 import { applyColabWebhook, enqueueSubmission } from "../src/do/state";
-import { computeNextAlarmAt, HEARTBEAT_WATCHDOG_MS } from "../src/do/scheduler";
+import {
+  CACHE_SYNC_STALL_WATCHDOG_MS,
+  computeNextAlarmAt,
+  HEARTBEAT_WATCHDOG_MS,
+} from "../src/do/scheduler";
 import { getActiveRuntimeByName, registerActiveRuntime } from "../src/do/runtime_pool";
 import type { Env, JobRow } from "../src/types";
 
@@ -181,6 +185,122 @@ describe("Long-running heartbeat & checkpoint_yield auto-continuation", () => {
     const nextAlarm = computeNextAlarmAt(store.sql, tYield, { gpu: 1, cpu: 2 });
     expect(nextAlarm).not.toBeNull();
     expect(nextAlarm!).toBeLessThanOrEqual(tYield + 2000);
+    store.close();
+  });
+
+  it("cache_sync phase decouples from hard wall-clock while bytes advance and only stalls after >180s zero progress", async () => {
+    const store = createMockSqlStorage();
+    initSchema(store.sql);
+    let now = BASE_NOW;
+    seedValidOAuth(store, now);
+
+    const orch = new OrchestratorCore(
+      makeEnv(),
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.example.workers.dev",
+      async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("list_runtimes") || url.includes("colaboratory")) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(["rt-cache-1"]) }] } }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      },
+      () => now
+    );
+
+    const sub = enqueueSubmission(
+      store.sql,
+      store.tx,
+      {
+        name: "Cache Sync Test",
+        recipe: "lab_comparative_semitic",
+        gpu_profile: "t4",
+        params: { target_roots: ["قلب"] },
+        max_runtime_minutes: 10, // 10 min hard wall-clock (must NOT kill active cache_sync at min 12!)
+      },
+      now
+    );
+    const jobId = sub.jobs[0]!.id;
+
+    registerActiveRuntime(store.sql, {
+      runtime_name: "rt-cache-1",
+      gpu_profile: "t4",
+      pool: "gpu",
+      state: "busy",
+      current_job_id: jobId,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+    });
+    store.sql.exec(
+      `UPDATE jobs SET status = 'running', runtime_name = 'rt-cache-1', started_at = ?, last_heartbeat_at = ?, tg_notify_pending = 0 WHERE id = ?`,
+      now,
+      now,
+      jobId
+    );
+
+    // Send advancing cache_sync heartbeats every 60s for 12 minutes (> 10m max_runtime_sec and > 11m!)
+    for (let m = 1; m <= 12; m++) {
+      now = BASE_NOW + m * 60_000;
+      const hb = applyColabWebhook(
+        store.sql,
+        store.tx,
+        jobId,
+        {
+          event: "heartbeat",
+          status: "running",
+          phase: "cache_sync",
+          cache_sync: {
+            bundle: "bge-m3",
+            stage: "downloading",
+            bytes_downloaded: m * 150_000_000,
+            total_bytes: 2_200_000_000,
+            throughput_mbps: 2.5,
+          },
+        },
+        now
+      );
+      expect(hb.accepted).toBe(true);
+      await orch.runAlarmTick();
+      const j = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+      expect(j.status).toBe("running");
+      expect(j.phase).toBe("cache_sync");
+    }
+
+    // Now simulate byte counter stagnation (throughput_mbps = 0, same bytes_downloaded) for >180s
+    const stallStart = now;
+    now = stallStart + 60_000;
+    applyColabWebhook(
+      store.sql,
+      store.tx,
+      jobId,
+      {
+        event: "heartbeat",
+        status: "running",
+        phase: "cache_sync",
+        cache_sync: {
+          bundle: "bge-m3",
+          stage: "downloading",
+          bytes_downloaded: 12 * 150_000_000,
+          total_bytes: 2_200_000_000,
+          throughput_mbps: 0,
+        },
+      },
+      now
+    );
+    await orch.runAlarmTick();
+    expect(store.sql.exec<JobRow>(`SELECT status FROM jobs WHERE id = ?`, jobId).one().status).toBe("running");
+
+    now = stallStart + CACHE_SYNC_STALL_WATCHDOG_MS + 1000;
+    await orch.runAlarmTick();
+    const stalledJob = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    expect(stalledJob.status).toBe("timed_out");
+    expect(stalledJob.error_msg).toContain("stagnan >180 detik");
     store.close();
   });
 });

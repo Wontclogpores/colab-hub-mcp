@@ -308,6 +308,64 @@ describe("Drive Cache Manager (list_caches / prune_caches) & Optional CU Daily A
     expect(resBad.isError).toBe(true);
   });
 
+  it("list_caches(area='models') recursively indexes .tar.zst archives stored in Drive:/Colab-Hub/cache/ and subdirectories", async () => {
+    const core = makeCore();
+    // Clear models/ so only cache/ (and nested subdir) holds .tar.zst archives
+    for (const [k, v] of driveEntries.entries()) {
+      if (v.parents.includes(FOLDER_IDS.models)) {
+        driveEntries.delete(k);
+      }
+    }
+    driveEntries.set("cache_bge", {
+      id: "cache_bge",
+      name: "bge-m3.tar.zst",
+      mimeType: "application/zstd",
+      size: String(2_097_152_000), // 2000 MB
+      modifiedTime: "2026-12-13T01:00:00Z",
+      webViewLink: "https://drive.google.com/file/d/cache_bge/view",
+      parents: [FOLDER_IDS.cache],
+      trashed: false,
+    });
+    driveEntries.set("cache_hf_sub", {
+      id: "cache_hf_sub",
+      name: "hf",
+      mimeType: "application/vnd.google-apps.folder",
+      modifiedTime: "2026-12-13T01:00:00Z",
+      parents: [FOLDER_IDS.cache],
+      trashed: false,
+    });
+    driveEntries.set("cache_camel", {
+      id: "cache_camel",
+      name: "camelbert-ca.tar.zst",
+      mimeType: "application/zstd",
+      size: String(524_288_000), // 500 MB
+      modifiedTime: "2026-12-13T02:00:00Z",
+      webViewLink: "https://drive.google.com/file/d/cache_camel/view",
+      parents: ["cache_hf_sub"],
+      trashed: false,
+    });
+
+    const res = await core.callMcpTool("list_caches", { area: "models" });
+    expect(res.isError).toBe(false);
+    const data = res.data as {
+      count: number;
+      total_mb: number;
+      items: Array<{ drive_id: string; name: string; source_folder: string; path: string }>;
+    };
+    expect(data.count).toBe(2);
+    expect(data.total_mb).toBe(2500);
+    expect(data.items.map((i) => i.drive_id)).toEqual(["cache_bge", "cache_camel"]);
+    expect(data.items[1]).toMatchObject({
+      name: "camelbert-ca.tar.zst",
+      source_folder: "cache",
+      path: "hf/camelbert-ca.tar.zst",
+    });
+
+    const filtered = await core.callMcpTool("list_caches", { area: "models", pattern: "camelbert" });
+    expect(filtered.isError).toBe(false);
+    expect((filtered.data as { count: number }).count).toBe(1);
+  });
+
   it("prune_caches defaults to dry_run: true without trashing any file", async () => {
     const core = makeCore();
 

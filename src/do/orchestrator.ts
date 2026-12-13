@@ -59,6 +59,7 @@ import {
   setGpuLockRequest,
 } from "./runtime_pool";
 import {
+  CACHE_SYNC_STALL_WATCHDOG_MS,
   cleanupBackoffMs,
   clearProvisionCooldown,
   computeNextAlarmAt,
@@ -878,6 +879,8 @@ export class OrchestratorCore {
         name: string;
         drive_id: string;
         area: "models" | "corpora";
+        source_folder: "models" | "cache" | "corpora";
+        path: string;
         kind: "folder" | "file";
         mime_type: string;
         size_mb: number;
@@ -885,28 +888,89 @@ export class OrchestratorCore {
         web_view_link: string | null;
       }> = [];
       let totalBytes = 0;
+      const seenDriveIds = new Set<string>();
+      const lowerPattern = pattern ? pattern.toLowerCase() : undefined;
 
       for (const areaKey of areasToScan) {
-        const folderId = await this.drive.resolveAreaFolderId(tok.accessToken, areaKey, now);
-        folders[areaKey] = folderId;
-        const files = await this.drive.listAllFolderChildren(tok.accessToken, folderId, {
-          pattern,
-        });
-        for (const f of files) {
-          const parsedSize = f.size ? Number(f.size) : 0;
-          const bytes = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
-          totalBytes += bytes;
-          const isFolder = f.mimeType === "application/vnd.google-apps.folder";
-          items.push({
-            name: f.name,
-            drive_id: f.id,
-            area: areaKey,
-            kind: isFolder ? "folder" : "file",
-            mime_type: f.mimeType,
-            size_mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
-            modified_time: f.modifiedTime ?? null,
-            web_view_link: f.webViewLink ?? null,
+        if (areaKey === "models") {
+          const modelsFolderId = await this.drive.resolveAreaFolderId(tok.accessToken, "models", now);
+          const cacheFolderId = await this.drive.resolveAreaFolderId(tok.accessToken, "cache", now);
+          folders["models"] = modelsFolderId;
+          folders["cache"] = cacheFolderId;
+
+          const modelEntries = await this.drive.listFolderRecursive(
+            tok.accessToken,
+            modelsFolderId,
+            { includeRootFolders: true }
+          );
+          const cacheEntries =
+            cacheFolderId !== modelsFolderId
+              ? await this.drive.listFolderRecursive(tok.accessToken, cacheFolderId, {
+                  includeRootFolders: false,
+                })
+              : [];
+
+          const combined: Array<{
+            file: (typeof modelEntries)[number];
+            sourceFolder: "models" | "cache";
+          }> = [
+            ...modelEntries.map((file) => ({ file, sourceFolder: "models" as const })),
+            ...cacheEntries.map((file) => ({ file, sourceFolder: "cache" as const })),
+          ];
+
+          for (const { file: f, sourceFolder } of combined) {
+            if (seenDriveIds.has(f.id)) continue;
+            seenDriveIds.add(f.id);
+            if (
+              lowerPattern &&
+              !f.name.toLowerCase().includes(lowerPattern) &&
+              !f.relativePath.toLowerCase().includes(lowerPattern)
+            ) {
+              continue;
+            }
+            const parsedSize = f.size ? Number(f.size) : 0;
+            const bytes = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
+            totalBytes += bytes;
+            const isFolder = f.mimeType === "application/vnd.google-apps.folder";
+            items.push({
+              name: f.name,
+              drive_id: f.id,
+              area: "models",
+              source_folder: sourceFolder,
+              path: f.relativePath,
+              kind: isFolder ? "folder" : "file",
+              mime_type: f.mimeType,
+              size_mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
+              modified_time: f.modifiedTime ?? null,
+              web_view_link: f.webViewLink ?? null,
+            });
+          }
+        } else {
+          const folderId = await this.drive.resolveAreaFolderId(tok.accessToken, areaKey, now);
+          folders[areaKey] = folderId;
+          const files = await this.drive.listAllFolderChildren(tok.accessToken, folderId, {
+            pattern,
           });
+          for (const f of files) {
+            if (seenDriveIds.has(f.id)) continue;
+            seenDriveIds.add(f.id);
+            const parsedSize = f.size ? Number(f.size) : 0;
+            const bytes = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : 0;
+            totalBytes += bytes;
+            const isFolder = f.mimeType === "application/vnd.google-apps.folder";
+            items.push({
+              name: f.name,
+              drive_id: f.id,
+              area: areaKey,
+              source_folder: "corpora",
+              path: f.name,
+              kind: isFolder ? "folder" : "file",
+              mime_type: f.mimeType,
+              size_mb: Math.round((bytes / (1024 * 1024)) * 100) / 100,
+              modified_time: f.modifiedTime ?? null,
+              web_view_link: f.webViewLink ?? null,
+            });
+          }
         }
       }
 
@@ -2420,6 +2484,80 @@ export class OrchestratorCore {
 
     for (const j of running) {
       const started = j.started_at ?? j.provision_started_at ?? j.created_at;
+      const isCacheSyncPhase = j.phase === "cache_sync";
+
+      if (isCacheSyncPhase) {
+        const lastProgress = j.cache_sync_last_progress_at ?? j.last_heartbeat_at ?? started;
+        const cacheSyncStalled = now >= lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
+        const hbCompletelyDead =
+          j.last_heartbeat_at !== null && now >= j.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS;
+        if ((!cacheSyncStalled && !hbCompletelyDead) || probes >= 2) continue;
+
+        const tok = await getValidGoogleAccessToken(this.env, this.sql, now, this.fetchImpl);
+        if (!tok.ok) continue;
+        probes++;
+
+        const listed = await this.colab.listRuntimes(tok.accessToken);
+        if (listed.ok && j.runtime_name && !listed.runtimes.includes(j.runtime_name)) {
+          const rec = handlePreemptedRunningJob(this.sql, this.tx, j, now);
+          if (rec.recovered) {
+            await this.tg.sendReply(
+              `♻️ <b>Preempted — Auto-Recovery #${rec.attempt}/${rec.max_attempts}</b>\n• Job: <code>${escapeHtml(j.id)}</code> (${escapeHtml(j.name)})\n• GPU: <b>${escapeHtml(formatGpuProfileLabel(j.gpu_profile))}</b> (strict, tanpa downgrade)\n• Aksi: Auto-Hunter 60m aktif &amp; lanjut dari checkpoint otomatis.`,
+              undefined,
+              { nowMs: now }
+            );
+          }
+          continue;
+        }
+
+        const tail = await this.fetchLiveLogTail(j, 5000);
+        if (tail) {
+          appendJobLog(this.sql, j.id, "warn", `Watchdog tail: ${tail.slice(-600)}`, now);
+        }
+        const fresh = this.sql
+          .exec<Pick<JobRow, "status" | "phase" | "last_heartbeat_at" | "cache_sync_last_progress_at">>(
+            `SELECT status, phase, last_heartbeat_at, cache_sync_last_progress_at FROM jobs WHERE id = ? LIMIT 1`,
+            j.id
+          )
+          .toArray()[0];
+        if (!fresh || fresh.status !== "running" || fresh.phase !== "cache_sync") {
+          continue;
+        }
+        const freshLastProgress = fresh.cache_sync_last_progress_at ?? fresh.last_heartbeat_at ?? started;
+        const stillStalled = now >= freshLastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
+        const stillDead =
+          fresh.last_heartbeat_at !== null && now >= fresh.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS;
+        if (!stillStalled && !stillDead) {
+          continue;
+        }
+
+        const timeoutErr = stillStalled
+          ? "Cache sync macet: byte counter stagnan >180 detik (throughput 0 MB/s)"
+          : "Runner tidak mengirim heartbeat selama >10 menit saat cache_sync";
+        const rel = releaseRuntimeForJob(this.sql, j, "timed_out", now, timeoutErr);
+        const upd = this.sql.exec(
+          `UPDATE jobs
+           SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
+               error_msg = ?,
+               runtime_cleanup_state = ?,
+               next_cleanup_at = ?,
+               tg_notify_pending = 1
+           WHERE id = ? AND status = 'running' AND phase = 'cache_sync'
+             AND COALESCE(cache_sync_last_progress_at, last_heartbeat_at, 0) + ? <= ?`,
+          now,
+          timeoutErr,
+          rel.cleanupState,
+          rel.nextCleanupAt,
+          j.id,
+          CACHE_SYNC_STALL_WATCHDOG_MS,
+          now
+        );
+        if (upd.rowsWritten > 0) {
+          cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
+        }
+        continue;
+      }
+
       if (now >= started + j.max_runtime_sec * 1000) {
         const rel = releaseRuntimeForJob(
           this.sql,
@@ -3263,6 +3401,7 @@ export class OrchestratorCore {
           max_runtime_sec: job.max_runtime_sec,
           cache_hf_to_drive: this.env.CACHE_HF_TO_DRIVE !== "false",
           recipe_repo_raw_url: this.env.RECIPE_REPO_RAW_URL,
+          gpu_profile: job.gpu_profile,
           ...(this.env.SENTRY_COLAB_DSN?.trim()
             ? { sentry_dsn: this.env.SENTRY_COLAB_DSN.trim() }
             : {}),

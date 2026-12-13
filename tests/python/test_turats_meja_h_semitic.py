@@ -247,7 +247,7 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
 
             lab_comparative_semitic.run(ctx, embed_fn=fake_embed)
 
-            self.assertIn("lab_meja_a_hf", dio.synced_bundles)
+            self.assertIn("bge-m3", dio.synced_bundles)
             for fname in (
                 "cognate_matrix.parquet",
                 "semitic_analysis.json",
@@ -409,15 +409,124 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
         import time
 
         rng = np.random.default_rng(42)
-        bg = lab_comparative_semitic._l2_normalize_rows(rng.normal(size=(200, 64)).astype(np.float32))
+        bg = lab_comparative_semitic._l2_normalize_rows(rng.normal(size=(500, 1024)).astype(np.float32))
         cluster = lab_comparative_semitic._l2_normalize_rows(
-            np.tile(np.eye(1, 64, 0, dtype=np.float32), (6, 1)) + 0.05 * rng.normal(size=(6, 64)).astype(np.float32)
+            np.tile(np.eye(1, 1024, 0, dtype=np.float32), (6, 1))
+            + 0.05 * rng.normal(size=(6, 1024)).astype(np.float32)
         )
         t0 = time.perf_counter()
-        res = lab_comparative_semitic.run_monte_carlo_cohesion_test(cluster, bg, n_permutations=500, seed=123)
+        results = [
+            lab_comparative_semitic.run_monte_carlo_cohesion_test(
+                cluster, bg, n_permutations=500, seed=123 + i
+            )
+            for i in range(4)
+        ]
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 1.0)
-        self.assertGreater(abs(res["cohens_d"] - res["z_score"]), 0.1)
+        self.assertLess(elapsed, 1.0, f"4x500x6 Monte Carlo took {elapsed:.3f}s (>= 1.0s)")
+        for res in results:
+            self.assertGreater(abs(res["cohens_d"] - res["z_score"]), 0.1)
+
+    def test_checkpoint_resume_timings_granular_progress_and_t4_threads(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dio = _FakeDriveIO()
+            saved_ckpts: list[dict] = []
+            ctx, progress = _make_ctx(
+                tmp,
+                {
+                    "mode": "ishtiqaaq_akbar",
+                    "target_roots": ["قلب", "قول"],
+                    "n_permutations": 500,
+                },
+                drive_io=dio,
+            )
+            ctx.gpu_profile = "t4"
+            ctx.save_checkpoint = lambda d: saved_ckpts.append(dict(d))
+
+            records = []
+            for idx, txt in enumerate(
+                [
+                    "القلب تحويل الشيء عن وجهه وقد قلبه قلبا",
+                    "أقبل عليه إقبالا وتقابل القوم",
+                    "اللقب النبز ولقبه تلقيبا",
+                    "اللبق الحاذق اللطيف يلبق بالأمر",
+                    "القول كلام وقوله يقال قولا",
+                    "الشمس والقمر والنجوم والبحر",
+                    "الماء والنار والهواء والتراب",
+                    "العلم والحكمة والعدل والصدق",
+                ]
+            ):
+                for rep in range(5):
+                    records.append(
+                        {
+                            "book_id": "1",
+                            "book_title": "لسان العرب",
+                            "vol": 1,
+                            "page": idx * 10 + rep + 1,
+                            "page_id": f"p_{idx}_{rep}",
+                            "text": f"{txt} {rep}",
+                        }
+                    )
+            (ctx.input_dir / "corpus.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+
+            embed_calls = 0
+
+            def fake_embed(texts: list[str], _model: str, _cache_dir: Path) -> np.ndarray:
+                nonlocal embed_calls
+                embed_calls += 1
+                rng = np.random.default_rng(7)
+                return lab_comparative_semitic._l2_normalize_rows(
+                    rng.normal(size=(len(texts), 32)).astype(np.float32)
+                )
+
+            lab_comparative_semitic.run(ctx, embed_fn=fake_embed)
+            self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "2")
+            self.assertEqual(os.environ.get("MKL_NUM_THREADS"), "2")
+            self.assertEqual(embed_calls, 1)
+            self.assertTrue((ctx.output_dir / "embeddings_cache.npz").exists())
+            self.assertTrue((ctx.output_dir / "_checkpoint.json").exists())
+            self.assertTrue(any(c.get("stage") == "embeddings_ready" for c in saved_ckpts))
+
+            pcts = [p[0] for p in progress]
+            self.assertIn(82, pcts)
+            self.assertIn(85, pcts)
+            self.assertIn(94, pcts)
+            self.assertIn(95, pcts)
+
+            analysis = json.loads((ctx.output_dir / "semitic_analysis.json").read_text(encoding="utf-8"))
+            for key in ("t_cache_sync_s", "t_embed_target_s", "t_embed_bg_s", "t_monte_carlo_s", "embedding_device"):
+                self.assertIn(key, analysis)
+
+            # Resume from checkpoint must skip sync_cache_bundle and embed_fn
+            dio.synced_bundles.clear()
+            ctx_resume, _ = _make_ctx(
+                tmp,
+                {
+                    "mode": "ishtiqaaq_akbar",
+                    "target_roots": ["قلب", "قول"],
+                    "n_permutations": 500,
+                },
+                drive_io=dio,
+            )
+            ctx_resume.checkpoint = saved_ckpts[-1]
+            lab_comparative_semitic.run(ctx_resume, embed_fn=fake_embed)
+            self.assertEqual(embed_calls, 1)
+            self.assertEqual(dio.synced_bundles, [])
+
+    def test_monte_carlo_soft_timeout_raises_explicit_error(self):
+        rng = np.random.default_rng(9)
+        bg = lab_comparative_semitic._l2_normalize_rows(rng.normal(size=(60, 16)).astype(np.float32))
+        cluster = lab_comparative_semitic._l2_normalize_rows(rng.normal(size=(4, 16)).astype(np.float32))
+        with self.assertRaises(TimeoutError) as err_ctx:
+            lab_comparative_semitic.run_monte_carlo_cohesion_test(
+                cluster, bg, n_permutations=200, timeout_sec=-1.0, root_label="قلب"
+            )
+        self.assertIn("soft timeout", str(err_ctx.exception).lower())
 
 
 if __name__ == "__main__":

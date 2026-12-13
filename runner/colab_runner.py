@@ -124,6 +124,7 @@ class RecipeContext:
     save_checkpoint: Callable[[Dict[str, Any]], None]
     report_progress: Callable[[Optional[int], str, str], None]
     stage_timings: List[Dict[str, Any]] = None  # type: ignore[assignment]
+    gpu_profile: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.stage_timings is None:
@@ -556,6 +557,13 @@ def run_job(
     folder_ids = dict(cfg["drive_folder_ids"])
     resume = bool(cfg.get("resume_from_checkpoint", False))
     cache_hf = bool(cfg.get("cache_hf_to_drive", True))
+    gpu_profile = str(cfg.get("gpu_profile") or "").strip().lower() or None
+
+    # Prevent BLAS thread thrashing on 2-vCPU T4 runtimes
+    if gpu_profile == "t4" or (os.cpu_count() is not None and os.cpu_count() <= 2):
+        os.environ["OMP_NUM_THREADS"] = "2"
+        os.environ["MKL_NUM_THREADS"] = "2"
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 
     # Immediate started heartbeat (~2s after launch, BEFORE uv/cache sync — prevents 3m false kills!)
     _post_webhook(
@@ -568,11 +576,19 @@ def run_job(
     stop_hb = threading.Event()
     revoked_flag = threading.Event()
     started_mono = time.monotonic()
+    dio_ref: List[Optional[DriveIO]] = [None]
 
     def _hb_loop() -> None:
         while not stop_hb.wait(heartbeat_interval_sec):
+            sync_tel: Optional[Dict[str, Any]] = None
             try:
+                cur_dio = dio_ref[0]
+                if cur_dio is not None:
+                    sync_tel = cur_dio.get_active_cache_sync_telemetry()
                 hb_payload: Dict[str, Any] = {"event": "heartbeat", "status": "running"}
+                if sync_tel is not None:
+                    hb_payload["phase"] = "cache_sync"
+                    hb_payload["cache_sync"] = sync_tel
                 telemetry = collect_runtime_telemetry(
                     work_root,
                     include_gpu=(heartbeat_interval_sec >= 1.0),
@@ -599,7 +615,16 @@ def run_job(
             # Periodic stdout flush while running so headless Colab kernel/log stream never goes stale
             try:
                 elapsed_s = int(time.monotonic() - started_mono)
-                sys.stdout.write(f"[colab_runner] heartbeat job={job_id} status=running elapsed={elapsed_s}s\n")
+                if sync_tel is not None:
+                    sys.stdout.write(
+                        f"[colab_runner] heartbeat job={job_id} phase=cache_sync "
+                        f"bytes_downloaded={sync_tel.get('bytes_downloaded', 0)} "
+                        f"total_bytes={sync_tel.get('total_bytes')} "
+                        f"throughput_mbps={sync_tel.get('throughput_mbps', 0.0)} "
+                        f"elapsed={elapsed_s}s\n"
+                    )
+                else:
+                    sys.stdout.write(f"[colab_runner] heartbeat job={job_id} status=running elapsed={elapsed_s}s\n")
                 sys.stdout.flush()
                 sys.stderr.flush()
             except Exception:
@@ -652,6 +677,7 @@ def run_job(
         drive_api_base=drive_api_base,
         drive_upload_base=drive_upload_base,
     )
+    dio_ref[0] = dio
 
     def _active_secrets() -> List[Optional[str]]:
         return [
@@ -660,6 +686,17 @@ def run_job(
             os.environ.get("HF_TOKEN"),
             *(dio.extra_tokens.values() if isinstance(dio.extra_tokens, dict) else ()),
         ]
+
+    def _on_cache_sync_hb(hb_payload: Dict[str, Any]) -> None:
+        _post_webhook(
+            worker_base_url,
+            job_id,
+            job_secret,
+            hb_payload,
+            secrets_to_redact=_active_secrets(),
+        )
+
+    dio.set_cache_heartbeat_callback(_on_cache_sync_hb)
 
     sentry_mod = _init_sentry(cfg.get("sentry_dsn"), job_id, recipe, _active_secrets)
 
@@ -767,6 +804,7 @@ def run_job(
             cache_hf_to_drive=cache_hf,
             save_checkpoint=dio.save_checkpoint,
             report_progress=report_progress,
+            gpu_profile=gpu_profile,
         )
 
         mod = _load_recipe_module(recipe, Path(recipes_dir))

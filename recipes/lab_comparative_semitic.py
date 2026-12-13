@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -23,6 +24,10 @@ from arabic_text import (
     strip_tashkil,
 )
 from corpus_loader import ANALYTIC_PARQUET_EXCLUSIONS, GLOBAL_FILENAME_BLACKLIST, load_corpus_records
+try:
+    from drive_io import hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import hf_model_bundle_name
 from reporting import (
     MAX_SUMMARY_BYTES,
     configure_matplotlib_arabic_font,
@@ -1740,6 +1745,7 @@ _BGE_EMBED_WORKER = r'''
 import json
 import os
 import sys
+import time
 from pathlib import Path
 import numpy as np
 import torch
@@ -1757,24 +1763,57 @@ if device == "cuda":
     except Exception:
         pass
 
-texts = cfg["texts"]
-vecs = None
-for bs in (32, 16, 8, 4, 1):
-    try:
-        vecs = model.encode(
-            texts,
-            batch_size=bs,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        )
-        break
-    except RuntimeError as exc:
-        if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
-            torch.cuda.empty_cache()
-            continue
-        raise
-np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
+
+def _encode_batch(texts):
+    if not texts:
+        return np.zeros((0, 1024), dtype=np.float32)
+    for bs in (32, 16, 8, 4, 1):
+        try:
+            vecs = model.encode(
+                texts,
+                batch_size=bs,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            return np.asarray(vecs, dtype=np.float32)
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                torch.cuda.empty_cache()
+                continue
+            raise
+    return np.zeros((0, 1024), dtype=np.float32)
+
+
+t0 = time.perf_counter()
+e_target = _encode_batch(cfg["target_texts"])
+t_embed_target_s = time.perf_counter() - t0
+
+t1 = time.perf_counter()
+e_bg = _encode_batch(cfg["bg_texts"])
+t_embed_bg_s = time.perf_counter() - t1
+
+if e_target.shape[0] > 0 and e_bg.shape[0] == 0:
+    e_bg = np.zeros((0, e_target.shape[1]), dtype=np.float32)
+elif e_bg.shape[0] > 0 and e_target.shape[0] == 0:
+    e_target = np.zeros((0, e_bg.shape[1]), dtype=np.float32)
+
+np.save(cfg["target_npy"], e_target)
+np.save(cfg["bg_npy"], e_bg)
+Path(cfg["meta_json"]).write_text(
+    json.dumps(
+        {
+            "t_embed_target_s": round(float(t_embed_target_s), 4),
+            "t_embed_bg_s": round(float(t_embed_bg_s), 4),
+            "embedding_device": device,
+        }
+    ),
+    encoding="utf-8",
+)
+
+del model
+if device == "cuda":
+    torch.cuda.empty_cache()
 '''
 
 
@@ -1787,16 +1826,90 @@ def _has_cuda_device() -> bool:
         return False
 
 
-def _embed_contexts(
-    texts: List[str],
+def _configure_blas_threads(ctx: Any) -> None:
+    """Cap BLAS/OMP threads to 2 on T4 / 2-vCPU runtimes to avoid thread thrashing."""
+    gpu_profile = str(
+        getattr(ctx, "gpu_profile", None) or (getattr(ctx, "params", None) or {}).get("gpu_profile") or ""
+    ).strip().lower()
+    cpu_cnt = os.cpu_count()
+    if gpu_profile == "t4" or (cpu_cnt is not None and cpu_cnt <= 2):
+        os.environ["OMP_NUM_THREADS"] = "2"
+        os.environ["MKL_NUM_THREADS"] = "2"
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
+
+def _select_background_pool_texts(
+    corpus_records: Sequence[Dict[str, Any]],
+    bg_groups: Dict[str, List[str]],
+    max_bg: int = 500,
+    seed: int = 20261213,
+    exclude_passage_ids: Optional[set[str]] = None,
+) -> List[str]:
+    """Build null background text pool up to min(max_bg, len(corpus_records)) non-target segments."""
+    cap = min(max_bg, len(corpus_records))
+    if cap <= 0:
+        return []
+    pool: List[str] = []
+    seen: set[str] = set()
+    for snippets in bg_groups.values():
+        for s in snippets:
+            clean = s.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                pool.append(clean)
+                if len(pool) >= cap:
+                    return pool
+    excluded = exclude_passage_ids or set()
+    if len(pool) < cap:
+        rng = np.random.default_rng(seed)
+        indices = rng.permutation(len(corpus_records))
+        for idx in indices:
+            rec = corpus_records[int(idx)]
+            pid = str(rec.get("page_id") or f"rec_{int(idx)}")
+            if pid in excluded:
+                continue
+            txt = str(rec.get("text") or "").strip()[:400]
+            if txt and txt not in seen:
+                seen.add(txt)
+                pool.append(txt)
+                if len(pool) >= cap:
+                    break
+    return pool
+
+
+def _embed_target_and_bg(
+    target_texts: List[str],
+    bg_texts: List[str],
     model_name: str,
     hf_cache_dir: Path,
-) -> Tuple[np.ndarray, str]:
-    """Embed texts using GPU BAAI/bge-m3 in isolated uv venv, falling back to TF-IDF on CPU smoke runs."""
-    if not texts:
-        return np.zeros((0, 16), dtype=np.float32), "empty"
+    embed_fn: Optional[Callable[[List[str], str, Path], np.ndarray]] = None,
+) -> Tuple[np.ndarray, np.ndarray, str, str, float, float]:
+    """Single-pass batch encode for E_target and E_bg, returning (E_target, E_bg, backend, device, t_target, t_bg)."""
+    n_target = len(target_texts)
+    n_bg = len(bg_texts)
+    if n_target == 0 and n_bg == 0:
+        empty = np.zeros((0, 16), dtype=np.float32)
+        return empty, empty, "empty", "none", 0.0, 0.0
+
+    if embed_fn is not None:
+        t0 = time.perf_counter()
+        combined = _l2_normalize_rows(embed_fn(target_texts + bg_texts, model_name, hf_cache_dir))
+        total_t = time.perf_counter() - t0
+        dim = combined.shape[1] if combined.ndim == 2 and combined.size else 16
+        e_target = combined[:n_target] if n_target > 0 else np.zeros((0, dim), dtype=np.float32)
+        e_bg = combined[n_target:] if n_bg > 0 else np.zeros((0, dim), dtype=np.float32)
+        frac_t = (n_target / max(1, n_target + n_bg)) * total_t
+        return e_target, e_bg, "custom_embed_fn", "custom", round(frac_t, 4), round(total_t - frac_t, 4)
+
     if not _has_cuda_device():
-        return _tfidf_fallback_embeddings(texts), "tfidf_cpu_fallback"
+        t0 = time.perf_counter()
+        combined = _tfidf_fallback_embeddings(target_texts + bg_texts)
+        total_t = time.perf_counter() - t0
+        dim = combined.shape[1] if combined.ndim == 2 and combined.size else 16
+        e_target = combined[:n_target] if n_target > 0 else np.zeros((0, dim), dtype=np.float32)
+        e_bg = combined[n_target:] if n_bg > 0 else np.zeros((0, dim), dtype=np.float32)
+        frac_t = (n_target / max(1, n_target + n_bg)) * total_t
+        return e_target, e_bg, "tfidf_cpu_fallback", "cpu", round(frac_t, 4), round(total_t - frac_t, 4)
 
     constraints = resolve_constraints_path("lab_comparative_semitic.txt")
     py_bin = ensure_recipe_venv(
@@ -1821,15 +1934,20 @@ def _embed_contexts(
         tdir = Path(td)
         worker_py = tdir / "bge_embed_worker.py"
         cfg_json = tdir / "cfg.json"
-        out_npy = tdir / "vecs.npy"
+        target_npy = tdir / "target.npy"
+        bg_npy = tdir / "bg.npy"
+        meta_json = tdir / "meta.json"
         worker_py.write_text(_BGE_EMBED_WORKER, encoding="utf-8")
         cfg_json.write_text(
             json.dumps(
                 {
-                    "texts": texts,
+                    "target_texts": target_texts,
+                    "bg_texts": bg_texts,
                     "model_name": model_name,
                     "hf_cache_dir": str(hf_cache_dir),
-                    "out_npy": str(out_npy),
+                    "target_npy": str(target_npy),
+                    "bg_npy": str(bg_npy),
+                    "meta_json": str(meta_json),
                 },
                 ensure_ascii=False,
             ),
@@ -1839,12 +1957,23 @@ def _embed_contexts(
             [str(py_bin), str(worker_py), str(cfg_json)],
             capture_output=True,
             text=True,
+            env=dict(os.environ),
             check=False,
         )
         if res.returncode != 0:
             tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-2500:]
             raise RuntimeError(f"Meja H bge-m3 embed worker gagal (exit {res.returncode}):\n{tail}")
-        return _l2_normalize_rows(np.load(out_npy)), f"bge_m3_gpu:{model_name}"
+        e_target = _l2_normalize_rows(np.load(target_npy))
+        e_bg = _l2_normalize_rows(np.load(bg_npy))
+        meta = json.loads(meta_json.read_text(encoding="utf-8")) if meta_json.exists() else {}
+        return (
+            e_target,
+            e_bg,
+            f"bge_m3_gpu:{model_name}",
+            str(meta.get("embedding_device") or "cuda"),
+            float(meta.get("t_embed_target_s") or 0.0),
+            float(meta.get("t_embed_bg_s") or 0.0),
+        )
 
 
 def mean_pairwise_cosine_similarity(centroids: np.ndarray) -> float:
@@ -1881,8 +2010,11 @@ def run_monte_carlo_cohesion_test(
     n_permutations: int = DEFAULT_N_PERMUTATIONS,
     seed: int = 20261213,
     precomputed_sim_bg: Optional[np.ndarray] = None,
+    timeout_sec: float = 60.0,
+    root_label: str = "",
 ) -> Dict[str, Any]:
-    """Compare intra-cluster mean pairwise cosine cohesion against vectorized Monte Carlo random root clusters."""
+    """Compare intra-cluster mean pairwise cosine cohesion against vectorized NumPy Monte Carlo null sampling."""
+    t_mc0 = time.perf_counter()
     k = int(cluster_centroids.shape[0])
     if k < 2:
         return {
@@ -1896,12 +2028,13 @@ def run_monte_carlo_cohesion_test(
             "significant_05": False,
             "significant_01": False,
             "null_samples": [],
+            "elapsed_ms": round((time.perf_counter() - t_mc0) * 1000.0, 3),
         }
 
     c_mat = _l2_normalize_rows(cluster_centroids)
-    sim_obs = np.asarray(c_mat @ c_mat.T, dtype=np.float64)
+    sim_obs = np.einsum("kd,jd->kj", c_mat, c_mat)
     tri_i, tri_j = np.triu_indices(k, k=1)
-    obs_pairs = sim_obs[tri_i, tri_j]
+    obs_pairs = sim_obs[tri_i, tri_j].astype(np.float64, copy=False)
     obs_cohesion = float(np.mean(obs_pairs))
 
     bg = _l2_normalize_rows(background_centroids)
@@ -1918,16 +2051,14 @@ def run_monte_carlo_cohesion_test(
             "significant_05": False,
             "significant_01": False,
             "null_samples": [obs_cohesion],
+            "elapsed_ms": round((time.perf_counter() - t_mc0) * 1000.0, 3),
         }
 
-    if precomputed_sim_bg is not None and precomputed_sim_bg.shape == (n_bg, n_bg):
-        sim_bg = precomputed_sim_bg
-    else:
-        sim_bg = _compute_cosine_similarity_matrix(bg)
-
     rng = np.random.default_rng(seed)
-    if n_bg <= 250:
-        idx = np.argpartition(rng.random((n_permutations, n_bg)), kth=k - 1, axis=1)[:, :k]
+    if n_bg <= 1000:
+        idx = np.argpartition(
+            rng.random((n_permutations, n_bg), dtype=np.float32), kth=k - 1, axis=1
+        )[:, :k]
     else:
         idx = rng.integers(0, n_bg, size=(n_permutations, k))
         dup_mask = np.any(np.diff(np.sort(idx, axis=1), axis=1) == 0, axis=1)
@@ -1937,21 +2068,45 @@ def run_monte_carlo_cohesion_test(
                 idx[row_i] = rng.choice(n_bg, size=k, replace=False)
             dup_mask = np.any(np.diff(np.sort(idx, axis=1), axis=1) == 0, axis=1)
 
-    # Vectorized indexing over precomputed S = E @ E.T across all n_permutations simultaneously
-    pair_sims = sim_bg[idx[:, tri_i], idx[:, tri_j]]
-    null_scores = pair_sims.mean(axis=1)
+    chunk_size = 1000
+    null_score_chunks: List[np.ndarray] = []
+    pair_sum = 0.0
+    pair_sq_sum = 0.0
+    n_bg_pairs = 0
+    for start in range(0, n_permutations, chunk_size):
+        if (time.perf_counter() - t_mc0) > float(timeout_sec):
+            raise TimeoutError(
+                f"Monte Carlo soft timeout (>{timeout_sec:.1f}s) terlampaui untuk akar '{root_label or '?'}'."
+            )
+        idx_chunk = idx[start : start + chunk_size]
+        samples = bg[idx_chunk]  # (B, k, D), float32
+        sim_batch = np.einsum("bkd,bjd->bkj", samples, samples)
+        pair_sims = sim_batch[:, tri_i, tri_j]  # (B, k*(k-1)//2)
+        null_score_chunks.append(pair_sims.mean(axis=1))
+        flat_pairs = pair_sims.astype(np.float64, copy=False).ravel()
+        pair_sum += float(np.sum(flat_pairs))
+        pair_sq_sum += float(np.dot(flat_pairs, flat_pairs))
+        n_bg_pairs += int(flat_pairs.size)
 
+    if (time.perf_counter() - t_mc0) > float(timeout_sec):
+        raise TimeoutError(
+            f"Monte Carlo soft timeout (>{timeout_sec:.1f}s) terlampaui untuk akar '{root_label or '?'}'."
+        )
+
+    null_scores = (
+        np.concatenate(null_score_chunks) if len(null_score_chunks) > 1 else null_score_chunks[0]
+    )
     null_mean = float(np.mean(null_scores))
     null_std = float(np.std(null_scores, ddof=1)) if n_permutations > 1 else 0.0
     z_score = (obs_cohesion - null_mean) / max(null_std, 1e-9)
 
-    # True Cohen's d at the pairwise cosine similarity level (standardized by pooled SD of pairwise similarities)
-    bg_tri_i, bg_tri_j = np.triu_indices(n_bg, k=1)
-    bg_pairs = sim_bg[bg_tri_i, bg_tri_j]
-    bg_pair_mean = float(np.mean(bg_pairs))
-    bg_pair_var = float(np.var(bg_pairs, ddof=1)) if bg_pairs.size > 1 else 0.0
+    bg_pair_mean = pair_sum / max(1, n_bg_pairs)
+    bg_pair_var = (
+        max(0.0, (pair_sq_sum - (pair_sum * pair_sum) / n_bg_pairs) / float(n_bg_pairs - 1))
+        if n_bg_pairs > 1
+        else 0.0
+    )
     n_obs_pairs = int(obs_pairs.size)
-    n_bg_pairs = int(bg_pairs.size)
     if n_obs_pairs > 1 and n_bg_pairs > 1:
         obs_pair_var = float(np.var(obs_pairs, ddof=1))
         pooled_var = (
@@ -1976,6 +2131,7 @@ def run_monte_carlo_cohesion_test(
         "significant_05": bool(p_value < 0.05),
         "significant_01": bool(p_value < 0.01),
         "null_samples": [round(float(x), 5) for x in null_scores[:500]],
+        "elapsed_ms": round((time.perf_counter() - t_mc0) * 1000.0, 3),
     }
 
 
@@ -2083,7 +2239,9 @@ def run(
     ctx: Any,
     *,
     embed_fn: Optional[Callable[[List[str], str, Path], np.ndarray]] = None,
+    root_timeout_sec: float = 60.0,
 ) -> None:
+    _configure_blas_threads(ctx)
     mode = str(ctx.params.get("mode") or DEFAULT_MODE).strip().lower()
     if mode not in VALID_MODES:
         raise ValueError(f"mode tidak valid: '{mode}'. Pilihan: {', '.join(VALID_MODES)}.")
@@ -2142,101 +2300,269 @@ def run(
     hf_cache_dir = Path(ctx.cache_dir) / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    ctx.report_progress(8, "Memeriksa tabel kognat dan korpus Turats pada drive_input...")
-    loaded_cognates = load_cognate_table(input_dir)
-    if not target_roots and not loaded_cognates:
-        raise ValueError(
-            "Parameter target_roots (1-50 akar Arab) wajib diisi jika tidak ada tabel kognat CSV/TSV/Parquet/JSONL di drive_input."
-        )
+    t_cache_sync_s = 0.0
+    t_embed_target_s = 0.0
+    t_embed_bg_s = 0.0
+    t_monte_carlo_s = 0.0
+    embedding_device = "none"
+
+    ckpt: Dict[str, Any] = dict(getattr(ctx, "checkpoint", None) or {})
+    if not ckpt and (out_dir / "_checkpoint.json").exists():
+        try:
+            ckpt = json.loads((out_dir / "_checkpoint.json").read_text(encoding="utf-8"))
+        except Exception:
+            ckpt = {}
+    resumed_from_ckpt = (
+        ckpt.get("stage") == "embeddings_ready"
+        and ckpt.get("mode") == mode
+        and ckpt.get("languages") == languages
+        and ckpt.get("target_roots") == target_roots
+        and ckpt.get("embedding_model") == embedding_model
+    )
+
+    if resumed_from_ckpt:
+        npz_path = out_dir / "embeddings_cache.npz"
+        if not npz_path.exists() and getattr(ctx, "drive_io", None) and hasattr(ctx.drive_io, "download_job_artifact"):
+            ctx.drive_io.download_job_artifact("embeddings_cache.npz", npz_path)
+        if not npz_path.exists():
+            resumed_from_ckpt = False
+
+    if resumed_from_ckpt:
+        ctx.report_progress(78, "Melanjutkan dari checkpoint Jalur A & embeddings_cache.npz...")
+        loaded_cognates = []
+        cognate_matrix_rows = list(ckpt.get("cognate_matrix_rows") or [])
+        cognate_summary = dict(ckpt.get("cognate_summary") or {
+            "entries_count": 0,
+            "pairs_count": 0,
+            "mean_similarity": 0.0,
+            "language_distance_matrix": {},
+            "detected_sound_laws": [],
+            "entries": [],
+        })
+    else:
+        ctx.report_progress(8, "Memeriksa tabel kognat dan korpus Turats pada drive_input...")
+        loaded_cognates = load_cognate_table(input_dir)
+        if not target_roots and not loaded_cognates:
+            raise ValueError(
+                "Parameter target_roots (1-50 akar Arab) wajib diisi jika tidak ada tabel kognat CSV/TSV/Parquet/JSONL di drive_input."
+            )
     if mode == "ishtiqaaq_akbar" and not target_roots:
         raise ValueError("Mode 'ishtiqaaq_akbar' memerlukan parameter target_roots (minimal 1 akar 3-huruf Arab).")
 
-    # Jalur A: Cognate Alignment
-    cognate_matrix_rows: List[Dict[str, Any]] = []
-    cognate_summary: Dict[str, Any] = {
-        "entries_count": 0,
-        "pairs_count": 0,
-        "mean_similarity": 0.0,
-        "language_distance_matrix": {},
-        "detected_sound_laws": [],
-        "entries": [],
-    }
-    if mode in ("cognate_alignment", "both"):
-        ctx.report_progress(22, "Jalur A: Menyelaraskan kognat Semitik & mendeteksi hukum korespondensi bunyi...")
-        cognate_entries = list(loaded_cognates)
-        existing_roots = {normalize_root_letters(e.get("arabic_root", "")) for e in cognate_entries}
-        for root in target_roots:
-            if normalize_root_letters(root) not in existing_roots:
-                cognate_entries.append(project_arabic_root_to_semitic(root, languages))
-        cognate_matrix_rows, cognate_summary = run_cognate_alignment(cognate_entries, languages)
+    if not resumed_from_ckpt:
+        # Jalur A: Cognate Alignment
+        cognate_matrix_rows = []
+        cognate_summary = {
+            "entries_count": 0,
+            "pairs_count": 0,
+            "mean_similarity": 0.0,
+            "language_distance_matrix": {},
+            "detected_sound_laws": [],
+            "entries": [],
+        }
+        if mode in ("cognate_alignment", "both"):
+            ctx.report_progress(22, "Jalur A: Menyelaraskan kognat Semitik & mendeteksi hukum korespondensi bunyi...")
+            cognate_entries = list(loaded_cognates)
+            existing_roots = {normalize_root_letters(e.get("arabic_root", "")) for e in cognate_entries}
+            for root in target_roots:
+                if normalize_root_letters(root) not in existing_roots:
+                    cognate_entries.append(project_arabic_root_to_semitic(root, languages))
+            cognate_matrix_rows, cognate_summary = run_cognate_alignment(cognate_entries, languages)
 
     # Jalur B: Ishtiqaaq Akbar (Ibn Jinni)
     ishtiqaaq_rows: List[Dict[str, Any]] = []
     ishtiqaaq_roots_summary: List[Dict[str, Any]] = []
-    corpus_records_loaded = 0
-    embedding_backend = "not_run"
+    corpus_records_loaded = int(ckpt.get("corpus_records_loaded") or 0) if resumed_from_ckpt else 0
+    embedding_backend = str(ckpt.get("embedding_backend") or "not_run") if resumed_from_ckpt else "not_run"
     min_contexts_per_perm = DEFAULT_MIN_CONTEXTS_PER_PERM
-    root_extractor_name = "camel_tools" if _get_camel_root_extractor() is not None else "classical_morph_stemmer"
+    root_extractor_name = (
+        str(ckpt.get("root_extractor") or "classical_morph_stemmer")
+        if resumed_from_ckpt
+        else ("camel_tools" if _get_camel_root_extractor() is not None else "classical_morph_stemmer")
+    )
 
     if mode in ("ishtiqaaq_akbar", "both"):
-        ctx.report_progress(42, "Jalur B: Memuat korpus leksikon/Turats untuk uji Ishtiqaaq Akbar...")
-        corpus_records = load_corpus_records(input_dir, max_pages=max_corpus_entries, min_chars=10)
-        corpus_records_loaded = len(corpus_records)
+        e_target: Optional[np.ndarray] = None
+        e_bg: Optional[np.ndarray] = None
+        grouped_contexts: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+        perm_counts: Dict[str, int] = {}
+        perm_slices: Dict[Tuple[str, str], Tuple[int, int]] = {}
 
-        if not corpus_records:
-            if mode == "ishtiqaaq_akbar":
-                raise FileNotFoundError(
-                    "Tidak ada korpus teks (.jsonl/.parquet/.md/.txt/.ara1) ditemukan di drive_input untuk uji Ishtiqaaq Akbar."
-                )
-            embedding_backend = "skipped_no_corpus"
-        elif not target_roots:
-            embedding_backend = "skipped_no_target_roots"
+        if resumed_from_ckpt:
+            with np.load(out_dir / "embeddings_cache.npz") as npz_data:
+                e_target = _l2_normalize_rows(npz_data["e_target"])
+                e_bg = _l2_normalize_rows(npz_data["e_bg"])
+            grouped_contexts = dict(ckpt.get("grouped_contexts") or {})
+            perm_counts = {str(k): int(v) for k, v in (ckpt.get("perm_counts") or {}).items()}
+            perm_slices = {
+                (str(item["root"]), str(item["perm"])): (int(item["start"]), int(item["end"]))
+                for item in (ckpt.get("perm_slices") or [])
+            }
+            embedding_device = str(ckpt.get("embedding_device") or "unknown")
+            t_cache_sync_s = float(ckpt.get("t_cache_sync_s") or 0.0)
+            t_embed_target_s = float(ckpt.get("t_embed_target_s") or 0.0)
+            t_embed_bg_s = float(ckpt.get("t_embed_bg_s") or 0.0)
         else:
-            if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
-                ctx.report_progress(50, "Menyinkronkan cache BAAI/bge-m3 (.tar.zst) dari Google Drive...")
-                ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir)
+            ctx.report_progress(42, "Jalur B: Memuat korpus leksikon/Turats untuk uji Ishtiqaaq Akbar...")
+            corpus_records = load_corpus_records(input_dir, max_pages=max_corpus_entries, min_chars=10)
+            corpus_records_loaded = len(corpus_records)
 
-            ctx.report_progress(58, "Mengekstrak konteks permutasi akar (تقاليد الاشتقاق الأكبر)...")
-            grouped_contexts, perm_counts, bg_groups = _extract_contexts_from_corpus(
-                corpus_records, target_roots=target_roots
-            )
-
-            all_texts: List[str] = []
-            perm_slices: Dict[Tuple[str, str], Tuple[int, int]] = {}
-            for root in target_roots:
-                for perm, ctx_list in grouped_contexts.get(root, {}).items():
-                    s_idx = len(all_texts)
-                    all_texts.extend(item["snippet"] for item in ctx_list)
-                    perm_slices[(root, perm)] = (s_idx, len(all_texts))
-
-            bg_slices: Dict[str, Tuple[int, int]] = {}
-            for stem, snippets in bg_groups.items():
-                s_idx = len(all_texts)
-                all_texts.extend(snippets)
-                bg_slices[stem] = (s_idx, len(all_texts))
-
-            ctx.report_progress(70, f"Menghitung embedding konteks ({len(all_texts)} segmen)...")
-            if embed_fn is not None:
-                all_vecs = _l2_normalize_rows(embed_fn(all_texts, embedding_model, hf_cache_dir)) if all_texts else np.zeros((0, 16), dtype=np.float32)
-                embedding_backend = "custom_embed_fn"
+            if not corpus_records:
+                if mode == "ishtiqaaq_akbar":
+                    raise FileNotFoundError(
+                        "Tidak ada korpus teks (.jsonl/.parquet/.md/.txt/.ara1) ditemukan di drive_input untuk uji Ishtiqaaq Akbar."
+                    )
+                embedding_backend = "skipped_no_corpus"
+            elif not target_roots:
+                embedding_backend = "skipped_no_target_roots"
             else:
-                all_vecs, embedding_backend = _embed_contexts(all_texts, embedding_model, hf_cache_dir)
+                hf_bundle = hf_model_bundle_name(embedding_model)
+                hf_synced = False
+                if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+                    ctx.report_progress(50, f"Menyinkronkan cache {hf_bundle} (.tar.zst) dari Google Drive...")
+                    t_cs0 = time.perf_counter()
+                    if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+                        hf_synced = bool(ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir))
+                    else:
+                        hf_synced = bool(ctx.drive_io.sync_cache_bundle(hf_bundle, hf_cache_dir))
+                    t_cache_sync_s = round(time.perf_counter() - t_cs0, 4)
 
-            bg_centroid_list: List[np.ndarray] = []
-            for s_idx, e_idx in bg_slices.values():
-                if e_idx > s_idx:
-                    c = all_vecs[s_idx:e_idx].mean(axis=0)
-                    bg_centroid_list.append(c)
-            bg_centroids = (
-                _l2_normalize_rows(np.vstack(bg_centroid_list))
-                if bg_centroid_list
-                else np.zeros((0, all_vecs.shape[1] if all_vecs.ndim == 2 and all_vecs.size else 16), dtype=np.float32)
+                ctx.report_progress(58, "Mengekstrak konteks permutasi akar (تقاليد الاشتقاق الأكبر)...")
+                grouped_contexts, perm_counts, bg_groups = _extract_contexts_from_corpus(
+                    corpus_records, target_roots=target_roots
+                )
+
+                target_texts: List[str] = []
+                target_passage_ids: set[str] = set()
+                for root in target_roots:
+                    for perm, ctx_list in grouped_contexts.get(root, {}).items():
+                        s_idx = len(target_texts)
+                        for item in ctx_list:
+                            target_texts.append(item["snippet"])
+                            if item.get("passage_id"):
+                                target_passage_ids.add(str(item["passage_id"]))
+                        perm_slices[(root, perm)] = (s_idx, len(target_texts))
+
+                bg_texts = _select_background_pool_texts(
+                    corpus_records,
+                    bg_groups,
+                    max_bg=500,
+                    exclude_passage_ids=target_passage_ids,
+                )
+
+                ctx.report_progress(
+                    70,
+                    f"Menghitung GPU batch embedding ({len(target_texts)} segmen akar + {len(bg_texts)} segmen background)...",
+                )
+                e_target, e_bg, embedding_backend, embedding_device, t_embed_target_s, t_embed_bg_s = (
+                    _embed_target_and_bg(
+                        target_texts=target_texts,
+                        bg_texts=bg_texts,
+                        model_name=embedding_model,
+                        hf_cache_dir=hf_cache_dir,
+                        embed_fn=embed_fn,
+                    )
+                )
+
+                if (
+                    not hf_synced
+                    and embedding_backend.startswith("bge_m3_gpu:")
+                    and getattr(ctx, "cache_hf_to_drive", False)
+                    and getattr(ctx, "drive_io", None)
+                    and hf_cache_dir.exists()
+                    and any(hf_cache_dir.rglob("*"))
+                ):
+                    if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+                        ctx.drive_io.upload_hf_model_cache_atomic(embedding_model, hf_cache_dir)
+                    else:
+                        ctx.drive_io.upload_cache_bundle_atomic(hf_bundle, hf_cache_dir)
+
+                # Save embeddings_cache.npz + _checkpoint.json right after Jalur A + embedding phase
+                npz_path = out_dir / "embeddings_cache.npz"
+                np.savez_compressed(npz_path, e_target=e_target, e_bg=e_bg)
+                if getattr(ctx, "drive_io", None) and hasattr(ctx.drive_io, "upload_job_artifact"):
+                    try:
+                        ctx.drive_io.upload_job_artifact(npz_path, name="embeddings_cache.npz")
+                    except Exception:
+                        pass
+                ckpt_payload: Dict[str, Any] = {
+                    "stage": "embeddings_ready",
+                    "mode": mode,
+                    "languages": languages,
+                    "target_roots": target_roots,
+                    "embedding_model": embedding_model,
+                    "embedding_backend": embedding_backend,
+                    "embedding_device": embedding_device,
+                    "root_extractor": root_extractor_name,
+                    "corpus_records_loaded": corpus_records_loaded,
+                    "t_cache_sync_s": t_cache_sync_s,
+                    "t_embed_target_s": t_embed_target_s,
+                    "t_embed_bg_s": t_embed_bg_s,
+                    "cognate_matrix_rows": cognate_matrix_rows,
+                    "cognate_summary": cognate_summary,
+                    "grouped_contexts": grouped_contexts,
+                    "perm_counts": perm_counts,
+                    "perm_slices": [
+                        {"root": r_k, "perm": p_k, "start": s_i, "end": e_i}
+                        for (r_k, p_k), (s_i, e_i) in perm_slices.items()
+                    ],
+                }
+                try:
+                    (out_dir / "_checkpoint.json").write_text(
+                        json.dumps(ckpt_payload, ensure_ascii=False), encoding="utf-8"
+                    )
+                except OSError:
+                    pass
+                if callable(getattr(ctx, "save_checkpoint", None)):
+                    ctx.save_checkpoint(ckpt_payload)
+
+        if e_target is not None and e_bg is not None:
+            dim = e_target.shape[1] if e_target.ndim == 2 and e_target.size else (e_bg.shape[1] if e_bg.ndim == 2 and e_bg.size else 16)
+            ctx.report_progress(
+                82,
+                f"Background pool siap (E_bg: {e_bg.shape[0]} segmen, dim={dim}) — menjalankan Monte Carlo tervektorisasi ({n_permutations} iterasi)...",
             )
-            sim_bg_precomputed = _compute_cosine_similarity_matrix(bg_centroids) if bg_centroids.shape[0] >= 2 else None
 
-            ctx.report_progress(82, f"Menjalankan uji permutasi Monte Carlo ({n_permutations} iterasi)...")
-            for r_idx, root in enumerate(target_roots):
+            # Precompute L2-normalized permutation centroids ONCE before Monte Carlo loop
+            precomputed_roots: List[Tuple[str, List[str], List[Dict[str, Any]], np.ndarray]] = []
+            for root in target_roots:
                 perms = generate_root_permutations(root)
+                if not perms:
+                    precomputed_roots.append((root, [], [], np.zeros((0, dim), dtype=np.float32)))
+                    continue
+                active_centroids: List[np.ndarray] = []
+                perm_details: List[Dict[str, Any]] = []
+                for perm in perms:
+                    s_idx, e_idx = perm_slices.get((root, perm), (0, 0))
+                    n_ctx = e_idx - s_idx
+                    ctx_items = grouped_contexts.get(root, {}).get(perm, [])
+                    occ_count = int(perm_counts.get(perm, 0))
+                    rep_cit = ctx_items[0]["citation"] if ctx_items else ""
+                    rep_snip = ctx_items[0]["snippet"][:220] if ctx_items else ""
+                    included = n_ctx >= min_contexts_per_perm
+                    if included:
+                        active_centroids.append(e_target[s_idx:e_idx].mean(axis=0))
+                    perm_details.append(
+                        {
+                            "permutation": perm,
+                            "occurrence_count": occ_count,
+                            "contexts_embedded": n_ctx,
+                            "included_in_cohesion": included,
+                            "representative_citation": rep_cit,
+                            "representative_snippet": rep_snip,
+                        }
+                    )
+                centroid_mat = (
+                    _l2_normalize_rows(np.vstack(active_centroids))
+                    if active_centroids
+                    else np.zeros((0, dim), dtype=np.float32)
+                )
+                precomputed_roots.append((root, perms, perm_details, centroid_mat))
+
+            t_mc_all0 = time.perf_counter()
+            n_roots = len(precomputed_roots)
+            for r_idx, (root, perms, perm_details, centroid_mat) in enumerate(precomputed_roots):
+                pct = 94 if n_roots <= 1 else 85 + int(round(9.0 * r_idx / (n_roots - 1)))
                 if not perms:
                     ishtiqaaq_roots_summary.append(
                         {
@@ -2249,46 +2575,20 @@ def run(
                             "cohens_d": 0.0,
                             "p_value": 1.0,
                             "significant_05": False,
+                            "elapsed_ms": 0.0,
                             "permutations": [],
                         }
                     )
+                    ctx.report_progress(pct, f"Monte Carlo akar '{root}' dilewati (non-triliteral, 0.0 ms).")
                     continue
 
-                active_centroids: List[np.ndarray] = []
-                perm_details: List[Dict[str, Any]] = []
-                for perm in perms:
-                    s_idx, e_idx = perm_slices.get((root, perm), (0, 0))
-                    n_ctx = e_idx - s_idx
-                    ctx_items = grouped_contexts.get(root, {}).get(perm, [])
-                    occ_count = int(perm_counts.get(perm, 0))
-                    rep_cit = ctx_items[0]["citation"] if ctx_items else ""
-                    rep_snip = ctx_items[0]["snippet"][:220] if ctx_items else ""
-                    included = n_ctx >= min_contexts_per_perm
-                    if included:
-                        centroid = all_vecs[s_idx:e_idx].mean(axis=0)
-                        active_centroids.append(centroid)
-                    perm_details.append(
-                        {
-                            "permutation": perm,
-                            "occurrence_count": occ_count,
-                            "contexts_embedded": n_ctx,
-                            "included_in_cohesion": included,
-                            "representative_citation": rep_cit,
-                            "representative_snippet": rep_snip,
-                        }
-                    )
-
-                centroid_mat = (
-                    _l2_normalize_rows(np.vstack(active_centroids))
-                    if active_centroids
-                    else np.zeros((0, bg_centroids.shape[1] if bg_centroids.size else 16), dtype=np.float32)
-                )
                 mc = run_monte_carlo_cohesion_test(
                     centroid_mat,
-                    bg_centroids,
+                    e_bg,
                     n_permutations=n_permutations,
                     seed=20261213 + r_idx,
-                    precomputed_sim_bg=sim_bg_precomputed,
+                    timeout_sec=root_timeout_sec,
+                    root_label=root,
                 )
 
                 for pd_item in perm_details:
@@ -2324,20 +2624,17 @@ def run(
                         "p_value": mc["p_value"],
                         "significant_05": mc["significant_05"],
                         "significant_01": mc["significant_01"],
+                        "elapsed_ms": mc["elapsed_ms"],
                         "representative_citation": best_cit,
                         "null_samples": mc["null_samples"],
                         "permutations": perm_details,
                     }
                 )
-
-            if (
-                embedding_backend.startswith("bge_m3_gpu:")
-                and getattr(ctx, "cache_hf_to_drive", False)
-                and getattr(ctx, "drive_io", None)
-                and hf_cache_dir.exists()
-                and any(hf_cache_dir.rglob("*"))
-            ):
-                ctx.drive_io.upload_cache_bundle_atomic("lab_meja_a_hf", hf_cache_dir)
+                ctx.report_progress(
+                    pct,
+                    f"Monte Carlo akar {r_idx + 1}/{n_roots} '{root}' selesai ({mc['elapsed_ms']:.1f} ms, p={mc['p_value']:.4f}).",
+                )
+            t_monte_carlo_s = round(time.perf_counter() - t_mc_all0, 4)
 
     # Write outputs to /tmp/job_output/
     cognate_fallback = {
@@ -2387,6 +2684,17 @@ def run(
         "target_roots": target_roots,
         "embedding_model": embedding_model,
         "embedding_backend": embedding_backend,
+        "embedding_device": embedding_device,
+        "t_cache_sync_s": t_cache_sync_s,
+        "t_embed_target_s": t_embed_target_s,
+        "t_embed_bg_s": t_embed_bg_s,
+        "t_monte_carlo_s": t_monte_carlo_s,
+        "timings": {
+            "t_cache_sync_s": t_cache_sync_s,
+            "t_embed_target_s": t_embed_target_s,
+            "t_embed_bg_s": t_embed_bg_s,
+            "t_monte_carlo_s": t_monte_carlo_s,
+        },
         "root_extractor": root_extractor_name,
         "min_contexts_per_perm": min_contexts_per_perm,
         "n_permutations": n_permutations,
@@ -2405,7 +2713,7 @@ def run(
         encoding="utf-8",
     )
 
-    ctx.report_progress(90, "Merender preview_chart.png, report.pdf, dan SUMMARY_FOR_GEMINI.md...")
+    ctx.report_progress(95, "Merender preview_chart.png, report.pdf, dan SUMMARY_FOR_GEMINI.md...")
     chart_path = _render_semitic_chart(
         languages=languages,
         cognate_summary=cognate_summary,
@@ -2487,4 +2795,4 @@ def run(
         table_block = "\n## Ishtiqāq Akbar Statistical Table (Ibn Jinnī)\n\n" + "\n".join(pval_table_lines) + "\n"
         capped = truncate_utf8_bytes(cur_md + table_block, MAX_SUMMARY_BYTES, "\n\n... (truncated to 64 KB cap)\n")
         summary_path.write_bytes(capped.encode("utf-8"))
-    ctx.report_progress(96, "Meja H (lab_comparative_semitic) selesai.")
+    ctx.report_progress(98, "Meja H (lab_comparative_semitic) selesai.")

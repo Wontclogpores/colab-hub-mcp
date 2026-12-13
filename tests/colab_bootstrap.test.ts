@@ -425,5 +425,13 @@ describe("Base64 detached bootstrap generator", () => {
       { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
     );
     expect(pyBoot).toContain("_dl('runner/node_env.py', '/tmp/colab_hub/runner/node_env.py')");
+
+    // t4 profile sets OMP_NUM_THREADS=2 and MKL_NUM_THREADS=2
+    const pyT4 = buildBootstrapPython(
+      { ...baseCfg, recipe: "lab_comparative_semitic", params: {}, gpu_profile: "t4" },
+      { recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main" }
+    );
+    expect(pyT4).toContain("os.environ['OMP_NUM_THREADS'] = '2'");
+    expect(pyT4).toContain("os.environ['MKL_NUM_THREADS'] = '2'");
   });
 });

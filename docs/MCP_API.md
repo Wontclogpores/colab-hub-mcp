@@ -119,10 +119,10 @@ Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`,
   - `hunt_minutes?: number` *(opsional, `0–180`, default `60`)* — batas waktu mode Auto-Hunter di background (isi `0` untuk percobaan cepat tanpa perburuan panjang).
 
 ### 13. `list_caches` *(Latensi: `<300 ms`)*
-Membaca isi cache model, adapter fine-tune, dan index cache pada `Drive:/Colab-Hub/models/` (serta `corpora/` bila diminta) via Drive API v3, mengembalikan daftar item (`name`, `drive_id`, `area`, `kind`, `size_mb`, `modified_time`, `web_view_link`) beserta total penggunaan ruang dalam MB dan GB (`total_mb`, `total_gb`).
+Membaca isi cache model, adapter fine-tune, dan index cache secara rekursif pada `Drive:/Colab-Hub/models/` dan subdirektori `Drive:/Colab-Hub/cache/` (serta `corpora/` bila diminta) via Drive API v3, mengembalikan daftar item (`name`, `drive_id`, `area`, `source_folder`, `path`, `kind`, `size_mb`, `modified_time`, `web_view_link`) beserta total penggunaan ruang dalam MB dan GB (`total_mb`, `total_gb`).
 - **Parameter:**
   - `area?: "models" | "corpora" | "all"` *(opsional, default `"models"`)* — area Drive yang dipindai.
-  - `pattern?: string` *(opsional)* — filter substring case-insensitive pada nama file/folder (mis. `".tar.zst"` atau `"whisper"`).
+  - `pattern?: string` *(opsional)* — filter substring case-insensitive pada nama file/folder atau path relatif (mis. `".tar.zst"`, `"bge-m3"`, atau `"whisper"`).
 
 ### 14. `prune_caches` *(Latensi: `<500 ms`)*
 Memindahkan file/folder cache target di dalam `Drive:/Colab-Hub/models/` ke **Google Drive Trash** (bukan *permanent delete*) atau hanya melaporkan pratinjau saat `dry_run: true`, lalu mengembalikan total ruang yang dibebaskan (`freed_mb`, `freed_gb`). Dilengkapi verifikasi ketat *parent folder ID* dan *fail-closed path-traversal guard* sehingga tidak pernah bisa menghapus file/folder di luar `Colab-Hub/models/`.
@@ -143,5 +143,5 @@ Memindahkan file/folder cache target di dalam `Drive:/Colab-Hub/models/` ke **Go
 | `GET /auth/google?exp=...&sig=...` | HMAC-SHA256 (TTL 60m) | Memulai alur Google OAuth dengan cookie `__Host-oauth_state` & DB state 10 menit. |
 | `GET /auth/google/callback` | Cookie + atomic DB CSRF `state` | Menukar `code`, memvalidasi `refresh_token` + kedua scope (`colaboratory`, `drive`), mempromosikan job `awaiting_auth` → `queued`. |
 | `POST /api/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` (diverifikasi di edge sebelum bangunkan DO) + `TELEGRAM_CHAT_ID` | Interactive Telegram Control Center (selalu membalas `200 OK` pasca-auth). |
-| `POST /api/jobs/:id/webhook` | `X-Job-Secret` (cek header di edge + SHA-256 constant-time di DO) | Menerima event `started`, `progress`, `heartbeat`, `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
+| `POST /api/jobs/:id/webhook` | `X-Job-Secret` (cek header di edge + SHA-256 constant-time di DO) | Menerima event `started`, `progress`, `heartbeat` (termasuk `phase: "cache_sync"` dengan `bytes_downloaded`, `total_bytes`, `throughput_mbps` yang memisahkan stall watchdog 180s dari hard wall-clock), `completed`, `failed` secara **pure SQLite (`0` subrequest)**. |
 | `POST /api/jobs/:id/tokens` | `X-Job-Secret` (cek header di edge + SHA-256 constant-time di DO) | Broker token ephemeral Drive (+ `hf_token` strict/oportunistik khusus allowlist 8 resep first-party HF, **bukan** `custom_script` kecuali opt-in, serta opsional `shamela_mcp_url`). Memperbarui `last_heartbeat_at`; mengembalikan **HTTP `503 google_reauth_required`** saat OAuth kedaluwarsa di tengah job (sedangkan `401` khusus secret dicabut). |

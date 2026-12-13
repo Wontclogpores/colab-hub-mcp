@@ -494,6 +494,50 @@ export class DriveClient {
     return allFiles.filter((f) => f.name.toLowerCase().includes(pattern));
   }
 
+  async listFolderRecursive(
+    accessToken: string,
+    rootFolderId: string,
+    opts: {
+      maxDepth?: number;
+      maxFolders?: number;
+      includeRootFolders?: boolean;
+      timeoutMs?: number;
+    } = {}
+  ): Promise<Array<DriveFileItem & { relativePath: string }>> {
+    const maxDepth = Math.max(0, Math.min(8, Math.floor(opts.maxDepth ?? 4)));
+    const maxFolders = Math.max(1, Math.min(200, Math.floor(opts.maxFolders ?? 50)));
+    const includeRootFolders = opts.includeRootFolders !== false;
+    const visited = new Set<string>();
+    const queue: Array<{ id: string; prefix: string; depth: number }> = [
+      { id: rootFolderId, prefix: "", depth: 0 },
+    ];
+    const results: Array<DriveFileItem & { relativePath: string }> = [];
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+
+      const children = await this.listAllFolderChildren(accessToken, cur.id, {
+        timeoutMs: opts.timeoutMs,
+      });
+      for (const f of children) {
+        const rel = cur.prefix ? `${cur.prefix}/${f.name}` : f.name;
+        if (f.mimeType === FOLDER_MIME) {
+          if (cur.depth === 0 && includeRootFolders) {
+            results.push({ ...f, relativePath: rel });
+          }
+          if (cur.depth < maxDepth && visited.size + queue.length < maxFolders) {
+            queue.push({ id: f.id, prefix: rel, depth: cur.depth + 1 });
+          }
+        } else {
+          results.push({ ...f, relativePath: rel });
+        }
+      }
+    }
+    return results;
+  }
+
   async trashDriveFile(
     accessToken: string,
     fileId: string

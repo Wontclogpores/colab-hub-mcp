@@ -162,7 +162,7 @@ class TestMejaEDiachronicLexicon(unittest.TestCase):
 
             lab_diachronic_lexicon.run(ctx, extract_fn=fake_extract)
 
-            self.assertIn("lab_meja_a_hf", dio.synced_bundles)
+            self.assertIn("camelbert-ca", dio.synced_bundles)
             self.assertIn("camel_data_bert", dio.synced_bundles)
 
             for fname in (

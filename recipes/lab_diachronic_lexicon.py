@@ -28,6 +28,10 @@ from reporting import (
     write_summary_markdown,
 )
 from uv_env import ensure_recipe_venv
+try:
+    from drive_io import hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import hf_model_bundle_name
 
 RECIPE_META = {
     "name": "lab_diachronic_lexicon",
@@ -1429,10 +1433,14 @@ def run(
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
     camel_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    hf_bundle = hf_model_bundle_name(model_name)
     hf_synced = False
     if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
-        ctx.report_progress(18, "Menyinkronkan cache CAMeLBERT-CA & HF dari ekosistem Meja A...")
-        hf_synced = bool(ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir))
+        ctx.report_progress(18, f"Menyinkronkan cache {hf_bundle} & CAMeL dari Drive...")
+        if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+            hf_synced = bool(ctx.drive_io.sync_hf_model_cache(model_name, hf_cache_dir))
+        else:
+            hf_synced = bool(ctx.drive_io.sync_cache_bundle(hf_bundle, hf_cache_dir))
         ctx.drive_io.sync_cache_bundle("camel_data_bert", camel_cache_dir)
 
     precomputed_morph = None
@@ -1580,8 +1588,11 @@ def run(
 
     if not hf_synced and getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
         if hf_cache_dir.exists() and any(hf_cache_dir.rglob("*")):
-            ctx.report_progress(93, "Mengunggah cache HF ke Drive (.tar.zst)...")
-            ctx.drive_io.upload_cache_bundle_atomic("lab_meja_a_hf", hf_cache_dir)
+            ctx.report_progress(93, f"Mengunggah cache {hf_bundle} ke Drive (.tar.zst)...")
+            if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+                ctx.drive_io.upload_hf_model_cache_atomic(model_name, hf_cache_dir)
+            else:
+                ctx.drive_io.upload_cache_bundle_atomic(hf_bundle, hf_cache_dir)
 
     write_summary_markdown(
         out_dir,

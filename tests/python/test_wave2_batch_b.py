@@ -103,7 +103,7 @@ class TestLabMorphologySemantics(unittest.TestCase):
             self.assertEqual(stages_run, ["morphology", "semantics"])
             self.assertTrue(any(c.get("stage") == "morphology_done" for c in checkpoints))
             self.assertIn("camel_data_bert", synced_bundles)
-            self.assertIn("lab_meja_a_hf", synced_bundles)
+            self.assertIn("bge-m3", synced_bundles)
             self.assertTrue((out_dir / "SUMMARY_FOR_GEMINI.md").exists())
 
     def test_lab_morphology_semantics_mle_mode_uses_mle_cache_key(self):

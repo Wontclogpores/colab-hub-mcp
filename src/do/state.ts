@@ -530,6 +530,14 @@ export interface ColabWebhookPayload {
   drive_output_folder_id?: string;
   drive_output_url?: string;
   telemetry?: RuntimeTelemetry;
+  phase?: string;
+  cache_sync?: {
+    bundle?: string;
+    stage?: string;
+    bytes_downloaded?: number;
+    total_bytes?: number | null;
+    throughput_mbps?: number;
+  };
 }
 
 function finiteNumOrNull(v: unknown, roundInt = false): number | null {
@@ -623,6 +631,11 @@ export function handlePreemptedRunningJob(
              finished_at = NULL,
              started_at = NULL,
              last_heartbeat_at = NULL,
+             phase = NULL,
+             cache_sync_bytes = NULL,
+             cache_sync_total_bytes = NULL,
+             cache_sync_throughput_mbps = NULL,
+             cache_sync_last_progress_at = NULL,
              tg_notify_pending = 1,
              tg_notify_attempts = 0,
              next_tg_notify_at = NULL
@@ -726,22 +739,97 @@ export function applyColabWebhook(
         (payload.event === "progress" &&
           (job.last_tg_edit_at === null || nowMs - job.last_tg_edit_at >= 5000));
 
-      sql.exec(
-        `UPDATE jobs
-         SET status = 'running',
-             started_at = COALESCE(started_at, ?),
-             last_heartbeat_at = ?,
-             progress_pct = ?,
-             progress_msg = ?,
-             tg_notify_pending = CASE WHEN ? = 1 THEN 1 ELSE tg_notify_pending END
-         WHERE id = ?`,
-        nowMs,
-        nowMs,
-        pct,
-        msg,
-        shouldUpdateTg ? 1 : 0,
-        jobId
-      );
+      const isCacheSync = payload.phase === "cache_sync" || Boolean(payload.cache_sync);
+      const shouldClearCacheSync =
+        !isCacheSync &&
+        (payload.event === "progress" ||
+          payload.event === "started" ||
+          (typeof payload.phase === "string" && payload.phase !== "cache_sync"));
+
+      if (isCacheSync) {
+        const bytes = finiteNumOrNull(payload.cache_sync?.bytes_downloaded, true);
+        const total = finiteNumOrNull(payload.cache_sync?.total_bytes, true);
+        const mbps = finiteNumOrNull(payload.cache_sync?.throughput_mbps, false);
+        const stage =
+          typeof payload.cache_sync?.stage === "string" ? payload.cache_sync.stage : null;
+        const entering = job.phase !== "cache_sync";
+        const bytesAdvanced =
+          bytes !== null &&
+          (job.cache_sync_bytes === null ||
+            job.cache_sync_bytes === undefined ||
+            bytes > job.cache_sync_bytes);
+        const activeFlow =
+          (mbps !== null && mbps > 0) || stage === "extracting" || stage === "verifying";
+        const nextLastProgressAt =
+          entering || bytesAdvanced || activeFlow
+            ? nowMs
+            : (job.cache_sync_last_progress_at ?? nowMs);
+
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'running',
+               started_at = COALESCE(started_at, ?),
+               last_heartbeat_at = ?,
+               progress_pct = ?,
+               progress_msg = ?,
+               phase = 'cache_sync',
+               cache_sync_bytes = COALESCE(?, cache_sync_bytes),
+               cache_sync_total_bytes = COALESCE(?, cache_sync_total_bytes),
+               cache_sync_throughput_mbps = COALESCE(?, cache_sync_throughput_mbps),
+               cache_sync_last_progress_at = ?,
+               tg_notify_pending = CASE WHEN ? = 1 THEN 1 ELSE tg_notify_pending END
+           WHERE id = ?`,
+          nowMs,
+          nowMs,
+          pct,
+          msg,
+          bytes,
+          total,
+          mbps,
+          nextLastProgressAt,
+          shouldUpdateTg ? 1 : 0,
+          jobId
+        );
+      } else if (shouldClearCacheSync) {
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'running',
+               started_at = COALESCE(started_at, ?),
+               last_heartbeat_at = ?,
+               progress_pct = ?,
+               progress_msg = ?,
+               phase = NULL,
+               cache_sync_bytes = NULL,
+               cache_sync_total_bytes = NULL,
+               cache_sync_throughput_mbps = NULL,
+               cache_sync_last_progress_at = NULL,
+               tg_notify_pending = CASE WHEN ? = 1 THEN 1 ELSE tg_notify_pending END
+           WHERE id = ?`,
+          nowMs,
+          nowMs,
+          pct,
+          msg,
+          shouldUpdateTg ? 1 : 0,
+          jobId
+        );
+      } else {
+        sql.exec(
+          `UPDATE jobs
+           SET status = 'running',
+               started_at = COALESCE(started_at, ?),
+               last_heartbeat_at = ?,
+               progress_pct = ?,
+               progress_msg = ?,
+               tg_notify_pending = CASE WHEN ? = 1 THEN 1 ELSE tg_notify_pending END
+           WHERE id = ?`,
+          nowMs,
+          nowMs,
+          pct,
+          msg,
+          shouldUpdateTg ? 1 : 0,
+          jobId
+        );
+      }
 
       if (job.runtime_name) {
         const tel =
@@ -831,6 +919,11 @@ export function applyColabWebhook(
              finished_at = NULL,
              started_at = NULL,
              last_heartbeat_at = NULL,
+             phase = NULL,
+             cache_sync_bytes = NULL,
+             cache_sync_total_bytes = NULL,
+             cache_sync_throughput_mbps = NULL,
+             cache_sync_last_progress_at = NULL,
              tg_notify_pending = 1,
              tg_notify_attempts = 0,
              next_tg_notify_at = NULL

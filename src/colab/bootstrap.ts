@@ -23,6 +23,7 @@ export interface BootstrapConfig {
   cache_hf_to_drive: boolean;
   recipe_repo_raw_url: string;
   sentry_dsn?: string;
+  gpu_profile?: string;
 }
 
 function utf8ToBase64(input: string): string {
@@ -185,6 +186,11 @@ export function buildBootstrapPython(
   }
 
   lines.push("del _CFG_B64");
+  if (config.gpu_profile?.trim().toLowerCase() === "t4") {
+    lines.push("os.environ['OMP_NUM_THREADS'] = '2'");
+    lines.push("os.environ['MKL_NUM_THREADS'] = '2'");
+    lines.push("os.environ['OPENBLAS_NUM_THREADS'] = '2'");
+  }
   lines.push(`_log_path = '/tmp/colab_hub_logs/${safeJobId}.log'`);
   lines.push("_log = open(_log_path, 'w', encoding='utf-8')");
   lines.push("try:");

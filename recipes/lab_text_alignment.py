@@ -23,6 +23,10 @@ from reporting import (
     write_summary_markdown,
 )
 from uv_env import ensure_recipe_venv
+try:
+    from drive_io import hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import hf_model_bundle_name
 
 RECIPE_META = {
     "name": "lab_text_alignment",
@@ -745,8 +749,12 @@ def run(
             f"Cache lokal {embedding_model} ditemukan ({local_model_dir}) — melewati unduhan .tar.zst dari Drive.",
         )
     elif getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
-        ctx.report_progress(18, "Menyinkronkan cache bge-m3 (.tar.zst) dari Google Drive...")
-        ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir)
+        hf_bundle = hf_model_bundle_name(embedding_model)
+        ctx.report_progress(18, f"Menyinkronkan cache {hf_bundle} (.tar.zst) dari Google Drive...")
+        if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+            ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir)
+        else:
+            ctx.drive_io.sync_cache_bundle(hf_bundle, hf_cache_dir)
 
     ctx.report_progress(35, "Tahap 1/2: Deteksi kutipan verbatim & bait syair via MinHash/LSH shingling...")
     lexical_hits = detect_lexical_alignments_lsh(

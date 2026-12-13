@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.7] — 2026-12-13 (P0 Cache Sync, Stall-Aware Watchdog & Meja H Vectorized Monte Carlo)
+
+### Fixed
+- **Per-Model Cache Bundles & Resumable Atomic `cache_sync` (`runner/drive_io.py`, `runner/colab_runner.py`, `recipes/*.py`):**
+  - Split monolithic `lab_meja_a_hf` bundle into isolated per-model archives via `hf_model_bundle_name()` and `_find_hf_model_rel_paths()` (`bge-m3.tar.zst`, `camelbert-ca.tar.zst`, `bge-reranker-v2-m3.tar.zst`), migrating `lab_comparative_semitic`, `lab_diachronic_lexicon`, `lab_morphology_semantics`, `lab_text_alignment`, `query_semantic_index`, and `bootstrap_hub`.
+  - Upgraded `DriveIO.download_file()` and `sync_cache_bundle()` with persistent `.part` HTTP Range (`206`) resume, streaming `zstd -dc | tar -xf -` extraction, atomic `.colab_hub_cache_<bundle>.ready` markers, and safe self-heal (only deleting remote Drive archives on checksum/extract corruption, never on transient network stalls).
+  - Emitted 60-second `cache_sync` progress heartbeats containing `bytes_downloaded`, `total_bytes`, and `throughput_mbps` to both stdout and webhook.
+- **Stall-Aware `cache_sync` Watchdog & Recursive `list_caches` (`src/do/schema.ts`, `src/do/state.ts`, `src/do/scheduler.ts`, `src/do/orchestrator.ts`, `src/drive/client.ts`):**
+  - Bumped DO SQLite `SCHEMA_VERSION` to `"4"` with `phase`, `cache_sync_bytes`, `cache_sync_total_bytes`, `cache_sync_throughput_mbps`, and `cache_sync_last_progress_at` on `jobs`.
+  - Decoupled `phase = 'cache_sync'` from hard wall-clock `max_runtime_sec` while bytes advance; `alarmStepWatchdogs()` only terminates `cache_sync` if byte counter stagnates for `> 180s` (`CACHE_SYNC_STALL_WATCHDOG_MS = 180_000`).
+  - Added `DriveClient.listFolderRecursive()` and updated `list_caches(area="models")` to recursively index `.tar.zst` archives across both `Colab-Hub/models/` and `Colab-Hub/cache/` subdirectories (`source_folder`, `path`).
+- **Meja H (`lab_comparative_semitic`) GPU/Monte Carlo Separation, Checkpointing & T4 Thread Cap (`recipes/lab_comparative_semitic.py`, `src/colab/bootstrap.ts`):**
+  - Strictly separated GPU batch encoding (`_embed_target_and_bg()` encoding `E_target` and null pool `E_bg` up to `min(500, len(corpus_records))` in one pass, then releasing VRAM) from CPU Monte Carlo.
+  - Vectorized `run_monte_carlo_cohesion_test()` 100% in NumPy using `np.einsum("bkd,bjd->bkj", samples, samples)` and `np.triu_indices(k, k=1)` with a 60s/root soft timeout (`TimeoutError`).
+  - Added granular progress (`82%` background pool, `85%–94%` per root with `elapsed_ms`, `95%` chart/PDF, `98%` done), timing telemetry (`t_cache_sync_s`, `t_embed_target_s`, `t_embed_bg_s`, `t_monte_carlo_s`, `embedding_device`) in `semitic_analysis.json`, and `_checkpoint.json` + `embeddings_cache.npz` persistence for zero-recompute resume.
+  - Configured `OMP_NUM_THREADS=2`, `MKL_NUM_THREADS=2`, and `OPENBLAS_NUM_THREADS=2` on `t4` profile in `buildBootstrapPython()`, `colab_runner.py`, and `lab_comparative_semitic.py`.
+- **Tests & Verification:** `npm run typecheck` (0 errors), `npm test` (20 files, 152 tests passed), Python `unittest` (60 tests passed), and 4 roots × 500 iterations × 6 permutations (`D=1024`) CPU benchmark completed in **44.64 ms** (`< 1.0s`).
+
+---
+
 ## [1.13.6] — 2026-12-13 (Streaming Drive Downloads — Anti-OOM for Multi-GB `.tar.zst` Cache Sync)
 
 ### Fixed

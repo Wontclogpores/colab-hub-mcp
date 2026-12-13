@@ -19,7 +19,54 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+HF_MODEL_BUNDLE_SLUGS: Dict[str, str] = {
+    "baai/bge-m3": "bge-m3",
+    "camel-lab/bert-base-arabic-camelbert-ca": "camelbert-ca",
+    "camel-lab/bert-base-arabic-camelbert-mix": "camelbert-mix",
+    "baai/bge-reranker-v2-m3": "bge-reranker-v2-m3",
+}
+
+
+def hf_model_bundle_name(model_id: str) -> str:
+    """Resolve a HuggingFace model identifier to its isolated per-model cache bundle name."""
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        return "hf-model"
+    lowered = cleaned.lower()
+    if lowered in HF_MODEL_BUNDLE_SLUGS:
+        return HF_MODEL_BUNDLE_SLUGS[lowered]
+    tail = lowered.replace("\\", "/").strip("/").split("/")[-1]
+    slug = re.sub(r"[^a-z0-9._-]+", "-", tail).strip("-")
+    return slug or "hf-model"
+
+
+def _find_hf_model_rel_paths(hf_cache_dir: Path, model_id: str) -> List[str]:
+    """Return existing relative paths inside `hf_cache_dir` belonging to `model_id`."""
+    cleaned = str(model_id or "").strip().replace("\\", "/")
+    if not cleaned or not hf_cache_dir.exists():
+        return []
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) >= 2:
+        org, repo = parts[-2], parts[-1]
+        candidates = (
+            f"hub/models--{org}--{repo}",
+            f"models--{org}--{repo}",
+            f"sentence_transformers/{org}_{repo}",
+            f"sentence_transformers/models--{org}--{repo}",
+            f"{org}_{repo}",
+            repo,
+        )
+    else:
+        repo = parts[0]
+        candidates = (
+            f"hub/models--{repo}",
+            f"models--{repo}",
+            f"sentence_transformers/{repo}",
+            repo,
+        )
+    return [rel for rel in candidates if (hf_cache_dir / rel).exists()]
 
 
 class JobRevokedError(RuntimeError):
@@ -83,6 +130,26 @@ class DriveIO:
         self.extra_tokens: Dict[str, str] = {}
         self.cache_events: List[Dict[str, Any]] = []
         self.use_zstd = os.name == "posix" and shutil.which("zstd") is not None
+        self._sync_state_lock = threading.Lock()
+        self._active_sync_state: Optional[Dict[str, Any]] = None
+        self._on_cache_heartbeat: Optional[Callable[[Dict[str, Any]], None]] = None
+
+    def set_cache_heartbeat_callback(
+        self, cb: Optional[Callable[[Dict[str, Any]], None]]
+    ) -> None:
+        """Register a callback invoked on cache_sync progress heartbeats."""
+        self._on_cache_heartbeat = cb
+
+    def get_active_cache_sync_telemetry(self) -> Optional[Dict[str, Any]]:
+        """Return a thread-safe snapshot of active cache_sync progress, or None if idle."""
+        with self._sync_state_lock:
+            if self._active_sync_state is None:
+                return None
+            snap = dict(self._active_sync_state)
+        started_at = snap.pop("started_at", None)
+        if isinstance(started_at, (int, float)):
+            snap["elapsed_s"] = round(max(0.0, time.monotonic() - started_at), 2)
+        return snap
 
     @property
     def archive_ext(self) -> str:
@@ -227,52 +294,142 @@ class DriveIO:
         *,
         chunk_size: int = 4 * 1024 * 1024,
         timeout: int = 300,
+        resumable: bool = True,
+        part_path: Optional[Path] = None,
+        expected_total_bytes: Optional[int] = None,
+        stall_timeout_sec: float = 180.0,
+        on_progress: Optional[Callable[[int, Optional[int], float], None]] = None,
     ) -> Path:
-        """Stream a Drive file directly to disk in fixed-size chunks to avoid OOM on large archives."""
+        """Stream a Drive file directly to disk with HTTP Range resume and stall detection."""
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}?alt=media"
-        tmp_path = dst_path.parent / f".{dst_path.name}.part.{os.getpid()}.{threading.get_ident()}"
+        tmp_path = (
+            part_path
+            if part_path is not None
+            else dst_path.parent / f".{dst_path.name}.part.{os.getpid()}.{threading.get_ident()}"
+        )
         read_chunk = max(64 * 1024, int(chunk_size))
+        sock_timeout = min(int(timeout), max(5, int(stall_timeout_sec)))
+        if int(timeout) >= 60:
+            sock_timeout = min(sock_timeout, 60)
+
+        last_progress_mono = time.monotonic()
 
         for attempt in range(4):
             tok = self.ensure_token(force_refresh=(attempt == 1))
+            existing_bytes = 0
+            if resumable and tmp_path.exists():
+                try:
+                    existing_bytes = tmp_path.stat().st_size
+                except OSError:
+                    existing_bytes = 0
+                if expected_total_bytes is not None and existing_bytes > expected_total_bytes:
+                    tmp_path.unlink(missing_ok=True)
+                    existing_bytes = 0
+                if expected_total_bytes is not None and expected_total_bytes > 0 and existing_bytes == expected_total_bytes:
+                    os.replace(tmp_path, dst_path)
+                    return dst_path
+
             hdrs = {
                 "Authorization": f"Bearer {tok}",
                 "User-Agent": "ColabHubRunner/1.0",
             }
+            if existing_bytes > 0:
+                hdrs["Range"] = f"bytes={existing_bytes}-"
+
             req = urllib.request.Request(url, method="GET", headers=hdrs)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
                     status = getattr(resp, "status", 200)
-                    if status != 200:
+                    resp_headers = getattr(resp, "headers", None)
+                    total_bytes: Optional[int] = expected_total_bytes
+                    if status == 206 and existing_bytes > 0:
+                        file_mode = "ab"
+                        bytes_downloaded = existing_bytes
+                        if resp_headers is not None:
+                            cr = resp_headers.get("Content-Range")
+                            if isinstance(cr, str):
+                                m_cr = re.search(r"/(\d+)\s*$", cr)
+                                if m_cr:
+                                    total_bytes = int(m_cr.group(1))
+                    elif status == 200:
+                        file_mode = "wb"
+                        bytes_downloaded = 0
+                        if resp_headers is not None and total_bytes is None:
+                            cl = resp_headers.get("Content-Length")
+                            if cl is not None and str(cl).isdigit():
+                                total_bytes = int(cl)
+                    else:
                         raise RuntimeError(f"Drive download_file HTTP {status} for {file_id}")
-                    with tmp_path.open("wb") as out_f:
+
+                    win_t0 = time.monotonic()
+                    win_bytes = 0
+                    last_progress_mono = win_t0
+                    with tmp_path.open(file_mode) as out_f:
                         while True:
                             chunk = resp.read(read_chunk)
                             if not chunk:
                                 break
                             out_f.write(chunk)
+                            n_chunk = len(chunk)
+                            bytes_downloaded += n_chunk
+                            win_bytes += n_chunk
+                            now_m = time.monotonic()
+                            last_progress_mono = now_m
+                            dt = max(now_m - win_t0, 1e-6)
+                            mbps = (win_bytes / (1024 * 1024)) / dt
+                            if dt >= 5.0:
+                                win_t0 = now_m
+                                win_bytes = 0
+                            if on_progress is not None:
+                                on_progress(bytes_downloaded, total_bytes, mbps)
                 os.replace(tmp_path, dst_path)
                 return dst_path
             except urllib.error.HTTPError as e:
-                tmp_path.unlink(missing_ok=True)
+                if e.code == 416:
+                    if (
+                        expected_total_bytes is not None
+                        and tmp_path.exists()
+                        and tmp_path.stat().st_size == expected_total_bytes
+                    ):
+                        os.replace(tmp_path, dst_path)
+                        return dst_path
+                    tmp_path.unlink(missing_ok=True)
+                    if attempt < 3:
+                        continue
                 if e.code == 401 and attempt == 0:
+                    if not resumable:
+                        tmp_path.unlink(missing_ok=True)
                     continue
                 if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    if not resumable:
+                        tmp_path.unlink(missing_ok=True)
                     time.sleep(min(15.0, 2.0 * (2**attempt)))
                     continue
-                raise RuntimeError(f"Drive download_file HTTP {e.code} for {file_id}") from e
-            except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, OSError):
                 tmp_path.unlink(missing_ok=True)
+                raise RuntimeError(f"Drive download_file HTTP {e.code} for {file_id}") from e
+            except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, OSError) as e:
+                if time.monotonic() - last_progress_mono >= float(stall_timeout_sec):
+                    if part_path is None:
+                        tmp_path.unlink(missing_ok=True)
+                    raise TimeoutError(
+                        f"Drive download stalled (>={int(stall_timeout_sec)}s without byte progress) for {file_id}: {e}"
+                    ) from e
+                if not resumable:
+                    tmp_path.unlink(missing_ok=True)
                 if attempt < 3:
                     time.sleep(min(15.0, 2.0 * (2**attempt)))
                     continue
+                if part_path is None:
+                    tmp_path.unlink(missing_ok=True)
                 raise
             except Exception:
-                tmp_path.unlink(missing_ok=True)
+                if part_path is None or not resumable:
+                    tmp_path.unlink(missing_ok=True)
                 raise
 
-        tmp_path.unlink(missing_ok=True)
+        if part_path is None:
+            tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"Drive download_file failed after retries for {file_id}")
 
     def delete_file(self, file_id: str) -> None:
@@ -641,11 +798,13 @@ class DriveIO:
     @staticmethod
     def _cache_marker_path(dst_dir: Path, bundle_name: str) -> Path:
         safe_bundle = re.sub(r"[^A-Za-z0-9_.-]+", "_", bundle_name.strip()) or "bundle"
-        return dst_dir / f".colab_hub_cache_{safe_bundle}.json"
+        return dst_dir / f".colab_hub_cache_{safe_bundle}.ready"
 
     @staticmethod
     def _is_cache_marker_name(name: str) -> bool:
-        return name.startswith(".colab_hub_cache_") and name.endswith(".json")
+        return name.startswith(".colab_hub_cache_") and (
+            name.endswith(".ready") or name.endswith(".json")
+        )
 
     @classmethod
     def _dir_has_cache_payload(cls, dst_dir: Path) -> bool:
@@ -668,18 +827,21 @@ class DriveIO:
         try:
             dst_dir.mkdir(parents=True, exist_ok=True)
             marker = cls._cache_marker_path(dst_dir, bundle_name)
-            marker.write_text(
+            tmp_marker = dst_dir / f"{marker.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            tmp_marker.write_text(
                 json.dumps(
                     {
                         "bundle": bundle_name,
                         "sha256": sha256,
                         "archive_name": archive_name,
+                        "ready": True,
                         "synced_at": round(time.time(), 3),
                     },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
+            os.replace(tmp_marker, marker)
         except OSError:
             pass
 
@@ -710,32 +872,35 @@ class DriveIO:
         src_dir: Path,
         archive_path: Path,
         proc_ref: Optional[List[Optional[subprocess.Popen[bytes]]]] = None,
+        include_paths: Optional[Sequence[str]] = None,
     ) -> None:
+        targets = [p for p in (include_paths or []) if p and (src_dir / p).exists()]
+        tar_targets = targets if targets else ["."]
         cmd: Optional[List[str]] = None
         if self.use_zstd:
             cmd = [
                 "tar",
-                "--exclude=.colab_hub_cache_*.json",
+                "--exclude=.colab_hub_cache_*",
                 "-I",
                 "zstd -T0 -3",
                 "-cf",
                 str(archive_path),
                 "-C",
                 str(src_dir),
-                ".",
+                *tar_targets,
             ]
         elif os.name == "posix" and (shutil.which("pigz") or shutil.which("gzip")) and shutil.which("tar"):
             comp = "pigz -1" if shutil.which("pigz") else "gzip -1"
             cmd = [
                 "tar",
-                "--exclude=.colab_hub_cache_*.json",
+                "--exclude=.colab_hub_cache_*",
                 "-I",
                 comp,
                 "-cf",
                 str(archive_path),
                 "-C",
                 str(src_dir),
-                ".",
+                *tar_targets,
             ]
 
         if cmd is not None:
@@ -749,18 +914,40 @@ class DriveIO:
                 raise subprocess.CalledProcessError(rc, cmd)
         else:
             with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
-                for item in src_dir.iterdir():
-                    if self._is_cache_marker_name(item.name):
-                        continue
-                    tf.add(item, arcname=item.name)
+                if targets:
+                    for rel in targets:
+                        item = src_dir / rel
+                        if item.exists() and not self._is_cache_marker_name(item.name):
+                            tf.add(item, arcname=rel)
+                else:
+                    for item in src_dir.iterdir():
+                        if self._is_cache_marker_name(item.name):
+                            continue
+                        tf.add(item, arcname=item.name)
 
     def _extract_archive(self, archive_path: Path, dst_dir: Path) -> None:
         dst_dir.mkdir(parents=True, exist_ok=True)
         if archive_path.name.endswith(".tar.zst"):
-            subprocess.run(
-                ["tar", "-I", "zstd -d", "-xf", str(archive_path), "-C", str(dst_dir)],
-                check=True,
+            zstd_proc = subprocess.Popen(
+                ["zstd", "-dc", str(archive_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
+            tar_proc = subprocess.Popen(
+                ["tar", "-xf", "-", "-C", str(dst_dir)],
+                stdin=zstd_proc.stdout,
+                stderr=subprocess.PIPE,
+            )
+            if zstd_proc.stdout is not None:
+                zstd_proc.stdout.close()
+            _, tar_err = tar_proc.communicate()
+            _, zstd_err = zstd_proc.communicate()
+            if zstd_proc.returncode != 0 or tar_proc.returncode != 0:
+                z_msg = (zstd_err or b"").decode("utf-8", errors="ignore").strip()
+                t_msg = (tar_err or b"").decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(
+                    f"Streaming zstd|tar extract failed (zstd={zstd_proc.returncode}, tar={tar_proc.returncode}): {z_msg} {t_msg}".strip()
+                )
         else:
             with tarfile.open(archive_path, "r:gz") as tf:
                 tf.extractall(dst_dir)
@@ -771,6 +958,7 @@ class DriveIO:
         src_dir: Path,
         on_heartbeat: Optional[Callable[[str], None]] = None,
         heartbeat_interval_sec: float = 40.0,
+        include_paths: Optional[Sequence[str]] = None,
     ) -> str:
         cache_folder_id = self.drive_folder_ids["cache"]
         final_name = f"{bundle_name}{self.archive_ext}"
@@ -818,7 +1006,12 @@ class DriveIO:
         try:
             with tempfile.TemporaryDirectory() as td:
                 local_arch = Path(td) / final_name
-                self._compress_dir(src_dir, local_arch, proc_ref=proc_ref)
+                if include_paths is not None:
+                    self._compress_dir(
+                        src_dir, local_arch, proc_ref=proc_ref, include_paths=include_paths
+                    )
+                else:
+                    self._compress_dir(src_dir, local_arch, proc_ref=proc_ref)
                 if revoked_err[0] is not None:
                     raise revoked_err[0]
                 stage_ref[0] = "hashing"
@@ -857,6 +1050,9 @@ class DriveIO:
         *,
         force: bool = False,
         verify_remote: bool = False,
+        on_heartbeat: Optional[Callable[[Dict[str, Any]], None]] = None,
+        heartbeat_interval_sec: float = 60.0,
+        stall_timeout_sec: float = 180.0,
     ) -> bool:
         t0 = time.monotonic()
         final_name = f"{bundle_name}{self.archive_ext}"
@@ -892,26 +1088,200 @@ class DriveIO:
 
         latest = matches[0]
         expected_sha = (latest.get("appProperties") or {}).get("sha256", "")
-        with tempfile.TemporaryDirectory() as td:
-            local_arch = Path(td) / final_name
+        raw_size = latest.get("size")
+        expected_total_bytes: Optional[int] = (
+            int(raw_size) if raw_size is not None and str(raw_size).isdigit() else None
+        )
+
+        safe_bundle = re.sub(r"[^A-Za-z0-9_.-]+", "_", bundle_name.strip()) or "bundle"
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dst_dir.parent / f".{safe_bundle}{self.archive_ext}.part"
+        staging_arch = dst_dir.parent / f".{safe_bundle}{self.archive_ext}.staging"
+
+        with self._sync_state_lock:
+            self._active_sync_state = {
+                "bundle": bundle_name,
+                "stage": "downloading",
+                "bytes_downloaded": part_path.stat().st_size if part_path.exists() else 0,
+                "total_bytes": expected_total_bytes,
+                "throughput_mbps": 0.0,
+                "started_at": t0,
+            }
+
+        effective_hb_cb = on_heartbeat if on_heartbeat is not None else self._on_cache_heartbeat
+        stop_evt = threading.Event()
+        revoked_err: List[Optional[JobRevokedError]] = [None]
+        hb_interval = max(0.05, float(heartbeat_interval_sec))
+
+        def _emit_sync_hb() -> None:
+            snap = self.get_active_cache_sync_telemetry()
+            if not snap:
+                return
+            b_dl = snap.get("bytes_downloaded", 0)
+            b_tot = snap.get("total_bytes")
+            mbps = float(snap.get("throughput_mbps") or 0.0)
+            elapsed_s = float(snap.get("elapsed_s") or 0.0)
+            stage = snap.get("stage", "downloading")
             try:
-                self.download_file(latest["id"], local_arch)
-                actual_sha = _sha256_file(local_arch)
-                if not expected_sha or actual_sha != expected_sha:
-                    raise ValueError("SHA-256 mismatch")
-                self._extract_archive(local_arch, dst_dir)
-                self._write_cache_marker(
-                    dst_dir, bundle_name, sha256=actual_sha, archive_name=final_name
+                sys.stdout.write(
+                    f"[cache_sync] heartbeat bundle={bundle_name} stage={stage} "
+                    f"bytes_downloaded={b_dl} total_bytes={b_tot} "
+                    f"throughput_mbps={mbps:.2f} elapsed={elapsed_s:.1f}s\n"
                 )
-                self._record_cache_event(bundle_name, "cache_hit_drive", time.monotonic() - t0, dst_dir)
-                return True
+                sys.stdout.flush()
             except Exception:
-                # Self-heal: delete corrupt archive from Drive and clean local dst
-                self.delete_file(latest["id"])
-                if dst_dir.exists():
-                    shutil.rmtree(dst_dir, ignore_errors=True)
-                self._record_cache_event(bundle_name, "cache_miss", time.monotonic() - t0, dst_dir)
+                pass
+            if effective_hb_cb is not None:
+                msg = (
+                    f"Cache sync '{bundle_name}' ({stage}: "
+                    f"{b_dl / (1024 * 1024):.1f}"
+                    + (f"/{b_tot / (1024 * 1024):.1f}" if b_tot else "")
+                    + f" MB, {mbps:.2f} MB/s)..."
+                )
+                try:
+                    effective_hb_cb(
+                        {
+                            "event": "heartbeat",
+                            "status": "running",
+                            "phase": "cache_sync",
+                            "cache_sync": snap,
+                            "message": msg,
+                        }
+                    )
+                except JobRevokedError as rev_exc:
+                    revoked_err[0] = rev_exc
+                except Exception:
+                    pass
+
+        def _hb_loop() -> None:
+            while not stop_evt.wait(hb_interval):
+                _emit_sync_hb()
+
+        hb_thread = threading.Thread(
+            target=_hb_loop, name=f"cache-sync-hb-{safe_bundle}", daemon=True
+        )
+        hb_thread.start()
+
+        def _on_progress(bytes_dl: int, total_b: Optional[int], mbps: float) -> None:
+            if revoked_err[0] is not None:
+                raise revoked_err[0]
+            with self._sync_state_lock:
+                if self._active_sync_state is not None:
+                    self._active_sync_state["bytes_downloaded"] = int(bytes_dl)
+                    if total_b is not None:
+                        self._active_sync_state["total_bytes"] = int(total_b)
+                    self._active_sync_state["throughput_mbps"] = round(float(mbps), 3)
+
+        try:
+            if type(self).download_file is DriveIO.download_file:
+                self.download_file(
+                    latest["id"],
+                    staging_arch,
+                    resumable=True,
+                    part_path=part_path,
+                    expected_total_bytes=expected_total_bytes,
+                    stall_timeout_sec=stall_timeout_sec,
+                    on_progress=_on_progress,
+                )
+            else:
+                self.download_file(latest["id"], staging_arch)
+
+            if revoked_err[0] is not None:
+                raise revoked_err[0]
+
+            with self._sync_state_lock:
+                if self._active_sync_state is not None:
+                    self._active_sync_state["stage"] = "verifying"
+            actual_sha = _sha256_file(staging_arch)
+            if not expected_sha or actual_sha != expected_sha:
+                raise ValueError("SHA-256 mismatch")
+
+            with self._sync_state_lock:
+                if self._active_sync_state is not None:
+                    self._active_sync_state["stage"] = "extracting"
+            self._extract_archive(staging_arch, dst_dir)
+            self._write_cache_marker(
+                dst_dir, bundle_name, sha256=actual_sha, archive_name=final_name
+            )
+            staging_arch.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
+            self._record_cache_event(bundle_name, "cache_hit_drive", time.monotonic() - t0, dst_dir)
+            return True
+        except JobRevokedError:
+            raise
+        except (ValueError, tarfile.TarError, EOFError, subprocess.CalledProcessError, RuntimeError) as exc:
+            # Self-heal only on archive corruption / extract failure, not transient network stalls
+            if isinstance(exc, RuntimeError) and "HTTP" in str(exc):
+                self._record_cache_event(bundle_name, "cache_sync_error", time.monotonic() - t0, dst_dir)
                 return False
+            self.delete_file(latest["id"])
+            staging_arch.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
+            if dst_dir.exists():
+                shutil.rmtree(dst_dir, ignore_errors=True)
+            self._record_cache_event(bundle_name, "cache_miss", time.monotonic() - t0, dst_dir)
+            return False
+        except (TimeoutError, urllib.error.URLError, OSError):
+            # Keep .part for resume on next attempt; do not delete valid Drive archive
+            staging_arch.unlink(missing_ok=True)
+            self._record_cache_event(bundle_name, "cache_sync_stalled", time.monotonic() - t0, dst_dir)
+            return False
+        finally:
+            stop_evt.set()
+            hb_thread.join(timeout=1.0)
+            with self._sync_state_lock:
+                self._active_sync_state = None
+
+    def sync_hf_model_cache(
+        self,
+        model_id: str,
+        hf_cache_dir: Path,
+        **kwargs: Any,
+    ) -> bool:
+        """Sync an individual per-model HuggingFace cache archive (e.g. 'bge-m3', 'camelbert-ca')."""
+        bundle = hf_model_bundle_name(model_id)
+        return self.sync_cache_bundle(bundle, hf_cache_dir, **kwargs)
+
+    def upload_hf_model_cache_atomic(
+        self,
+        model_id: str,
+        hf_cache_dir: Path,
+        **kwargs: Any,
+    ) -> str:
+        """Upload only the subpaths for `model_id` into an isolated per-model cache archive."""
+        bundle = hf_model_bundle_name(model_id)
+        rel_paths = _find_hf_model_rel_paths(hf_cache_dir, model_id)
+        return self.upload_cache_bundle_atomic(
+            bundle,
+            hf_cache_dir,
+            include_paths=rel_paths or None,
+            **kwargs,
+        )
+
+    def upload_job_artifact(
+        self,
+        local_path: Path,
+        name: Optional[str] = None,
+        replace_existing: bool = True,
+    ) -> str:
+        """Upload a single artifact file (e.g. embeddings_cache.npz) into job_output on Drive."""
+        out_id = self.drive_folder_ids["job_output"]
+        target_name = name or local_path.name
+        uploaded = self.upload_file_resumable(local_path, parent_id=out_id, name=target_name)
+        new_id = str(uploaded["id"])
+        if replace_existing:
+            for item in self.list_files(out_id, name_equals=target_name, page_size=10):
+                if item["id"] != new_id:
+                    self.delete_file(item["id"])
+        return new_id
+
+    def download_job_artifact(self, name: str, dst_path: Path) -> Optional[Path]:
+        """Download a named artifact from job_output on Drive if present; return None otherwise."""
+        out_id = self.drive_folder_ids["job_output"]
+        matches = self.list_files(out_id, name_equals=name, page_size=1)
+        if not matches:
+            return None
+        return self.download_file(matches[0]["id"], dst_path)
 
     # ------------------------------------------------------------------
     # Custom modules & checkpoint helpers
