@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.8.1] — 2026-12-13 (HyperFrames Timeline Duration & Segment Bounds Fix)
+
+### Fixed
+- **HyperFrames Segment Range Over-Estimation (`recipes/hyperframes_render.py`, `COLAB-HUB-RUNNER-8` / `COLAB-HUB-CLOUDFLARE-F`):**
+  - Replaced cross-tag regex duration estimation (`max(durs) + max(starts)`) in `_estimate_project_timeline()` with `_HyperFramesTimelineParser` (`html.parser.HTMLParser`) evaluating `data-start + data-duration` per element. Previously, root `data-duration` was added to child `data-start`, inflating estimated duration past the compiled film length and causing out-of-range tail segments to fail (`holds no frame`).
+  - Added authoritative duration priority in `_estimate_project_timeline()`: `hyperframes check --json` (`duration` or `frames / fps`) → root `data-composition-id` `data-duration` in `index.html` → per-element max in `index.html` → `timings.json` → `compositions/*.html` → `60.0s` fallback.
+  - Wired `check_report` into `_estimate_project_timeline()` in `_run_render_mp4_stage()`, and guarded `_build_render_segments()` to merge sub-frame tail remainders (`< 0.05s`) into the previous segment instead of emitting empty segments.
+  - Added regression unit tests in `tests/python/test_hyperframes_render.py`.
+
+---
+
 ## [1.8.0] — 2026-12-13 (Zone 1 Media: HyperFrames Long-Form Video Production Pipeline & FireRedTTS3 2-Stage Architecture)
 
 ### Added

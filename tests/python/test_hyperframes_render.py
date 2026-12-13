@@ -281,6 +281,52 @@ class TestHyperFramesRenderRecipe(unittest.TestCase):
             self.assertIn("seg_00.mp4", ctx.saved_checkpoints[0]["completed_segments"])
             self.assertTrue(ctx.saved_checkpoints[0]["beginframe_capture"])
 
+    def test_estimate_timeline_does_not_double_count_root_duration_and_child_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            (proj / "index.html").write_text(
+                """
+                <div data-composition-id="root" data-start="0" data-duration="144">
+                  <section data-start="0" data-duration="60"></section>
+                  <section data-start="60" data-duration="60"></section>
+                  <section data-start="120" data-duration="24"></section>
+                </div>
+                """,
+                encoding="utf-8",
+            )
+            # Even if timings.json is slightly longer, index.html root duration wins
+            (proj / "timings.json").write_text(json.dumps({"total_duration_sec": 190.0}), encoding="utf-8")
+
+            dur, comp_ids = hyperframes_render._estimate_project_timeline(proj, {})
+            self.assertEqual(dur, 144.0)
+            self.assertEqual(comp_ids, ["root"])
+
+            segs = hyperframes_render._build_render_segments(dur, comp_ids, "by_seconds", 60)
+            self.assertEqual(
+                [(s["start"], s["end"]) for s in segs],
+                [(0.0, 60.0), (60.0, 120.0), (120.0, 144.0)],
+            )
+
+    def test_estimate_timeline_prefers_check_report_and_avoids_subframe_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            (proj / "index.html").write_text(
+                '<div data-start="0" data-duration="50"></div><div data-start="50" data-duration="40"></div>',
+                encoding="utf-8",
+            )
+            # Without check_report: per-element max is 50 + 40 = 90 (not max(50,40) + max(0,50) = 100)
+            dur, _ = hyperframes_render._estimate_project_timeline(proj, {})
+            self.assertEqual(dur, 90.0)
+
+            # With check_report frames/fps: 4320 / 30 = 144.0
+            check_report = {"check": {"exit_code": 0, "output": {"frames": 4320, "fps": 30}}}
+            dur_checked, _ = hyperframes_render._estimate_project_timeline(proj, {}, check_report=check_report)
+            self.assertEqual(dur_checked, 144.0)
+
+            # Sub-frame tail (<0.05s) merges into previous segment instead of emitting empty tail
+            segs = hyperframes_render._build_render_segments(120.02, [], "by_seconds", 60)
+            self.assertEqual([(s["start"], s["end"]) for s in segs], [(0.0, 60.0), (60.0, 120.02)])
+
 
 if __name__ == "__main__":
     unittest.main()

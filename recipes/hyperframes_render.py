@@ -15,6 +15,7 @@ import subprocess
 import tarfile
 import time
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -316,12 +317,134 @@ def _ffprobe_media(media_path: Path) -> Dict[str, Any]:
     }
 
 
-def _estimate_project_timeline(project_dir: Path, stage_audio: Dict[str, Path]) -> Tuple[float, List[str]]:
-    """Estimate total composition duration (seconds) and list of sub-composition IDs."""
-    comp_ids: List[str] = []
-    max_end = 0.0
+class _HyperFramesTimelineParser(HTMLParser):
+    """Extract composition IDs and per-element start/duration bounds from HyperFrames HTML."""
 
-    # 1. Check timings.json from Stage 0
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.comp_ids: List[str] = []
+        self.root_duration: Optional[float] = None
+        self.max_elem_end: float = 0.0
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        cid = attr_map.get("data-composition-id")
+        if cid and cid not in self.comp_ids:
+            self.comp_ids.append(cid)
+
+        raw_dur = attr_map.get("data-duration")
+        if not raw_dur:
+            return
+        try:
+            dur = float(raw_dur)
+        except ValueError:
+            return
+        if dur <= 0:
+            return
+
+        if cid and self.root_duration is None:
+            self.root_duration = dur
+
+        start = 0.0
+        raw_start = attr_map.get("data-start")
+        if raw_start:
+            try:
+                start = max(0.0, float(raw_start))
+            except ValueError:
+                start = 0.0
+
+        elem_end = start + dur
+        if elem_end > self.max_elem_end:
+            self.max_elem_end = elem_end
+
+
+def _extract_duration_from_check_report(check_report: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Read authoritative compiled film duration from `hyperframes check --json` output if present."""
+    if not isinstance(check_report, dict):
+        return None
+    check_entry = check_report.get("check")
+    if not isinstance(check_entry, dict):
+        return None
+    payload = check_entry.get("output")
+    if not isinstance(payload, dict):
+        return None
+
+    candidates = [payload]
+    for nested_key in ("composition", "timeline", "film", "meta"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+
+    for obj in candidates:
+        for key in ("duration", "durationSec", "durationSeconds", "totalDuration", "total_duration_sec"):
+            val = obj.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+        frames = obj.get("frames") or obj.get("totalFrames")
+        fps = obj.get("fps")
+        if isinstance(frames, (int, float)) and isinstance(fps, (int, float)) and frames > 0 and fps > 0:
+            return float(frames) / float(fps)
+    return None
+
+
+def _estimate_project_timeline(
+    project_dir: Path,
+    stage_audio: Dict[str, Path],
+    check_report: Optional[Dict[str, Any]] = None,
+) -> Tuple[float, List[str]]:
+    """Estimate total composition duration (seconds) and list of sub-composition IDs.
+
+    Priority for duration avoids over-estimating beyond the compiled HyperFrames film length
+    (which would cause out-of-range segments to fail with "holds no frame"):
+    1. `hyperframes check --json` reported duration/frames
+    2. Root composition `data-duration` in `index.html`
+    3. Per-element `data-start + data-duration` max in `index.html` (never mixing max(dur) + max(start) across tags)
+    4. `timings.json` from Stage 0 audio
+    5. Per-element max in `compositions/*.html`
+    6. Fallback 60.0s
+    """
+    comp_ids: List[str] = []
+    index_root_dur: Optional[float] = None
+    index_max_end = 0.0
+    comp_max_end = 0.0
+
+    index_html = project_dir / "index.html"
+    if index_html.is_file():
+        try:
+            parser = _HyperFramesTimelineParser()
+            parser.feed(index_html.read_text(encoding="utf-8", errors="ignore"))
+            for cid in parser.comp_ids:
+                if cid not in comp_ids:
+                    comp_ids.append(cid)
+            index_root_dur = parser.root_duration
+            index_max_end = parser.max_elem_end
+        except Exception:
+            pass
+
+    comp_dir = project_dir / "compositions"
+    if comp_dir.is_dir():
+        for hf in sorted(comp_dir.glob("*.html")):
+            try:
+                parser = _HyperFramesTimelineParser()
+                parser.feed(hf.read_text(encoding="utf-8", errors="ignore"))
+                for cid in parser.comp_ids:
+                    if cid not in comp_ids:
+                        comp_ids.append(cid)
+                cand = parser.root_duration or parser.max_elem_end
+                if cand > comp_max_end:
+                    comp_max_end = cand
+            except Exception:
+                pass
+
+    check_dur = _extract_duration_from_check_report(check_report)
+    if check_dur and check_dur > 0:
+        return check_dur, comp_ids
+    if index_root_dur and index_root_dur > 0:
+        return index_root_dur, comp_ids
+    if index_max_end > 0:
+        return index_max_end, comp_ids
+
+    # Fallback: timings.json from Stage 0 (only when index.html has no explicit duration)
     timings_path = project_dir / "timings.json"
     if not timings_path.is_file() and "timings.json" in stage_audio:
         timings_path = stage_audio["timings.json"]
@@ -330,35 +453,15 @@ def _estimate_project_timeline(project_dir: Path, stage_audio: Dict[str, Path]) 
             tdata = json.loads(timings_path.read_text(encoding="utf-8"))
             if isinstance(tdata, dict):
                 dur = float(tdata.get("total_duration_sec") or tdata.get("duration") or 0.0)
-                if dur > max_end:
-                    max_end = dur
+                if dur > 0:
+                    return dur, comp_ids
         except Exception:
             pass
 
-    # 2. Parse index.html and compositions/*.html
-    html_files = []
-    if (project_dir / "index.html").is_file():
-        html_files.append(project_dir / "index.html")
-    comp_dir = project_dir / "compositions"
-    if comp_dir.is_dir():
-        html_files.extend(sorted(comp_dir.glob("*.html")))
+    if comp_max_end > 0:
+        return comp_max_end, comp_ids
 
-    for hf in html_files:
-        try:
-            text = hf.read_text(encoding="utf-8", errors="ignore")
-            for cid in _COMPOSITION_ID_RE.findall(text):
-                if cid not in comp_ids:
-                    comp_ids.append(cid)
-            durs = [float(x) for x in _DURATION_ATTR_RE.findall(text)]
-            starts = [float(x) for x in _START_ATTR_RE.findall(text)]
-            if durs:
-                est = max(durs) + (max(starts) if starts else 0.0)
-                if est > max_end:
-                    max_end = est
-        except Exception:
-            pass
-
-    return (max_end if max_end > 0 else 60.0), comp_ids
+    return 60.0, comp_ids
 
 
 def _build_preview_contact_sheet(
@@ -852,6 +955,9 @@ def _build_render_segments(
     step = float(max(10, segment_seconds))
     while cur < total_duration:
         end = min(total_duration, cur + step)
+        if segments and (end - cur) < 0.05:
+            segments[-1]["end"] = round(total_duration, 3)
+            break
         segments.append({"index": idx, "kind": "range", "start": round(cur, 3), "end": round(end, 3)})
         cur = end
         idx += 1
@@ -886,7 +992,7 @@ def _run_render_mp4_stage(
         ctx.report_progress(15, "Menjalankan preflight HyperFrames (doctor -> lint -> check)...")
         check_report = _run_check_gate(hf_bin, project_dir, node_env, ctx.output_dir)
 
-    total_duration, comp_ids = _estimate_project_timeline(project_dir, stage_audio)
+    total_duration, comp_ids = _estimate_project_timeline(project_dir, stage_audio, check_report=check_report)
     segments = _build_render_segments(total_duration, comp_ids, chunk_strategy, segment_seconds)
 
     completed_map: Dict[str, Dict[str, Any]] = dict(ctx.checkpoint.get("completed_segments") or {})
