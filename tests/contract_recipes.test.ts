@@ -120,6 +120,7 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
       "max_sections",
       "needs_hf_token",
       "normalize_orthography",
+      "preprocess_markup",
       "witness_labels",
     ]);
     const constraintPath = path.join(RECIPES_DIR, "constraints", "lab_tahqiq_stemma.txt");
