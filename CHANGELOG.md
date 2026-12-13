@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.6] — 2026-12-13 (Streaming Drive Downloads — Anti-OOM for Multi-GB `.tar.zst` Cache Sync)
+
+### Fixed
+- **Streaming `DriveIO.download_file()` (`runner/drive_io.py`):**
+  - Replaced in-memory `resp.read()` buffering in `DriveIO.download_file()` with fixed-chunk streaming (4 MiB default) directly to a temporary `.part` file followed by atomic `os.replace()`.
+  - Prevents Linux OOM killer (`SIGKILL`) silent crashes during multi-GB `.tar.zst` cache downloads (such as `lab_meja_a_hf.tar.zst` / `bge-m3` in `lab_text_alignment`) on ~12.7 GB T4 Colab runtimes.
+  - Preserves retry/backoff for HTTP `401` (with token refresh), `429`/`5xx`, `URLError`/`TimeoutError`/`OSError`, and adds `http.client.IncompleteRead` recovery with automatic `.part` cleanup on failure.
+- **Tests & Docs:** Added `tests/python/test_drive_io_streaming.py` (4 unit tests) and documented streaming Drive downloads in `docs/RECIPES.md`.
+
+---
+
 ## [1.13.5] — 2026-12-13 (Meja H & Meja J Philological, Statistical & Performance Hardening)
 
 ### Fixed

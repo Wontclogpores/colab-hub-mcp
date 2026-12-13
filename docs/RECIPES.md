@@ -19,6 +19,7 @@ Semua logika komputasi berat Python tinggal di repositori GitHub ini (`runner/` 
    - Mengambil `drive_access_token` segar setiap 45 menit dari `POST /api/jobs/:id/tokens` (beserta `hf_token` oportunistik untuk allowlist 8 resep first-party HF — **tidak pernah** untuk `custom_script` tanpa `needs_hf_token: true`).
    - Jika Worker membalas **HTTP `503 google_reauth_required`**, runner menunggu sopan (retry tiap 30 detik, maks 15 menit) hingga Anda klik link re-auth di Telegram.
    - Upload file besar (> 8 MB) ke Drive memakai **resumable chunked streaming 8 MB** (`Content-Range`) dengan dukungan heartbeat `<= 45s` (`on_heartbeat`) dan pembatalan cepat `JobRevokedError`.
+   - Unduhan file Drive (`download_file`, termasuk arsip cache `.tar.zst` multi-GB) memakai **streaming langsung ke disk per chunk 4 MB** lewat file sementara `.part` + commit atomik `os.replace(...)` dengan retry 401/429/5xx/`IncompleteRead` agar konsumsi RAM konstan dan tidak memicu OOM kill (`SIGKILL`) pada runtime T4.
 4. **Cache 5 TB Atomik (`Drive:/Colab-Hub/cache/`):**
    - Di Linux Colab, memakai `.tar.zst` (fallback `pigz -1` / `gzip -1` `.tar.gz` jika `zstd` tidak ada) + staging hardlink (`os.link`) untuk bobot multi-GB.
    - Hash SHA-256 disimpan di metadata Drive `appProperties.sha256` (satu objek atomik, tidak pernah desync).

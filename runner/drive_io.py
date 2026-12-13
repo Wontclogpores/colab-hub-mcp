@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -219,14 +220,60 @@ class DriveIO:
             raise RuntimeError(f"Drive get_file_meta HTTP {status}: {body[:200]!r}")
         return json.loads(body.decode("utf-8"))
 
-    def download_file(self, file_id: str, dst_path: Path) -> Path:
+    def download_file(
+        self,
+        file_id: str,
+        dst_path: Path,
+        *,
+        chunk_size: int = 4 * 1024 * 1024,
+        timeout: int = 300,
+    ) -> Path:
+        """Stream a Drive file directly to disk in fixed-size chunks to avoid OOM on large archives."""
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}?alt=media"
-        status, _, body = self._drive_request("GET", url, timeout=300)
-        if status != 200:
-            raise RuntimeError(f"Drive download_file HTTP {status} for {file_id}")
-        dst_path.write_bytes(body)
-        return dst_path
+        tmp_path = dst_path.parent / f".{dst_path.name}.part.{os.getpid()}.{threading.get_ident()}"
+        read_chunk = max(64 * 1024, int(chunk_size))
+
+        for attempt in range(4):
+            tok = self.ensure_token(force_refresh=(attempt == 1))
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "User-Agent": "ColabHubRunner/1.0",
+            }
+            req = urllib.request.Request(url, method="GET", headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status != 200:
+                        raise RuntimeError(f"Drive download_file HTTP {status} for {file_id}")
+                    with tmp_path.open("wb") as out_f:
+                        while True:
+                            chunk = resp.read(read_chunk)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                os.replace(tmp_path, dst_path)
+                return dst_path
+            except urllib.error.HTTPError as e:
+                tmp_path.unlink(missing_ok=True)
+                if e.code == 401 and attempt == 0:
+                    continue
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(min(15.0, 2.0 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"Drive download_file HTTP {e.code} for {file_id}") from e
+            except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, OSError):
+                tmp_path.unlink(missing_ok=True)
+                if attempt < 3:
+                    time.sleep(min(15.0, 2.0 * (2**attempt)))
+                    continue
+                raise
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Drive download_file failed after retries for {file_id}")
 
     def delete_file(self, file_id: str) -> None:
         url = f"{self.drive_api_base}/files/{urllib.parse.quote(file_id)}"
