@@ -1,0 +1,1787 @@
+"""Zone 3 Recipe (Turats — Meja J): Qirāʾāt Acoustic Phonology & Classical Lahajāt Cartography."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import tempfile
+import wave
+import zlib
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from arabic_text import normalize_arabic_orthography, strip_tashkil
+from corpus_loader import load_corpus_records, sanitize_turats_text
+from reporting import (
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    write_summary_markdown,
+)
+from uv_env import ensure_recipe_venv, resolve_constraints_path
+
+try:
+    from lab_acoustic_phonetics import AUDIO_EXTS as _MEJA_B_AUDIO_EXTS
+    from lab_acoustic_phonetics import format_textgrid
+except Exception:  # pragma: no cover - defensive fallback if loaded in isolation
+    _MEJA_B_AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus")
+
+    def format_textgrid(
+        duration_sec: float,
+        interval_tiers: Dict[str, List[Tuple[float, float, str]]],
+        point_tiers: Optional[Dict[str, List[Tuple[float, str]]]] = None,
+    ) -> str:
+        dur = max(0.001, float(duration_sec))
+        p_tiers = point_tiers or {}
+        lines = [
+            'File type = "ooTextFile"',
+            'Object class = "TextGrid"',
+            "",
+            "xmin = 0.000000",
+            f"xmax = {dur:.6f}",
+            "tiers? <exists>",
+            f"size = {len(interval_tiers) + len(p_tiers)}",
+            "item []:",
+        ]
+        idx = 1
+        for tname, raw_ints in interval_tiers.items():
+            cleaned = [(max(0.0, float(s)), min(dur, float(e)), str(lbl)) for s, e, lbl in raw_ints if e > s]
+            if not cleaned:
+                cleaned = [(0.0, dur, "")]
+            lines.extend(
+                [
+                    f"    item [{idx}]:",
+                    '        class = "IntervalTier"',
+                    f'        name = "{tname}"',
+                    "        xmin = 0.000000",
+                    f"        xmax = {dur:.6f}",
+                    f"        intervals: size = {len(cleaned)}",
+                ]
+            )
+            for i, (s, e, lbl) in enumerate(cleaned, start=1):
+                lines.extend(
+                    [
+                        f"        intervals [{i}]:",
+                        f"            xmin = {s:.6f}",
+                        f"            xmax = {e:.6f}",
+                        f'            text = "{lbl}"',
+                    ]
+                )
+            idx += 1
+        return "\n".join(lines) + "\n"
+
+
+RECIPE_META = {
+    "name": "lab_qiraat_phonology",
+    "zone": "turats",
+    "wave": 2,
+    "default_gpu_profile": "t4",
+}
+
+AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+VALID_MODES = ("audio_qiraat", "text_lahajat", "both")
+VALID_PHENOMENA = ("imalah", "madd", "idgham", "tashil")
+DEFAULT_PHENOMENA = ["imalah", "madd"]
+DEFAULT_TRIBES: List[str] = [
+    "حجاز",
+    "تميم",
+    "هذيل",
+    "طيئ",
+    "أسد",
+    "قيس",
+    "ربيعة",
+    "يمن",
+    "أزد",
+    "بكر",
+]
+DEFAULT_MAX_PASSAGES = 5000
+MIN_MAX_PASSAGES = 100
+MAX_MAX_PASSAGES = 50000
+
+CANONICAL_MADD_HARAKAT: Tuple[int, ...] = (1, 2, 4, 5, 6)
+MADD_CLASS_LABELS: Dict[int, Tuple[str, str]] = {
+    1: ("harakah", "حركة (قصير)"),
+    2: ("qasr_2", "مد طبيعي / قصر (2)"),
+    4: ("tawassut_4", "توسط (4)"),
+    5: ("fuwayq_5", "فويق التوسط (5)"),
+    6: ("ishba_6", "إشباع / مد لازم (6)"),
+}
+
+RIWAYAH_STEM_HINTS: Dict[str, str] = {
+    "hafs": "حفص",
+    "warsh": "ورش",
+    "kisai": "الكسائي",
+    "kisaei": "الكسائي",
+    "hamzah": "حمزة",
+    "hamza": "حمزة",
+    "qalun": "قالون",
+    "qaloon": "قالون",
+    "abu_amr": "أبو عمرو",
+    "abuamr": "أبو عمرو",
+    "shubah": "شعبة",
+    "shuba": "شعبة",
+    "khalaf": "خلف",
+    "susi": "السوسي",
+    "duri": "الدوري",
+    "ibn_kathir": "ابن كثير",
+    "ibn_amir": "ابن عامر",
+}
+
+# Classical Arabian Peninsula tribal approximate coordinates (lon, lat) & region
+CLASSICAL_TRIBE_GEO: Dict[str, Dict[str, Any]] = {
+    "حجاز": {
+        "lon": 39.8,
+        "lat": 22.8,
+        "region": "West Arabia (Makkah / Madīnah)",
+        "aliases": ["حجاز", "الحجاز", "حجازي", "حجازيون", "حجازيين", "اهل الحجاز", "قريش", "القرشي"],
+    },
+    "تميم": {
+        "lon": 45.8,
+        "lat": 25.8,
+        "region": "Central-East Najd & Yamāmah",
+        "aliases": ["تميم", "بني تميم", "بنو تميم", "تميمي", "التميمي", "التميميين", "تميمية"],
+    },
+    "هذيل": {
+        "lon": 40.5,
+        "lat": 21.3,
+        "region": "Sarāt / East of Makkah",
+        "aliases": ["هذيل", "الهذلي", "هذلي", "هذليين", "بني هذيل"],
+    },
+    "طيئ": {
+        "lon": 41.7,
+        "lat": 27.5,
+        "region": "Jabalay Ṭayyiʾ (Ḥāʾil)",
+        "aliases": ["طيئ", "طيء", "طي", "طائي", "الطائي", "الطائيين", "بني طيئ"],
+    },
+    "أسد": {
+        "lon": 43.6,
+        "lat": 26.8,
+        "region": "North-Central Najd (Qaṣīm)",
+        "aliases": ["اسد", "بني اسد", "بنو اسد", "الاسدي", "اسديين"],
+    },
+    "قيس": {
+        "lon": 42.2,
+        "lat": 23.8,
+        "region": "Upper Najd (ʿĀliyah)",
+        "aliases": ["قيس", "قيس عيلان", "القيسي", "قيسية", "بني قيس", "سليم", "هوازن", "غطفان"],
+    },
+    "ربيعة": {
+        "lon": 47.5,
+        "lat": 26.5,
+        "region": "East Arabia & Baḥrayn",
+        "aliases": ["ربيعة", "الربعي", "بني ربيعة", "تغلب", "عبد القيس"],
+    },
+    "يمن": {
+        "lon": 44.2,
+        "lat": 15.4,
+        "region": "South Arabia (Yemen / Ḥimyar)",
+        "aliases": ["يمن", "اليمن", "اهل اليمن", "يماني", "اليمانية", "حمير", "الحميرية"],
+    },
+    "أزد": {
+        "lon": 42.5,
+        "lat": 18.6,
+        "region": "ʿAsīr Sarāh & Oman",
+        "aliases": ["ازد", "الازد", "ازدي", "الازدي", "ازد شنوءة", "شنوءة"],
+    },
+    "بكر": {
+        "lon": 46.8,
+        "lat": 28.2,
+        "region": "Northeast Arabia (Yamāmah–Baṣrah)",
+        "aliases": ["بكر", "بكر بن وائل", "البكري", "بني بكر", "شيبان"],
+    },
+}
+
+# Simplified schematic coastline polygon of the Arabian Peninsula (lon, lat)
+ARABIA_COASTLINE: List[Tuple[float, float]] = [
+    (34.9, 29.5),  # Gulf of Aqaba
+    (36.2, 26.5),  # Northern Red Sea
+    (38.4, 24.0),  # Yanbu
+    (39.2, 21.5),  # Jeddah
+    (41.2, 18.2),  # Qunfudhah / Asir coast
+    (43.3, 12.7),  # Bab al-Mandab
+    (45.0, 12.8),  # Aden
+    (49.5, 14.8),  # Hadramawt
+    (54.0, 17.0),  # Dhofar
+    (59.8, 22.5),  # Ras al-Hadd (Oman)
+    (56.4, 26.2),  # Strait of Hormuz
+    (54.4, 24.4),  # Abu Dhabi
+    (51.5, 25.3),  # Qatar
+    (50.1, 26.4),  # Qatif / Bahrain
+    (48.0, 29.4),  # Kuwait / Basrah head
+    (44.5, 31.2),  # Euphrates desert fringe
+    (39.0, 31.8),  # Northern Syrian desert fringe
+    (35.8, 30.2),  # Ma'an / Tabuk
+    (34.9, 29.5),  # Close loop
+]
+
+# Classical Arabic dialectological phenomena definitions (normalized patterns)
+LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
+    "imalah": {
+        "arabic": "إمالة",
+        "patterns": [
+            r"امال[ةه]",
+            r"يميل(?:ون|ان)?",
+            r"امال(?:وا|ت)?",
+            r"ممال[ةه]?",
+            r"تقليل",
+            r"بين بين",
+        ],
+    },
+    "hamz_tahqiq_tashil": {
+        "arabic": "تحقيق/تسهيل الهمز",
+        "patterns": [
+            r"الهمز[ةه]?",
+            r"تحقيق الهمز",
+            r"تسهيل الهمز",
+            r"تخفيف الهمز",
+            r"ترك الهمز",
+            r"لا يهمز(?:ون)?",
+            r"يهمز(?:ون)?",
+            r"تليين الهمز",
+            r"ابدال الهمز",
+        ],
+    },
+    "ananah": {
+        "arabic": "عنعنة",
+        "patterns": [
+            r"عنعن[ةه]",
+            r"يعنعن(?:ون)?",
+            r"(?:قلب|ابدال|جعل) الهمز[ةه]? عينا",
+            r"يجعلون الهمز[ةه]? عينا",
+            r"عين(?:ا)? مكان الهمز",
+        ],
+    },
+    "kaskasah": {
+        "arabic": "كسكسة",
+        "patterns": [
+            r"كسكس[ةه]",
+            r"يكسكس(?:ون)?",
+            r"كاف المؤنث سينا",
+            r"الحاق السين",
+            r"ابدال الكاف سينا",
+        ],
+    },
+    "kashkashah": {
+        "arabic": "كشكشة",
+        "patterns": [
+            r"كشكش[ةه]",
+            r"يكشكش(?:ون)?",
+            r"كاف المؤنث شينا",
+            r"الحاق الشين",
+            r"شين(?:ا)? مكان الكاف",
+            r"ابدال الكاف شينا",
+            r"يجعلون مكان الكاف شينا",
+        ],
+    },
+    "tamtamaniyyah": {
+        "arabic": "طمطمانية",
+        "patterns": [
+            r"طمطماني[ةه]",
+            r"لام التعريف ميما",
+            r"ابدال اللام ميما",
+            r"ليس من امبر",
+            r"امصيام",
+        ],
+    },
+    "fakhfakhah": {
+        "arabic": "فخفخة",
+        "patterns": [
+            r"فخفخ[ةه]",
+            r"فحفح[ةه]",
+            r"(?:قلب|ابدال|جعل) الحاء عينا",
+            r"عتى (?:بدل|مكان|في) حتى",
+        ],
+    },
+    "istibdal": {
+        "arabic": "استبدال/إبدال",
+        "patterns": [
+            r"استبدال",
+            r"ابدال",
+            r"يبدل(?:ون)?",
+            r"يقلب(?:ون)?",
+            r"عجعج[ةه]",
+            r"شنشن[ةه]",
+            r"استنطاء",
+            r"وتم",
+        ],
+    },
+    "idgham": {
+        "arabic": "إدغام",
+        "patterns": [
+            r"ادغام",
+            r"يدغم(?:ون)?",
+            r"مدغم",
+            r"فك الادغام",
+            r"اظهار",
+        ],
+    },
+}
+
+ATTRIBUTION_CUE_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("في لغة", r"في لغ[ةه]"),
+    ("لغة", r"\bلغ[ةه]\b"),
+    ("لغات", r"\bلغات\b"),
+    ("أهل", r"\bاهل\b"),
+    ("بني/بنو", r"\bبن[يو]\b"),
+    ("عند", r"\bعند\b"),
+    ("قراءة", r"\bقراء[ةه]\b|\bيقر[اأ](?:ون)?\b"),
+    ("كلام", r"\bكلام\b"),
+    ("لهجة", r"\bلهج[ةه]\b"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Acoustic Phonology Utilities (Bark Scale, Imālah & Madd Metrics)
+# ---------------------------------------------------------------------------
+
+
+def hz_to_bark(freq_hz: float) -> float:
+    """Convert frequency in Hz to Bark critical-band rate (Traunmüller 1990)."""
+    f = max(0.0, float(freq_hz))
+    if f <= 0.0:
+        return 0.0
+    z = (26.81 * f) / (1960.0 + f) - 0.53
+    if z < 2.0:
+        z += 0.15 * (2.0 - z)
+    elif z > 20.1:
+        z += 0.22 * (z - 20.1)
+    return round(float(z), 4)
+
+
+def infer_riwayah_label(filename: str, riwayah_labels: Optional[Dict[str, str]] = None) -> str:
+    """Resolve Arabic riwāyah label from explicit map or filename hints."""
+    p = Path(filename)
+    labels = riwayah_labels or {}
+    for key in (filename, p.name, p.stem):
+        if key in labels and str(labels[key]).strip():
+            return str(labels[key]).strip()
+    stem_low = p.stem.lower()
+    for hint, ar in RIWAYAH_STEM_HINTS.items():
+        if hint in stem_low:
+            return ar
+    return p.stem
+
+
+def classify_imalah_degree(
+    f1_hz: float,
+    f2_hz: float,
+    *,
+    ref_f1_hz: Optional[float] = None,
+    ref_f2_hz: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Classify vowel realization into fatḥ, taqlīl (imālah ṣughrā), or imālah kubrā.
+
+    Uses both relative shift from a fatḥ reference (when provided) and canonical
+    Arabic F1/F2 vowel-space thresholds:
+      - fatḥ (فتح): high F1 (>= 620 Hz), central-low F2 (<= 1500 Hz)
+      - taqlīl / imālah ṣughrā (تقليل): lowered F1 & raised F2
+      - imālah kubrā (إمالة كبرى): strong F1 lowering (< 480 Hz) & F2 fronting (>= 1750 Hz)
+    """
+    f1 = float(f1_hz)
+    f2 = float(f2_hz)
+    f1_bark = hz_to_bark(f1)
+    f2_bark = hz_to_bark(f2)
+
+    if ref_f1_hz is not None and ref_f2_hz is not None and ref_f1_hz > 0 and ref_f2_hz > 0:
+        df1_hz = f1 - float(ref_f1_hz)
+        df2_hz = f2 - float(ref_f2_hz)
+        df1_bark = f1_bark - hz_to_bark(float(ref_f1_hz))
+        df2_bark = f2_bark - hz_to_bark(float(ref_f2_hz))
+        # Positive imalah shift when F1 drops and F2 rises
+        shift_bark = math.hypot(max(0.0, -df1_bark), max(0.0, df2_bark))
+        if (df1_hz <= -220.0 and df2_hz >= 550.0) or shift_bark >= 2.8:
+            cls = "imalah_kubra"
+            ar_label = "إمالة كبرى"
+        elif (df1_hz <= -70.0 and df2_hz >= 140.0) or shift_bark >= 0.9:
+            cls = "taqlil"
+            ar_label = "تقليل (إمالة صغرى)"
+        else:
+            cls = "fath"
+            ar_label = "فتح محض"
+    else:
+        df1_hz = 0.0
+        df2_hz = 0.0
+        df1_bark = 0.0
+        df2_bark = 0.0
+        shift_bark = 0.0
+        if f1 > 0 and f1 < 480.0 and f2 >= 1750.0:
+            cls = "imalah_kubra"
+            ar_label = "إمالة كبرى"
+        elif f1 > 0 and ((f1 < 610.0 and f2 >= 1480.0) or (f2 - f1 >= 950.0 and f1 < 640.0)):
+            cls = "taqlil"
+            ar_label = "تقليل (إمالة صغرى)"
+        else:
+            cls = "fath"
+            ar_label = "فتح محض"
+
+    return {
+        "imalah_class": cls,
+        "imalah_arabic": ar_label,
+        "f1_hz": round(f1, 1),
+        "f2_hz": round(f2, 1),
+        "f1_bark": round(f1_bark, 3),
+        "f2_bark": round(f2_bark, 3),
+        "f2_minus_f1_hz": round(f2 - f1, 1),
+        "f2_minus_f1_bark": round(f2_bark - f1_bark, 3),
+        "delta_f1_hz": round(df1_hz, 1),
+        "delta_f2_hz": round(df2_hz, 1),
+        "delta_f1_bark": round(df1_bark, 3),
+        "delta_f2_bark": round(df2_bark, 3),
+        "bark_shift_distance": round(shift_bark, 3),
+    }
+
+
+def estimate_reference_harakah_ms(
+    segment_durations_ms: Sequence[float],
+    explicit_reference_ms: Optional[float] = None,
+) -> float:
+    """Estimate single-harakah reference duration (ms) for tempo normalization.
+
+    If `explicit_reference_ms` is given, returns it directly. Otherwise computes
+    the median of short vocalic segments (filtering out long madd nuclei) so
+    recitation speed (ḥadr / tadwīr / taḥqīq) is normalized per qāriʾ.
+    """
+    if explicit_reference_ms is not None and float(explicit_reference_ms) > 0:
+        return round(float(explicit_reference_ms), 2)
+
+    valid = sorted(float(d) for d in segment_durations_ms if float(d) >= 25.0)
+    if not valid:
+        return 100.0
+
+    # Short vocalic nuclei are typically <= 190 ms; if all segments are longer,
+    # fall back to lower quartile / minimum cluster.
+    short_segs = [d for d in valid if d <= 190.0]
+    if short_segs:
+        ref = float(np.median(short_segs))
+    else:
+        lower_half = valid[: max(1, len(valid) // 2)]
+        ref = float(np.median(lower_half))
+    return round(max(40.0, min(250.0, ref)), 2)
+
+
+def classify_tempo_style(reference_harakah_ms: float) -> Tuple[str, str]:
+    """Infer classical recitation tempo category from reference harakah duration."""
+    ms = float(reference_harakah_ms)
+    if ms < 95.0:
+        return ("hadr", "حدر")
+    if ms <= 145.0:
+        return ("tadwir", "تدوير")
+    return ("tahqiq", "تحقيق")
+
+
+def classify_madd_harakat(duration_ms: float, reference_harakah_ms: float) -> Dict[str, Any]:
+    """Normalize segment duration into harakat units and snap to canonical 1/2/4/5/6 targets."""
+    ref = max(20.0, float(reference_harakah_ms))
+    ratio = float(duration_ms) / ref
+    nearest = min(CANONICAL_MADD_HARAKAT, key=lambda c: abs(ratio - float(c)))
+    code, ar_label = MADD_CLASS_LABELS[nearest]
+    return {
+        "duration_ms": round(float(duration_ms), 1),
+        "reference_harakah_ms": round(ref, 2),
+        "harakat_ratio": round(ratio, 2),
+        "canonical_harakat": int(nearest),
+        "madd_class": code,
+        "madd_arabic": ar_label,
+        "deviation_harakat": round(ratio - float(nearest), 2),
+    }
+
+
+def compute_imalah_shifts(file_summaries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compare F1/F2 centroids across riwāyāt against the fatḥ reference (Hafs or highest F1)."""
+    if not file_summaries:
+        return {"reference_riwayah": "", "reference_f1_hz": 0.0, "reference_f2_hz": 0.0, "comparisons": []}
+
+    # Prefer Hafs as fatḥ baseline if present; otherwise pick the riwāyah with highest F1 (most open /a/)
+    ref_item = None
+    for item in file_summaries:
+        lbl = str(item.get("riwayah") or "")
+        if "حفص" in lbl or "hafs" in str(item.get("file") or "").lower():
+            ref_item = item
+            break
+    if ref_item is None:
+        ref_item = max(file_summaries, key=lambda x: float(x.get("f1_mean_hz") or 0.0))
+
+    ref_f1 = float(ref_item.get("f1_mean_hz") or 0.0)
+    ref_f2 = float(ref_item.get("f2_mean_hz") or 0.0)
+
+    comparisons: List[Dict[str, Any]] = []
+    for item in file_summaries:
+        res = classify_imalah_degree(
+            float(item.get("f1_mean_hz") or 0.0),
+            float(item.get("f2_mean_hz") or 0.0),
+            ref_f1_hz=ref_f1 if len(file_summaries) > 1 else None,
+            ref_f2_hz=ref_f2 if len(file_summaries) > 1 else None,
+        )
+        # Update file summary with comparative imālah classification
+        item["imalah_class"] = res["imalah_class"]
+        item["imalah_arabic"] = res["imalah_arabic"]
+        item["delta_f1_hz"] = res["delta_f1_hz"]
+        item["delta_f2_hz"] = res["delta_f2_hz"]
+        item["delta_f1_bark"] = res["delta_f1_bark"]
+        item["delta_f2_bark"] = res["delta_f2_bark"]
+        item["bark_shift_distance"] = res["bark_shift_distance"]
+        comparisons.append(
+            {
+                "file": item["file"],
+                "riwayah": item["riwayah"],
+                **res,
+            }
+        )
+
+    return {
+        "reference_riwayah": ref_item["riwayah"],
+        "reference_file": ref_item["file"],
+        "reference_f1_hz": round(ref_f1, 1),
+        "reference_f2_hz": round(ref_f2, 1),
+        "comparisons": comparisons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy LPC & Energy Fallback + Parselmouth/Praat Primary Extractor
+# ---------------------------------------------------------------------------
+
+
+def _read_wav_mono_float(wav_path: Path) -> Tuple[np.ndarray, int]:
+    """Read PCM WAV file into mono float64 array in [-1, 1] using stdlib wave."""
+    with wave.open(str(wav_path), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if sampwidth == 2:
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype=np.int32).astype(np.float64) / 2147483648.0
+    elif sampwidth == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+    if n_channels > 1:
+        data = data.reshape(-1, n_channels).mean(axis=1)
+    return data, int(sr)
+
+
+def _levinson_durbin(r: np.ndarray, order: int) -> np.ndarray:
+    """Solve Yule-Walker equations via Levinson-Durbin recursion for LPC coefficients."""
+    a = np.zeros(order + 1, dtype=np.float64)
+    a[0] = 1.0
+    if r[0] <= 1e-12:
+        return a
+    e = float(r[0])
+    for i in range(1, order + 1):
+        acc = float(r[i])
+        for j in range(1, i):
+            acc += a[j] * float(r[i - j])
+        k = -acc / max(e, 1e-12)
+        k = max(-0.999, min(0.999, k))
+        a_new = a.copy()
+        a_new[i] = k
+        for j in range(1, i):
+            a_new[j] = a[j] + k * a[i - j]
+        a = a_new
+        e *= max(1e-6, 1.0 - k * k)
+    return a
+
+
+def _estimate_formants_lpc_frame(
+    frame: np.ndarray,
+    sr: int,
+    max_formant_hz: float = 5500.0,
+) -> Tuple[float, float, float]:
+    """Estimate (F1, F2, F3) in Hz for a voiced frame using LPC roots + FFT fallback."""
+    if len(frame) < 64:
+        return (0.0, 0.0, 0.0)
+    # Pre-emphasis + Hamming window
+    sig = frame - float(np.mean(frame))
+    pre = np.append(sig[0], sig[1:] - 0.97 * sig[:-1])
+    win = pre * np.hamming(len(pre))
+    if float(np.sum(win * win)) < 1e-10:
+        return (0.0, 0.0, 0.0)
+
+    # LPC order tuned to sample rate (standard 2 + sr/1200 -> 12-14 at 16 kHz)
+    order = max(8, min(14, int(round(2 + sr / 1500.0))))
+    acf_full = np.correlate(win, win, mode="full")
+    acf = acf_full[len(win) - 1 : len(win) + order]
+    a = _levinson_durbin(acf, order)
+    try:
+        roots = np.roots(a)
+    except Exception:
+        roots = np.array([])
+
+    candidates: List[Tuple[float, float]] = []
+    nyq = min(float(max_formant_hz), sr * 0.48)
+    for rt in roots:
+        if np.imag(rt) <= 1e-6:
+            continue
+        mag = float(np.abs(rt))
+        if mag <= 0.65 or mag >= 1.0:
+            continue
+        freq = float(np.arctan2(np.imag(rt), np.real(rt)) * (sr / (2.0 * math.pi)))
+        bw = float(-0.5 * (sr / (2.0 * math.pi)) * math.log(max(mag, 1e-6)))
+        if 180.0 <= freq <= nyq and bw <= 450.0:
+            candidates.append((freq, bw))
+
+    candidates.sort(key=lambda x: x[0])
+    freqs = [c[0] for c in candidates]
+
+    # Merge overly close spurious poles (< 150 Hz apart) by keeping sharper bandwidth
+    merged_pairs: List[Tuple[float, float]] = []
+    for f, bw in candidates:
+        if not merged_pairs or (f - merged_pairs[-1][0]) >= 150.0:
+            merged_pairs.append((f, bw))
+        elif bw < merged_pairs[-1][1]:
+            merged_pairs[-1] = (f, bw)
+
+    # If > 3 poles found, prefer the 3 sharpest (lowest bandwidth) then sort by frequency
+    if len(merged_pairs) > 3:
+        sharpest = sorted(merged_pairs, key=lambda x: x[1])[:3]
+        sharpest.sort(key=lambda x: x[0])
+        merged = [p[0] for p in sharpest]
+    else:
+        merged = [p[0] for p in merged_pairs]
+
+    if len(merged) >= 2:
+        f1 = merged[0]
+        f2 = merged[1]
+        f3 = merged[2] if len(merged) >= 3 else 0.0
+        return (f1, f2, f3)
+
+    # Fallback: FFT spectral peaks in canonical Arabic F1/F2/F3 bands
+    nfft = 2048
+    spec = np.abs(np.fft.rfft(win, n=nfft))
+    freqs_fft = np.fft.rfftfreq(nfft, d=1.0 / sr)
+
+    def _band_peak(lo: float, hi: float) -> float:
+        mask = (freqs_fft >= lo) & (freqs_fft <= min(hi, nyq))
+        if not np.any(mask):
+            return 0.0
+        sub_spec = spec[mask]
+        sub_freqs = freqs_fft[mask]
+        return float(sub_freqs[int(np.argmax(sub_spec))])
+
+    f1 = freqs[0] if freqs else _band_peak(200.0, 950.0)
+    f2 = _band_peak(max(f1 + 150.0, 950.0), 2800.0)
+    f3 = _band_peak(max(f2 + 200.0, 2200.0), min(4000.0, nyq))
+    return (f1, f2, f3)
+
+
+def _estimate_f0_autocorr(frame: np.ndarray, sr: int, f0_min: float, f0_max: float) -> float:
+    """Simple autocorrelation pitch estimator in Hz."""
+    sig = frame - float(np.mean(frame))
+    energy = float(np.dot(sig, sig))
+    if energy < 1e-9:
+        return 0.0
+    min_lag = max(1, int(sr / max(f0_max, 50.0)))
+    max_lag = min(len(sig) - 1, int(sr / max(f0_min, 30.0)))
+    if max_lag <= min_lag:
+        return 0.0
+    acf = np.correlate(sig, sig, mode="full")[len(sig) - 1 :]
+    seg = acf[min_lag : max_lag + 1]
+    if len(seg) == 0:
+        return 0.0
+    best_idx = int(np.argmax(seg))
+    if seg[best_idx] / max(acf[0], 1e-12) < 0.25:
+        return 0.0
+    return float(sr) / float(min_lag + best_idx)
+
+
+def _segment_voiced_rms(y: np.ndarray, sr: int, frame_ms: float = 15.0, hop_ms: float = 5.0) -> List[Tuple[float, float]]:
+    """Detect active voiced/vocalic intervals via RMS energy thresholding."""
+    frame_len = max(16, int(sr * frame_ms / 1000.0))
+    hop_len = max(8, int(sr * hop_ms / 1000.0))
+    if len(y) < frame_len:
+        return [(0.0, len(y) / float(sr))] if len(y) > 0 else []
+
+    n_frames = 1 + (len(y) - frame_len) // hop_len
+    rms = np.zeros(n_frames, dtype=np.float64)
+    for i in range(n_frames):
+        s = i * hop_len
+        seg = y[s : s + frame_len]
+        rms[i] = math.sqrt(float(np.mean(seg * seg)) + 1e-12)
+
+    peak = float(np.max(rms))
+    if peak < 1e-5:
+        return []
+    thresh = peak * 0.12
+    active = rms >= thresh
+
+    intervals: List[Tuple[float, float]] = []
+    in_seg = False
+    seg_start = 0
+    half_frame = frame_len * 0.5
+    for i, flag in enumerate(active):
+        if flag and not in_seg:
+            seg_start = i
+            in_seg = True
+        elif not flag and in_seg:
+            t0 = max(0.0, (seg_start * hop_len + half_frame) / float(sr))
+            t1 = min(len(y) / float(sr), ((i - 1) * hop_len + half_frame) / float(sr))
+            if (t1 - t0) >= 0.025:
+                intervals.append((t0, t1))
+            in_seg = False
+    if in_seg:
+        t0 = max(0.0, (seg_start * hop_len + half_frame) / float(sr))
+        t1 = min(len(y) / float(sr), ((n_frames - 1) * hop_len + half_frame) / float(sr))
+        if (t1 - t0) >= 0.025:
+            intervals.append((t0, t1))
+
+    # Merge tiny gaps (< 18 ms)
+    merged: List[Tuple[float, float]] = []
+    for t0, t1 in intervals:
+        if merged and (t0 - merged[-1][1]) < 0.018:
+            merged[-1] = (merged[-1][0], t1)
+        else:
+            merged.append((t0, t1))
+    return merged
+
+
+def _detect_idgham_tashil_heuristics(
+    segments: List[Dict[str, Any]],
+    duration_sec: float,
+    target_phenomena: Sequence[str],
+) -> Dict[str, Any]:
+    """Compute acoustic heuristics for idghām (nasal/prolonged transitions) and tashīl (glottal-gap absence)."""
+    info: Dict[str, Any] = {}
+    if "idgham" in target_phenomena:
+        # Nasal/geminate idghām typically exhibits lower F1 (< 450 Hz) with sustained transition (>= 120 ms)
+        idgham_cands = [
+            s["segment_id"]
+            for s in segments
+            if s.get("duration_ms", 0.0) >= 120.0 and 0.0 < s.get("f1_hz", 999.0) <= 450.0
+        ]
+        info["idgham_candidate_count"] = len(idgham_cands)
+        info["idgham_segments"] = idgham_cands[:20]
+
+    if "tashil" in target_phenomena:
+        # Tashīl al-hamz avoids a full glottal closure silent gap (< 35 ms inter-nucleus gap with smooth F1/F2 glide)
+        tashil_transitions = 0
+        for i in range(1, len(segments)):
+            gap_ms = (float(segments[i]["start_sec"]) - float(segments[i - 1]["end_sec"])) * 1000.0
+            if 0.0 <= gap_ms <= 35.0:
+                tashil_transitions += 1
+        info["tashil_smooth_glide_count"] = tashil_transitions
+        info["duration_sec"] = round(duration_sec, 3)
+
+    return info
+
+
+def analyze_wav_acoustics(
+    wav_path: Path,
+    *,
+    orig_name: Optional[str] = None,
+    riwayah: Optional[str] = None,
+    f0_min: float = 75.0,
+    f0_max: float = 500.0,
+    max_formant_hz: float = 5500.0,
+    reference_harakah_ms: Optional[float] = None,
+    target_phenomena: Sequence[str] = DEFAULT_PHENOMENA,
+    asr_pipe: Any = None,
+) -> Dict[str, Any]:
+    """Analyze a single WAV audio file for F0, F1/F2/F3 formants, imālah, and madd ratios.
+
+    Uses Parselmouth (Praat) + Librosa when available; otherwise falls back to
+    the deterministic NumPy LPC + RMS acoustic engine (CI-safe).
+    """
+    display_name = orig_name or wav_path.name
+    riw_label = riwayah or infer_riwayah_label(display_name)
+    has_parselmouth = importlib.util.find_spec("parselmouth") is not None
+    has_librosa = importlib.util.find_spec("librosa") is not None
+
+    segments_raw: List[Tuple[float, float, str]] = []
+    f0_vals: List[float] = []
+    seg_records: List[Dict[str, Any]] = []
+    backend = "numpy_lpc"
+    transcript = ""
+
+    if has_parselmouth:
+        import parselmouth  # type: ignore
+
+        backend = "parselmouth"
+        snd = parselmouth.Sound(str(wav_path))
+        dur = float(snd.get_total_duration())
+        pitch = snd.to_pitch(pitch_floor=float(f0_min), pitch_ceiling=float(f0_max))
+        formant = snd.to_formant_burg(max_number_of_formants=5, maximum_formant=float(max_formant_hz))
+        intensity = snd.to_intensity()
+
+        pf = pitch.selected_array["frequency"]
+        f0_vals = [float(v) for v in pf if v > 0]
+
+        if asr_pipe is not None:
+            try:
+                asr_out = asr_pipe(str(wav_path), return_timestamps="word")
+                transcript = str(asr_out.get("text") or "").strip()
+                for idx_c, ch in enumerate(asr_out.get("chunks") or []):
+                    ts = ch.get("timestamp")
+                    if ts and ts[0] is not None and ts[1] is not None and float(ts[1]) > float(ts[0]):
+                        lbl = str(ch.get("text") or f"seg_{idx_c + 1}").strip()
+                        segments_raw.append((float(ts[0]), float(ts[1]), lbl))
+            except Exception:
+                segments_raw = []
+
+        if not segments_raw:
+            if has_librosa:
+                import librosa  # type: ignore
+
+                y, sr = librosa.load(str(wav_path), sr=16000, mono=True)
+                voiced_ints = librosa.effects.split(y, top_db=28)
+                for idx_s, (s_i, e_i) in enumerate(voiced_ints):
+                    t0, t1 = float(s_i) / sr, float(e_i) / sr
+                    if (t1 - t0) >= 0.025:
+                        segments_raw.append((t0, t1, f"seg_{idx_s + 1}"))
+            else:
+                # Praat intensity-based segmentation
+                ts_grid = np.linspace(0.01, max(0.02, dur - 0.01), num=max(20, int(dur * 100)))
+                vals = np.array([float(intensity.get_value(float(t)) or 0.0) for t in ts_grid])
+                thresh = float(np.max(vals)) - 22.0 if len(vals) else 0.0
+                in_seg = False
+                t_start = 0.0
+                for t_val, iv in zip(ts_grid, vals):
+                    if iv >= thresh and not in_seg:
+                        t_start = float(t_val)
+                        in_seg = True
+                    elif iv < thresh and in_seg:
+                        if (float(t_val) - t_start) >= 0.025:
+                            segments_raw.append((t_start, float(t_val), f"seg_{len(segments_raw) + 1}"))
+                        in_seg = False
+                if in_seg and (dur - t_start) >= 0.025:
+                    segments_raw.append((t_start, dur, f"seg_{len(segments_raw) + 1}"))
+
+        if not segments_raw and dur > 0.02:
+            segments_raw = [(0.0, dur, "seg_1")]
+
+        for idx_s, (t0, t1, lbl) in enumerate(segments_raw, start=1):
+            # Sample interior 60% of segment for stable vowel steady-state formants
+            margin = (t1 - t0) * 0.2
+            probe_times = np.linspace(t0 + margin, max(t0 + margin + 0.005, t1 - margin), num=7)
+            s_f1, s_f2, s_f3, s_f0 = [], [], [], []
+            for pt in probe_times:
+                v1 = formant.get_value_at_time(1, float(pt))
+                v2 = formant.get_value_at_time(2, float(pt))
+                v3 = formant.get_value_at_time(3, float(pt))
+                vp = pitch.get_value_at_time(float(pt))
+                if not np.isnan(v1) and not np.isnan(v2):
+                    s_f1.append(float(v1))
+                    s_f2.append(float(v2))
+                    if not np.isnan(v3):
+                        s_f3.append(float(v3))
+                if not np.isnan(vp) and vp > 0:
+                    s_f0.append(float(vp))
+            seg_records.append(
+                {
+                    "segment_id": f"{Path(display_name).stem}_s{idx_s:03d}",
+                    "label": lbl,
+                    "start_sec": round(t0, 4),
+                    "end_sec": round(t1, 4),
+                    "duration_ms": round((t1 - t0) * 1000.0, 1),
+                    "f0_hz": round(float(np.median(s_f0)), 1) if s_f0 else 0.0,
+                    "f1_hz": round(float(np.median(s_f1)), 1) if s_f1 else 0.0,
+                    "f2_hz": round(float(np.median(s_f2)), 1) if s_f2 else 0.0,
+                    "f3_hz": round(float(np.median(s_f3)), 1) if s_f3 else 0.0,
+                }
+            )
+    else:
+        y, sr = _read_wav_mono_float(wav_path)
+        dur = len(y) / float(sr) if sr > 0 else 0.0
+        voiced_ints = _segment_voiced_rms(y, sr)
+        if not voiced_ints and dur > 0.02:
+            voiced_ints = [(0.0, dur)]
+        segments_raw = [(t0, t1, f"seg_{i + 1}") for i, (t0, t1) in enumerate(voiced_ints)]
+
+        for idx_s, (t0, t1, lbl) in enumerate(segments_raw, start=1):
+            s_idx = max(0, int(t0 * sr))
+            e_idx = min(len(y), int(t1 * sr))
+            chunk = y[s_idx:e_idx]
+            if len(chunk) < 64:
+                continue
+            # Analyze 3-5 interior windows across steady-state portion
+            margin = int(len(chunk) * 0.15)
+            core = chunk[margin : len(chunk) - margin] if len(chunk) > 2 * margin + 128 else chunk
+            win_len = min(len(core), max(256, int(sr * 0.032)))
+            starts = np.linspace(0, max(0, len(core) - win_len), num=5, dtype=int)
+            s_f1, s_f2, s_f3, s_f0 = [], [], [], []
+            for st in starts:
+                fr = core[st : st + win_len]
+                f1, f2, f3 = _estimate_formants_lpc_frame(fr, sr, max_formant_hz=max_formant_hz)
+                if f1 > 0 and f2 > 0:
+                    s_f1.append(f1)
+                    s_f2.append(f2)
+                    if f3 > 0:
+                        s_f3.append(f3)
+                f0_est = _estimate_f0_autocorr(fr, sr, f0_min, f0_max)
+                if f0_est > 0:
+                    s_f0.append(f0_est)
+                    f0_vals.append(f0_est)
+            seg_records.append(
+                {
+                    "segment_id": f"{Path(display_name).stem}_s{idx_s:03d}",
+                    "label": lbl,
+                    "start_sec": round(t0, 4),
+                    "end_sec": round(t1, 4),
+                    "duration_ms": round((t1 - t0) * 1000.0, 1),
+                    "f0_hz": round(float(np.median(s_f0)), 1) if s_f0 else 0.0,
+                    "f1_hz": round(float(np.median(s_f1)), 1) if s_f1 else 0.0,
+                    "f2_hz": round(float(np.median(s_f2)), 1) if s_f2 else 0.0,
+                    "f3_hz": round(float(np.median(s_f3)), 1) if s_f3 else 0.0,
+                }
+            )
+
+    # Tempo normalization (reference_harakah_ms) & Madd + Imālah per segment
+    seg_durs = [s["duration_ms"] for s in seg_records]
+    ref_harakah = estimate_reference_harakah_ms(seg_durs, explicit_reference_ms=reference_harakah_ms)
+    tempo_code, tempo_ar = classify_tempo_style(ref_harakah)
+
+    enriched_segments: List[Dict[str, Any]] = []
+    for seg in seg_records:
+        madd_info = classify_madd_harakat(seg["duration_ms"], ref_harakah)
+        imalah_info = classify_imalah_degree(seg["f1_hz"], seg["f2_hz"])
+        enriched = {
+            "file": display_name,
+            "riwayah": riw_label,
+            **seg,
+            "f1_bark": imalah_info["f1_bark"],
+            "f2_bark": imalah_info["f2_bark"],
+            "imalah_class": imalah_info["imalah_class"],
+            "imalah_arabic": imalah_info["imalah_arabic"],
+            "reference_harakah_ms": madd_info["reference_harakah_ms"],
+            "harakat_ratio": madd_info["harakat_ratio"],
+            "canonical_harakat": madd_info["canonical_harakat"],
+            "madd_class": madd_info["madd_class"],
+            "madd_arabic": madd_info["madd_arabic"],
+            "deviation_harakat": madd_info["deviation_harakat"],
+        }
+        enriched_segments.append(enriched)
+
+    valid_f1 = [s["f1_hz"] for s in enriched_segments if s["f1_hz"] > 0]
+    valid_f2 = [s["f2_hz"] for s in enriched_segments if s["f2_hz"] > 0]
+    valid_f3 = [s["f3_hz"] for s in enriched_segments if s["f3_hz"] > 0]
+
+    f1_mean = float(np.median(valid_f1)) if valid_f1 else 0.0
+    f2_mean = float(np.median(valid_f2)) if valid_f2 else 0.0
+    f3_mean = float(np.median(valid_f3)) if valid_f3 else 0.0
+    f0_mean = float(np.mean(f0_vals)) if f0_vals else 0.0
+
+    madd_dist = Counter(s["canonical_harakat"] for s in enriched_segments)
+    max_ratio = max((s["harakat_ratio"] for s in enriched_segments), default=0.0)
+    extra_phenomena = _detect_idgham_tashil_heuristics(enriched_segments, dur, target_phenomena)
+    file_imalah = classify_imalah_degree(f1_mean, f2_mean)
+
+    file_summary = {
+        "file": display_name,
+        "riwayah": riw_label,
+        "backend": backend,
+        "duration_sec": round(dur, 3),
+        "segment_count": len(enriched_segments),
+        "f0_mean_hz": round(f0_mean, 1),
+        "f1_mean_hz": round(f1_mean, 1),
+        "f2_mean_hz": round(f2_mean, 1),
+        "f3_mean_hz": round(f3_mean, 1),
+        "f1_bark": hz_to_bark(f1_mean),
+        "f2_bark": hz_to_bark(f2_mean),
+        "imalah_class": file_imalah["imalah_class"],
+        "imalah_arabic": file_imalah["imalah_arabic"],
+        "reference_harakah_ms": ref_harakah,
+        "tempo_style": tempo_code,
+        "tempo_arabic": tempo_ar,
+        "max_harakat_ratio": round(max_ratio, 2),
+        "madd_counts": {str(k): int(madd_dist.get(k, 0)) for k in CANONICAL_MADD_HARAKAT},
+        "transcript_preview": transcript[:160],
+        **extra_phenomena,
+    }
+
+    # Build TextGrid tiers
+    tg_text = format_textgrid(
+        duration_sec=dur,
+        interval_tiers={
+            "segments": [(s["start_sec"], s["end_sec"], s["label"]) for s in enriched_segments],
+            "imalah_class": [(s["start_sec"], s["end_sec"], s["imalah_class"]) for s in enriched_segments],
+            "madd_harakat": [
+                (s["start_sec"], s["end_sec"], f"{s['harakat_ratio']:.1f}h ({s['canonical_harakat']})")
+                for s in enriched_segments
+            ],
+        },
+    )
+
+    return {
+        "file_summary": file_summary,
+        "segments": enriched_segments,
+        "textgrid": tg_text,
+    }
+
+
+def _analyze_audio_batch(
+    wav_items: List[Dict[str, str]],
+    output_dir: Path,
+    *,
+    riwayah_labels: Optional[Dict[str, str]] = None,
+    f0_min: float = 75.0,
+    f0_max: float = 500.0,
+    max_formant_hz: float = 5500.0,
+    reference_harakah_ms: Optional[float] = None,
+    target_phenomena: Sequence[str] = DEFAULT_PHENOMENA,
+    use_asr: bool = False,
+) -> Dict[str, Any]:
+    """Run acoustic analysis across a batch of WAV files, write TextGrids & Parquet."""
+    asr_pipe = None
+    if use_asr and importlib.util.find_spec("transformers") is not None:
+        try:
+            import torch  # type: ignore
+            from transformers import pipeline  # type: ignore
+
+            device = 0 if torch.cuda.is_available() else -1
+            asr_pipe = pipeline(
+                "automatic-speech-recognition",
+                model="jonatasgrosman/wav2vec2-large-xlsr-53-arabic",
+                device=device,
+                chunk_length_s=30,
+            )
+        except Exception:
+            asr_pipe = None
+
+    file_summaries: List[Dict[str, Any]] = []
+    all_segments: List[Dict[str, Any]] = []
+    textgrid_files: List[str] = []
+
+    for item in wav_items:
+        orig_name = item["orig_name"]
+        wav_path = Path(item["wav_path"])
+        riw = infer_riwayah_label(orig_name, riwayah_labels)
+        res = analyze_wav_acoustics(
+            wav_path,
+            orig_name=orig_name,
+            riwayah=riw,
+            f0_min=f0_min,
+            f0_max=f0_max,
+            max_formant_hz=max_formant_hz,
+            reference_harakah_ms=reference_harakah_ms,
+            target_phenomena=target_phenomena,
+            asr_pipe=asr_pipe,
+        )
+        file_summaries.append(res["file_summary"])
+        all_segments.extend(res["segments"])
+        tg_name = f"{Path(orig_name).stem}.TextGrid"
+        (output_dir / tg_name).write_text(res["textgrid"], encoding="utf-8")
+        textgrid_files.append(tg_name)
+
+    imalah_comparison = compute_imalah_shifts(file_summaries)
+
+    # Write qiraat_acoustics.parquet
+    fallback_seg = {
+        "file": "",
+        "riwayah": "",
+        "segment_id": "",
+        "label": "",
+        "start_sec": 0.0,
+        "end_sec": 0.0,
+        "duration_ms": 0.0,
+        "f0_hz": 0.0,
+        "f1_hz": 0.0,
+        "f2_hz": 0.0,
+        "f3_hz": 0.0,
+        "f1_bark": 0.0,
+        "f2_bark": 0.0,
+        "imalah_class": "fath",
+        "imalah_arabic": "فتح محض",
+        "reference_harakah_ms": 100.0,
+        "harakat_ratio": 0.0,
+        "canonical_harakat": 1,
+        "madd_class": "harakah",
+        "madd_arabic": "حركة (قصير)",
+        "deviation_harakat": 0.0,
+    }
+    _write_parquet(all_segments, fallback_seg, output_dir / "qiraat_acoustics.parquet")
+
+    return {
+        "files_analyzed": len(file_summaries),
+        "total_segments": len(all_segments),
+        "textgrid_files": textgrid_files,
+        "file_summaries": file_summaries,
+        "imalah_comparison": imalah_comparison,
+        "segments_preview": all_segments[:50],
+    }
+
+
+def _run_audio_worker(cfg_path: str) -> None:  # pragma: no cover - invoked inside Colab uv venv
+    """Subprocess entrypoint for running audio analysis inside the Colab uv venv."""
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    res = _analyze_audio_batch(
+        wav_items=cfg["wav_items"],
+        output_dir=Path(cfg["output_dir"]),
+        riwayah_labels=cfg.get("riwayah_labels"),
+        f0_min=float(cfg.get("f0_min", 75.0)),
+        f0_max=float(cfg.get("f0_max", 500.0)),
+        max_formant_hz=float(cfg.get("max_formant_hz", 5500.0)),
+        reference_harakah_ms=cfg.get("reference_harakah_ms"),
+        target_phenomena=cfg.get("target_phenomena") or DEFAULT_PHENOMENA,
+        use_asr=bool(cfg.get("use_asr", True)),
+    )
+    Path(cfg["result_json"]).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Path B: Classical Lahajāt Dialect Attribution Extractor & Matrix Builder
+# ---------------------------------------------------------------------------
+
+
+def _norm_ar_match(text: str) -> str:
+    """Normalize Arabic text for robust dialect/phenomenon regex matching."""
+    return normalize_arabic_orthography(
+        text,
+        strip_diacritics=True,
+        strip_tatwil=True,
+        normalize_alif=True,
+        normalize_ta_marbuta=True,
+        normalize_alif_maqsura=True,
+        normalize_hamza=False,
+        strip_punctuation=False,
+        collapse_whitespace=True,
+    )
+
+
+def _compile_tribe_matchers(tribes_filter: Sequence[str]) -> List[Tuple[str, re.Pattern[str]]]:
+    """Compile normalized regex matchers for each classical tribe (plus aliases)."""
+    matchers: List[Tuple[str, re.Pattern[str]]] = []
+    seen = set()
+    for raw_tribe in tribes_filter:
+        tribe = str(raw_tribe).strip()
+        if not tribe or tribe in seen:
+            continue
+        seen.add(tribe)
+        geo = CLASSICAL_TRIBE_GEO.get(tribe)
+        aliases = list(geo["aliases"]) if geo else [tribe]
+        if tribe not in aliases:
+            aliases.insert(0, tribe)
+        norm_forms = sorted({_norm_ar_match(a) for a in aliases if a.strip()}, key=len, reverse=True)
+        # Allow Arabic prefix clitics (و/ف/ب/ل/ال) before tribe name
+        pat = r"(?:^|[\s،؛:()«»\"'ـ])(?:[وفبل]?(?:ال)?)?(?:" + "|".join(re.escape(f) for f in norm_forms) + r")(?:[\s،؛.:()«»\"'؟!]|$)"
+        matchers.append((tribe, re.compile(pat)))
+    return matchers
+
+
+def _compile_phenomena_matchers() -> List[Tuple[str, str, re.Pattern[str]]]:
+    compiled: List[Tuple[str, str, re.Pattern[str]]] = []
+    for key, spec in LAHAJAT_PHENOMENA_SPECS.items():
+        combined = "|".join(f"(?:{p})" for p in spec["patterns"])
+        compiled.append((key, str(spec["arabic"]), re.compile(combined)))
+    return compiled
+
+
+def _split_arabic_sentences(text: str) -> List[str]:
+    """Split classical Arabic passage into clause/sentence windows preserving verbatim text."""
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.؟!؛\n])\s+|(?<=،)\s+(?=(?:وفي|والمعنى|وقال|وحكى|وأما|وهي))", text)
+    out = [p.strip() for p in parts if p and len(p.strip()) >= 12]
+    return out if out else [text.strip()]
+
+
+def extract_lahajat_from_passages(
+    passages: Sequence[Dict[str, Any]],
+    *,
+    tribes_filter: Optional[Sequence[str]] = None,
+    max_passages: int = DEFAULT_MAX_PASSAGES,
+) -> Dict[str, Any]:
+    """Scan classical Arabic passages for tribal dialect attributions and phonological phenomena."""
+    tribes = list(tribes_filter) if tribes_filter else list(DEFAULT_TRIBES)
+    tribe_matchers = _compile_tribe_matchers(tribes)
+    phenom_matchers = _compile_phenomena_matchers()
+    cue_matchers = [(lbl, re.compile(pat)) for lbl, pat in ATTRIBUTION_CUE_PATTERNS]
+
+    extractions: List[Dict[str, Any]] = []
+    tribe_totals: Counter[str] = Counter()
+    phenom_totals: Counter[str] = Counter()
+    matrix_counts: Dict[str, Counter[str]] = {t: Counter() for t in tribes}
+
+    scanned = 0
+    for rec in passages[:max_passages]:
+        raw_text = str(rec.get("text") or "")
+        cleaned = sanitize_turats_text(raw_text)
+        if not cleaned:
+            continue
+        scanned += 1
+        book_title = str(rec.get("book_title") or rec.get("book_id") or "كتاب غير معنون")
+        citation = str(rec.get("citation") or "").strip()
+        if not citation:
+            vol = rec.get("volume")
+            pg = rec.get("page") or rec.get("page_num") or rec.get("page_id")
+            if vol is not None and pg is not None:
+                citation = f"[{book_title}، ج {vol} / ص {pg}]"
+            elif pg is not None:
+                citation = f"[{book_title}، ص {pg}]"
+            else:
+                citation = f"[{book_title}]"
+        passage_id = str(rec.get("page_id") or f"p_{scanned}")
+
+        for sent in _split_arabic_sentences(cleaned):
+            norm_sent = _norm_ar_match(sent)
+            matched_tribes = [t for t, rx in tribe_matchers if rx.search(norm_sent)]
+            if not matched_tribes:
+                continue
+
+            matched_cues = [lbl for lbl, rx in cue_matchers if rx.search(norm_sent)]
+            matched_phenoms = [key for key, _ar, rx in phenom_matchers if rx.search(norm_sent)]
+
+            # Require either a dialect attribution cue OR an explicit phonological phenomenon
+            if not matched_cues and not matched_phenoms:
+                continue
+
+            if not matched_phenoms:
+                matched_phenoms = ["general_lughah"]
+
+            excerpt = sent if len(sent) <= 420 else sent[:417].rstrip() + "..."
+            extractions.append(
+                {
+                    "passage_id": passage_id,
+                    "book_title": book_title,
+                    "citation": citation,
+                    "tribes": matched_tribes,
+                    "phenomena": matched_phenoms,
+                    "phenomena_arabic": [
+                        LAHAJAT_PHENOMENA_SPECS[p]["arabic"] if p in LAHAJAT_PHENOMENA_SPECS else "لغة عامة"
+                        for p in matched_phenoms
+                    ],
+                    "attribution_cues": matched_cues,
+                    "excerpt": excerpt,
+                }
+            )
+            for t in matched_tribes:
+                tribe_totals[t] += 1
+                for p in matched_phenoms:
+                    phenom_totals[p] += 1
+                    matrix_counts[t][p] += 1
+
+    # Build tribe x phenomenon matrix rows
+    phenom_keys = list(LAHAJAT_PHENOMENA_SPECS.keys())
+    matrix_rows: List[Dict[str, Any]] = []
+    for t in tribes:
+        geo = CLASSICAL_TRIBE_GEO.get(t, {"lon": 43.0, "lat": 23.0, "region": "Arabian Peninsula"})
+        counts = matrix_counts.get(t, Counter())
+        dom_p = ""
+        if counts:
+            non_gen = [(k, v) for k, v in counts.items() if k != "general_lughah"]
+            if non_gen:
+                dom_p = max(non_gen, key=lambda kv: kv[1])[0]
+            else:
+                dom_p = max(counts.items(), key=lambda kv: kv[1])[0]
+        row: Dict[str, Any] = {
+            "tribe": t,
+            "region": str(geo["region"]),
+            "lon": float(geo["lon"]),
+            "lat": float(geo["lat"]),
+            "total_mentions": int(tribe_totals.get(t, 0)),
+            "dominant_phenomenon": dom_p,
+        }
+        for pk in phenom_keys:
+            row[pk] = int(counts.get(pk, 0))
+        matrix_rows.append(row)
+
+    return {
+        "passages_scanned": scanned,
+        "extractions_count": len(extractions),
+        "tribes_detected": sum(1 for t in tribes if tribe_totals.get(t, 0) > 0),
+        "tribe_totals": dict(tribe_totals),
+        "phenomena_totals": dict(phenom_totals),
+        "extractions": extractions,
+        "matrix_rows": matrix_rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Parquet Writer & RTL-Safe Visualizations (<= 256 KB)
+# ---------------------------------------------------------------------------
+
+
+def _write_parquet(rows: List[Dict[str, Any]], fallback_row: Dict[str, Any], path: Path) -> bool:
+    data = rows if rows else [fallback_row]
+    try:
+        import polars as pl  # type: ignore
+
+        pl.DataFrame(data).write_parquet(str(path))
+        return True
+    except Exception:
+        pass
+    try:
+        import pyarrow as pa  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
+
+        pq.write_table(pa.Table.from_pylist(data), str(path))
+        return True
+    except Exception:
+        path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in data) + "\n",
+            encoding="utf-8",
+        )
+        return False
+
+
+def _write_minimal_png(path: Path, width: int = 320, height: int = 180) -> Path:
+    """Write a valid minimal RGB PNG without external dependencies (CI fallback)."""
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type None
+        for x in range(width):
+            if y < 28:
+                raw_rows.extend((30, 58, 95))
+            else:
+                raw_rows.extend((250, 248, 245))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.write_bytes(png_bytes)
+    return path
+
+
+def _plot_vowel_space_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
+    """Plot inverted F1/F2 Arabic vowel space highlighting fatḥ -> taqlīl -> imālah kubrā."""
+    ax.set_facecolor("#FAF8F5")
+    summaries = audio_res.get("file_summaries") or []
+    palette = ["#1D4ED8", "#0D9488", "#D97706", "#DC2626", "#7C3AED", "#059669"]
+
+    ref_info = audio_res.get("imalah_comparison") or {}
+    ref_f1 = float(ref_info.get("reference_f1_hz") or 0.0)
+    ref_f2 = float(ref_info.get("reference_f2_hz") or 0.0)
+
+    for idx, item in enumerate(summaries):
+        f1 = float(item.get("f1_mean_hz") or 0.0)
+        f2 = float(item.get("f2_mean_hz") or 0.0)
+        if f1 <= 0 or f2 <= 0:
+            continue
+        color = palette[idx % len(palette)]
+        lbl = format_arabic_label(f"{item['riwayah']} ({item['imalah_class']})")
+        ax.scatter([f2], [f1], s=130, color=color, edgecolors="#1A202C", zorder=5, label=lbl)
+        ax.annotate(
+            format_arabic_label(item["riwayah"]),
+            (f2, f1),
+            xytext=(6, -6),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#1A202C",
+        )
+        if ref_f1 > 0 and ref_f2 > 0 and (abs(f1 - ref_f1) > 25 or abs(f2 - ref_f2) > 40):
+            ax.annotate(
+                "",
+                xy=(f2, f1),
+                xytext=(ref_f2, ref_f1),
+                arrowprops={"arrowstyle": "->", "color": color, "lw": 1.3, "ls": "--"},
+            )
+
+    ax.invert_xaxis()
+    ax.invert_yaxis()
+    ax.set_xlabel("F2 (Hz — IPA inverted)")
+    ax.set_ylabel("F1 (Hz — IPA inverted)")
+    ax.set_title(format_arabic_label("فضاء الصوائت F1/F2 — الإمالة والتقليل والفتح"), fontsize=10, fontweight="bold")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    if summaries:
+        ax.legend(fontsize=7.5, loc="lower left", frameon=True)
+
+
+def _plot_madd_ratios_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
+    """Plot normalized madd duration ratios (harakat) with canonical 2/4/5/6 lines."""
+    ax.set_facecolor("#FAF8F5")
+    summaries = audio_res.get("file_summaries") or []
+    labels = [format_arabic_label(s["riwayah"]) for s in summaries]
+    max_ratios = [float(s.get("max_harakat_ratio") or 0.0) for s in summaries]
+    x = np.arange(len(labels))
+    ax.bar(x, max_ratios, color="#0D9488", width=0.55, edgecolor="#134E4A")
+    for target_h, col in ((2, "#64748B"), (4, "#D97706"), (5, "#EA580C"), (6, "#DC2626")):
+        ax.axhline(target_h, color=col, linestyle="--", linewidth=1.0, alpha=0.75, label=f"{target_h}h")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=9)
+    ax.set_ylabel("Normalized Harakat (dur / ref)")
+    ax.set_title(format_arabic_label("نسب المد المعيارية بالحركات (2/4/5/6)"), fontsize=10, fontweight="bold")
+    ax.set_ylim(0, max(7.0, (max(max_ratios) if max_ratios else 6.0) + 0.8))
+    ax.legend(fontsize=7.5, loc="upper right", ncol=2, frameon=True)
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+
+
+def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
+    """Plot schematic classical Arabian Peninsula dialect map using matplotlib only."""
+    ax.set_facecolor("#EBF5FB")
+    coast_lon = [pt[0] for pt in ARABIA_COASTLINE]
+    coast_lat = [pt[1] for pt in ARABIA_COASTLINE]
+    ax.fill(coast_lon, coast_lat, facecolor="#FBF5E6", edgecolor="#8D6E63", linewidth=1.3, zorder=1)
+
+    phenom_colors = {
+        "imalah": "#1D4ED8",
+        "hamz_tahqiq_tashil": "#0D9488",
+        "ananah": "#D97706",
+        "kaskasah": "#7C3AED",
+        "kashkashah": "#DB2777",
+        "tamtamaniyyah": "#DC2626",
+        "fakhfakhah": "#059669",
+        "istibdal": "#EA580C",
+        "idgham": "#4F46E5",
+    }
+
+    rows = text_res.get("matrix_rows") or []
+    max_m = max((int(r.get("total_mentions") or 0) for r in rows), default=1)
+    for r in rows:
+        lon = float(r.get("lon") or 43.0)
+        lat = float(r.get("lat") or 23.0)
+        cnt = int(r.get("total_mentions") or 0)
+        dom = str(r.get("dominant_phenomenon") or "")
+        col = phenom_colors.get(dom, "#64748B")
+        size = 45.0 + (260.0 * (cnt / max(1, max_m))) if cnt > 0 else 28.0
+        alpha = 0.85 if cnt > 0 else 0.35
+        ax.scatter([lon], [lat], s=size, color=col, alpha=alpha, edgecolors="#1A202C", linewidth=0.8, zorder=4)
+        lbl = format_arabic_label(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
+        ax.text(lon, lat + 0.55, lbl, fontsize=8, ha="center", va="bottom", fontweight="bold" if cnt > 0 else "normal", zorder=5)
+
+    ax.set_xlim(33.5, 61.0)
+    ax.set_ylim(11.5, 33.0)
+    ax.set_xlabel("Longitude (°E)")
+    ax.set_ylabel("Latitude (°N)")
+    ax.set_title(format_arabic_label("خريطة اللهجات العربية الكلاسيكية (الجزيرة العربية)"), fontsize=10, fontweight="bold")
+    ax.grid(True, linestyle=":", alpha=0.4)
+
+
+def _plot_lahajat_heatmap_ax(ax: Any, text_res: Dict[str, Any]) -> None:
+    """Plot tribe x phonological phenomenon frequency heatmap."""
+    rows = [r for r in (text_res.get("matrix_rows") or []) if int(r.get("total_mentions") or 0) > 0]
+    if not rows:
+        rows = list(text_res.get("matrix_rows") or [])[:6]
+    pkeys = list(LAHAJAT_PHENOMENA_SPECS.keys())
+    mat = np.array([[int(r.get(pk) or 0) for pk in pkeys] for r in rows], dtype=float) if rows else np.zeros((1, len(pkeys)))
+    ax.imshow(mat, aspect="auto", cmap="YlOrRd")
+    ax.set_yticks(np.arange(len(rows)))
+    ax.set_yticklabels([format_arabic_label(str(r["tribe"])) for r in rows], fontsize=8.5)
+    ax.set_xticks(np.arange(len(pkeys)))
+    ax.set_xticklabels([format_arabic_label(LAHAJAT_PHENOMENA_SPECS[pk]["arabic"]) for pk in pkeys], rotation=35, ha="right", fontsize=7.5)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            v = int(mat[i, j])
+            if v > 0:
+                ax.text(j, i, str(v), ha="center", va="center", fontsize=7.5, color="#1A202C")
+    ax.set_title(format_arabic_label("مصفوفة القبائل × الظواهر الصوتية"), fontsize=10, fontweight="bold")
+
+
+def render_phonology_chart(
+    mode: str,
+    audio_res: Optional[Dict[str, Any]],
+    text_res: Optional[Dict[str, Any]],
+    output_dir: Path,
+    cache_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Render RTL-safe preview_chart.png (<= 256 KB) for audio_qiraat, text_lahajat, or both."""
+    chart_path = output_dir / "preview_chart.png"
+    try:
+        import matplotlib  # type: ignore
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore
+
+        configure_matplotlib_arabic_font(cache_dir=cache_dir)
+
+        if mode == "both" and audio_res and text_res:
+            fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.6), dpi=135)
+            _plot_vowel_space_ax(axes[0, 0], audio_res)
+            _plot_madd_ratios_ax(axes[0, 1], audio_res)
+            _plot_arabia_lahajat_map_ax(axes[1, 0], text_res)
+            _plot_lahajat_heatmap_ax(axes[1, 1], text_res)
+        elif mode == "text_lahajat" and text_res:
+            fig, axes = plt.subplots(1, 2, figsize=(12.0, 5.2), dpi=140)
+            _plot_arabia_lahajat_map_ax(axes[0], text_res)
+            _plot_lahajat_heatmap_ax(axes[1], text_res)
+        elif audio_res:
+            fig, axes = plt.subplots(1, 2, figsize=(11.5, 5.0), dpi=140)
+            _plot_vowel_space_ax(axes[0], audio_res)
+            _plot_madd_ratios_ax(axes[1], audio_res)
+        else:
+            return _write_minimal_png(chart_path)
+
+        fig.tight_layout()
+        saved = save_preview_chart(fig, output_dir, filename="preview_chart.png", max_bytes=250_000)
+        plt.close(fig)
+        return saved
+    except Exception:
+        return _write_minimal_png(chart_path)
+
+
+# ---------------------------------------------------------------------------
+# Recipe Entry Point
+# ---------------------------------------------------------------------------
+
+
+def run(ctx: Any) -> None:
+    """Execute Zone 3 Turats Meja J (lab_qiraat_phonology)."""
+    params = dict(getattr(ctx, "params", None) or {})
+    out_dir = Path(ctx.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    input_dir = Path(ctx.input_dir)
+    cache_dir = Path(getattr(ctx, "cache_dir", out_dir / "_cache"))
+
+    mode = str(params.get("mode") or "audio_qiraat").strip().lower()
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode tidak valid: '{mode}'. Pilihan: {', '.join(VALID_MODES)}.")
+
+    riwayah_labels = params.get("riwayah_labels")
+    if riwayah_labels is not None and not isinstance(riwayah_labels, dict):
+        raise ValueError("riwayah_labels harus berupa objek JSON {filename: label}.")
+
+    raw_phenomena = params.get("target_phenomena")
+    target_phenomena = list(raw_phenomena) if isinstance(raw_phenomena, list) and raw_phenomena else list(DEFAULT_PHENOMENA)
+    f0_min = float(params.get("f0_min", 75.0))
+    f0_max = float(params.get("f0_max", 500.0))
+    max_formant_hz = float(params.get("max_formant_hz", 5500.0))
+    ref_harakah_raw = params.get("reference_harakah_ms")
+    reference_harakah_ms = float(ref_harakah_raw) if ref_harakah_raw is not None else None
+
+    raw_tribes = params.get("tribes_filter")
+    tribes_filter = [str(t).strip() for t in raw_tribes if str(t).strip()] if isinstance(raw_tribes, list) and raw_tribes else list(DEFAULT_TRIBES)
+    max_passages = int(params.get("max_passages", DEFAULT_MAX_PASSAGES))
+    max_passages = max(MIN_MAX_PASSAGES, min(MAX_MAX_PASSAGES, max_passages))
+
+    tokens = getattr(ctx, "tokens", None) or {}
+    if tokens.get("hf_token"):
+        os.environ["HF_TOKEN"] = str(tokens["hf_token"])
+
+    audio_res: Optional[Dict[str, Any]] = None
+    text_res: Optional[Dict[str, Any]] = None
+
+    # ---- Path A: Audio Qirāʾāt Acoustic Phonology ----
+    if mode in ("audio_qiraat", "both"):
+        audio_files = sorted(
+            p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS
+        )
+        if not audio_files:
+            raise FileNotFoundError(
+                "Tidak ada file audio (.wav/.mp3/.m4a/.ogg/.flac) ditemukan pada drive_input untuk mode audio_qiraat."
+            )
+
+        ctx.report_progress(15, f"Menyiapkan {len(audio_files)} file audio qirāʾāt untuk analisis akustik...")
+        if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
+            ctx.drive_io.sync_cache_bundle("lab_meja_b_hf", cache_dir / "hf")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            wav_dir = tdir / "wavs"
+            wav_dir.mkdir()
+            wav_items: List[Dict[str, str]] = []
+
+            for idx, src in enumerate(audio_files):
+                dst_wav = wav_dir / f"{idx:03d}_{src.stem}.wav"
+                if src.suffix.lower() == ".wav":
+                    dst_wav.write_bytes(src.read_bytes())
+                else:
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(src), "-ac", "1", "-ar", "16000", str(dst_wav)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                wav_items.append({"orig_name": src.name, "wav_path": str(dst_wav)})
+
+            # On Colab (/tmp/colab_hub exists) when parselmouth isn't in the base env,
+            # reuse shared audio venv with identical pinned constraints to Meja B.
+            use_colab_venv = (
+                importlib.util.find_spec("parselmouth") is None
+                and Path("/tmp/colab_hub").exists()
+                and "PYTEST_CURRENT_TEST" not in os.environ
+            )
+            if use_colab_venv:  # pragma: no cover - Colab runtime path
+                ctx.report_progress(25, "Menyiapkan venv uv audio Meja J (berbagi pustaka Praat/Librosa dengan Meja B)...")
+                constraints = resolve_constraints_path("lab_qiraat_phonology.txt")
+                if constraints is None:
+                    constraints = resolve_constraints_path("lab_acoustic_phonetics.txt")
+                py_bin = ensure_recipe_venv(
+                    "lab_acoustic_phonetics",
+                    packages=[
+                        "praat-parselmouth",
+                        "librosa",
+                        "soundfile",
+                        "scipy",
+                        "numpy",
+                        "matplotlib",
+                        "pyarrow",
+                        "transformers",
+                        "arabic-reshaper",
+                        "python-bidi",
+                    ],
+                    constraints_path=constraints,
+                    system_site_packages=True,
+                )
+                cfg_json = tdir / "audio_cfg.json"
+                res_json = tdir / "audio_res.json"
+                cfg_json.write_text(
+                    json.dumps(
+                        {
+                            "wav_items": wav_items,
+                            "output_dir": str(out_dir),
+                            "riwayah_labels": riwayah_labels,
+                            "f0_min": f0_min,
+                            "f0_max": f0_max,
+                            "max_formant_hz": max_formant_hz,
+                            "reference_harakah_ms": reference_harakah_ms,
+                            "target_phenomena": target_phenomena,
+                            "use_asr": True,
+                            "result_json": str(res_json),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                ctx.report_progress(45, "Menjalankan ekstraksi forman F1/F2/F3, imālah, madd, & TextGrid...")
+                runner_dir = str(Path(__file__).resolve().parents[1] / "runner")
+                recipes_dir = str(Path(__file__).resolve().parent)
+                cmd_code = (
+                    f"import sys; sys.path[:0]=[{runner_dir!r},{recipes_dir!r}]; "
+                    f"import lab_qiraat_phonology as m; m._run_audio_worker(sys.argv[1])"
+                )
+                subprocess.run([str(py_bin), "-c", cmd_code, str(cfg_json)], check=True)
+                audio_res = json.loads(res_json.read_text(encoding="utf-8"))
+            else:
+                ctx.report_progress(45, "Menjalankan ekstraksi forman F1/F2/F3, imālah, madd, & TextGrid...")
+                audio_res = _analyze_audio_batch(
+                    wav_items=wav_items,
+                    output_dir=out_dir,
+                    riwayah_labels=riwayah_labels,
+                    f0_min=f0_min,
+                    f0_max=f0_max,
+                    max_formant_hz=max_formant_hz,
+                    reference_harakah_ms=reference_harakah_ms,
+                    target_phenomena=target_phenomena,
+                    use_asr=False,
+                )
+
+        if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None) and (cache_dir / "hf").exists():
+            ctx.drive_io.upload_cache_bundle_atomic("lab_meja_b_hf", cache_dir / "hf")
+
+    # ---- Path B: Text Lahajāt Classical Dialect Cartography ----
+    if mode in ("text_lahajat", "both"):
+        ctx.report_progress(60, "Memindai korpus gramatika/qirāʾāt untuk atribusi lahajāt kabilah klasik...")
+        passages = load_corpus_records(input_dir, max_pages=max_passages, sanitize=True)
+        if not passages:
+            raise FileNotFoundError(
+                "Tidak ada korpus teks (corpus.jsonl / book_*.md / *.txt) ditemukan pada drive_input untuk mode text_lahajat."
+            )
+        text_res = extract_lahajat_from_passages(
+            passages,
+            tribes_filter=tribes_filter,
+            max_passages=max_passages,
+        )
+
+        with (out_dir / "lahajat_extractions.jsonl").open("w", encoding="utf-8") as fh:
+            for ext in text_res["extractions"]:
+                fh.write(json.dumps(ext, ensure_ascii=False) + "\n")
+
+        fallback_mat = {
+            "tribe": tribes_filter[0] if tribes_filter else "حجاز",
+            "region": "Arabian Peninsula",
+            "lon": 39.8,
+            "lat": 22.8,
+            "total_mentions": 0,
+            "dominant_phenomenon": "",
+            **{pk: 0 for pk in LAHAJAT_PHENOMENA_SPECS},
+        }
+        _write_parquet(text_res["matrix_rows"], fallback_mat, out_dir / "lahajat_matrix.parquet")
+
+    # ---- Unified Summary, Chart, PDF & SUMMARY_FOR_GEMINI.md ----
+    ctx.report_progress(80, "Menyusun phonology_summary.json, preview_chart.png, dan report.pdf...")
+    summary_payload: Dict[str, Any] = {
+        "recipe": "lab_qiraat_phonology",
+        "mode": mode,
+        "target_phenomena": target_phenomena,
+        "f0_range_hz": [f0_min, f0_max],
+        "max_formant_hz": max_formant_hz,
+        "reference_harakah_ms": reference_harakah_ms,
+        "audio_qiraat": audio_res,
+        "text_lahajat": (
+            {
+                "passages_scanned": text_res["passages_scanned"],
+                "extractions_count": text_res["extractions_count"],
+                "tribes_detected": text_res["tribes_detected"],
+                "tribe_totals": text_res["tribe_totals"],
+                "phenomena_totals": text_res["phenomena_totals"],
+                "matrix_rows": text_res["matrix_rows"],
+                "sample_extractions": text_res["extractions"][:15],
+            }
+            if text_res
+            else None
+        ),
+    }
+    (out_dir / "phonology_summary.json").write_text(
+        json.dumps(summary_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    chart_path = render_phonology_chart(mode, audio_res, text_res, out_dir, cache_dir=cache_dir)
+
+    highlights: List[str] = []
+    pdf_sections: List[Tuple[str, str]] = []
+
+    if audio_res:
+        comp = audio_res.get("imalah_comparison") or {}
+        highlights.append(
+            f"Audio Qirāʾāt: {audio_res['files_analyzed']} file ({audio_res['total_segments']} segmen); "
+            f"referensi fatḥ = {comp.get('reference_riwayah', '-')} "
+            f"(F1={comp.get('reference_f1_hz', 0)} Hz, F2={comp.get('reference_f2_hz', 0)} Hz)."
+        )
+        audio_lines = []
+        for fs in audio_res["file_summaries"]:
+            line = (
+                f"- {fs['riwayah']} ({fs['file']}): F1={fs['f1_mean_hz']} Hz, F2={fs['f2_mean_hz']} Hz, "
+                f"kelas={fs['imalah_class']} (ΔF1={fs.get('delta_f1_hz', 0)} Hz, ΔF2={fs.get('delta_f2_hz', 0)} Hz, "
+                f"ΔBark={fs.get('bark_shift_distance', 0)}), ref_harakah={fs['reference_harakah_ms']} ms ({fs['tempo_style']}), "
+                f"max_madd={fs['max_harakat_ratio']} harakat."
+            )
+            audio_lines.append(line)
+        highlights.extend(audio_lines[:5])
+        pdf_sections.append(("Qirāʾāt Acoustic Measurements (Imālah & Madd)", "\n".join(audio_lines[:25])))
+
+    if text_res:
+        top_tribes = sorted(text_res["tribe_totals"].items(), key=lambda kv: kv[1], reverse=True)[:5]
+        top_tribes_str = ", ".join(f"{t}={c}" for t, c in top_tribes) or "tidak ada"
+        highlights.append(
+            f"Lahajāt Klasik: {text_res['extractions_count']} atribusi dialek dari {text_res['passages_scanned']} "
+            f"halaman/pasal ({text_res['tribes_detected']} kabilah aktif; teratas: {top_tribes_str})."
+        )
+        cite_lines = [
+            f"- {e['citation']} [{', '.join(e['tribes'])} | {', '.join(e['phenomena'])}]: {e['excerpt'][:180]}"
+            for e in text_res["extractions"][:15]
+        ]
+        pdf_sections.append(
+            (
+                "Classical Lahajāt Attributions & Citations",
+                "\n".join(cite_lines) if cite_lines else "Tidak ada atribusi lahajāt yang cocok.",
+            )
+        )
+
+    render_report_pdf(
+        out_dir,
+        title="Meja J — Qirāʾāt Acoustic Phonology & Classical Lahajāt Report",
+        sections=[("Key Findings", "\n".join(highlights)), *pdf_sections],
+        image_paths=[chart_path] if chart_path and chart_path.exists() else [],
+        rtl=False,
+    )
+
+    write_summary_markdown(
+        out_dir,
+        title="Meja J — Qirāʾāt Acoustic Phonology & Classical Lahajāt (lab_qiraat_phonology)",
+        metadata={
+            "mode": mode,
+            "target_phenomena": ", ".join(target_phenomena),
+            "audio_files": audio_res["files_analyzed"] if audio_res else 0,
+            "lahajat_extractions": text_res["extractions_count"] if text_res else 0,
+            "tribes_detected": text_res["tribes_detected"] if text_res else 0,
+        },
+        highlights=highlights or ["Analisis fonologi qirāʾāt & lahajāt selesai."],
+    )
+    ctx.report_progress(95, "Meja J (lab_qiraat_phonology) selesai.")

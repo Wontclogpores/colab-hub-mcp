@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.12.0] — 2026-12-13 (Zone 3 Turats Meja J: Qirāʾāt Acoustic Phonology & Classical Lahajāt Cartography)
+
+### Added
+- **Meja J — `lab_qiraat_phonology` (`recipes/lab_qiraat_phonology.py`, `recipes/constraints/lab_qiraat_phonology.txt`):**
+  - **Path A (`audio_qiraat`) — Qirāʾāt Acoustic Phonology:** Shares pinned audio constraints (`praat-parselmouth`, `librosa`, `soundfile`, `transformers` Wav2Vec2-XLSR-Arabic) with Meja B (`lab_acoustic_phonetics`) plus a deterministic pure-NumPy LPC/RMS fallback for lightweight CI. Extracts F0 and F1/F2/F3 formants, classifies *fatḥ* vs *taqlīl* (*imālah ṣughrā*) vs *imālah kubrā* with inter-riwāyah ΔF1/ΔF2 shifts in Hz and Bark, normalizes *madd* durations into harakat (`duration_ms / reference_harakah_ms`) with automatic per-qāriʾ *ḥadr*/*tadwīr*/*taḥqīq* tempo calibration to verify 2 / 4 / 5 / 6 harakat ratios, and exports `qiraat_acoustics.parquet` and multi-tier Praat `*.TextGrid` files (`segments`, `imalah_class`, `madd_harakat`).
+  - **Path B (`text_lahajat`) — Classical Lahajāt Cartography:** Scans classical grammar, tafsīr, and qirāʾāt corpora (`corpus.jsonl` / `book_*.md`) via `runner/corpus_loader.py` & `runner/arabic_text.py` to extract tribal dialect attributions across 10 default classical tribes (`حجاز`, `تميم`, `هذيل`, `طيئ`, `أسد`, `قيس`, `ربيعة`, `يمن`, `أزد`, `بكر`) and 9 phonological/morphological phenomena (*imālah*, *taḥqīq/tashīl al-hamz*, *ʿanʿanah*, *kaskasah*, *kashkashah*, *ṭamṭamāniyyah*, *fakhfakhah*, *istibdāl*, *idghām*) with verbatim `[الكتاب، ج / ص]` citations, exporting `lahajat_extractions.jsonl`, `lahajat_matrix.parquet`, and a self-contained `matplotlib` schematic Arabian Peninsula dialect map (no external shapefile downloads).
+  - **Unified Reporting:** Generates `phonology_summary.json`, RTL-safe `preview_chart.png` (≤ 256 KB), `report.pdf`, and `SUMMARY_FOR_GEMINI.md` across `audio_qiraat`, `text_lahajat`, and `both` modes.
+- **Registry, Validator, Orchestrator, Corpus Loader & Telegram (`src/`, `runner/`):**
+  - Registered `lab_qiraat_phonology` in `src/recipes/registry.ts` (zone `'turats'`, `default_gpu_profile: 't4'`, `recommended_profiles: ['t4', 't4_highmem', 'l4', 'l4_highmem', 'cpu']`), added parameter validation in `src/recipes/validator.ts`, added to `OPPORTUNISTIC_HF_TOKEN_RECIPES` in `src/do/orchestrator.ts`, excluded `qiraat_acoustics.parquet`, `lahajat_matrix.parquet`, and `lahajat_extractions.jsonl` in `runner/corpus_loader.py`, and updated `/turats` in `src/telegram/webhook.ts` with Meja J (`🎙️ Fonologi Qirāʾāt & Lahajāt`).
+- **Tests:** Added `tests/python/test_turats_meja_j_qiraat.py` (synthetic formant WAVs testing *imālah* shift detection & *madd* 2/4/5/6 harakat ratios without heavy CI models, plus *Kitāb Sībawayh*/*al-Khaṣāʾiṣ* *lahajāt* extraction with citations and `mode: "both"`) and updated TypeScript contract/registry/validator/Telegram tests.
+
+---
+
 ## [1.11.0] — 2026-12-13 (Zone 3 Turats Meja I: Manuscript Collation, Taḥqīq Variant Classification & Stemma Codicum)
 
 ### Added

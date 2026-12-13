@@ -1517,6 +1517,158 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "lab_qiraat_phonology") {
+      const hasInput =
+        (typeof s.drive_input === "string" && s.drive_input.trim().length > 0) ||
+        (normalizedDriveInputs !== undefined && normalizedDriveInputs.length > 0);
+      if (!hasInput) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: lab_qiraat_phonology memerlukan drive_input atau drive_inputs berisi file audio qirāʾāt dan/atau korpus teks lahajāt.`,
+        };
+      }
+
+      if (params.mode !== undefined && params.mode !== null) {
+        const validModes = ["audio_qiraat", "text_lahajat", "both"];
+        if (typeof params.mode !== "string" || !validModes.includes(params.mode.trim().toLowerCase())) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: mode harus salah satu dari: ${validModes.join(", ")}.`,
+          };
+        }
+      }
+
+      if (params.riwayah_labels !== undefined && params.riwayah_labels !== null) {
+        if (typeof params.riwayah_labels !== "object" || Array.isArray(params.riwayah_labels)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: riwayah_labels harus berupa objek key-value {filename: label_riwayah}.`,
+          };
+        }
+        const entries = Object.entries(params.riwayah_labels as Record<string, unknown>);
+        if (entries.length > 50) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: riwayah_labels maksimal 50 entri.`,
+          };
+        }
+        for (const [k, v] of entries) {
+          if (!k.trim() || typeof v !== "string" || !v.trim()) {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: setiap entri riwayah_labels harus memiliki key dan nilai label string non-kosong.`,
+            };
+          }
+        }
+      }
+
+      if (params.target_phenomena !== undefined && params.target_phenomena !== null) {
+        const validPhenomena = ["imalah", "madd", "idgham", "tashil"];
+        if (
+          !Array.isArray(params.target_phenomena) ||
+          params.target_phenomena.length === 0 ||
+          params.target_phenomena.some(
+            (p) => typeof p !== "string" || !validPhenomena.includes(p.trim().toLowerCase())
+          )
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: target_phenomena harus array non-kosong dari: ${validPhenomena.join(", ")}.`,
+          };
+        }
+      }
+
+      const f0MinVal = params.f0_min !== undefined && params.f0_min !== null ? params.f0_min : 75;
+      const f0MaxVal = params.f0_max !== undefined && params.f0_max !== null ? params.f0_max : 500;
+      if (typeof f0MinVal !== "number" || !Number.isFinite(f0MinVal) || f0MinVal < 30 || f0MinVal > 400) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: f0_min harus angka antara 30 dan 400 Hz.`,
+        };
+      }
+      if (typeof f0MaxVal !== "number" || !Number.isFinite(f0MaxVal) || f0MaxVal < 100 || f0MaxVal > 1200) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: f0_max harus angka antara 100 dan 1200 Hz.`,
+        };
+      }
+      if (f0MinVal >= f0MaxVal) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: f0_min (${f0MinVal}) harus lebih kecil dari f0_max (${f0MaxVal}).`,
+        };
+      }
+
+      if (params.max_formant_hz !== undefined && params.max_formant_hz !== null) {
+        if (
+          typeof params.max_formant_hz !== "number" ||
+          !Number.isFinite(params.max_formant_hz) ||
+          params.max_formant_hz < 3000 ||
+          params.max_formant_hz > 8000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_formant_hz harus angka antara 3000 dan 8000 Hz.`,
+          };
+        }
+      }
+
+      if (params.reference_harakah_ms !== undefined && params.reference_harakah_ms !== null) {
+        if (
+          typeof params.reference_harakah_ms !== "number" ||
+          !Number.isFinite(params.reference_harakah_ms) ||
+          params.reference_harakah_ms < 20 ||
+          params.reference_harakah_ms > 500
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: reference_harakah_ms harus angka antara 20 dan 500 ms.`,
+          };
+        }
+      }
+
+      if (params.tribes_filter !== undefined && params.tribes_filter !== null) {
+        if (
+          !Array.isArray(params.tribes_filter) ||
+          params.tribes_filter.length === 0 ||
+          params.tribes_filter.length > 50 ||
+          params.tribes_filter.some((t) => typeof t !== "string" || !t.trim())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tribes_filter harus berupa array berisi 1-50 nama kabilah non-kosong.`,
+          };
+        }
+      }
+
+      if (params.max_passages !== undefined && params.max_passages !== null) {
+        if (
+          typeof params.max_passages !== "number" ||
+          !Number.isInteger(params.max_passages) ||
+          params.max_passages < 100 ||
+          params.max_passages > 50000
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: max_passages harus bilangan bulat antara 100 dan 50000.`,
+          };
+        }
+      }
+    }
+
     const serializedParams = JSON.stringify(
       customCode !== undefined ? { ...params, custom_code: customCode } : params
     );

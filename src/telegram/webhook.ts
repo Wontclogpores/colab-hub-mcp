@@ -125,6 +125,7 @@ export const QUICK_RUN_TASK_LABELS: Record<string, string> = {
   lab_balaghah_rhetoric: "🎨 Lab Balaghah Arab",
   lab_comparative_semitic: "🧬 Komparasi Semitik",
   lab_tahqiq_stemma: "📜 Kolasi & Stemma Taḥqīq",
+  lab_qiraat_phonology: "🎙️ Fonologi Qirāʾāt",
   lab_vllm_linguistic_miner: "⛏️ Tambang 'Ilal vLLM",
 };
 
@@ -627,6 +628,7 @@ async function renderTuratsLabPanel(
     "lab_nahwu_syntax_profiler",
     "lab_comparative_semitic",
     "lab_tahqiq_stemma",
+    "lab_qiraat_phonology",
     "lab_vllm_linguistic_miner",
     "lab_text_alignment",
     "lab_turats_network",
@@ -640,6 +642,7 @@ async function renderTuratsLabPanel(
     lab_nahwu_syntax_profiler: "Meja G",
     lab_comparative_semitic: "Meja H",
     lab_tahqiq_stemma: "Meja I",
+    lab_qiraat_phonology: "Meja J",
     lab_vllm_linguistic_miner: "Meja K",
   };
   const renderLine = (r: (typeof turatsRecipes)[number]): string => {

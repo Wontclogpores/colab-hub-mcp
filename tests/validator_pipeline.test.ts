@@ -884,4 +884,86 @@ describe("Recipe Validator & Pipeline Module", () => {
       ).ok
     ).toBe(false);
   });
+
+  it("validates Meja J (lab_qiraat_phonology) audio_qiraat, text_lahajat, and both parameters", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, defaultGpuPref: "auto" as const, hasHfToken: false };
+
+    // Missing drive_input/drive_inputs rejected
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", params: { mode: "audio_qiraat" } },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Valid audio_qiraat with riwayah_labels & target_phenomena
+    const okAudio = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_qiraat_phonology",
+        drive_input: "inbox/qiraat_audio/",
+        params: {
+          mode: "audio_qiraat",
+          riwayah_labels: { "hafs.wav": "حفص", "warsh.wav": "ورش", "kisai.wav": "الكسائي" },
+          target_phenomena: ["imalah", "madd", "idgham", "tashil"],
+          f0_min: 75,
+          f0_max: 500,
+          max_formant_hz: 5500,
+          reference_harakah_ms: 110,
+        },
+      },
+      opts
+    );
+    expect(okAudio.ok).toBe(true);
+    if (okAudio.ok) {
+      expect(okAudio.stages?.[0]?.gpu_profile).toBe("t4");
+    }
+
+    // Valid text_lahajat on CPU
+    const okText = validateAndNormalizeSubmission(
+      {
+        recipe: "lab_qiraat_phonology",
+        gpu_profile: "cpu",
+        drive_input: "inbox/sibawayh/",
+        params: {
+          mode: "text_lahajat",
+          tribes_filter: ["حجاز", "تميم", "هذيل"],
+          max_passages: 2000,
+        },
+      },
+      opts
+    );
+    expect(okText.ok).toBe(true);
+
+    // Invalid mode, target_phenomena, f0 range, max_passages, or riwayah_labels rejected
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", drive_input: "inbox/q/", params: { mode: "unknown" } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", drive_input: "inbox/q/", params: { target_phenomena: ["qalqalah"] } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", drive_input: "inbox/q/", params: { f0_min: 300, f0_max: 250 } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", drive_input: "inbox/q/", params: { max_passages: 50 } },
+        opts
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAndNormalizeSubmission(
+        { recipe: "lab_qiraat_phonology", drive_input: "inbox/q/", params: { riwayah_labels: { "a.wav": "" } } },
+        opts
+      ).ok
+    ).toBe(false);
+  });
 });

@@ -130,6 +130,35 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     expect(constraintTxt).toContain("rapidfuzz");
   });
 
+  it("enforces Meja J (lab_qiraat_phonology) contract, constraints file, and recommended profiles", () => {
+    const mejaJ = RECIPES.find((r) => r.name === "lab_qiraat_phonology");
+    expect(mejaJ).toBeDefined();
+    expect(mejaJ!.zone).toBe("turats");
+    expect(mejaJ!.wave).toBe(2);
+    expect(mejaJ!.runnable).toBe(true);
+    expect(mejaJ!.default_gpu_profile).toBe("t4");
+    expect(mejaJ!.recommended_profiles).toEqual(["t4", "t4_highmem", "l4", "l4_highmem", "cpu"]);
+    expect(Object.keys(mejaJ!.params_schema).sort()).toEqual([
+      "f0_max",
+      "f0_min",
+      "max_formant_hz",
+      "max_passages",
+      "mode",
+      "needs_hf_token",
+      "reference_harakah_ms",
+      "riwayah_labels",
+      "target_phenomena",
+      "tribes_filter",
+    ]);
+    const constraintPath = path.join(RECIPES_DIR, "constraints", "lab_qiraat_phonology.txt");
+    expect(fs.existsSync(constraintPath)).toBe(true);
+    const constraintTxt = fs.readFileSync(constraintPath, "utf8");
+    expect(constraintTxt).toContain("praat-parselmouth");
+    expect(constraintTxt).toContain("librosa");
+    expect(constraintTxt).toContain("soundfile");
+    expect(constraintTxt).toContain("transformers");
+  });
+
   it("keeps MCP_TOOLS submit_colab_job schema aligned with GPU_PROFILES and OrchestratorCore tools", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name).sort();
     expect(toolNames).toEqual([

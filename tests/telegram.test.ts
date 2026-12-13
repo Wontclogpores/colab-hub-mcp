@@ -1362,7 +1362,7 @@ describe("Interactive Telegram Control Center", () => {
     const turatsMsg = calls.filter((c) => c.method === "sendMessage").pop()!;
     const txt = String(turatsMsg.body.text ?? "");
     expect(txt).toContain("Lab Turats");
-    expect(txt).toContain("15 Recipe");
+    expect(txt).toContain("16 Recipe");
     expect(txt).toContain("query_semantic_index");
     expect(txt).toContain("lab_tashkil_pipeline");
     expect(txt).toContain("lab_text_alignment");
@@ -1377,6 +1377,8 @@ describe("Interactive Telegram Control Center", () => {
     expect(txt).toContain("Meja H");
     expect(txt).toContain("lab_tahqiq_stemma");
     expect(txt).toContain("Meja I");
+    expect(txt).toContain("lab_qiraat_phonology");
+    expect(txt).toContain("Meja J");
     expect(txt).toContain("lab_vllm_linguistic_miner");
     expect(txt).toContain("Meja K");
   });

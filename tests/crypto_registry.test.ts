@@ -42,10 +42,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 27 recipes across 4 zones with all 27/27 recipes runnable", () => {
+  it("lists all 28 recipes across 4 zones with all 28/28 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(27);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(27);
+    expect(all.recipes).toHaveLength(28);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(28);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
@@ -76,6 +76,15 @@ describe("4-Zone recipe registry", () => {
       "t4",
       "l4",
       "a100",
+    ]);
+    expect(getRecipe("lab_qiraat_phonology")?.runnable).toBe(true);
+    expect(getRecipe("lab_qiraat_phonology")?.default_gpu_profile).toBe("t4");
+    expect(getRecipe("lab_qiraat_phonology")?.recommended_profiles).toEqual([
+      "t4",
+      "t4_highmem",
+      "l4",
+      "l4_highmem",
+      "cpu",
     ]);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
@@ -119,7 +128,7 @@ describe("4-Zone recipe registry", () => {
       "ocr_pdf_to_drive",
       "shamela_bulk_export",
     ]);
-    expect(listCapabilities("turats").recipes.length).toBe(15);
+    expect(listCapabilities("turats").recipes.length).toBe(16);
     expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
   });
 
@@ -256,6 +265,7 @@ describe("4-Zone recipe registry", () => {
       "lab_nahwu_syntax_profiler",
       "lab_comparative_semitic",
       "lab_tahqiq_stemma",
+      "lab_qiraat_phonology",
     ]) {
       expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has(name)).toBe(true);
       expect(shouldInjectHfTokenForJob({ recipe: name, needs_hf_token: 0 })).toBe(true);
