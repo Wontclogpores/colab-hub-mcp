@@ -940,6 +940,7 @@ class DriveIO:
             )
             if zstd_proc.stdout is not None:
                 zstd_proc.stdout.close()
+                zstd_proc.stdout = None
             _, tar_err = tar_proc.communicate()
             _, zstd_err = zstd_proc.communicate()
             if zstd_proc.returncode != 0 or tar_proc.returncode != 0:

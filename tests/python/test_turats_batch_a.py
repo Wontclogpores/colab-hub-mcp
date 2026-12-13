@@ -209,7 +209,7 @@ class TestQuerySemanticIndex(unittest.TestCase):
             self.assertIn("[البيان والتبيين، ج 1 / ص 88]", res_md)
             self.assertIn("[نقد الشعر، ج 2 / ص 12]", res_md)
             self.assertIn("Semantic Index Query Results", summary_md)
-            self.assertIn("bge_reranker_v2_m3_hf", dio.synced_bundles)
+            self.assertIn("bge-reranker-v2-m3", dio.synced_bundles)
 
 
 class TestLabTashkilPipeline(unittest.TestCase):
