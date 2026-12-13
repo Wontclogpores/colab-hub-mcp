@@ -113,7 +113,7 @@ class TestIsolatedVllmVenvAndWorker(unittest.TestCase):
 
     def test_parse_and_validate_json_output(self):
         schema = lab_vllm_linguistic_miner.PRESET_SPECS["ilal_nahwiyyah"]["json_schema"]
-        raw_ok = '```json\n{"has_ilal": true, "items": [{"rule_topic": "رفع الفاعل", "illah_type": "qiyas", "illah_text": "للتمييز بين الفاعل والمفعول", "example_quote": "ضرب زيد عمرا"}]}\n```'
+        raw_ok = '```json\n{"has_ilal": true, "items": [{"rule_topic": "رفع الفاعل", "illah_type": "qiyas", "illah_text": "للتمييز بين الفاعل والمفعول", "example_quote": "ضرب زيد عمرا", "confidence": 0.92}]}\n```'
         parsed, err = vllm_batch_worker.parse_and_validate_json_output(raw_ok, json_schema=schema)
         self.assertIsNone(err)
         assert parsed is not None

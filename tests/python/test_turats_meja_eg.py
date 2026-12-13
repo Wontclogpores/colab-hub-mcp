@@ -127,14 +127,18 @@ class TestMejaEDiachronicLexicon(unittest.TestCase):
             )
 
             corpus_lines = [
-                # 3H corpus (courtly/poetic sense cluster)
+                # 3H corpus (5 occurrences >= MIN_GROUP_SAMPLE_SIZE, courtly/poetic sense cluster)
                 {"book_id": "b1", "book_title": "الزهرة", "vol": 1, "page": 12, "death_ah": 297, "text": "قال في العشق إنه داء يصيب القلب ويعشق الشاعر المحبوب."},
                 {"book_id": "b1", "book_title": "الزهرة", "vol": 1, "page": 25, "death_ah": 297, "text": "العاشق ينشد الشعر في العشق ويمدح الحب الصادق."},
                 {"book_id": "b1", "book_title": "الزهرة", "vol": 1, "page": 40, "death_ah": 297, "text": "ذكر أهل الأدب معاني العشق والمحبة في دواوينهم."},
-                # 6H corpus (mystical/philosophical sense cluster)
+                {"book_id": "b1", "book_title": "الزهرة", "vol": 1, "page": 52, "death_ah": 297, "text": "إن العشق عند الشعراء باب من أبواب الغزل الرقيق."},
+                {"book_id": "b1", "book_title": "الزهرة", "vol": 1, "page": 64, "death_ah": 297, "text": "وليس العشق إلا مودة صادقة تظهر في الأشعار."},
+                # 6H corpus (5 occurrences >= MIN_GROUP_SAMPLE_SIZE, mystical/philosophical sense cluster)
                 {"book_id": "b2", "book_title": "إحياء علوم الدين", "vol": 4, "page": 301, "death_ah": 505, "text": "العشق الإلهي غاية المحبة عند العارفين بالله تعالى."},
                 {"book_id": "b2", "book_title": "إحياء علوم الدين", "vol": 4, "page": 310, "death_ah": 505, "text": "إن العشق الحقيقي هو محبة الحق ومقام الصوفية."},
                 {"book_id": "b2", "book_title": "إحياء علوم الدين", "vol": 4, "page": 322, "death_ah": 505, "text": "العشق في لسان الحكماء شدة المحبة والشوق إلى الكمال."},
+                {"book_id": "b2", "book_title": "إحياء علوم الدين", "vol": 4, "page": 330, "death_ah": 505, "text": "ومن مراتب المحبة العشق الذي يغمر قلب السالك."},
+                {"book_id": "b2", "book_title": "إحياء علوم الدين", "vol": 4, "page": 345, "death_ah": 505, "text": "فإن العشق الروحي أسمى من مجرد الميل الحسي."},
             ]
             (ctx.input_dir / "corpus.jsonl").write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in corpus_lines) + "\n",

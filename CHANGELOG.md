@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.4] — 2026-12-13 (Paket 3 Precision & Sampling Hardening: Meja E, F, G & K)
+
+### Fixed
+- **Meja G — `lab_nahwu_syntax_profiler` (`recipes/lab_nahwu_syntax_profiler.py`):**
+  - Applied `clean_shamela_text()` before Stanza parsing and split passages on single-newline title/poetry boundaries and hemistich separators (`...`, `***`, `===`, `//`).
+  - Tightened construction rules: `syart` excludes `إنما` and `إن` + enclitic pronouns (`إنها`/`إنك`/`إنه`, whole & MWT-split) and requires `deprel == "mark"` on `advcl` with `VERB` predicate; `istithna` enforces `upos != "VERB"` for `غير` and excludes `وغير ذلك`/`وغيره`/`غير + ADJ`; `hal` excludes `advcl` with `لـ`/`لأن` *ta'līl* markers, `كان`/sisters predicates, and eulogy formulas (`تعالى`/`عز وجل`); `taqdim` excludes transition phrases (`وبهذا`, `ولهذا`, `وعلى هذا`, `وبعد`, `ومن ثم`) and requires `obl` to head directly on the main `VERB`.
+  - Migrated `preview_chart.png` rendering to `plot_utils.ar()` and `save_figure_safely(..., bbox_inches="tight")`.
+- **Meja K — `lab_vllm_linguistic_miner` (`recipes/lab_vllm_linguistic_miner.py`, `runner/workers/vllm_batch_worker.py`):**
+  - Added proportional `stratified_sample_pages()` across all books and canonical `page_id = f"{book_id}::v{vol}p{page}"` aligned with `[ج / ص]` citations.
+  - Added `repetition_penalty=1.1` and `presence_penalty=0.4` to vLLM `SamplingParams` to prevent degenerate repetition loops.
+  - Tightened `ilal_nahwiyyah` system prompt with explicit negative examples (dictionary glosses, raw poetry without *ta'līl*, bare rule statements) and strict `awlawiyyah` boundaries, and enforced consistent `confidence` fields across JSON schemas.
+  - Added deterministic `postprocess_ilal_items()` to deduplicate `(illah_text, example_quote)` per page and reject `len(illah_text) < 15` or `illah_text == example_quote`.
+- **Meja E — `lab_diachronic_lexicon` (`recipes/lab_diachronic_lexicon.py`, `src/recipes/registry.ts`):**
+  - Integrated CAMeL Tools `MLEDisambiguator` + `MorphologicalAnalyzer` (`lemma` + `POS` + `root` matching, rejecting function POS) with a strict surface-lemma fallback so prepositions/conjunctions (`بين`/`بأن`) never match `بيان` and distinct roots (`الموجز`/`الموجزة`) never match `مجاز`.
+  - Added `skip_frontmatter=True` (default) to exclude modern editor paratext (`مقدمة المحقق`) from *Awwal Isti'mal*, chronological ordering by `death_ah`/`century_h` with loud warnings when missing, and exclusion of `n < 5` (`low_sample_size`) groups from `max_jsd`/`max_cosine_drift` aggregation.
+  - Fixed `preview_chart.png` with `plot_utils.ar()` and discrete per-Sense-ID legend (+ gray `#9ca3af` noise `-1`) instead of continuous colorbar.
+- **Meja F — `lab_balaghah_rhetoric` (`recipes/lab_balaghah_rhetoric.py`):**
+  - Applied `stratified_sample_pages()` so `max_pages` covers all books in the corpus.
+  - **Jinas:** Enforced distinct lemma/root via CAMeL Tools + `_is_same_root_inflection_or_plural()` (`كتاب/كتبه`, `الشاعر/الشعر`, `رجالا/رجلا`) and expanded stopwords (`الخ`, `ابو`/`ابي`, etc.).
+  - **Saj':** Preserved `ة` vs `ه` distinction in `extract_fashilah_rhyme()`, rejected identical word repetitions (`له / له`), and filtered genealogical/isnād name chains (`بن ...`).
+  - **Majaz vLLM:** Updated `MAJAZ_SYSTEM_PROMPT` with Al-Qazwini *'Ilm al-Bayān* definitions, negative examples, and explicit *tasybīh* vs *isti'ārah* rule; added `postprocess_majaz_items()` for automatic *tasybīh* reclassification and per-page phrase deduplication.
+  - **Chart:** Rendered absolute bar chart (instead of normalized heatmap) when `groups_count == 1`.
+- **Tests:** Added `tests/python/test_paket3_precision_sampling.py` (84 Python `unittest` + 6 Vitest contract tests passing).
+
+---
+
 ## [1.13.3] — 2026-12-13 (Paket 2 Recipe Hardening: `lab_tahqiq_stemma`, `lab_text_alignment` & `obsidian_vault_builder`)
 
 ### Fixed

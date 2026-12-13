@@ -415,6 +415,8 @@ def _build_sampling_params(
     json_schema: Optional[Dict[str, Any]],
     temperature: float,
     max_tokens: int,
+    repetition_penalty: float = 1.1,
+    presence_penalty: float = 0.4,
 ) -> Any:
     """Build vLLM SamplingParams with guided/structured JSON decoding across vLLM 0.6–0.10."""
     from vllm import SamplingParams  # type: ignore[import-not-found]
@@ -422,6 +424,8 @@ def _build_sampling_params(
     kwargs: Dict[str, Any] = {
         "temperature": float(temperature),
         "max_tokens": int(max_tokens),
+        "repetition_penalty": float(repetition_penalty),
+        "presence_penalty": float(presence_penalty),
     }
     if json_schema:
         try:
@@ -478,6 +482,8 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     checkpoint_every: int = max(1, int(cfg.get("checkpoint_every") or CHECKPOINT_EVERY_PAGES))
     temperature: float = float(cfg.get("temperature", 0.0))
     max_tokens: int = max(64, int(cfg.get("max_tokens", 1024)))
+    repetition_penalty: float = float(cfg.get("repetition_penalty", 1.1))
+    presence_penalty: float = float(cfg.get("presence_penalty", 0.4))
     requested_model_id: Optional[str] = cfg.get("model_id")
 
     vram_gb = float(cfg["vram_gb_override"]) if cfg.get("vram_gb_override") is not None else detect_gpu_vram_gb()
@@ -532,7 +538,13 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     emit({"type": "loading_model", "model_id": profile["model_id"], "tier": profile["tier"], "vram_gb": profile["vram_gb"]})
     llm = LLM(**llm_kwargs)
     tokenizer = llm.get_tokenizer() if hasattr(llm, "get_tokenizer") else None
-    sampling_params = _build_sampling_params(json_schema=json_schema, temperature=temperature, max_tokens=max_tokens)
+    sampling_params = _build_sampling_params(
+        json_schema=json_schema,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+    )
 
     total_pages = len(pages)
     processed_now = 0
@@ -542,7 +554,13 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     failed_pages: List[Dict[str, str]] = []
     reject_language_leak = bool(cfg.get("reject_language_leak", False))
     max_retries = max(0, int(cfg.get("max_retries", 1)))
-    retry_sampling_params = _build_sampling_params(json_schema=json_schema, temperature=0.0, max_tokens=max_tokens)
+    retry_sampling_params = _build_sampling_params(
+        json_schema=json_schema,
+        temperature=0.0,
+        max_tokens=max_tokens,
+        repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+    )
     retry_system_prompt = (
         system_prompt
         + "\nتنبيه صارم: أعد كائن JSON صالحاً فقط وفق المخطط المطلوب، واكتب جميع الشروحات بالعربية الفصحى الخالصة دون أي أحرف صينية أو إنجليزية أو تعليقات جانبية."

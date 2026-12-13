@@ -176,9 +176,20 @@ class TestTuratsQualityRegressions(unittest.TestCase):
             out_jsonl = Path(td) / "extractions.jsonl"
             records = [
                 {
-                    "page_id": "10518::1",
+                    "page_id": "10518::v1p1",
                     "book_title": "الكتاب",
-                    "parsed": {"items": [{"illah_type": "ta_lil_nahwi", "excerpt": "valid"}]},
+                    "parsed": {
+                        "has_ilal": True,
+                        "items": [
+                            {
+                                "rule_topic": "رفع الفاعل",
+                                "illah_type": "qiyas",
+                                "illah_text": "رُفع الفاعل للتمييز بينه وبين المفعول به",
+                                "example_quote": "ضرب زيد عمرا",
+                                "confidence": 0.95,
+                            }
+                        ],
+                    },
                     "schema_error": None,
                 },
                 {

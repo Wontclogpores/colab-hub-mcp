@@ -519,6 +519,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       model_name: "string (default 'CAMeL-Lab/bert-base-arabic-camelbert-ca')",
       min_cluster_size: "number (2-200, default 5)",
       max_occurrences_per_term: "number (1-10000, default 1500)",
+      skip_frontmatter: "boolean (default true, skip modern editor frontmatter like مقدمة المحقق)",
       needs_hf_token: "boolean (default false, for gated HF models)",
     },
     outputs: [

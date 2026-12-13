@@ -20,6 +20,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
+try:
+    from corpus_utils import stratified_sample_pages
+except ImportError:
+    from runner.corpus_utils import stratified_sample_pages
 from reporting import render_report_pdf, write_summary_markdown
 from uv_env import (
     ensure_vllm_venv,
@@ -103,15 +107,26 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
     "ilal_nahwiyyah": {
         "title": "Ekstraktor 'Ilal Nahwiyyah (العلل النحوية)",
         "system_prompt": (
-            "أنت محقق متخصص في النحو العربي وأصوله (العلل النحوية). "
-            "استخرج من النص كل علة نحوية (قياس، سماع، استثقال/تخفيف، حمل على المعنى، استحسان، إلخ) "
-            "مع تحديد المسألة النحوية، ونوع العلة، ونص التعليل، والنحوي المذكور إن وجد، والشاهد. "
-            "أعد النتيجة بصيغة JSON مطابقة تماماً للمخطط المطلوب دون أي نص إضافي."
+            "أنت محقق متخصص في النحو العربي وأصوله (العلل النحوية).\n"
+            "استخرج من النص فقط التعليلات النحوية الصريحة (التي تفسر سبب حكم إعرابي أو صرفي أو تركيبي)، وصنّفها بدقة:\n"
+            "- qiyas: الحمل على النظير أو القياس على أصل مطرد.\n"
+            "- sama: الاحتجاج بالسماع أو الشواهد المروية عن العرب.\n"
+            "- takhfif: التعليل بالاستثقال أو طلب الخفة وتجنب توالي الأمثال.\n"
+            "- haml_ala_mana: الحمل على المعنى أو التضمين دون اللفظ.\n"
+            "- istihsan: العدول عن القياس لوجه بلاغي أو عرفي مستحسن.\n"
+            "- awlawiyyah: حصراً عند الترجيح الصريح بين وجهين إعرابيين أو حكمين بلفظ يدل على الأولوية (مثل: أولى، أحق، أرجح، أقوى)؛ يُمنع منعاً باتاً استخدام awlawiyyah بوصفه تصنيفاً افتراضياً عاماً، واستعمل other إذا لم ينطبق أي نوع آخر.\n"
+            "- other: تعليل نحوي صريح لا يندرج تحت الأنواع الستة السابقة.\n\n"
+            "محظورات صارمة (أمثلة سلبية يجب تجاهلها وإعادة {\"has_ilal\": false, \"items\": []} إذا خلا النص من علل حقيقية):\n"
+            "1. لا تستخرج شروح الغريب والغُلوس المعجمية المجردة (مثل: «الهِزَبْر: الأسد» أو تفسير معنى لفظة دون علة نحوية).\n"
+            "2. لا تستخرج أبيات الشعر الخام أو الشواهد المذكورة للتمثيل الأدبي دون شرح تعليل نحوي صريح فيها.\n"
+            "3. لا تستخرج مجرد تقرير القاعدة أو الحكم (مثل: «الفاعل مرفوع») إذا لم يذكر النص سبب ذلك الحكم.\n"
+            "4. املأ حقل confidence بقيمة رقمية دقيقة بين 0.0 و 1.0.\n"
+            "أعد النتيجة بصيغة JSON مطابقة تماماً للمخطط المطلوب دون أي نص إضافي أو تكرار."
         ),
         "user_prompt_template": (
             "الكتاب: {book_title} | المؤلف: {author} | الموضع: {citation}\n"
             "النص:\n{text}\n\n"
-            "استخرج العلل النحوية الواردة في هذا المقطع بصيغة JSON."
+            "استخرج العلل النحوية الصريحة الواردة في هذا المقطع بصيغة JSON (أو أعد قائمة فارغة إذا لم توجد علة نحوية)."
         ),
         "json_schema": {
             "type": "object",
@@ -140,7 +155,7 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
                             "example_quote": {"type": "string"},
                             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                         },
-                        "required": ["rule_topic", "illah_type", "illah_text", "example_quote"],
+                        "required": ["rule_topic", "illah_type", "illah_text", "example_quote", "confidence"],
                     },
                 },
             },
@@ -183,6 +198,7 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
                             },
                             "witness_phrase": {"type": ["string", "null"]},
                             "grammatical_point": {"type": ["string", "null"]},
+                            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                         },
                         "required": ["shatr_awal", "poet_name"],
                     },
@@ -222,6 +238,7 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
                             "subtype": {"type": "string"},
                             "pragmatic_force": {"type": "string"},
                             "speaker_role": {"type": "string"},
+                            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                         },
                         "required": ["utterance", "macro_type", "subtype", "pragmatic_force"],
                     },
@@ -373,26 +390,45 @@ def _split_long_page_text(text: str, max_chars: int = 2400) -> List[str]:
 
 
 def load_corpus_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> List[Dict[str, Any]]:
-    """Load pages via shared corpus_loader with globally unique composite page_ids."""
+    """Load pages via shared corpus_loader with proportional stratified sampling and canonical v{vol}p{page} IDs."""
     limit = max(1, int(max_pages))
-    records = load_corpus_records(input_dir, max_pages=limit, min_chars=10)
+    records = load_corpus_records(input_dir, max_pages=None, min_chars=10)
+    records = stratified_sample_pages(records, limit, group_key="book_id")
     pages: List[Dict[str, Any]] = []
+    per_book_seq: Counter[str] = Counter()
+    seen_base_pids: Counter[str] = Counter()
+
     for rec in records:
+        book_id = str(rec.get("book_id") or "unknown").strip() or "unknown"
+        per_book_seq[book_id] += 1
+        vol_raw = rec.get("volume") if rec.get("volume") is not None else rec.get("juz")
+        vol_num = int(vol_raw) if isinstance(vol_raw, (int, float)) and int(vol_raw) > 0 else 1
+        page_raw = rec.get("page")
+        page_num = int(page_raw) if isinstance(page_raw, (int, float)) and int(page_raw) > 0 else per_book_seq[book_id]
+
+        raw_base_pid = f"{book_id}::v{vol_num}p{page_num}"
+        seen_base_pids[raw_base_pid] += 1
+        base_pid = (
+            raw_base_pid
+            if seen_base_pids[raw_base_pid] == 1
+            else f"{raw_base_pid}#{seen_base_pids[raw_base_pid]}"
+        )
+
         sub_texts = _split_long_page_text(str(rec.get("text") or ""), max_chars=2400)
         if len(sub_texts) == 1:
-            pages.append(rec)
+            out_rec = dict(rec)
+            out_rec["page_id"] = base_pid
+            pages.append(out_rec)
         else:
-            base_pid = str(rec["page_id"])
             for sub_idx, sub_txt in enumerate(sub_texts):
                 suffix = chr(ord("a") + sub_idx) if sub_idx < 26 else f"p{sub_idx + 1}"
                 sub_rec = dict(rec)
                 sub_rec["page_id"] = f"{base_pid}#{suffix}"
                 sub_rec["text"] = sub_txt
                 pages.append(sub_rec)
-                if len(pages) >= limit:
-                    break
-        if len(pages) >= limit:
-            break
+
+    if len(pages) > limit:
+        pages = stratified_sample_pages(pages, limit, group_key="book_id")
     return pages[:limit]
 
 
@@ -658,6 +694,55 @@ def sanitize_syawahid_item(item: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _norm_ilal_compare_text(text: Any) -> str:
+    s = strip_tashkil(str(text or "")).strip()
+    s = s.strip("«»\"'()[].,؛:،")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def postprocess_ilal_items(
+    items: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Deterministically deduplicate and quality-filter extracted 'Ilal Nahwiyyah items per page."""
+    cleaned: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[str, str]] = set()
+    counts = {
+        "rejected_short_illah": 0,
+        "rejected_identical_quote": 0,
+        "deduped_items": 0,
+    }
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        norm_illah = _norm_ilal_compare_text(item.get("illah_text"))
+        norm_quote = _norm_ilal_compare_text(item.get("example_quote"))
+
+        if len(norm_illah) < 15:
+            counts["rejected_short_illah"] += 1
+            continue
+        if norm_quote and norm_illah == norm_quote:
+            counts["rejected_identical_quote"] += 1
+            continue
+
+        dedup_key = (norm_illah, norm_quote)
+        if dedup_key in seen_keys:
+            counts["deduped_items"] += 1
+            continue
+        seen_keys.add(dedup_key)
+
+        raw_conf = item.get("confidence")
+        try:
+            conf_val = float(raw_conf) if raw_conf is not None and not isinstance(raw_conf, bool) else 0.5
+        except (TypeError, ValueError):
+            conf_val = 0.5
+        item["confidence"] = round(max(0.0, min(1.0, conf_val)), 4)
+        cleaned.append(item)
+
+    return cleaned, counts
+
+
 def _truncate_word_boundary(text: str, max_chars: int = 160) -> str:
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     if len(clean) <= max_chars:
@@ -724,6 +809,7 @@ def aggregate_extractions(
     pages_with_hits = 0
     category_counts: Counter[str] = Counter()
     book_counts: Counter[str] = Counter()
+    postprocess_stats: Counter[str] = Counter()
     category_field = str(task_spec.get("category_field") or "")
 
     if output_jsonl.exists():
@@ -748,6 +834,10 @@ def aggregate_extractions(
 
                 items = parsed.get("items") if isinstance(parsed, dict) and isinstance(parsed.get("items"), list) else None
                 if items is not None:
+                    if task_spec.get("preset") == "ilal_nahwiyyah":
+                        items, pp_counts = postprocess_ilal_items(items)
+                        for k, v in pp_counts.items():
+                            postprocess_stats[k] += v
                     if len(items) > 0:
                         pages_with_hits += 1
                     for idx, item in enumerate(items, start=1):
@@ -806,6 +896,7 @@ def aggregate_extractions(
         "total_items_extracted": len(rows),
         "category_distribution": dict(category_counts.most_common(20)),
         "items_by_book": dict(book_counts.most_common(20)),
+        "postprocess_stats": dict(postprocess_stats),
     }
     return rows, stats
 
@@ -914,6 +1005,8 @@ def run(ctx: Any) -> None:
         "checkpoint_every": CHECKPOINT_EVERY_PAGES,
         "temperature": 0.0,
         "max_tokens": 1024,
+        "repetition_penalty": 1.1,
+        "presence_penalty": 0.4,
         "hf_home": str(ctx.cache_dir / "hf_vllm"),
     }
 

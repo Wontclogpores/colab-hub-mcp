@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -17,6 +18,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from corpus_loader import load_corpus_records
+try:
+    from corpus_utils import filter_frontmatter_pages
+except ImportError:
+    from runner.corpus_utils import filter_frontmatter_pages
 from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
     render_report_pdf,
@@ -36,12 +41,31 @@ DEFAULT_GROUP_BY = "book"
 DEFAULT_MODEL_NAME = "CAMeL-Lab/bert-base-arabic-camelbert-ca"
 DEFAULT_MIN_CLUSTER_SIZE = 5
 DEFAULT_MAX_OCCURRENCES_PER_TERM = 1500
+MIN_GROUP_SAMPLE_SIZE = 5
 CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
+
+_LOGGER = logging.getLogger("colab_hub.diachronic")
 
 _HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _ARABIC_WORD_RE = re.compile(r"[\u0621-\u064A\u064B-\u065F\u0670\u0640]+")
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+_NOMINAL_POS = frozenset({"noun", "noun_prop", "adj", "adj_comp", "noun_num", "noun_quant"})
+_VERBAL_POS = frozenset({"verb", "verb_pseudo"})
+_FUNCTION_POS = frozenset({
+    "prep", "conj", "conj_sub", "part", "part_neg", "part_verb", "part_fut",
+    "part_interrog", "pron", "pron_dem", "pron_rel", "pron_interrog",
+    "punc", "digit", "abbrev", "interj",
+})
+_IGNORED_CAMEL_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN", "OOV"})
+_CAMEL_ROOT_PLACEHOLDER_MAP = {
+    "ق#ل": "قول", "#نن": "انن", "عل#": "علو", "#صل": "اصل", "ك#ن": "كون",
+    "س#ر": "سير", "ج#ء": "جيء", "ر#ي": "راي", "ش#ء": "شيء", "#خذ": "اخذ",
+    "#كل": "اكل", "#مر": "امر", "#من": "امن", "#تي": "اتي", "دع#": "دعو",
+    "بن#": "بني", "هد#": "هدي", "رم#": "رمي", "قض#": "قضي", "رض#": "رضو",
+    "سم#": "سمو", "نج#": "نجو",
+}
 
 
 def normalize_arabic(text: str) -> str:
@@ -179,9 +203,149 @@ def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     return meta, raw[m.end() :]
 
 
-def load_corpus_passages(input_dir: Path, max_passages: int = 12_000) -> List[Dict[str, Any]]:
+def _normalize_camel_lemma(raw_lex: str) -> str:
+    s = re.sub(r"_\d+$", "", str(raw_lex or "").strip())
+    return normalize_arabic(s)
+
+
+def _normalize_camel_root(raw_root: str) -> str:
+    cleaned = _HARAKAT_TATWIL_RE.sub("", (raw_root or "").replace(".", "")).strip()
+    if not cleaned or cleaned.upper() in _IGNORED_CAMEL_ROOTS:
+        return ""
+    if cleaned in _CAMEL_ROOT_PLACEHOLDER_MAP:
+        return normalize_arabic(_CAMEL_ROOT_PLACEHOLDER_MAP[cleaned])
+    if "#" in cleaned:
+        cleaned = ("ا" + cleaned[1:].replace("#", "و")) if cleaned.startswith("#") else cleaned.replace("#", "و")
+    return normalize_arabic(cleaned)
+
+
+def _pos_group(pos: str) -> str:
+    p = (pos or "").lower().strip()
+    if p in _NOMINAL_POS:
+        return "nominal"
+    if p in _VERBAL_POS:
+        return "verbal"
+    if p in _FUNCTION_POS:
+        return "function"
+    return "other"
+
+
+def _strict_surface_lemma_match(raw_tok: str, target_term: str) -> bool:
+    """Strict CPU fallback matcher when CAMeL Tools is unavailable: exact lemma/stem match without loose root regex."""
+    t_norm = normalize_arabic(target_term)
+    if not t_norm:
+        return False
+    w_norm = normalize_arabic(raw_tok)
+    if w_norm == t_norm:
+        return True
+    # Strip common proclitics (و/ف/ب/ل/ك + optional ال)
+    cands = {w_norm}
+    for pref in ("وال", "فال", "بال", "كال", "لل", "ال", "و", "ف", "ب", "ل", "ك"):
+        if w_norm.startswith(pref) and len(w_norm) - len(pref) >= 2:
+            sub = w_norm[len(pref):]
+            cands.add(sub)
+            if sub.startswith("ال") and len(sub) >= 4:
+                cands.add(sub[2:])
+    # Strip common inflectional/pronominal suffixes only if stem >= 3
+    expanded = set(cands)
+    for c in cands:
+        for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ات", "ون", "ين", "ان", "وا", "ه", "ك", "ي", "ا", "ة"):
+            if c.endswith(suf) and len(c) - len(suf) >= 3:
+                expanded.add(c[: -len(suf)])
+    return t_norm in expanded or (t_norm.endswith("ة") and t_norm[:-1] in expanded)
+
+
+def _load_inprocess_camel_tools() -> Tuple[Any, Any]:
+    """Try loading CAMeL Tools MLEDisambiguator + MorphologicalAnalyzer in-process."""
+    try:
+        from camel_tools.disambig.mle import MLEDisambiguator  # type: ignore[import-not-found]
+        from camel_tools.morphology.analyzer import Analyzer  # type: ignore[import-not-found]
+        from camel_tools.morphology.database import MorphologyDB  # type: ignore[import-not-found]
+
+        disambig = MLEDisambiguator.pretrained("calima-msa-r13")
+        analyzer = Analyzer(MorphologyDB.builtin_db("calima-msa-r13"))
+        return disambig, analyzer
+    except Exception:
+        return None, None
+
+
+def resolve_target_morph_specs(
+    target_terms: Sequence[str],
+    *,
+    analyzer: Any = None,
+    disambiguator: Any = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Resolve target terms into exact (lemmas, pos_groups, roots, match_mode) specs via CAMeL Tools."""
+    specs: Dict[str, Dict[str, Any]] = {}
+    for term in target_terms:
+        t_clean = str(term or "").strip()
+        if not t_clean:
+            continue
+        is_dotted_root = "." in t_clean
+        t_norm = normalize_arabic(t_clean.replace(".", ""))
+        lemmas: set[str] = {t_norm} if not is_dotted_root else set()
+        pos_groups: set[str] = set()
+        roots: set[str] = {t_norm} if is_dotted_root else set()
+
+        if analyzer is not None and not is_dotted_root:
+            try:
+                analyses = analyzer.analyze(t_clean)
+                content_analyses = [a for a in analyses if _pos_group(str(a.get("pos") or "")) in ("nominal", "verbal")]
+                chosen = content_analyses or analyses
+                for a in chosen:
+                    lex = _normalize_camel_lemma(str(a.get("lex") or ""))
+                    pg = _pos_group(str(a.get("pos") or ""))
+                    rt = _normalize_camel_root(str(a.get("root") or ""))
+                    if lex and pg != "function":
+                        lemmas.add(lex)
+                    if pg in ("nominal", "verbal"):
+                        pos_groups.add(pg)
+                    if rt:
+                        roots.add(rt)
+            except Exception:
+                pass
+
+        if disambiguator is not None and not is_dotted_root and not pos_groups:
+            try:
+                d_out = disambiguator.disambiguate([t_clean])
+                if d_out and d_out[0].analyses:
+                    a = d_out[0].analyses[0].analysis
+                    lex = _normalize_camel_lemma(str(a.get("lex") or ""))
+                    pg = _pos_group(str(a.get("pos") or ""))
+                    rt = _normalize_camel_root(str(a.get("root") or ""))
+                    if lex and pg != "function":
+                        lemmas.add(lex)
+                    if pg in ("nominal", "verbal"):
+                        pos_groups.add(pg)
+                    if rt:
+                        roots.add(rt)
+            except Exception:
+                pass
+
+        if not pos_groups:
+            pos_groups = {"nominal", "verbal"}
+        specs[t_clean] = {
+            "match_mode": "root" if is_dotted_root else "lemma_pos",
+            "lemmas": lemmas,
+            "pos_groups": pos_groups,
+            "roots": roots,
+        }
+    return specs
+
+
+def load_corpus_passages(
+    input_dir: Path,
+    max_passages: int = 12_000,
+    *,
+    skip_frontmatter: bool = True,
+) -> List[Dict[str, Any]]:
     """Load Arabic corpus passages via shared runner/corpus_loader.py with strict precedence."""
-    records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
+    records = load_corpus_records(
+        input_dir,
+        max_pages=max_passages,
+        min_chars=10,
+        skip_frontmatter=skip_frontmatter,
+    )
     passages: List[Dict[str, Any]] = []
     for rec in records:
         cent = rec["century_h"]
@@ -222,39 +386,106 @@ def find_term_occurrences(
     group_by: str = DEFAULT_GROUP_BY,
     max_occurrences_per_term: int = DEFAULT_MAX_OCCURRENCES_PER_TERM,
     root_analyzer: Optional[Callable[[str], Optional[str]]] = None,
+    *,
+    skip_frontmatter: bool = True,
+    morph_disambiguator: Any = None,
+    morph_analyzer: Any = None,
+    precomputed_morph: Optional[Dict[int, List[Dict[str, str]]]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Locate target term/root occurrences across passages with surrounding context windows."""
+    """Locate target term occurrences across passages using CAMeL Tools lemma+POS disambiguation."""
     cleaned_terms = [t.strip() for t in target_terms if isinstance(t, str) and t.strip()]
+    filtered_passages = (
+        filter_frontmatter_pages(passages, group_key="book_id")
+        if skip_frontmatter
+        else list(passages)
+    )
+    if morph_disambiguator is None and morph_analyzer is None and precomputed_morph is None and root_analyzer is None:
+        morph_disambiguator, morph_analyzer = _load_inprocess_camel_tools()
+
+    term_specs = resolve_target_morph_specs(
+        cleaned_terms,
+        analyzer=morph_analyzer,
+        disambiguator=morph_disambiguator,
+    )
     term_norms = {t: normalize_arabic_root_key(t) for t in cleaned_terms}
-    term_regexes = {t: build_root_regex(t) for t in cleaned_terms}
     raw_by_term_group: Dict[str, Dict[str, List[Dict[str, Any]]]] = {t: defaultdict(list) for t in cleaned_terms}
 
     global_seq = 0
-    for p in passages:
+    for p_idx, p in enumerate(filtered_passages):
         text = str(p.get("text") or "")
         if not text:
             continue
         group_key = resolve_group_key(p, group_by)
-        for m in _ARABIC_WORD_RE.finditer(text):
+        word_matches = list(_ARABIC_WORD_RE.finditer(text))
+        if not word_matches:
+            continue
+
+        disambig_tokens: Optional[List[Dict[str, str]]] = None
+        if precomputed_morph is not None and p_idx in precomputed_morph:
+            disambig_tokens = precomputed_morph[p_idx]
+        elif morph_disambiguator is not None:
+            try:
+                raw_tokens = [m.group(0) for m in word_matches]
+                d_out = morph_disambiguator.disambiguate(raw_tokens)
+                disambig_tokens = []
+                for dw in d_out:
+                    if getattr(dw, "analyses", None):
+                        a = dw.analyses[0].analysis
+                        disambig_tokens.append(
+                            {
+                                "lemma": _normalize_camel_lemma(str(a.get("lex") or "")),
+                                "pos": str(a.get("pos") or "unk").lower(),
+                                "root": _normalize_camel_root(str(a.get("root") or "")),
+                            }
+                        )
+                    else:
+                        disambig_tokens.append({"lemma": "", "pos": "unk", "root": ""})
+            except Exception:
+                disambig_tokens = None
+
+        for w_idx, m in enumerate(word_matches):
             raw_tok = m.group(0)
             norm_tok = normalize_arabic_root_key(raw_tok)
             if len(norm_tok) < 2:
                 continue
+
+            tok_morph = (
+                disambig_tokens[w_idx]
+                if disambig_tokens is not None and w_idx < len(disambig_tokens)
+                else None
+            )
             analyzed_root = None
             if root_analyzer is not None:
                 try:
-                    ar = root_analyzer(raw_tok)
-                    analyzed_root = normalize_arabic_root_key(ar) if ar else None
+                    ar_val = root_analyzer(raw_tok)
+                    analyzed_root = normalize_arabic_root_key(ar_val) if ar_val else None
                 except Exception:
                     analyzed_root = None
 
             for term in cleaned_terms:
                 t_norm = term_norms[term]
+                spec = term_specs[term]
                 matched = False
-                if analyzed_root and analyzed_root == t_norm:
-                    matched = True
-                elif norm_tok == t_norm or term_regexes[term].match(norm_tok):
-                    matched = True
+
+                if tok_morph is not None:
+                    tok_pos = str(tok_morph.get("pos") or "").lower()
+                    tok_pg = _pos_group(tok_pos)
+                    tok_lemma = _normalize_camel_lemma(str(tok_morph.get("lemma") or ""))
+                    tok_root = _normalize_camel_root(str(tok_morph.get("root") or ""))
+                    if tok_pg == "function":
+                        matched = False
+                    elif spec["match_mode"] == "root":
+                        matched = bool(tok_root and tok_root in spec["roots"] and tok_pg in ("nominal", "verbal"))
+                    else:
+                        lemma_ok = bool(tok_lemma and tok_lemma in spec["lemmas"])
+                        pos_ok = tok_pg in spec["pos_groups"]
+                        root_ok = (not spec["roots"]) or (not tok_root) or (tok_root in spec["roots"])
+                        matched = lemma_ok and pos_ok and root_ok
+                elif analyzed_root is not None:
+                    matched = analyzed_root == t_norm
+                else:
+                    matched = _strict_surface_lemma_match(raw_tok, term)
+
                 if not matched:
                     continue
 
@@ -662,6 +893,10 @@ def compute_term_drift_and_awwal_istimal(
     chronological_verified = all(
         group_min_date[g][0] < 999999 or group_min_date[g][1] < 9999 for g in by_group
     )
+    missing_chrono_groups = [
+        g for g in sorted(by_group.keys())
+        if group_min_date[g][0] >= 999999 and group_min_date[g][1] >= 9999
+    ]
     if group_by == "century":
         ordered_groups = sorted(by_group.keys(), key=lambda g: _group_sort_key(g, group_by))
     else:
@@ -702,7 +937,7 @@ def compute_term_drift_and_awwal_istimal(
                 "total_count": len(idxs),
                 "clustered_count": clustered_n,
                 "noise_count": noise_n,
-                "low_sample_size": len(idxs) < 3,
+                "low_sample_size": len(idxs) < MIN_GROUP_SAMPLE_SIZE,
                 "death_ah": g_death,
                 "century_h": g_cent,
                 "sense_distribution": {str(sid): round(float(dist[sense_to_idx[sid]]), 4) for sid in unique_senses},
@@ -730,7 +965,7 @@ def compute_term_drift_and_awwal_istimal(
                 "to_group": g2,
                 "jsd": round(jsd, 6),
                 "cosine_drift": round(cos_d, 6),
-                "low_sample_size": len(by_group[g1]) < 3 or len(by_group[g2]) < 3,
+                "low_sample_size": len(by_group[g1]) < MIN_GROUP_SAMPLE_SIZE or len(by_group[g2]) < MIN_GROUP_SAMPLE_SIZE,
             }
         )
 
@@ -776,19 +1011,27 @@ def compute_term_drift_and_awwal_istimal(
             }
         )
 
-    jsds = [p["jsd"] for p in pairwise_drift]
-    cos_ds = [p["cosine_drift"] for p in pairwise_drift]
+    valid_pairs = [p for p in pairwise_drift if not p["low_sample_size"]]
+    jsds = [p["jsd"] for p in valid_pairs]
+    cos_ds = [p["cosine_drift"] for p in valid_pairs]
+    chrono_warn = (
+        None
+        if chronological_verified
+        else (
+            "PERINGATAN KERAS: Metadata kronologis (death_ah/century_h) kosong pada grup: "
+            + ", ".join(missing_chrono_groups[:10])
+            + "; urutan grup tidak dijamin kronologis."
+        )
+    )
     return cluster_rows, {
         "term": term,
         "total_occurrences": n,
         "num_senses": len([s for s in unique_senses if s >= 0]),
         "chronological_order_verified": chronological_verified,
-        "chronological_warning": (
-            None
-            if chronological_verified
-            else "Metadata death_ah/century_h kosong pada sebagian/seluruh grup; urutan grup tidak dijamin kronologis."
-        ),
+        "chronological_warning": chrono_warn,
         "noise_count": int(np.sum(labels < 0)),
+        "min_group_sample_size": MIN_GROUP_SAMPLE_SIZE,
+        "excluded_low_sample_pairs": len(pairwise_drift) - len(valid_pairs),
         "groups": group_summaries,
         "pairwise_drift": pairwise_drift,
         "max_jsd": round(max(jsds), 6) if jsds else 0.0,
@@ -796,6 +1039,111 @@ def compute_term_drift_and_awwal_istimal(
         "max_cosine_drift": round(max(cos_ds), 6) if cos_ds else 0.0,
         "awwal_istimal": awwal_istimal,
     }
+
+
+_CAMEL_MORPH_WORKER = r'''
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+camel_dir = Path(cfg["camel_cache_dir"])
+os.environ["CAMEL_TOOLS_DATA"] = str(camel_dir)
+camel_dir.mkdir(parents=True, exist_ok=True)
+
+venv_camel_data = Path(sys.executable).parent / ("camel_data.exe" if os.name == "nt" else "camel_data")
+camel_data_bin = str(venv_camel_data) if venv_camel_data.exists() else shutil.which("camel_data")
+if camel_data_bin and not any(camel_dir.rglob("*")):
+    try:
+        subprocess.run([camel_data_bin, "-i", "morphology-db-msa-r13"], check=False)
+        subprocess.run([camel_data_bin, "-i", "disambig-mle-calima-msa-r13"], check=False)
+    except Exception:
+        pass
+
+from camel_tools.disambig.mle import MLEDisambiguator
+
+disambig = MLEDisambiguator.pretrained("calima-msa-r13")
+passages = json.loads(Path(cfg["passages_path"]).read_text(encoding="utf-8"))
+_WORD_RE = re.compile(r"[\u0621-\u064A\u064B-\u065F\u0670\u0640]+")
+_TASHKIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+
+def _norm(s):
+    s = _TASHKIL_RE.sub("", s or "")
+    s = re.sub(r"[إأآٱ]", "ا", s).replace("ى", "ي")
+    return s.strip()
+
+out_map = {}
+for idx_str, text in passages.items():
+    toks = [m.group(0) for m in _WORD_RE.finditer(text)]
+    if not toks:
+        continue
+    d_out = disambig.disambiguate(toks)
+    res = []
+    for dw in d_out:
+        if dw.analyses:
+            a = dw.analyses[0].analysis
+            lex = re.sub(r"_\d+$", "", str(a.get("lex") or ""))
+            res.append({
+                "lemma": _norm(lex),
+                "pos": str(a.get("pos") or "unk").lower(),
+                "root": _norm(str(a.get("root") or "").replace(".", "")),
+            })
+        else:
+            res.append({"lemma": "", "pos": "unk", "root": ""})
+    out_map[idx_str] = res
+
+Path(cfg["out_json"]).write_text(json.dumps(out_map, ensure_ascii=False), encoding="utf-8")
+'''
+
+
+def _disambiguate_passages_camel_subprocess(
+    passages: Sequence[Dict[str, Any]],
+    camel_cache_dir: Path,
+) -> Optional[Dict[int, List[Dict[str, str]]]]:
+    """Run CAMeL Tools MLEDisambiguator in isolated recipe venv when not available in-process."""
+    if not passages:
+        return {}
+    try:
+        constraints = Path("/tmp/colab_hub/recipes/constraints/lab_morphology_semantics.txt")
+        py_bin = ensure_recipe_venv(
+            "lab_morphology_semantics",
+            packages=["camel-tools"],
+            constraints_path=constraints if constraints.exists() else None,
+            system_site_packages=True,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            worker_py = tdir / "camel_morph_worker.py"
+            worker_py.write_text(_CAMEL_MORPH_WORKER, encoding="utf-8")
+            passages_path = tdir / "passages.json"
+            passages_path.write_text(
+                json.dumps({str(i): str(p.get("text") or "") for i, p in enumerate(passages)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            out_json = tdir / "morph_out.json"
+            cfg_path = tdir / "cfg.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "camel_cache_dir": str(camel_cache_dir),
+                        "passages_path": str(passages_path),
+                        "out_json": str(out_json),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            res = subprocess.run([str(py_bin), str(worker_py), str(cfg_path)], capture_output=True, text=True, check=False)
+            if res.returncode != 0 or not out_json.exists():
+                return None
+            raw = json.loads(out_json.read_text(encoding="utf-8"))
+            return {int(k): v for k, v in raw.items()}
+    except Exception:
+        return None
 
 
 _EXTRACT_WORKER = r'''
@@ -979,25 +1327,48 @@ def _render_diachronic_chart(
         configure_arabic_matplotlib(cache_dir=cache_dir)
         fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
-        # Left: UMAP scatter of the primary (most frequent) term's induced senses
+        # Left: UMAP scatter of the primary (most frequent) term's induced senses (discrete legend + gray noise -1)
         primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
         if primary and primary["total_occurrences"] > 0:
             p_term = primary["term"]
             p_rows = [r for r in all_cluster_rows if r["term"] == p_term]
-            xs = [r["umap_x"] for r in p_rows]
-            ys = [r["umap_y"] for r in p_rows]
-            sids = [r["sense_id"] for r in p_rows]
-            scatter = axes[0].scatter(xs, ys, c=sids, cmap="tab10", alpha=0.8, s=26, edgecolors="none")
+            cmap = plt.get_cmap("tab10")
+            unique_sids = sorted({int(r["sense_id"]) for r in p_rows})
+            non_noise_sids = [sid for sid in unique_sids if sid >= 0]
+            sid_color_idx = {sid: idx for idx, sid in enumerate(non_noise_sids)}
+
+            for sid in unique_sids:
+                sub = [r for r in p_rows if int(r["sense_id"]) == sid]
+                s_xs = [r["umap_x"] for r in sub]
+                s_ys = [r["umap_y"] for r in sub]
+                if sid < 0:
+                    axes[0].scatter(
+                        s_xs,
+                        s_ys,
+                        color="#9ca3af",
+                        marker="x",
+                        alpha=0.65,
+                        s=26,
+                        label=f"Noise (-1, n={len(sub)})",
+                    )
+                else:
+                    c_idx = sid_color_idx[sid] % 10
+                    axes[0].scatter(
+                        s_xs,
+                        s_ys,
+                        color=cmap(c_idx),
+                        alpha=0.85,
+                        s=28,
+                        edgecolors="none",
+                        label=f"Sense {sid} (n={len(sub)})",
+                    )
             axes[0].set_title(ar(f"UMAP Sense Clusters: {p_term}"))
             axes[0].set_xlabel("Dim 1")
             axes[0].set_ylabel("Dim 2")
-            try:
-                fig.colorbar(scatter, ax=axes[0], label="Sense ID", shrink=0.8)
-            except Exception:
-                pass
+            axes[0].legend(loc="best", fontsize=8, frameon=True, title="Sense ID")
         else:
             axes[0].text(0.5, 0.5, "No occurrences matched", ha="center", va="center")
-            axes[0].set_title("UMAP Sense Clusters")
+            axes[0].set_title(ar("UMAP Sense Clusters"))
 
         # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
         if term_metrics:
@@ -1042,12 +1413,14 @@ def run(
     model_name = str(ctx.params.get("model_name") or DEFAULT_MODEL_NAME).strip()
     min_cluster_size = max(2, min(200, int(ctx.params.get("min_cluster_size") or DEFAULT_MIN_CLUSTER_SIZE)))
     max_occ = max(1, min(10_000, int(ctx.params.get("max_occurrences_per_term") or DEFAULT_MAX_OCCURRENCES_PER_TERM)))
+    raw_skip_fm = ctx.params.get("skip_frontmatter")
+    skip_frontmatter = True if raw_skip_fm is None else bool(raw_skip_fm)
 
     if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
     ctx.report_progress(10, "Memuat korpus Arab untuk analisis diakronik Meja E...")
-    passages = load_corpus_passages(Path(ctx.input_dir))
+    passages = load_corpus_passages(Path(ctx.input_dir), skip_frontmatter=skip_frontmatter)
     if not passages:
         raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.parquet/.mARkdown/.txt/.md) ditemukan pada drive_input.")
 
@@ -1062,6 +1435,12 @@ def run(
         hf_synced = bool(ctx.drive_io.sync_cache_bundle("lab_meja_a_hf", hf_cache_dir))
         ctx.drive_io.sync_cache_bundle("camel_data_bert", camel_cache_dir)
 
+    precomputed_morph = None
+    inproc_disambig, inproc_analyzer = _load_inprocess_camel_tools()
+    if inproc_disambig is None and extract_fn is None and root_analyzer is None:
+        ctx.report_progress(24, "Menjalankan CAMeL Tools MLEDisambiguator untuk pencocokan lemma+POS presisi tinggi...")
+        precomputed_morph = _disambiguate_passages_camel_subprocess(passages, camel_cache_dir)
+
     ctx.report_progress(28, f"Mencari kemunculan {len(target_terms)} akar/lema target (group_by={group_by})...")
     occ_by_term = find_term_occurrences(
         passages,
@@ -1069,6 +1448,10 @@ def run(
         group_by=group_by,
         max_occurrences_per_term=max_occ,
         root_analyzer=root_analyzer,
+        skip_frontmatter=skip_frontmatter,
+        morph_disambiguator=inproc_disambig,
+        morph_analyzer=inproc_analyzer,
+        precomputed_morph=precomputed_morph,
     )
 
     flat_occ: List[Dict[str, Any]] = []
@@ -1103,6 +1486,26 @@ def run(
         all_cluster_rows.extend(rows)
         term_metrics.append(metrics)
 
+    chronological_warnings = [
+        f"{tm['term']}: {tm['chronological_warning']}"
+        for tm in term_metrics
+        if tm.get("chronological_warning")
+    ]
+    if not chronological_warnings and all(
+        p.get("death_ah") is None and p.get("century_h") is None for p in passages
+    ):
+        chronological_warnings.append(
+            "PERINGATAN KERAS: Seluruh korpus tidak memiliki metadata death_ah atau century_h; urutan diakronik tidak terverifikasi."
+        )
+    if chronological_warnings:
+        for cw in chronological_warnings:
+            _LOGGER.warning(cw)
+            sys.stderr.write(f"[lab_diachronic_lexicon] {cw}\n")
+        try:
+            ctx.report_progress(75, chronological_warnings[0], level="warn")
+        except TypeError:
+            ctx.report_progress(75, chronological_warnings[0])
+
     out_dir = Path(ctx.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1111,10 +1514,12 @@ def run(
     drift_payload = {
         "model_name": model_name,
         "group_by": group_by,
+        "skip_frontmatter": skip_frontmatter,
         "min_cluster_size": min_cluster_size,
         "max_occurrences_per_term": max_occ,
         "passages_loaded": len(passages),
         "total_occurrences": len(flat_occ),
+        "chronological_warnings": chronological_warnings,
         "parquet_native": parquet_ok,
         "terms": term_metrics,
     }
@@ -1137,8 +1542,10 @@ def run(
         ctx.log_stage("chart_savefig", elapsed_s=chart_elapsed, cache_status="local_fonts")
 
     highlights: List[str] = [
-        f"Analyzed {len(flat_occ)} occurrences across {len(target_terms)} target terms (group_by={group_by}, model={model_name}).",
+        f"Analyzed {len(flat_occ)} occurrences across {len(target_terms)} target terms (group_by={group_by}, model={model_name}, skip_frontmatter={skip_frontmatter}).",
     ]
+    for cw in chronological_warnings:
+        highlights.append(f"WARNING: {cw}")
     awwal_lines: List[str] = []
     for tm in term_metrics:
         highlights.append(
@@ -1182,6 +1589,7 @@ def run(
         metadata={
             "model_name": model_name,
             "group_by": group_by,
+            "skip_frontmatter": skip_frontmatter,
             "target_terms": target_terms,
             "min_cluster_size": min_cluster_size,
             "max_occurrences_per_term": max_occ,
