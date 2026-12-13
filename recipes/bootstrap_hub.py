@@ -66,6 +66,7 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "bundle": "tts_fireredtts3",
         "kind": "fireredtts3",
         "repo_id": "FireRedTeam/FireRedTTS3",
+        "git_repo": "https://github.com/FireRedTeam/FireRedTTS3.git",
         "fasttext_url": "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz",
         "packages": ["huggingface_hub"],
     },
@@ -196,11 +197,41 @@ def _warm_fireredtts3(
     target_dir: Path,
     hf_token: str = "",
 ) -> None:
-    """Download FireRedTTS3 (Base + Instruct + RedAE + CAM++) and FastText lid.176.ftz into target_dir."""
-    repo_id = str(spec.get("repo_id") or "FireRedTeam/FireRedTTS3")
-    _warm_hf_repos(cache_name, [repo_id], target_dir, hf_token=hf_token)
+    """Clone FireRedTTS3 source repo and download model weights + FastText lid.176.ftz into target_dir."""
+    git_repo = str(spec.get("git_repo") or "https://github.com/FireRedTeam/FireRedTTS3.git")
+    repo_dir = target_dir / "repo"
+    if not (repo_dir / "fireredtts3").is_dir():
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", git_repo, str(repo_dir)],
+            check=True,
+        )
 
-    # Also store local snapshot symlink/export for direct model_dir loading and FastText lid.176.ftz
+    repo_id = str(spec.get("repo_id") or "FireRedTeam/FireRedTTS3")
+    pretrained_dir = target_dir / "pretrained_models"
+    pretrained_dir.mkdir(parents=True, exist_ok=True)
+    py_bin = ensure_recipe_venv(
+        f"bootstrap_{cache_name}",
+        packages=["huggingface_hub"],
+        system_site_packages=True,
+    )
+    dl_script = (
+        "import os, sys\n"
+        "from huggingface_hub import snapshot_download\n"
+        "repo_id, local_dir = sys.argv[1], sys.argv[2]\n"
+        "tok = os.environ.get('HF_TOKEN') or None\n"
+        "snapshot_download(repo_id=repo_id, local_dir=local_dir, token=tok)\n"
+    )
+    env = dict(os.environ)
+    env["HF_HOME"] = str(target_dir)
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    subprocess.run(
+        [str(py_bin), "-c", dl_script, repo_id, str(pretrained_dir)],
+        env=env,
+        check=True,
+    )
+
     ft_url = str(
         spec.get("fasttext_url")
         or "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz"

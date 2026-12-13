@@ -149,17 +149,43 @@ class TestFireRedTTS3WorkerLogic(unittest.TestCase):
         self.assertEqual(l4_prof["dtype"], "bfloat16")
         self.assertFalse(l4_prof["needs_turing_patch"])
 
-    def test_variant_rules_enforce_base_for_id_and_ar(self) -> None:
-        variant_id, lang_id = fireredtts3_worker.resolve_variant_and_language("instruct", "id", True)
-        self.assertEqual(variant_id, "base")
+    def test_variant_rules_respect_explicit_instruct_and_auto_select_base_for_id_ar(self) -> None:
+        # Auto-select (empty variant) selects 'base' for id/ar and requires reference audio
+        variant_auto_id, lang_id = fireredtts3_worker.resolve_variant_and_language("", "id", True)
+        self.assertEqual(variant_auto_id, "base")
         self.assertEqual(lang_id, "Indonesian")
 
         with self.assertRaises(ValueError):
-            fireredtts3_worker.resolve_variant_and_language("instruct", "ar", False)
+            fireredtts3_worker.resolve_variant_and_language("", "ar", False)
+
+        with self.assertRaises(ValueError):
+            fireredtts3_worker.resolve_variant_and_language("base", "id", False)
+
+        # Explicit variant='instruct' must be respected even for id/ar without reference audio
+        variant_explicit_id, lang_explicit_id = fireredtts3_worker.resolve_variant_and_language(
+            "instruct", "id", False
+        )
+        self.assertEqual(variant_explicit_id, "instruct")
+        self.assertEqual(lang_explicit_id, "Indonesian")
 
         variant_en, lang_en = fireredtts3_worker.resolve_variant_and_language("instruct", "en", False)
         self.assertEqual(variant_en, "instruct")
         self.assertEqual(lang_en, "English")
+
+    def test_resolve_model_dir_supports_pretrained_and_legacy_hf_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Legacy HF_HOME snapshot cache
+            snap = root / "hub" / "models--FireRedTeam--FireRedTTS3" / "snapshots" / "abc123"
+            snap.mkdir(parents=True)
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(fireredtts3_worker.resolve_model_dir(root), snap)
+
+            # Direct pretrained_models/ takes precedence when present
+            pretrained = root / "pretrained_models"
+            pretrained.mkdir(parents=True)
+            (pretrained / "config.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(fireredtts3_worker.resolve_model_dir(root), pretrained)
 
 
 class TestBootstrapHubHyperFramesSpecs(unittest.TestCase):
@@ -326,6 +352,88 @@ class TestHyperFramesRenderRecipe(unittest.TestCase):
             # Sub-frame tail (<0.05s) merges into previous segment instead of emitting empty tail
             segs = hyperframes_render._build_render_segments(120.02, [], "by_seconds", 60)
             self.assertEqual([(s["start"], s["end"]) for s in segs], [(0.0, 60.0), (60.0, 120.02)])
+
+    def test_filter_fireredtts3_requirements_skips_torch_and_flash_attn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "requirements.txt"
+            dst = Path(td) / "filtered.txt"
+            src.write_text(
+                "# comment\ntorch>=2.4\ntorchaudio==2.4.0\nflash-attn>=2.5\ntransformers>=4.45\neinops\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(hyperframes_render._filter_fireredtts3_requirements(src, dst))
+            lines = dst.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, ["transformers>=4.45", "einops"])
+
+    def test_edge_tts_audio_stage_populates_per_act_timings_and_logs_asr_error(self) -> None:
+        import wave
+
+        def _write_pcm_wav(path: Path, seconds: float, sr: int = 24000) -> None:
+            nframes = int(round(seconds * sr))
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(b"\x00\x00" * nframes)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx = _DummyCtx(tmp, {"project_id": "edge_acts_demo", "mode": "audio_only"})
+            proj_dir = tmp / "project"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            work_root = tmp / "work"
+            work_root.mkdir(parents=True, exist_ok=True)
+
+            def _fake_subproc(cmd: List[str], **kwargs: Any):
+                if cmd[0] == "ffmpeg":
+                    out_file = Path(cmd[-1])
+                    if out_file.suffix == ".wav":
+                        _write_pcm_wav(out_file, 1.5)
+                    else:
+                        out_file.write_bytes(b"ftypM4A " + b"\x00" * 64)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if len(cmd) >= 3 and "edge_tts" in cmd[2]:
+                    Path(cmd[5]).write_bytes(b"ID3fake")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if len(cmd) >= 3 and "faster_whisper" in cmd[2]:
+                    raise hyperframes_render.subprocess.CalledProcessError(
+                        1, cmd, stderr="simulated faster-whisper failure"
+                    )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hyperframes_render, "ensure_recipe_venv", return_value=Path("python3")),
+                mock.patch.object(hyperframes_render.subprocess, "run", side_effect=_fake_subproc),
+                mock.patch.object(hyperframes_render, "_ffprobe_media", return_value={"duration_sec": 3.5}),
+            ):
+                hyperframes_render._run_audio_stage(
+                    ctx=ctx,
+                    project_id="edge_acts_demo",
+                    project_dir=proj_dir,
+                    stage_audio={},
+                    scenario_manifest={
+                        "acts": [
+                            {"id": "beat1", "text": "Babak pertama."},
+                            {"id": "beat2", "text": "Babak kedua."},
+                        ]
+                    },
+                    tts_cfg={"engine": "edge_tts", "language": "id", "pause_between_acts_sec": 0.5},
+                    bgm_cfg={"source": "none"},
+                    transcribe_vo=True,
+                    work_root=work_root,
+                    project_drive_dirs={},
+                )
+
+            timings = json.loads((ctx.output_dir / "timings.json").read_text(encoding="utf-8"))
+            self.assertEqual(timings["engine"], "tts_manifest_fallback")
+            self.assertEqual(len(timings["acts"]), 2)
+            self.assertEqual(timings["acts"][0]["id"], "beat1")
+            self.assertEqual(timings["acts"][0]["start_sec"], 0.0)
+            self.assertEqual(timings["acts"][0]["duration_sec"], 1.5)
+            self.assertEqual(timings["acts"][1]["id"], "beat2")
+            self.assertEqual(timings["acts"][1]["start_sec"], 2.0)
+            self.assertIn("simulated faster-whisper failure", timings.get("asr_error", ""))
+            self.assertTrue(any("faster-whisper gagal" in msg for _, msg in ctx.progress_events))
 
 
 if __name__ == "__main__":

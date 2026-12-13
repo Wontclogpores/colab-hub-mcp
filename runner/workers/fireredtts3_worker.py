@@ -84,25 +84,53 @@ def resolve_device_profile(
     }
 
 
+def resolve_model_dir(model_dir: Path) -> Path:
+    """Resolve direct FireRedTTS3 weights directory from either flat layout or HF_HOME snapshot cache."""
+    pretrained_sub = model_dir / "pretrained_models"
+    if pretrained_sub.is_dir() and any(pretrained_sub.iterdir()):
+        return pretrained_sub
+
+    hf_snaps = model_dir / "hub" / "models--FireRedTeam--FireRedTTS3" / "snapshots"
+    if hf_snaps.is_dir():
+        candidates = sorted(
+            (p for p in hf_snaps.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+
+    return model_dir
+
+
 def resolve_variant_and_language(
     requested_variant: Optional[str],
     requested_language: Optional[str],
     has_reference_audio: bool,
 ) -> Tuple[str, Optional[str]]:
-    """Enforce FireRedTTS3 variant rules: Base + reference audio for ID/AR; Instruct allowed for EN."""
+    """Resolve FireRedTTS3 variant: respect explicit choice; auto-select Base for ID/AR or reference audio."""
     lang_key = (requested_language or "auto").strip().lower()
     mapped_lang = LANGUAGE_MAP.get(lang_key, requested_language if lang_key != "auto" else None)
 
-    variant = (requested_variant or "").strip().lower()
-    if lang_key in ("id", "indonesian", "ar", "arabic"):
-        variant = "base"
-    elif variant not in ("base", "instruct"):
-        variant = "base" if has_reference_audio else "instruct"
+    raw_variant = (requested_variant or "").strip().lower()
+    if raw_variant in ("base", "instruct"):
+        variant = raw_variant
+        if variant == "instruct" and lang_key in ("id", "indonesian", "ar", "arabic"):
+            print(
+                f"WARNING: FireRedTTS3 variant 'instruct' diminta eksplisit untuk bahasa '{lang_key}'; "
+                "varian 'base' + reference_audio_drive_id umumnya lebih optimal untuk kualitas pelafalan ID/AR.",
+                file=sys.stderr,
+            )
+    else:
+        if lang_key in ("id", "indonesian", "ar", "arabic"):
+            variant = "base"
+        else:
+            variant = "base" if has_reference_audio else "instruct"
 
     if variant == "base" and not has_reference_audio:
         raise ValueError(
-            "FireRedTTS3 varian 'base' (wajib untuk bahasa Indonesia/Arab) memerlukan "
-            "reference_audio_drive_id (.wav) agar voice cloning bekerja."
+            "FireRedTTS3 varian 'base' memerlukan reference_audio_drive_id (.wav) agar voice cloning bekerja. "
+            "Untuk Voice Design tanpa audio referensi, setel variant='instruct'."
         )
     return variant, mapped_lang
 
@@ -169,7 +197,14 @@ def _synthesize_with_fireredtts3(
     if profile["needs_turing_patch"]:
         _apply_turing_compat_patch(profile["attention"], profile["dtype"])
 
-    from fireredtts3.core import FireRedTTS3, FireRedTTS3Instruct
+    try:
+        from fireredtts3.core import FireRedTTS3, FireRedTTS3Instruct
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            f"Paket 'fireredtts3' tidak ditemukan di Python runtime ({sys.executable}). "
+            f"Pastikan repo FireRedTeam/FireRedTTS3 sudah di-clone ke cache/repo dan dependensinya terpasang. "
+            f"Detail: {exc}"
+        ) from exc
 
     output_dir.mkdir(parents=True, exist_ok=True)
     use_wetext = mapped_lang in ("English", "Chinese", None)
@@ -303,11 +338,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--pause-sec", type=float, default=0.35, help="Silence between acts in seconds")
     args = parser.parse_args(argv)
 
-    # Allow importing FireRedTTS3 source repo placed beside pretrained_models
-    model_dir = Path(args.model_dir)
-    for candidate in (model_dir.parent / "FireRedTTS3", model_dir / "repo", Path("/tmp/FireRedTTS3")):
+    # Allow importing FireRedTTS3 source repo placed beside or inside model cache
+    raw_model_dir = Path(args.model_dir)
+    for candidate in (
+        raw_model_dir / "repo",
+        raw_model_dir.parent / "repo",
+        raw_model_dir.parent / "FireRedTTS3",
+        Path("/tmp/FireRedTTS3"),
+    ):
         if candidate.is_dir() and str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))
+    model_dir = resolve_model_dir(raw_model_dir)
 
     manifest_data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     acts = list(manifest_data.get("acts") or [])

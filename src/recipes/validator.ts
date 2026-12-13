@@ -772,6 +772,27 @@ export function validateAndNormalizeSubmission(
             error: `Stage ${i}: tts.language tidak valid. Pilihan: id, en, ar, auto.`,
           };
         }
+        const ttsEngine = typeof ttsObj.engine === "string" ? ttsObj.engine : "fireredtts3";
+        const ttsVariant =
+          typeof ttsObj.variant === "string" ? ttsObj.variant.trim().toLowerCase() : "";
+        const ttsLang =
+          typeof ttsObj.language === "string" ? ttsObj.language.trim().toLowerCase() : "auto";
+        const hasRefAudio =
+          typeof ttsObj.reference_audio_drive_id === "string" &&
+          ttsObj.reference_audio_drive_id.trim().length > 0;
+        const effectiveVariant =
+          ttsVariant === "base" || ttsVariant === "instruct"
+            ? ttsVariant
+            : ["id", "ar"].includes(ttsLang) || hasRefAudio
+              ? "base"
+              : "instruct";
+        if (ttsEngine === "fireredtts3" && effectiveVariant === "base" && !hasRefAudio) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: tts.engine 'fireredtts3' dengan varian 'base' memerlukan tts.reference_audio_drive_id (.wav). Untuk Voice Design tanpa audio referensi, setel tts.variant='instruct'.`,
+          };
+        }
       }
       if (params.bgm !== undefined && params.bgm !== null) {
         if (typeof params.bgm !== "object" || Array.isArray(params.bgm)) {

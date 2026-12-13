@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+import wave
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -31,6 +32,9 @@ RECIPE_META = {
 
 MAX_PREVIEW_IMAGE_BYTES = 256 * 1024  # 256 KB ceiling for MCP read_drive_artifact(as_image=true) & Telegram
 MAX_PREVIEW_CHART_BYTES = 1_500_000
+FIREREDTTS3_GIT_REPO = "https://github.com/FireRedTeam/FireRedTTS3.git"
+FIREREDTTS3_HF_REPO = "FireRedTeam/FireRedTTS3"
+_FIRERED_SKIP_PKGS = ("torch", "torchaudio", "torchvision", "flash-attn", "flash_attn")
 _PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 _COMPOSITION_ID_RE = re.compile(r'data-composition-id\s*=\s*["\']([^"\']+)["\']')
 _DURATION_ATTR_RE = re.compile(r'data-duration\s*=\s*["\']([0-9]+(?:\.[0-9]+)?)["\']')
@@ -552,6 +556,169 @@ def _run_streaming_command(
     return rc, "\n".join(tail_lines)
 
 
+def _resolve_fireredtts3_model_dir(tts_cache_dir: Path) -> Optional[Path]:
+    """Locate direct FireRedTTS3 weights directory from pretrained_models/ or HF_HOME snapshot cache."""
+    pretrained_sub = tts_cache_dir / "pretrained_models"
+    if pretrained_sub.is_dir() and any(pretrained_sub.iterdir()):
+        return pretrained_sub
+    hf_snaps = tts_cache_dir / "hub" / "models--FireRedTeam--FireRedTTS3" / "snapshots"
+    if hf_snaps.is_dir():
+        snaps = sorted(
+            (p for p in hf_snaps.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if snaps:
+            return snaps[0]
+    return None
+
+
+def _filter_fireredtts3_requirements(req_path: Path, dst_path: Path) -> bool:
+    """Write filtered requirements.txt excluding system CUDA torch/flash-attn packages."""
+    if not req_path.is_file():
+        return False
+    kept: List[str] = []
+    for raw_line in req_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("-"):
+            continue
+        pkg_name = re.split(r"[<>=!~;\[\s]", line, maxsplit=1)[0].strip().lower()
+        if pkg_name in _FIRERED_SKIP_PKGS:
+            continue
+        kept.append(line)
+    if not kept:
+        return False
+    dst_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return True
+
+
+def _ensure_fireredtts3_runtime(ctx: Any, tts_cache_dir: Path, work_root: Path) -> Tuple[Path, Path, Path]:
+    """Ensure FireRedTTS3 source repo, model weights, and isolated Python venv are importable."""
+    tts_cache_dir.mkdir(parents=True, exist_ok=True)
+    if not any(tts_cache_dir.iterdir()):
+        if hasattr(ctx.drive_io, "sync_cache_bundle"):
+            ctx.drive_io.sync_cache_bundle("tts_fireredtts3", tts_cache_dir)
+
+    repo_dir = tts_cache_dir / "repo"
+    if not (repo_dir / "fireredtts3").is_dir():
+        ctx.report_progress(22, "Meng-clone source repo FireRedTTS3 ke cache lokal...")
+        subprocess.run(
+            ["git", "clone", "--depth", "1", FIREREDTTS3_GIT_REPO, str(repo_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    py_bin = ensure_recipe_venv(
+        "hyperframes_fireredtts3",
+        packages=["huggingface_hub", "soundfile", "einops"],
+        system_site_packages=True,
+    )
+
+    model_dir = _resolve_fireredtts3_model_dir(tts_cache_dir)
+    if model_dir is None:
+        ctx.report_progress(26, "Mengunduh bobot FireRedTTS3 dari Hugging Face...")
+        pretrained_dir = tts_cache_dir / "pretrained_models"
+        pretrained_dir.mkdir(parents=True, exist_ok=True)
+        dl_env = dict(os.environ)
+        dl_env["HF_HOME"] = str(tts_cache_dir)
+        hf_tok = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
+        if hf_tok:
+            dl_env["HF_TOKEN"] = hf_tok
+        dl_script = (
+            "import os, sys\n"
+            "from huggingface_hub import snapshot_download\n"
+            "snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], token=os.environ.get('HF_TOKEN') or None)\n"
+        )
+        subprocess.run(
+            [str(py_bin), "-c", dl_script, FIREREDTTS3_HF_REPO, str(pretrained_dir)],
+            env=dl_env,
+            check=True,
+        )
+        model_dir = pretrained_dir
+
+    check_env = dict(os.environ)
+    existing_pp = check_env.get("PYTHONPATH", "")
+    check_env["PYTHONPATH"] = f"{repo_dir}{os.pathsep}{existing_pp}" if existing_pp else str(repo_dir)
+    verify_cmd = [str(py_bin), "-c", "from fireredtts3.core import FireRedTTS3, FireRedTTS3Instruct"]
+    probe = subprocess.run(verify_cmd, env=check_env, capture_output=True, text=True)
+    if probe.returncode != 0:
+        ctx.report_progress(30, "Memasang dependensi Python FireRedTTS3 ke venv terisolasi...")
+        filtered_req = work_root / "fireredtts3_requirements_filtered.txt"
+        if _filter_fireredtts3_requirements(repo_dir / "requirements.txt", filtered_req):
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                subprocess.run(
+                    [uv_bin, "pip", "install", "--python", str(py_bin), "-r", str(filtered_req)],
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [str(py_bin), "-m", "pip", "install", "-r", str(filtered_req)],
+                    check=True,
+                )
+        reprobe = subprocess.run(verify_cmd, env=check_env, capture_output=True, text=True)
+        if reprobe.returncode != 0:
+            err_tail = ((reprobe.stderr or "") + "\n" + (reprobe.stdout or "")).strip()[-1000:]
+            raise RuntimeError(
+                f"FireRedTTS3 gagal diverifikasi (`import fireredtts3.core`) menggunakan {py_bin}:\n{err_tail}"
+            )
+
+    return py_bin, repo_dir, model_dir
+
+
+def _concat_pcm_wavs_with_timings(
+    act_entries: List[Tuple[str, str, Path]],
+    out_wav: Path,
+    pause_sec: float,
+) -> Tuple[List[Dict[str, Any]], float]:
+    """Concatenate mono 16-bit PCM WAV files per act and return exact deterministic act timings."""
+    if not act_entries:
+        raise ValueError("Daftar file WAV per babak kosong.")
+
+    act_records: List[Dict[str, Any]] = []
+    cursor = 0.0
+    params_ref: Optional[Tuple[int, int, int]] = None
+    frames_out: List[bytes] = []
+
+    for idx, (act_id, text, wav_path) in enumerate(act_entries):
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+        if params_ref is None:
+            params_ref = (nchannels, sampwidth, framerate)
+        dur = float(nframes) / float(framerate) if framerate > 0 else 0.0
+        act_records.append(
+            {
+                "id": act_id,
+                "file": wav_path.name,
+                "start_sec": round(cursor, 4),
+                "end_sec": round(cursor + dur, 4),
+                "duration_sec": round(dur, 4),
+                "text": text,
+            }
+        )
+        frames_out.append(raw)
+        cursor += dur
+        if pause_sec > 0 and idx + 1 < len(act_entries):
+            pause_frames = max(0, int(round(pause_sec * params_ref[2])))
+            if pause_frames > 0:
+                frames_out.append(b"\x00" * (pause_frames * params_ref[0] * params_ref[1]))
+                cursor += float(pause_frames) / float(params_ref[2])
+
+    assert params_ref is not None
+    with wave.open(str(out_wav), "wb") as out_wf:
+        out_wf.setnchannels(params_ref[0])
+        out_wf.setsampwidth(params_ref[1])
+        out_wf.setframerate(params_ref[2])
+        out_wf.writeframes(b"".join(frames_out))
+
+    return act_records, round(cursor, 4)
+
+
 def _run_audio_stage(
     ctx: Any,
     project_id: str,
@@ -601,11 +768,11 @@ def _run_audio_stage(
         manifest_file.write_text(json.dumps({"acts": acts}, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if engine == "fireredtts3":
-            ctx.report_progress(18, "Memulihkan cache FireRedTTS3 (tts_fireredtts3.tar.zst)...")
+            ctx.report_progress(18, "Memulihkan cache & runtime FireRedTTS3 (tts_fireredtts3.tar.zst)...")
             tts_cache_dir = ctx.cache_dir / "tts_fireredtts3"
-            if not tts_cache_dir.exists() or not any(tts_cache_dir.iterdir()):
-                if hasattr(ctx.drive_io, "sync_cache_bundle"):
-                    ctx.drive_io.sync_cache_bundle("tts_fireredtts3", tts_cache_dir)
+            firered_py, firered_repo, firered_model_dir = _ensure_fireredtts3_runtime(
+                ctx, tts_cache_dir, work_root
+            )
 
             # Resolve optional reference audio from Drive
             ref_audio_path = ""
@@ -617,13 +784,17 @@ def _run_audio_stage(
 
             worker_script = resolve_worker_script_path("fireredtts3_worker.py")
             ctx.report_progress(35, f"Menjalankan FireRedTTS3 dalam subprocess terisolasi ({len(acts)} babak)...")
+            worker_env = dict(os.environ)
+            existing_pp = worker_env.get("PYTHONPATH", "")
+            worker_env["PYTHONPATH"] = f"{firered_repo}{os.pathsep}{existing_pp}" if existing_pp else str(firered_repo)
+            worker_env["HF_HOME"] = str(tts_cache_dir)
             worker_cmd = [
-                "python3",
+                str(firered_py),
                 str(worker_script),
                 "--manifest",
                 str(manifest_file),
                 "--model-dir",
-                str(tts_cache_dir),
+                str(firered_model_dir),
                 "--output-dir",
                 str(audio_out_dir),
                 "--variant",
@@ -646,7 +817,7 @@ def _run_audio_stage(
             rc, tail = _run_streaming_command(
                 worker_cmd,
                 cwd=work_root,
-                env=dict(os.environ),
+                env=worker_env,
                 ctx=ctx,
                 progress_pct=45,
                 label="FireRedTTS3",
@@ -657,7 +828,7 @@ def _run_audio_stage(
             if tts_manifest_path.is_file():
                 tts_meta.update(json.loads(tts_manifest_path.read_text(encoding="utf-8")))
         elif engine == "edge_tts":
-            ctx.report_progress(30, "Menghasilkan narasi prototipe dengan edge-tts...")
+            ctx.report_progress(30, f"Menghasilkan narasi prototipe dengan edge-tts ({len(acts)} babak)...")
             py_bin = ensure_recipe_venv(
                 "hyperframes_audio",
                 packages=["edge-tts"],
@@ -670,8 +841,6 @@ def _run_audio_stage(
                 "en": "en-US-AndrewNeural",
             }
             voice = str(tts_cfg.get("voice_instruction") or voice_map.get(language, "id-ID-ArdiNeural"))
-            joined_text = "\n\n".join(a["text"] for a in acts)
-            mp3_tmp = work_root / "edge_narration.mp3"
             script = (
                 "import asyncio, sys, edge_tts\n"
                 "async def main():\n"
@@ -679,13 +848,48 @@ def _run_audio_stage(
                 "    await c.save(sys.argv[3])\n"
                 "asyncio.run(main())\n"
             )
-            subprocess.run([str(py_bin), "-c", script, joined_text, voice, str(mp3_tmp)], check=True)
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(mp3_tmp), "-ac", "1", "-ar", "24000", str(narration_wav)],
-                check=True,
-                capture_output=True,
+            act_wav_entries: List[Tuple[str, str, Path]] = []
+            for idx, act in enumerate(acts):
+                act_text = str(act.get("text") or "").strip()
+                if not act_text:
+                    continue
+                act_id = str(act.get("id") or f"act_{idx:02d}")
+                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", act_id) or f"act_{idx:02d}"
+                mp3_tmp = work_root / f"edge_{safe_id}.mp3"
+                act_wav = audio_out_dir / f"{safe_id}.wav"
+                subprocess.run([str(py_bin), "-c", script, act_text, voice, str(mp3_tmp)], check=True)
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(mp3_tmp),
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "24000",
+                        "-sample_fmt",
+                        "s16",
+                        str(act_wav),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                act_wav_entries.append((act_id, act_text, act_wav))
+
+            act_records, total_dur = _concat_pcm_wavs_with_timings(act_wav_entries, narration_wav, pause_sec)
+            tts_meta.update(
+                {
+                    "voice": voice,
+                    "sample_rate": 24000,
+                    "total_duration_sec": total_dur,
+                    "narration_file": narration_wav.name,
+                    "acts": act_records,
+                }
             )
-            tts_meta["voice"] = voice
+            (audio_out_dir / "tts_manifest.json").write_text(
+                json.dumps(tts_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         else:
             raise ValueError(f"TTS engine tidak dikenal: '{engine}'")
 
@@ -697,10 +901,16 @@ def _run_audio_stage(
     if not transcribe_vo and existing_timings and existing_timings.is_file():
         shutil.copy2(existing_timings, timings_path)
     else:
-        ctx.report_progress(65, "Mengekstrak word-level timestamps (transcribe)...")
+        ctx.report_progress(65, "Mengekstrak word-level timestamps (faster-whisper)...")
         words: List[Dict[str, Any]] = []
         transcribe_engine_used = "tts_manifest_fallback"
+        asr_error_msg: Optional[str] = None
         try:
+            whisper_cache_dir = ctx.cache_dir / "audio_whisper"
+            if not whisper_cache_dir.exists() or not any(whisper_cache_dir.iterdir()):
+                if hasattr(ctx.drive_io, "sync_cache_bundle"):
+                    ctx.drive_io.sync_cache_bundle("audio_whisper", whisper_cache_dir)
+
             py_bin = ensure_recipe_venv(
                 "hyperframes_asr",
                 packages=["faster-whisper"],
@@ -708,6 +918,8 @@ def _run_audio_stage(
                 system_site_packages=True,
             )
             asr_env = dict(os.environ)
+            if whisper_cache_dir.exists():
+                asr_env["HF_HOME"] = str(whisper_cache_dir)
             ld_path = build_cuda_ld_library_path(py_bin, asr_env)
             if ld_path:
                 asr_env["LD_LIBRARY_PATH"] = ld_path
@@ -717,7 +929,8 @@ def _run_audio_stage(
                 "wav, out_json, lang = sys.argv[1], sys.argv[2], sys.argv[3]\n"
                 "try:\n"
                 "    model = WhisperModel('large-v3-turbo', device='cuda', compute_type='float16')\n"
-                "except Exception:\n"
+                "except Exception as cuda_exc:\n"
+                "    print(f'CUDA faster-whisper fallback ke CPU small/int8: {cuda_exc}', file=sys.stderr)\n"
                 "    model = WhisperModel('small', device='cpu', compute_type='int8')\n"
                 "segs, info = model.transcribe(wav, language=None if lang=='auto' else lang, word_timestamps=True)\n"
                 "words = []\n"
@@ -731,27 +944,48 @@ def _run_audio_stage(
                 env=asr_env,
                 check=True,
                 capture_output=True,
+                text=True,
             )
             parsed_w = json.loads(words_path.read_text(encoding="utf-8"))
             words = list(parsed_w.get("words") or [])
             transcribe_engine_used = "faster_whisper"
-        except Exception:
-            # Deterministic fallback using ffprobe duration & tts_manifest acts if Whisper unavailable
+        except subprocess.CalledProcessError as exc:
+            stderr_tail = (exc.stderr or exc.stdout or str(exc)).strip()[-500:]
+            asr_error_msg = f"exit {exc.returncode}: {stderr_tail}"
+            ctx.report_progress(
+                68,
+                f"Peringatan: ASR faster-whisper gagal ({asr_error_msg[:220]}); memakai tts_manifest_fallback.",
+                "warning",
+            )
             probe = _ffprobe_media(narration_wav) if narration_wav.is_file() else {"duration_sec": 0.0}
             words_path.write_text(
-                json.dumps({"language": language, "duration": probe["duration_sec"], "words": []}, indent=2),
+                json.dumps({"language": language, "duration": probe["duration_sec"], "words": [], "error": asr_error_msg}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            asr_error_msg = f"{type(exc).__name__}: {exc}"
+            ctx.report_progress(
+                68,
+                f"Peringatan: ASR faster-whisper gagal ({asr_error_msg[:220]}); memakai tts_manifest_fallback.",
+                "warning",
+            )
+            probe = _ffprobe_media(narration_wav) if narration_wav.is_file() else {"duration_sec": 0.0}
+            words_path.write_text(
+                json.dumps({"language": language, "duration": probe["duration_sec"], "words": [], "error": asr_error_msg}, indent=2),
                 encoding="utf-8",
             )
 
         probe_audio = _ffprobe_media(narration_wav) if narration_wav.is_file() else {"duration_sec": 0.0}
-        timings_payload = {
+        timings_payload: Dict[str, Any] = {
             "project_id": project_id,
             "engine": transcribe_engine_used,
             "language": language,
-            "total_duration_sec": probe_audio["duration_sec"],
+            "total_duration_sec": probe_audio["duration_sec"] or tts_meta.get("total_duration_sec") or 0.0,
             "acts": tts_meta.get("acts") or [],
             "words": words,
         }
+        if asr_error_msg:
+            timings_payload["asr_error"] = asr_error_msg
         timings_path.write_text(json.dumps(timings_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Optional BGM & FFmpeg auto-ducking -> mixed_audio.m4a

@@ -636,6 +636,7 @@ describe("Recipe Validator & Pipeline Module", () => {
                 attention: "sdpa",
                 dtype: "auto",
                 language: "id",
+                reference_audio_drive_id: "drv_ref_voice_01",
               },
               bgm: { source: "prebuilt_assets", duck_db: -14 },
             },
@@ -660,5 +661,54 @@ describe("Recipe Validator & Pipeline Module", () => {
       opts
     );
     expect(twoStage.ok).toBe(true);
+
+    // P1 fail-fast: FireRedTTS3 base (explicit or auto for id/ar) requires reference_audio_drive_id
+    const missingRefExplicitBase = validateAndNormalizeSubmission(
+      {
+        recipe: "hyperframes_render",
+        params: {
+          project_id: "hf_ref_check_01",
+          mode: "audio_only",
+          tts: { engine: "fireredtts3", variant: "base", language: "id" },
+        },
+      },
+      opts
+    );
+    expect(missingRefExplicitBase.ok).toBe(false);
+    if (!missingRefExplicitBase.ok && missingRefExplicitBase.isError) {
+      expect(missingRefExplicitBase.error).toContain("reference_audio_drive_id");
+    }
+
+    const missingRefAutoBase = validateAndNormalizeSubmission(
+      {
+        recipe: "hyperframes_render",
+        params: {
+          project_id: "hf_ref_check_02",
+          mode: "audio_only",
+          tts: { engine: "fireredtts3", language: "id" },
+        },
+      },
+      opts
+    );
+    expect(missingRefAutoBase.ok).toBe(false);
+
+    // Explicit variant='instruct' without reference audio is respected (not forced to base)
+    const explicitInstructId = validateAndNormalizeSubmission(
+      {
+        recipe: "hyperframes_render",
+        params: {
+          project_id: "hf_instruct_id_01",
+          mode: "audio_only",
+          tts: {
+            engine: "fireredtts3",
+            variant: "instruct",
+            language: "id",
+            voice_instruction: "Warm documentary narrator",
+          },
+        },
+      },
+      opts
+    );
+    expect(explicitInstructId.ok).toBe(true);
   });
 });
