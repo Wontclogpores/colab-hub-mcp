@@ -1,0 +1,420 @@
+"""Unit and end-to-end tests for Zone 3 (Turats) Meja J (lab_qiraat_phonology)."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "runner") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "runner"))
+if str(REPO_ROOT / "recipes") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "recipes"))
+
+import lab_qiraat_phonology  # noqa: E402
+
+
+def _make_ctx(tmp: Path, params: dict):
+    input_dir = tmp / "input"
+    output_dir = tmp / "output"
+    cache_dir = tmp / "cache"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    progress: list[tuple] = []
+
+    def report_progress(pct, msg, level="info"):
+        progress.append((pct, msg, level))
+
+    ctx = SimpleNamespace(
+        job_id="job_meja_j_01",
+        recipe="lab_qiraat_phonology",
+        params=params,
+        input_dir=input_dir,
+        output_dir=output_dir,
+        cache_dir=cache_dir,
+        tokens={},
+        cache_hf_to_drive=False,
+        drive_io=None,
+        report_progress=report_progress,
+        load_checkpoint=lambda: {},
+        save_checkpoint=lambda _d: None,
+    )
+    return ctx, progress
+
+
+def _synthesize_vowel_segment(
+    duration_ms: float,
+    f1_hz: float,
+    f2_hz: float,
+    f3_hz: float,
+    *,
+    f0_hz: float = 135.0,
+    sr: int = 16000,
+) -> np.ndarray:
+    """Synthesize a voiced vowel segment via cascaded 2nd-order all-pole formant resonators."""
+    n = max(160, int(round(sr * (duration_ms / 1000.0))))
+    # Glottal impulse train at f0_hz
+    period = max(1, int(round(sr / f0_hz)))
+    src = np.zeros(n, dtype=np.float64)
+    src[::period] = 1.0
+
+    # Cascade 3 formant resonators (F1, F2, F3) with narrow bandwidths
+    y = src.copy()
+    for freq, bw in ((f1_hz, 60.0), (f2_hz, 90.0), (f3_hz, 120.0)):
+        r = math.exp(-math.pi * bw / sr)
+        a1 = -2.0 * r * math.cos(2.0 * math.pi * freq / sr)
+        a2 = r * r
+        out = np.zeros(n, dtype=np.float64)
+        for i in range(n):
+            val = y[i]
+            if i >= 1:
+                val -= a1 * out[i - 1]
+            if i >= 2:
+                val -= a2 * out[i - 2]
+            out[i] = val
+        y = out
+
+    # Smooth 8ms fade-in/out envelope
+    fade = min(n // 4, int(sr * 0.008))
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade)
+        y[:fade] *= ramp
+        y[-fade:] *= ramp[::-1]
+
+    peak = float(np.max(np.abs(y)))
+    if peak > 1e-9:
+        y = (y / peak) * 0.85
+    return y
+
+
+def _write_synthetic_qiraat_wav(
+    path: Path,
+    segment_specs: list[tuple[float, float, float, float]],
+    *,
+    gap_ms: float = 70.0,
+    sr: int = 16000,
+) -> None:
+    """Write a 16-bit mono PCM WAV made of (duration_ms, F1, F2, F3) vowel segments."""
+    silence = np.zeros(int(sr * (gap_ms / 1000.0)), dtype=np.float64)
+    parts = [silence]
+    for dur_ms, f1, f2, f3 in segment_specs:
+        parts.append(_synthesize_vowel_segment(dur_ms, f1, f2, f3, sr=sr))
+        parts.append(silence)
+    audio = np.concatenate(parts)
+    pcm16 = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+
+
+class TestMejaJQiraatPhonology(unittest.TestCase):
+    def test_bark_and_imalah_classification_unit(self):
+        b1 = lab_qiraat_phonology.hz_to_bark(400.0)
+        b2 = lab_qiraat_phonology.hz_to_bark(720.0)
+        b3 = lab_qiraat_phonology.hz_to_bark(2000.0)
+        self.assertLess(b1, b2)
+        self.assertLess(b2, b3)
+
+        # Standalone & relative classification: fath -> taqlil -> imalah_kubra
+        c_fath = lab_qiraat_phonology.classify_imalah_degree(720.0, 1220.0, ref_f1_hz=720.0, ref_f2_hz=1220.0)
+        c_taqlil = lab_qiraat_phonology.classify_imalah_degree(560.0, 1600.0, ref_f1_hz=720.0, ref_f2_hz=1220.0)
+        c_kubra = lab_qiraat_phonology.classify_imalah_degree(410.0, 2020.0, ref_f1_hz=720.0, ref_f2_hz=1220.0)
+
+        self.assertEqual(c_fath["imalah_class"], "fath")
+        self.assertEqual(c_taqlil["imalah_class"], "taqlil")
+        self.assertEqual(c_kubra["imalah_class"], "imalah_kubra")
+        self.assertLess(c_taqlil["delta_f1_hz"], 0.0)
+        self.assertGreater(c_taqlil["delta_f2_hz"], 0.0)
+        self.assertGreater(c_kubra["bark_shift_distance"], c_taqlil["bark_shift_distance"])
+
+    def test_madd_harakat_normalization_hadr_vs_tahqiq(self):
+        # Fast recitation (ḥadr): short vowels ~80 ms, madd 4h = 320 ms, madd 6h = 480 ms
+        ref_hadr = lab_qiraat_phonology.estimate_reference_harakah_ms([78.0, 82.0, 80.0, 320.0, 480.0])
+        self.assertAlmostEqual(ref_hadr, 80.0, delta=3.0)
+        self.assertEqual(lab_qiraat_phonology.classify_tempo_style(ref_hadr)[0], "hadr")
+        m4 = lab_qiraat_phonology.classify_madd_harakat(320.0, ref_hadr)
+        m6 = lab_qiraat_phonology.classify_madd_harakat(480.0, ref_hadr)
+        self.assertEqual(m4["canonical_harakat"], 4)
+        self.assertEqual(m6["canonical_harakat"], 6)
+
+        # Slow recitation (taḥqīq): short vowels ~160 ms, madd 2h = 320 ms, madd 4h = 640 ms
+        ref_tahqiq = lab_qiraat_phonology.estimate_reference_harakah_ms([155.0, 160.0, 165.0, 320.0, 640.0])
+        self.assertAlmostEqual(ref_tahqiq, 160.0, delta=5.0)
+        self.assertEqual(lab_qiraat_phonology.classify_tempo_style(ref_tahqiq)[0], "tahqiq")
+        m2_slow = lab_qiraat_phonology.classify_madd_harakat(320.0, ref_tahqiq)
+        m4_slow = lab_qiraat_phonology.classify_madd_harakat(640.0, ref_tahqiq)
+        self.assertEqual(m2_slow["canonical_harakat"], 2)
+        self.assertEqual(m4_slow["canonical_harakat"], 4)
+
+    def test_audio_qiraat_end_to_end_imalah_shift_and_madd_ratios(self):
+        """End-to-end Path A with synthetic formant WAVs for Ḥafṣ (fatḥ), Warsh (taqlīl), al-Kisāʾī (imālah kubrā)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, _progress = _make_ctx(
+                tmp,
+                {
+                    "mode": "audio_qiraat",
+                    "riwayah_labels": {
+                        "hafs.wav": "حفص",
+                        "warsh.wav": "ورش",
+                        "kisai.wav": "الكسائي",
+                    },
+                    "target_phenomena": ["imalah", "madd", "idgham", "tashil"],
+                    "f0_min": 75,
+                    "f0_max": 500,
+                    "max_formant_hz": 5500,
+                },
+            )
+
+            # Ḥafṣ: pure fatḥ (F1=720, F2=1220), 3 short vowels (100ms) + 2h (200ms) + 4h (400ms)
+            _write_synthetic_qiraat_wav(
+                ctx.input_dir / "hafs.wav",
+                [
+                    (100, 720, 1220, 2550),
+                    (100, 720, 1220, 2550),
+                    (100, 720, 1220, 2550),
+                    (200, 720, 1220, 2550),
+                    (400, 720, 1220, 2550),
+                ],
+            )
+            # Warsh: taqlīl / imālah ṣughrā (F1=560, F2=1620), 3 short vowels (100ms) + 6h ishbāʿ (600ms)
+            _write_synthetic_qiraat_wav(
+                ctx.input_dir / "warsh.wav",
+                [
+                    (100, 560, 1620, 2600),
+                    (100, 560, 1620, 2600),
+                    (100, 560, 1620, 2600),
+                    (600, 560, 1620, 2600),
+                ],
+            )
+            # al-Kisāʾī: imālah kubrā (F1=410, F2=2020), 3 short vowels (100ms) + 5h (500ms)
+            _write_synthetic_qiraat_wav(
+                ctx.input_dir / "kisai.wav",
+                [
+                    (100, 410, 2020, 2680),
+                    (100, 410, 2020, 2680),
+                    (100, 410, 2020, 2680),
+                    (500, 410, 2020, 2680),
+                ],
+            )
+
+            lab_qiraat_phonology.run(ctx)
+
+            # Verify required artifacts
+            for fname in (
+                "qiraat_acoustics.parquet",
+                "hafs.TextGrid",
+                "warsh.TextGrid",
+                "kisai.TextGrid",
+                "phonology_summary.json",
+                "preview_chart.png",
+                "report.pdf",
+                "SUMMARY_FOR_GEMINI.md",
+            ):
+                fpath = ctx.output_dir / fname
+                self.assertTrue(fpath.exists(), f"Missing output artifact: {fname}")
+                self.assertGreater(fpath.stat().st_size, 0, f"Empty output artifact: {fname}")
+
+            # preview_chart.png must be a valid PNG <= 256 KB
+            chart_bytes = (ctx.output_dir / "preview_chart.png").read_bytes()
+            self.assertTrue(chart_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertLessEqual(len(chart_bytes), 256_000)
+
+            # TextGrid must contain IntervalTiers
+            tg = (ctx.output_dir / "warsh.TextGrid").read_text(encoding="utf-8")
+            self.assertIn('Object class = "TextGrid"', tg)
+            self.assertIn('name = "imalah_class"', tg)
+            self.assertIn('name = "madd_harakat"', tg)
+
+            summary = json.loads((ctx.output_dir / "phonology_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["mode"], "audio_qiraat")
+            audio = summary["audio_qiraat"]
+            self.assertEqual(audio["files_analyzed"], 3)
+
+            by_riw = {fs["riwayah"]: fs for fs in audio["file_summaries"]}
+            self.assertEqual(by_riw["حفص"]["imalah_class"], "fath")
+            self.assertEqual(by_riw["ورش"]["imalah_class"], "taqlil")
+            self.assertEqual(by_riw["الكسائي"]["imalah_class"], "imalah_kubra")
+
+            # F1 drops & F2 rises monotonically from Ḥafṣ -> Warsh -> al-Kisāʾī
+            self.assertGreater(by_riw["حفص"]["f1_mean_hz"], by_riw["ورش"]["f1_mean_hz"])
+            self.assertGreater(by_riw["ورش"]["f1_mean_hz"], by_riw["الكسائي"]["f1_mean_hz"])
+            self.assertLess(by_riw["حفص"]["f2_mean_hz"], by_riw["ورش"]["f2_mean_hz"])
+            self.assertLess(by_riw["ورش"]["f2_mean_hz"], by_riw["الكسائي"]["f2_mean_hz"])
+            self.assertLess(by_riw["ورش"]["delta_f1_hz"], -80.0)
+            self.assertGreater(by_riw["ورش"]["delta_f2_hz"], 200.0)
+            self.assertGreater(by_riw["الكسائي"]["bark_shift_distance"], by_riw["ورش"]["bark_shift_distance"])
+
+            # Verify normalized madd ratios: Ḥafṣ ~4h, Warsh ~6h, al-Kisāʾī ~5h
+            self.assertAlmostEqual(by_riw["حفص"]["max_harakat_ratio"], 4.0, delta=0.5)
+            self.assertAlmostEqual(by_riw["ورش"]["max_harakat_ratio"], 6.0, delta=0.6)
+            self.assertAlmostEqual(by_riw["الكسائي"]["max_harakat_ratio"], 5.0, delta=0.5)
+            self.assertGreaterEqual(by_riw["حفص"]["madd_counts"]["4"], 1)
+            self.assertGreaterEqual(by_riw["ورش"]["madd_counts"]["6"], 1)
+            self.assertGreaterEqual(by_riw["الكسائي"]["madd_counts"]["5"], 1)
+
+    def test_text_lahajat_sibawayh_khasais_extraction_and_citations(self):
+        """End-to-end Path B on classical Kitāb Sībawayh & al-Khaṣāʾiṣ excerpts with citations."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, _progress = _make_ctx(
+                tmp,
+                {
+                    "mode": "text_lahajat",
+                    "max_passages": 500,
+                },
+            )
+
+            corpus_records = [
+                {
+                    "book_id": "sibawayh",
+                    "book_title": "الكتاب لسيبويه",
+                    "volume": 3,
+                    "page_num": 542,
+                    "page_id": "sib_3_542",
+                    "text": (
+                        "وأما أهل الحجاز فلا يهمزون ويختارون تسهيل الهمز في أكثر كلامهم، "
+                        "وأما بنو تميم فيحققون الهمز ويميلون الألف في الإمالة إمالة شديدة."
+                    ),
+                },
+                {
+                    "book_id": "sibawayh",
+                    "book_title": "الكتاب لسيبويه",
+                    "volume": 4,
+                    "page_num": 199,
+                    "page_id": "sib_4_199",
+                    "text": (
+                        "وفي لغة بني تميم العنعنة، وهي قلب الهمزة عينا في أن المفتوحة. "
+                        "وفي لغة بكر وربيعة الكسكسة بإلحاق السين، وعند أسد الكشكشة بإبدال كاف المؤنث شينا."
+                    ),
+                },
+                {
+                    "book_id": "khasais",
+                    "book_title": "الخصائص لابن جني",
+                    "volume": 2,
+                    "page_num": 11,
+                    "page_id": "kha_2_11",
+                    "text": (
+                        "وحكي في لغة هذيل الفخفخة وهي إبدال الحاء عينا نحو قراءة عتى حين. "
+                        "وفي لغة طيئ واليمن الطمطمانية وهي إبدال لام التعريف ميما نحو ليس من امبر امصيام في امسفر."
+                    ),
+                },
+                {
+                    "book_id": "muhtasab",
+                    "book_title": "المحتسب لابن جني",
+                    "volume": 1,
+                    "page_num": 88,
+                    "page_id": "muh_1_88",
+                    "text": "وفي لغة قيس وتميم الإدغام في المثلين بخلاف أهل الحجاز الذين يختارون الإظهار وفك الإدغام.",
+                },
+            ]
+            with (ctx.input_dir / "corpus.jsonl").open("w", encoding="utf-8") as fh:
+                for rec in corpus_records:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+            lab_qiraat_phonology.run(ctx)
+
+            for fname in (
+                "lahajat_extractions.jsonl",
+                "lahajat_matrix.parquet",
+                "phonology_summary.json",
+                "preview_chart.png",
+                "report.pdf",
+                "SUMMARY_FOR_GEMINI.md",
+            ):
+                fpath = ctx.output_dir / fname
+                self.assertTrue(fpath.exists(), f"Missing output artifact: {fname}")
+                self.assertGreater(fpath.stat().st_size, 0, f"Empty output artifact: {fname}")
+
+            extractions = [
+                json.loads(ln)
+                for ln in (ctx.output_dir / "lahajat_extractions.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertGreaterEqual(len(extractions), 5)
+
+            citations = [e["citation"] for e in extractions]
+            self.assertTrue(any("الكتاب لسيبويه" in c and "ج 3 / ص 542" in c for c in citations))
+            self.assertTrue(any("الخصائص لابن جني" in c and "ج 2 / ص 11" in c for c in citations))
+
+            summary = json.loads((ctx.output_dir / "phonology_summary.json").read_text(encoding="utf-8"))
+            text_res = summary["text_lahajat"]
+            self.assertIsNotNone(text_res)
+            self.assertGreaterEqual(text_res["tribes_detected"], 7)
+
+            for tribe in ("حجاز", "تميم", "هذيل", "طيئ", "يمن", "بكر", "ربيعة", "أسد", "قيس"):
+                self.assertGreater(text_res["tribe_totals"].get(tribe, 0), 0, f"Expected tribe {tribe} detected")
+
+            for phenom in (
+                "imalah",
+                "hamz_tahqiq_tashil",
+                "ananah",
+                "kaskasah",
+                "kashkashah",
+                "fakhfakhah",
+                "tamtamaniyyah",
+                "idgham",
+            ):
+                self.assertGreater(
+                    text_res["phenomena_totals"].get(phenom, 0),
+                    0,
+                    f"Expected phenomenon {phenom} detected",
+                )
+
+    def test_mode_both_combined(self):
+        """End-to-end mode='both' producing both audio_qiraat and text_lahajat artifacts."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, _progress = _make_ctx(
+                tmp,
+                {
+                    "mode": "both",
+                    "riwayah_labels": {"hafs.wav": "حفص"},
+                    "tribes_filter": ["حجاز", "تميم", "هذيل"],
+                },
+            )
+            _write_synthetic_qiraat_wav(
+                ctx.input_dir / "hafs.wav",
+                [(100, 720, 1220, 2550), (100, 720, 1220, 2550), (200, 720, 1220, 2550)],
+            )
+            (ctx.input_dir / "book_sibawayh.md").write_text(
+                "---\ntitle: الكتاب لسيبويه\n---\n### [ج 3 / ص 542]\n"
+                "وفي لغة تميم الإمالة وتحقيق الهمز، أما أهل الحجاز فيسهلون الهمز.\n",
+                encoding="utf-8",
+            )
+
+            lab_qiraat_phonology.run(ctx)
+
+            for fname in (
+                "qiraat_acoustics.parquet",
+                "hafs.TextGrid",
+                "lahajat_extractions.jsonl",
+                "lahajat_matrix.parquet",
+                "phonology_summary.json",
+                "preview_chart.png",
+                "report.pdf",
+                "SUMMARY_FOR_GEMINI.md",
+            ):
+                self.assertTrue((ctx.output_dir / fname).exists(), f"Missing combined artifact: {fname}")
+
+            summary = json.loads((ctx.output_dir / "phonology_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["mode"], "both")
+            self.assertIsNotNone(summary["audio_qiraat"])
+            self.assertIsNotNone(summary["text_lahajat"])
+            self.assertEqual(summary["audio_qiraat"]["files_analyzed"], 1)
+            self.assertGreaterEqual(summary["text_lahajat"]["extractions_count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

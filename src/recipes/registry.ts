@@ -672,6 +672,43 @@ export const RECIPES: readonly RecipeDefinition[] = [
     ],
     requires_hf_token_when: "needs_hf_token === true",
   },
+  {
+    name: "lab_qiraat_phonology",
+    zone: "turats",
+    zone_label: "Arabic & Turats Research",
+    wave: 2,
+    runnable: true,
+    default_gpu_profile: "t4",
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "cpu"],
+    description:
+      "Meja J (Fonologi Akustik Qirāʾāt & Kartografi Lahajāt Klasik): Ekstraksi forman F1/F2/F3 (Praat/Parselmouth + Wav2Vec2-XLSR-Arabic) untuk peta ruang vokal fatḥ/taqlīl/imālah kubrā (Hz & Bark), normalisasi durasi madd per harakat (2/4/5/6), TextGrid, serta ekstraksi atribusi lahajāt kabilah klasik + peta skematik Jazirah Arab.",
+    params_schema: {
+      mode: "'audio_qiraat' | 'text_lahajat' | 'both' (default 'audio_qiraat')",
+      riwayah_labels:
+        "Record<string, string> (optional, e.g. {'hafs.wav': 'حفص', 'warsh.wav': 'ورش', 'kisai.wav': 'الكسائي'})",
+      target_phenomena: "('imalah' | 'madd' | 'idgham' | 'tashil')[] (default ['imalah', 'madd'])",
+      f0_min: "number (default 75)",
+      f0_max: "number (default 500)",
+      max_formant_hz: "number (default 5500)",
+      reference_harakah_ms:
+        "number (optional; auto-computed from median short-vowel duration per qāriʾ for ḥadr/tadwīr/taḥqīq tempo normalization)",
+      tribes_filter:
+        "string[] (optional for text_lahajat; default 10 classical tribes: ['حجاز', 'تميم', 'هذيل', 'طيئ', 'أسد', 'قيس', 'ربيعة', 'يمن', 'أزد', 'بكر'])",
+      max_passages: "number (100-50000, default 5000)",
+      needs_hf_token: "boolean (default false, for gated HF models)",
+    },
+    outputs: [
+      "qiraat_acoustics.parquet",
+      "*.TextGrid",
+      "lahajat_extractions.jsonl",
+      "lahajat_matrix.parquet",
+      "phonology_summary.json",
+      "preview_chart.png",
+      "report.pdf",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+    requires_hf_token_when: "needs_hf_token === true",
+  },
 
   // Zone 4: AI Training & Open Experimentation
   {

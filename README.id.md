@@ -59,9 +59,9 @@ flowchart TB
 
 ---
 
-## Peta Kemampuan 4 Zona (`Colab-Hub` — 27/27 Recipe Aktif, 12 MCP Tools)
+## Peta Kemampuan 4 Zona (`Colab-Hub` — 28/28 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **27 recipe** (6 Wave 1 + 21 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (Vitest + Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, Zone 3 Turats Meja H Semitik Komparatif & *Ishtiqāq Akbar* v1.10, Meja I Kolasi Manuskrip & *Stemma Codicum* v1.11, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **28 recipe** (6 Wave 1 + 22 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (Vitest + Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, Zone 3 Turats Meja H Semitik Komparatif & *Ishtiqāq Akbar* v1.10, Meja I Kolasi Manuskrip & *Stemma Codicum* v1.11, Meja J Fonologi Akustik *Qirāʾāt* & Kartografi *Lahajāt* Klasik v1.12, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 
@@ -74,7 +74,7 @@ Seluruh **27 recipe** (6 Wave 1 + 21 Wave 2) di [src/recipes/registry.ts](src/re
 | **Zona 4: Setup & Eksperimen** | `bootstrap_hub` | `cpu` / `t4` | Setup Hari-0: verifikasi struktur `Drive:/Colab-Hub/`, pre-warm cache `.tar.zst` atomik (`whisper`, `surya`, `qwen25_vl_4bit`, `qwen25_omni_7b`), & metadata OpenITI. |
 | | `custom_script` | Semua | Escape hatch Python bebas (≤ 64 KB) dengan env bersih tanpa secret Worker. |
 
-### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (21 Recipe)
+### Wave 2 — Video Multimodal, Produksi Video HyperFrames, Big Data, Typesetting Arab, Obsidian Vault, Suite Riset Turats, Restorasi & Fine-Tuning (22 Recipe)
 
 | Zona | Recipe | Default Profile | Ringkasan Kemampuan |
 | :--- | :--- | :--- | :--- |
@@ -98,6 +98,7 @@ Seluruh **27 recipe** (6 Wave 1 + 21 Wave 2) di [src/recipes/registry.ts](src/re
 | | `lab_balaghah_rhetoric` | `l4` (`cpu`–`a100`) | **Meja F (Laboratorium *Balaghah*, *Badi'* & Deteksi *Majaz*):** Modul hibrida 2 lapis — deterministik-fonologis (*saj'*, *jinas tamm/naqis/qalb*, *tibaq/muqabalah*, indeks *matbu'* vs *masnu'*) + lapis neural opsional `vLLM` untuk *isti'arah*, *tasybih*, & *kinayah* (`rhetoric_profile.parquet`, `rhetoric_examples.jsonl`, heatmap `preview_chart.png`, `report.pdf`). |
 | | `lab_comparative_semitic` | `t4` (`cpu`–`g4`) | **Meja H (Filologi Semitik Komparatif & *Ishtiqāq Akbar*):** Penyelarasan kognat Needleman-Wunsch lintas `ar`/`he`/`syc`/`gez`/`akk`/`uga` berbobot fitur artikulatoris IPA + deteksi hukum bunyi Proto-Semitik (`ث/ذ/ظ/ض/ش`) + uji permutasi Monte Carlo kohesi akar *Ishtiqāq Akbar* ala Ibn Jinnī (`BAAI/bge-m3` GPU / fallback TF-IDF CPU, `cognate_matrix.parquet`, `ishtiqaaq_stats.parquet`, `semitic_analysis.json`, `preview_chart.png`, `report.pdf`). |
 | | `lab_tahqiq_stemma` | `cpu` (`cpu`–`a100`) | **Meja I (Kolasi Manuskrip, Klasifikasi Taḥqīq & *Stemma Codicum*):** Kolasi 2–15 saksi naskah (`.md`/`.txt`/`.jsonl`), klasifikasi varian berbasis *rasm* (*taṣḥīf*, *taḥrīf*, *saqṭ* + *homoeoteleuton*, *ziyādah*, *ibdāl/taqdīm*), rekonstruksi *Stemma Codicum* Neighbor-Joining/UPGMA (`stemma.nwk`, `stemma.graphml`, `stemma_metrics.json`), koreksi OCR `/tmp/venv_vllm` opsional (`l4`/`a100`), & draf *ḥāshiyat al-taḥqīq* (`critical_edition.typ` siap ke `publish_document`, `critical_edition.md`, `collation_table.parquet`, `variants.jsonl`, `preview_chart.png`, `report.pdf`). |
+| | `lab_qiraat_phonology` | `t4` (`cpu`–`l4_highmem`) | **Meja J (Fonologi Akustik *Qirāʾāt* & Kartografi *Lahajāt* Klasik):** Berbagi pustaka audio Praat/Parselmouth + Librosa + Wav2Vec2-XLSR-Arabic dengan Meja B untuk ruang vokal F1/F2 (*fatḥ* vs *taqlīl* vs *imālah kubrā* dalam Hz & Bark), rasio *madd* ternormalisasi harakat (2/4/5/6 *ḥadr*/*tadwīr*/*taḥqīq*), & `.TextGrid`, plus ekstraksi atribusi *lahajāt* 10 kabilah klasik (*Kitāb Sībawayh*, *al-Khaṣāʾiṣ*) & peta skematik Jazirah Arab (`qiraat_acoustics.parquet`, `lahajat_extractions.jsonl`, `lahajat_matrix.parquet`, `phonology_summary.json`, `preview_chart.png`, `report.pdf`). |
 | **Zona 4: Training AI** | `finetune_model` | `l4` / `a100` | Fine-tuning `Unsloth` QLoRA / `PEFT` / `ByT5` dengan streaming checkpoint per-epoch, pelindung `overwrite`, kurva loss `preview_chart.png`, dan adapter tersimpan di `Drive:/Colab-Hub/models/<model_name>/`. |
 
 ---
