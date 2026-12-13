@@ -12,8 +12,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-MAX_PREVIEW_CHART_BYTES = 1_500_000
+MAX_PREVIEW_CHART_BYTES = 200_000
+TARGET_COMPACT_CHART_BYTES = 58_000
 MAX_SUMMARY_BYTES = 65_536
+_CACHED_ARABIC_FONT: Optional[Path] = None
 
 _HAS_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 ARABIC_FONT_URLS: Tuple[Tuple[str, str], ...] = (
@@ -120,6 +122,50 @@ def _downscale_png_with_pillow(path: Path, max_bytes: int) -> None:
             cur.save(path, format="PNG", optimize=True)
 
 
+def _optimize_png_with_pillow(path: Path, target_bytes: int) -> None:
+    """Losslessly optimize (and gently palette-quantize if needed) a PNG to stay compact."""
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return
+    if not path.exists() or path.stat().st_size <= target_bytes:
+        return
+    try:
+        with Image.open(path) as img:
+            opt_path = path.with_suffix(".opt.png")
+            quant = img.convert("RGB").quantize(colors=128, method=Image.Quantize.MEDIANCUT)
+            quant.save(opt_path, format="PNG", optimize=True)
+            if opt_path.exists() and opt_path.stat().st_size < path.stat().st_size:
+                opt_path.replace(path)
+            elif opt_path.exists():
+                opt_path.unlink()
+    except Exception:
+        pass
+
+
+def configure_matplotlib_arabic_font(cache_dir: Optional[Path] = None) -> Optional[str]:
+    """Register an Arabic-capable TTF/OTF font with Matplotlib so reshaped RTL labels connect cleanly."""
+    font_path = find_arabic_font(cache_dir=cache_dir)
+    if font_path is None:
+        return None
+    try:
+        import matplotlib  # type: ignore
+        from matplotlib import font_manager  # type: ignore
+
+        font_manager.fontManager.addfont(str(font_path))
+        prop = font_manager.FontProperties(fname=str(font_path))
+        family = prop.get_name()
+        if family:
+            cur = list(matplotlib.rcParams.get("font.sans-serif") or [])
+            if family not in cur:
+                matplotlib.rcParams["font.sans-serif"] = [family, *cur]
+            matplotlib.rcParams["axes.unicode_minus"] = False
+            return family
+    except Exception:
+        return None
+    return None
+
+
 def save_preview_chart(
     fig_or_img: Any,
     output_dir: Path,
@@ -131,8 +177,10 @@ def save_preview_chart(
     out_path = output_dir / filename
 
     if hasattr(fig_or_img, "savefig"):
-        for dpi in (150, 110, 85, 72, 56, 42):
+        for dpi in (120, 96, 80, 68, 56, 42):
             fig_or_img.savefig(out_path, dpi=dpi, bbox_inches="tight")
+            if out_path.exists() and out_path.stat().st_size > TARGET_COMPACT_CHART_BYTES:
+                _optimize_png_with_pillow(out_path, min(max_bytes, TARGET_COMPACT_CHART_BYTES))
             if out_path.exists() and out_path.stat().st_size <= max_bytes:
                 break
         if out_path.exists() and out_path.stat().st_size > max_bytes:
@@ -147,6 +195,8 @@ def save_preview_chart(
 
     if hasattr(fig_or_img, "save"):
         fig_or_img.save(out_path, format="PNG", optimize=True)
+        if out_path.exists() and out_path.stat().st_size > TARGET_COMPACT_CHART_BYTES:
+            _optimize_png_with_pillow(out_path, min(max_bytes, TARGET_COMPACT_CHART_BYTES))
         if out_path.exists() and out_path.stat().st_size > max_bytes:
             _downscale_png_with_pillow(out_path, max_bytes)
         return out_path
@@ -223,11 +273,15 @@ def _is_valid_font_file(path: Path) -> bool:
 
 def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = True) -> Optional[Path]:
     """Locate a Unicode Arabic TrueType/OpenType font, downloading & caching Amiri/Noto if absent."""
+    global _CACHED_ARABIC_FONT
     env_font = os.environ.get("COLAB_HUB_ARABIC_FONT", "").strip()
     if env_font:
         p = Path(env_font)
         if _is_valid_font_file(p):
             return p
+
+    if cache_dir is None and _CACHED_ARABIC_FONT is not None and _is_valid_font_file(_CACHED_ARABIC_FONT):
+        return _CACHED_ARABIC_FONT
 
     preferred_names = (
         "Amiri-Regular.ttf",
@@ -238,6 +292,7 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Tr
     cache_candidates: List[Path] = []
     if cache_dir is not None:
         cache_candidates.append(Path(cache_dir) / "fonts")
+    cache_candidates.append(Path("/tmp/lab_cache/fonts"))
     cache_candidates.append(Path("/tmp/colab_hub_cache/fonts"))
     cache_candidates.append(Path.home() / ".cache" / "colab_hub" / "fonts")
 
@@ -245,6 +300,7 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Tr
         for fname in preferred_names:
             cand = cdir / fname
             if _is_valid_font_file(cand):
+                _CACHED_ARABIC_FONT = cand
                 return cand
 
     system_candidates: List[Path] = [

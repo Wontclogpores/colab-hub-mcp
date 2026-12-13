@@ -123,6 +123,45 @@ class RecipeContext:
     cache_hf_to_drive: bool
     save_checkpoint: Callable[[Dict[str, Any]], None]
     report_progress: Callable[[Optional[int], str, str], None]
+    stage_timings: List[Dict[str, Any]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.stage_timings is None:
+            self.stage_timings = []
+
+    def log_stage(
+        self,
+        stage: str,
+        *,
+        elapsed_s: Optional[float] = None,
+        device: Optional[str] = None,
+        cache_status: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Record and emit structured observability telemetry for a recipe sub-stage."""
+        entry: Dict[str, Any] = {"stage": stage}
+        if device is not None:
+            entry["device"] = device
+        if cache_status is not None:
+            entry["cache_status"] = cache_status
+        if elapsed_s is not None:
+            entry["elapsed_s"] = round(float(elapsed_s), 3)
+        if extra:
+            entry.update(extra)
+        self.stage_timings.append(entry)
+        parts = [f"stage={stage}"]
+        if device is not None:
+            parts.append(f"device={device}")
+        if cache_status is not None:
+            parts.append(f"cache={cache_status}")
+        if elapsed_s is not None:
+            parts.append(f"elapsed={float(elapsed_s):.2f}s")
+        try:
+            sys.stdout.write(f"[stage_obs] job={self.job_id} recipe={self.recipe} {' '.join(parts)}\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return entry
 
 
 def _post_webhook(
@@ -530,8 +569,17 @@ def run_job(
     for d in (input_dir, output_dir, cache_dir, custom_mod_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    os.environ["HF_HOME"] = str(cache_dir / "hf")
-    os.environ["CAMEL_TOOLS_DATA"] = str(cache_dir / "camel")
+    hf_cache_dir = cache_dir / "hf"
+    hf_hub_dir = hf_cache_dir / "hub"
+    st_cache_dir = hf_cache_dir / "sentence_transformers"
+    camel_cache_dir = cache_dir / "camel"
+    for d in (hf_cache_dir, hf_hub_dir, st_cache_dir, camel_cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(hf_cache_dir)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_hub_dir)
+    os.environ["TRANSFORMERS_CACHE"] = str(hf_hub_dir)
+    os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(st_cache_dir)
+    os.environ["CAMEL_TOOLS_DATA"] = str(camel_cache_dir)
 
     dio = DriveIO(
         worker_base_url=worker_base_url,

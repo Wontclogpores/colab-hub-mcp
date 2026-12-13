@@ -146,22 +146,52 @@ def _safe_int(val: Any) -> Optional[int]:
         return None
 
 
+_DEATH_IN_TEXT_RE = re.compile(
+    r"(?:ت\s*[:\.]?\s*|توفي\s*(?:سنة\s*)?|و\.?\s*|d\.\s*)(\d{1,4})\s*(?:هـ|ه|h|ah)?",
+    re.IGNORECASE,
+)
+
+
+def _extract_death_ah(rec: Dict[str, Any], filename: str = "") -> Optional[int]:
+    for key in (
+        "death_ah",
+        "death_year_h",
+        "death_year",
+        "date_ah",
+        "author_death_h",
+        "author_death_ah",
+        "wafat",
+        "year_h",
+    ):
+        y = _safe_int(rec.get(key))
+        if y is not None and 1 <= y <= 1600:
+            return y
+    for key in ("author", "author_name", "book_title", "title"):
+        raw = str(rec.get(key) or "")
+        if raw:
+            m = _DEATH_IN_TEXT_RE.search(raw)
+            if m:
+                y = int(m.group(1))
+                if 1 <= y <= 1600:
+                    return y
+    if filename:
+        m = re.match(r"^(\d{4})[A-Za-z_]", Path(filename).name)
+        if m:
+            y = int(m.group(1))
+            if 1 <= y <= 1600:
+                return y
+    return None
+
+
 def _extract_century_h(rec: Dict[str, Any], filename: str = "") -> Optional[int]:
     for key in ("century_h", "author_century_h", "century", "hijri_century", "death_century_h"):
         val = rec.get(key)
         c = _safe_int(val)
         if c is not None and 1 <= c <= 20:
             return c
-    for key in ("death_year_h", "death_year", "death_ah", "date_ah", "author_death_h", "author_death_ah", "year_h"):
-        y = _safe_int(rec.get(key))
-        if y is not None and 1 <= y <= 1600:
-            return ((y - 1) // 100) + 1
-    if filename:
-        m = re.match(r"^(\d{4})[A-Za-z_]", Path(filename).name)
-        if m:
-            y = int(m.group(1))
-            if 1 <= y <= 1600:
-                return ((y - 1) // 100) + 1
+    y = _extract_death_ah(rec, filename)
+    if y is not None and 1 <= y <= 1600:
+        return ((y - 1) // 100) + 1
     return None
 
 
@@ -335,18 +365,22 @@ def _read_text_rows(path: Path) -> List[Dict[str, Any]]:
     book_id = canonicalize_book_id(meta.get("book_id") or meta.get("id") or stem, fallback_stem=stem)
     book_title = meta.get("book_title") or meta.get("title") or meta.get("book") or stem
     author = meta.get("author") or ""
-    century_h = _extract_century_h(meta)
+    death_ah = _extract_death_ah(meta, path.name)
+    century_h = _extract_century_h(meta, path.name)
 
     matches = list(_PAGE_MARKER_RE.finditer(body))
     if not matches:
+        vol = _safe_int(meta.get("juz") or meta.get("volume"))
         return [
             {
                 "book_id": book_id,
                 "book_title": book_title,
                 "author": author,
+                "death_ah": death_ah,
                 "century_h": century_h,
                 "chapter": meta.get("chapter") or "",
-                "volume": _safe_int(meta.get("volume")),
+                "volume": vol,
+                "juz": vol,
                 "page": _safe_int(meta.get("page")) or 1,
                 "page_id": str(_safe_int(meta.get("page")) or 1),
                 "text": body,
@@ -367,15 +401,78 @@ def _read_text_rows(path: Path) -> List[Dict[str, Any]]:
                 "book_id": book_id,
                 "book_title": book_title,
                 "author": author,
+                "death_ah": death_ah,
                 "century_h": century_h,
                 "chapter": meta.get("chapter") or "",
                 "volume": vol,
+                "juz": vol,
                 "page": pg,
                 "page_id": str(pg),
                 "text": seg,
             }
         )
     return rows
+
+
+def _load_sidecar_book_metadata(input_path: Path | str) -> Dict[str, Dict[str, Any]]:
+    """Read optional Shamela/Turats sidecar manifest JSONs for per-book metadata enrichment."""
+    root = Path(input_path)
+    if not root.exists():
+        return {}
+    search_dirs: List[Path] = [root.parent] if root.is_file() else [root]
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir() and not entry.name.startswith(".") and entry.name.lower() not in IGNORED_SUBDIRS:
+                search_dirs.append(entry)
+
+    meta_by_book: Dict[str, Dict[str, Any]] = {}
+    candidate_names = ("index_manifest.json", "manifest.json", "books_metadata.json", "metadata.json")
+    for sdir in search_dirs:
+        for fname in candidate_names:
+            mpath = sdir / fname
+            if not _non_empty_file(mpath):
+                continue
+            try:
+                payload = json.loads(mpath.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_books = (
+                payload.get("books_metadata")
+                or payload.get("books_meta")
+                or payload.get("books")
+                or payload.get("metadata")
+            )
+            entries: List[Tuple[str, Dict[str, Any]]] = []
+            if isinstance(raw_books, dict):
+                for k, v in raw_books.items():
+                    if isinstance(v, dict):
+                        entries.append((str(k), v))
+            elif isinstance(raw_books, list):
+                for item in raw_books:
+                    if isinstance(item, dict):
+                        bid_raw = item.get("book_id") or item.get("shamela_id") or item.get("id")
+                        if bid_raw is not None:
+                            entries.append((str(bid_raw), item))
+            for raw_bid, info in entries:
+                bid = canonicalize_book_id(raw_bid)
+                cur = meta_by_book.setdefault(bid, {})
+                title = str(
+                    info.get("book_title") or info.get("book_name") or info.get("title") or ""
+                ).strip()
+                if _is_better_title(title, cur.get("book_title", "")):
+                    cur["book_title"] = title
+                author = str(info.get("author") or info.get("author_name") or "").strip()
+                if author and len(author) > len(cur.get("author", "")):
+                    cur["author"] = author
+                dah = _extract_death_ah(info)
+                if dah is not None and cur.get("death_ah") is None:
+                    cur["death_ah"] = dah
+                ch = _extract_century_h(info)
+                if ch is not None and cur.get("century_h") is None:
+                    cur["century_h"] = ch
+    return meta_by_book
 
 
 def _norm_for_dedup(text: str) -> str:
@@ -449,10 +546,22 @@ def load_corpus_records(
             if isinstance(rec, dict):
                 raw_items.append((path, idx, rec))
 
-    # Pass 1: Build canonical book_id -> longest Arabic title / author / century_h map
+    # Pass 1: Build canonical book_id -> longest Arabic title / author / death_ah / century_h map
+    sidecar_meta = _load_sidecar_book_metadata(input_path)
     best_title_by_book: Dict[str, str] = {}
     best_author_by_book: Dict[str, str] = {}
+    best_death_by_book: Dict[str, int] = {}
     best_century_by_book: Dict[str, int] = {}
+
+    for bid, sinfo in sidecar_meta.items():
+        if sinfo.get("book_title"):
+            best_title_by_book[bid] = str(sinfo["book_title"])
+        if sinfo.get("author"):
+            best_author_by_book[bid] = str(sinfo["author"])
+        if sinfo.get("death_ah") is not None:
+            best_death_by_book[bid] = int(sinfo["death_ah"])
+        if sinfo.get("century_h") is not None:
+            best_century_by_book[bid] = int(sinfo["century_h"])
 
     for path, _idx, rec in raw_items:
         bid = canonicalize_book_id(
@@ -467,9 +576,14 @@ def load_corpus_records(
         author = str(rec.get("author") or rec.get("author_name") or "").strip()
         if author and len(author) > len(best_author_by_book.get(bid, "")):
             best_author_by_book[bid] = author
+        dah = _extract_death_ah(rec, path.name)
+        if dah is not None and bid not in best_death_by_book:
+            best_death_by_book[bid] = dah
         ch = _extract_century_h(rec, path.name)
         if ch is not None and bid not in best_century_by_book:
             best_century_by_book[bid] = ch
+        elif dah is not None and bid not in best_century_by_book:
+            best_century_by_book[bid] = ((dah - 1) // 100) + 1
 
     # Pass 2: Normalize, sanitize, deduplicate, and assign globally unique composite page_id
     records: List[Dict[str, Any]] = []
@@ -505,9 +619,14 @@ def load_corpus_records(
             rec.get("book_title") or rec.get("title") or rec.get("book") or bid
         ).strip()
         author = best_author_by_book.get(bid) or str(rec.get("author") or "").strip()
+        death_ah = _extract_death_ah(rec, path.name)
+        if death_ah is None:
+            death_ah = best_death_by_book.get(bid)
         century_h = _extract_century_h(rec, path.name)
         if century_h is None:
             century_h = best_century_by_book.get(bid)
+        if century_h is None and death_ah is not None:
+            century_h = ((death_ah - 1) // 100) + 1
 
         volume = _safe_int(
             rec.get("volume")
@@ -563,9 +682,11 @@ def load_corpus_records(
                 "book_id": bid,
                 "book_title": title,
                 "author": author,
+                "death_ah": death_ah,
                 "century_h": century_h,
                 "chapter": chapter,
                 "volume": volume,
+                "juz": volume,
                 "page": page,
                 "citation": citation,
                 "text": text,

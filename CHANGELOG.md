@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.9.0] — 2026-12-13 (10-Recipe Turats & Obsidian L4 Audit Hardening, Shared Cache Idempotency & Locked-Runtime Guard)
+
+### Added & Hardened (Shared Infrastructure — S1–S5 & Locked Guard)
+- **Idempotent `.tar.zst` Cache Sync & Unified HF Cache (`runner/drive_io.py`, `runner/colab_runner.py`, `runner/uv_env.py`):**
+  - Added `.colab_hub_cache_<bundle>.json` local markers + payload verification in `sync_cache_bundle()` (`cache_hit_local` / `cache_hit_drive` / `cache_miss`) and `.colab_hub_uv_sig.json` in `uv_env.py` to skip redundant 6–15 minute re-extractions and `uv pip install` runs on reused runtimes.
+  - Unified `HF_HOME`, `HUGGINGFACE_HUB_CACHE`, `TRANSFORMERS_CACHE`, `SENTENCE_TRANSFORMERS_HOME`, and `CAMEL_TOOLS_DATA` in `colab_runner.py`, plus `RecipeContext.log_stage()` stage observability logs.
+- **Shared Arabic Preprocessing & Shamela Metadata (`runner/arabic_text.py`, `runner/corpus_loader.py`, `recipes/shamela_bulk_export.py`):**
+  - Added `runner/arabic_text.py` (`strip_tashkil`, `strip_tashkil_with_offsets`, `project_span_to_original`, `normalize_arabic_orthography`, `normalize_for_lexical_matching`).
+  - Added sidecar manifest/metadata loading in `corpus_loader.py` and `books` SQLite extraction in `shamela_bulk_export.py` to propagate `book_title`, `author`, `death_ah`, `century_h`, and `juz`.
+- **Arabic RTL Chart Shaping & 256 KiB MCP Image Preview (`runner/reporting.py`, `src/drive/client.ts`):**
+  - Raised `readDriveFileSlice()` internal cap from 64 KiB to 256 KiB (`262_145` bytes) so `read_drive_artifact(as_image=true)` reads PNGs `<= 256 KB` intact without truncation while keeping text reads capped at 64 KiB.
+  - Added cached Arabic font resolution (`configure_matplotlib_arabic_font()`, `/tmp/lab_cache/fonts`) and Pillow palette optimization (`MAX_PREVIEW_CHART_BYTES = 200_000`, `TARGET_COMPACT_CHART_BYTES = 58_000`).
+- **Watchdog Queue-Wait Fix, Bootstrap Retry, Parallel Uploads & Temp Checkpoint Cleanup (`src/do/orchestrator.ts`, `runner/drive_io.py`):**
+  - Anchored startup watchdog to `started_at ?? provision_started_at ?? created_at` and reset `started_at`/`last_heartbeat_at` on `starting` so queued jobs never suffer premature `401 JobRevokedError`; added 1× in-place retry on bootstrap `executeCode` timeout.
+  - Parallelized `upload_dir_to_folder()` with thread-safe `ensure_token()` and excluded temporary checkpoint artifacts (`_checkpoint.json`, `partial_*`, `*_ckpt.jsonl`, `_checkpoints/`) from `upload_output_dir()`.
+- **Strict Locked-Runtime Submission Guard (`src/mcp/handler.ts`, `src/recipes/validator.ts`, `src/do/orchestrator.ts`, `tests/locked_only_guard.test.ts`):**
+  - Added optional `only_existing_locked: boolean` to `submit_colab_job` so jobs can strictly require an already-idle locked GPU runtime and never provision a new Colab VM.
+
+### Fixed (Per-Recipe P0 / P1 / P2 Quality Hardening)
+- **`lab_nahwu_syntax_profiler` (P0):** Strip tashkil before Stanza PADT with `feats`/`start_char`/`end_char` capture; tightened `istithna`, `hal`, `syart` (including `ولو`/`فإن`/`وإذا`), and `taqdim` detectors; comma-balanced sentence splitting & per-book dedup.
+- **`lab_turats_network` (P0):** Strip tashkil before CAMeLBERT NER with exact offset projection + `min_ner_score = 0.72`; pronoun/verb/clause blacklist, proclitic/kunyah normalization (`أبا`/`أبي` → `أبو`), span-merging `resolve_passage_entities()`, symmetric co-occurrence edges for PageRank/betweenness, word-boundary Obsidian KWIC excerpts, and new `min_mentions` & `drop_singletons` params (registered in `src/recipes/registry.ts`).
+- **`lab_diachronic_lexicon` (P0):** Fixed `build_root_regex` for hollow/4-letter masdar roots (`بيان` → `بين`, eliminating `بنيان` false positives), chronological ordering via `death_ah`/`century_h` with `chronological_order_verified`, separated `total_count`/`clustered_count`/`noise_count` + `low_sample_size`, adaptive UMAP `n_neighbors`, and small-sample cosine K-means fallback.
+- **`lab_tashkil_pipeline` (P0):** Implemented `align_harakat_onto_original()` projecting only harakat (`064B–065F`, `0670`) onto original base letters (0 base-letter mutations, preserved `\n` and punctuation spacing, word-level `preserve_existing_harakat`), GPU-enabled line-by-line `_run_camel`, and post-completion Drive/local cleanup of `partial_tashkil.jsonl`.
+- **`lab_morphology_semantics` (P0):** Added `normalize_target_root_variants()` (`بيان` → `بين`/`ب.ي.ن`), filtered stopwords & function POS from Top Morphological Roots, explicit `use_gpu` + `disambiguator_device` logging, and propagated `book_id`/`book_title`/`author`/`death_ah`/`juz`/`page` into `results.parquet`.
+- **`lab_vllm_linguistic_miner` (P1):** Constrained `bahr_hint` to the 16 canonical Arabic meters enum + `null` with deterministic post-sanitization, made `witness_phrase`/`grammatical_point` optional (`null`), rejected fictional Maqamat narrators (`الحارث بن همام`/`عيسى بن هشام`) from `poet_name` with *marfu'* normalization and hemistich length-balance validation, and replaced truncated JSON dumps in `SUMMARY_FOR_GEMINI.md` with structured fields.
+- **`lab_arudh_stylometry` (P1):** Added *majzu'*/*masytur* meter templates and `apply_qasidah_voting()`, fixed *kitabah 'arudhiyyah* (proclitic + `ال`, *syaddah* + *tanwin* order, `ALIF_MAHDZUFAH_MAP`, anti-`000`), fixed vocalized *rawi* extraction + `غير محدد` confidence threshold (`0.55`), sorted `top_function_words` descending, and documented `N=2` chunk-level Cosine Delta scope, `feature_composition`, and `pca` skip status.
+- **`lab_text_alignment` (P1):** Unified full lexical normalization via `arabic_text.normalize_for_lexical_matching()`, added CSLS hubness mitigation + `max_pairs_per_passage` cap (default `5`), calibrated `DEFAULT_MIN_SEMANTIC_SIM = 0.78`, exposed `match_mode: "or" | "and"` (registered in `src/recipes/registry.ts`), added Maqamah/sentence-boundary chunking, clamped chart X-axis `>= 0.0` with threshold line, and added `target_text` snippets + `combined_score` to `SUMMARY_FOR_GEMINI.md`.
+- **`obsidian_vault_builder` (`runner/obsidian_{ingest,semantics,render}.py`, P1):** Added Arabic Maqamah/chapter heading detection + sentence-boundary snapping, book-wise mean-centering & `min_cluster_size >= 2` for cross-book themes, Arabic c-TF-IDF theme naming, `book_title` link labels, medoid Canvas nodes, `unicode-bidi: plaintext` RTL CSS, and Cross-Book Link Matrix preview chart.
+- **`query_semantic_index` (P2):** Applied `strip_tashkil()` consistently before `bge-reranker-v2-m3` scoring (preserving original vocalized text in outputs), fixed multi-line Markdown blockquotes (`> ` per line), and compacted `grouped_by_book` to `doc_index` references without duplicating full passage text.
+- **Tests:** Added `tests/phase1_shared_fixes.test.ts`, `tests/locked_only_guard.test.ts`, `tests/python/test_phase1_shared_fixes.py`, `tests/python/test_phase2_p0_fixes.py`, and `tests/python/test_phase2_p1_p2_fixes.py` (**360 automated tests:** 137 Vitest + 223 Python `unittest`).
+
+---
+
 ## [1.8.1] — 2026-12-13 (HyperFrames Timeline Duration & Segment Bounds Fix)
 
 ### Fixed

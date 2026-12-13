@@ -277,9 +277,12 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
                 records.append(
                     {
                         "book_id": bid,
-                        "title": row.get("title", bid),
+                        "title": row.get("book_title") or row.get("title") or bid,
+                        "book_title": row.get("book_title") or row.get("title") or bid,
                         "author": row.get("author", ""),
-                        "juz": row.get("juz", 1),
+                        "death_ah": row.get("death_ah"),
+                        "century_h": row.get("century_h"),
+                        "juz": row.get("juz", row.get("volume", 1)),
                         "page": row.get("page", 1),
                         "text": row.get("text", ""),
                     }
@@ -289,16 +292,40 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
             try:
                 cur = conn.cursor()
                 tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                book_meta: Dict[str, Dict[str, Any]] = {}
+                if "books" in tables:
+                    cols = [r[1] for r in cur.execute("PRAGMA table_info(books)").fetchall()]
+                    id_col = next((c for c in ("book_id", "id", "bkid") if c in cols), None)
+                    if id_col:
+                        title_col = next((c for c in ("book_title", "title", "bk", "name") if c in cols), None)
+                        author_col = next((c for c in ("author", "auth", "author_name") if c in cols), None)
+                        death_col = next((c for c in ("death_ah", "death_year", "ad", "wafat") if c in cols), None)
+                        cent_col = next((c for c in ("century_h", "century") if c in cols), None)
+                        sel = [id_col] + [c for c in (title_col, author_col, death_col, cent_col) if c]
+                        for brow in cur.execute(f"SELECT {', '.join(sel)} FROM books"):
+                            bdict = dict(zip(sel, brow))
+                            bm_id = str(bdict[id_col])
+                            book_meta[bm_id] = {
+                                "title": str(bdict.get(title_col) or bm_id) if title_col else bm_id,
+                                "author": str(bdict.get(author_col) or "") if author_col else "",
+                                "death_ah": bdict.get(death_col) if death_col else None,
+                                "century_h": bdict.get(cent_col) if cent_col else None,
+                            }
                 if "pages" in tables:
                     for row in cur.execute("SELECT book_id, juz, page, text FROM pages LIMIT 50000"):
                         bid = str(row[0])
                         if bid in completed_books:
                             continue
+                        bm = book_meta.get(bid, {})
+                        btitle = bm.get("title") or bid
                         records.append(
                             {
                                 "book_id": bid,
-                                "title": bid,
-                                "author": "",
+                                "title": btitle,
+                                "book_title": btitle,
+                                "author": bm.get("author", ""),
+                                "death_ah": bm.get("death_ah"),
+                                "century_h": bm.get("century_h"),
                                 "juz": row[1],
                                 "page": row[2],
                                 "text": row[3] or "",
@@ -702,19 +729,30 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
 
     if "markdown" in formats or "obsidian" in formats:
         for bid, rows in by_book.items():
-            title = rows[0].get("title", bid)
+            title = rows[0].get("book_title") or rows[0].get("title") or bid
             author = rows[0].get("author", "")
+            death_ah = rows[0].get("death_ah")
+            century_h = rows[0].get("century_h")
             lines = [
                 "---",
                 f"book_id: \"{bid}\"",
+                f"book_title: \"{title}\"",
                 f"title: \"{title}\"",
                 f"author: \"{author}\"",
-                f"source: \"{source}\"",
-                "---",
-                "",
-                f"# {title}",
-                "",
             ]
+            if death_ah is not None:
+                lines.append(f"death_ah: {death_ah}")
+            if century_h is not None:
+                lines.append(f"century_h: {century_h}")
+            lines.extend(
+                [
+                    f"source: \"{source}\"",
+                    "---",
+                    "",
+                    f"# {title}",
+                    "",
+                ]
+            )
             for r in rows:
                 if preserve_citations:
                     lines.append(f"## [ج {r.get('juz', 1)} / ص {r.get('page', 1)}]")
@@ -733,9 +771,22 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         }
     )
 
+    books_metadata = {
+        bid: {
+            "book_id": bid,
+            "book_title": rows[0].get("book_title") or rows[0].get("title") or bid,
+            "author": rows[0].get("author", ""),
+            "death_ah": rows[0].get("death_ah"),
+            "century_h": rows[0].get("century_h"),
+            "page_count": len(rows),
+        }
+        for bid, rows in by_book.items()
+        if rows
+    }
     manifest = {
         "source": source,
         "books_exported": sorted(by_book.keys()),
+        "books_metadata": books_metadata,
         "total_records": len(records),
         "formats": formats,
         "parquet_generated": parquet_written,

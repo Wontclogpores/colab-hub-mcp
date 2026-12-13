@@ -12,8 +12,16 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
-from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
+from reporting import (
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    shape_arabic_text,
+    write_summary_markdown,
+)
 from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
@@ -162,41 +170,105 @@ _KUNYAH_NASAB_RE = re.compile(
 
 _STOP_NAME_WORDS = frozenset(
     {
-        "في",
-        "من",
-        "إلى",
-        "على",
-        "عن",
-        "أن",
-        "إن",
-        "كان",
-        "ما",
-        "لا",
-        "لم",
-        "لن",
-        "هذا",
-        "هذه",
-        "ذلك",
-        "التي",
-        "الذي",
-        "ثم",
-        "أو",
-        "بل",
-        "قد",
-        "لقد",
-        "وهو",
-        "وهي",
-        "بأن",
-        "له",
-        "لها",
-        "قال",
-        "يقول",
+        "في", "من", "إلى", "على", "عن", "أن", "إن", "كان", "كانت", "كنت", "كنتم", "ما", "لا", "لم", "لن",
+        "هذا", "هذه", "ذلك", "تلك", "التي", "الذي", "الذين", "ثم", "أو", "بل", "قد", "لقد",
+        "وهو", "وهي", "هو", "هي", "هم", "هن", "أنت", "أنتم", "أنا", "نحن",
+        "بأن", "له", "لها", "لهم", "لنا", "لك", "لكم", "لي", "منه", "منها", "منهم", "منا", "عنه", "عنها",
+        "إليه", "إليها", "عليه", "عليها", "فيه", "فيها", "به", "بها", "بهم", "معه", "هنا", "هناك",
+        "إذا", "إذ", "لو", "لولا", "حتى", "كي", "مثل", "غير", "كل", "بعض", "أي", "أين", "كيف", "متى",
+        "قال", "قالت", "يقول", "أقول", "تريد", "يريد", "هات", "فبادر", "فناجاني", "فأجاب", "فقلت", "فلما",
+        "الخطب", "إبرة", "تماثلها", "طم",
     }
 )
+_PERSON_PROCLITIC_PREFIXES = ("ولل", "فلل", "وبال", "فبال", "فأبو", "وأبو", "لأبو", "فأبي", "وأبي", "لأبي", "فأبا", "وأبا", "لأبا")
+_PRONOMINAL_SUFFIXES = ("نا", "هم", "كم", "هن", "كن")
+DEFAULT_MIN_NER_SCORE = 0.72
 
 
 def strip_diacritics(text: str) -> str:
     return _HARAKAT_TATWIL_RE.sub("", text or "")
+
+
+def _strip_person_proclitic(tok: str) -> str:
+    """Strip leading proclitics (و/ف/ل/ب) from Arabic person/kunyah tokens (e.g. فأبو -> أبو, ولأبي -> أبي)."""
+    for pref in ("ول", "فل", "وب", "فب", "و", "ف", "ل", "ب"):
+        if tok.startswith(pref):
+            rest = tok[len(pref) :]
+            if rest in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "ابن", "عبد", "عبيد"):
+                return rest
+            if rest.startswith("ال") and len(rest) >= 5 and pref in ("و", "ف", "ل", "ب"):
+                return rest
+    if tok.startswith("لل") and len(tok) >= 5:
+        return "ال" + tok[2:]
+    return tok
+
+
+def _strip_person_pronominal_suffix(tok: str) -> str:
+    """Strip attached pronominal suffixes (-نا/-هم/-كم) from personal names like زيدنا -> زيد."""
+    for suf in _PRONOMINAL_SUFFIXES:
+        if tok.endswith(suf) and len(tok) - len(suf) >= 3:
+            cand = tok[: -len(suf)]
+            if cand not in _STOP_NAME_WORDS and cand not in _DANGLING_PERSON_TOKENS:
+                return cand
+    return tok
+
+
+def _extract_kwic_excerpt(text: str, entity_name: str, radius: int = 75) -> str:
+    """Extract a word-boundary-snapped KWIC snippet centered around `entity_name`."""
+    clean_text = re.sub(r"\s+", " ", text or "").strip()
+    if not clean_text:
+        return ""
+    if len(clean_text) <= radius * 2 + 20:
+        return clean_text
+    stripped_text = strip_tashkil(clean_text)
+    target = strip_tashkil(entity_name).strip()
+    pos = stripped_text.find(target) if target else -1
+    if pos < 0 and target:
+        first_tok = target.split()[0]
+        pos = stripped_text.find(first_tok)
+    if pos < 0:
+        cut = clean_text.rfind(" ", 0, radius * 2)
+        return (clean_text[: cut if cut > 40 else radius * 2]).strip() + "…"
+
+    # Approximate character position in original vocalized string proportionally
+    ratio = pos / max(1, len(stripped_text))
+    orig_pos = int(ratio * len(clean_text))
+    start = max(0, orig_pos - radius)
+    end = min(len(clean_text), orig_pos + len(entity_name) + radius)
+    if start > 0:
+        sp = clean_text.find(" ", start)
+        if 0 < sp < orig_pos:
+            start = sp + 1
+    if end < len(clean_text):
+        sp = clean_text.rfind(" ", orig_pos, end)
+        if sp > orig_pos:
+            end = sp
+    snippet = clean_text[start:end].strip()
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(clean_text) else ""
+    return f"{prefix}{snippet}{suffix}"
+
+
+def resolve_passage_entities(
+    entities: List[Tuple[str, str]],
+) -> List[Tuple[str, str]]:
+    """Merge sub-names into longer canonical names in the same passage (e.g. drop زيد when أبو زيد is present)."""
+    persons = [name for name, etype in entities if etype == "PERSON"]
+    person_set = set(persons)
+    dropped: Set[str] = set()
+    for p in persons:
+        p_tokens = p.split()
+        if len(p_tokens) == 1:
+            for other in person_set:
+                if other != p and len(other.split()) >= 2 and p in other.split():
+                    dropped.add(p)
+                    break
+        elif len(p_tokens) == 2:
+            for other in person_set:
+                if other != p and len(other.split()) > 2 and p in other:
+                    dropped.add(p)
+                    break
+    return [(n, t) for n, t in entities if not (t == "PERSON" and n in dropped)]
 
 
 def normalize_arabic_entity(
@@ -212,6 +284,9 @@ def normalize_arabic_entity(
     if not s:
         return ""
     tokens = s.split()
+    # Reject full clauses mistakenly tagged by NER (e.g. 6+ word sentences)
+    if len(tokens) > 5:
+        return ""
     # Trim trailing stop words accidentally captured by regex/NER
     while tokens and (tokens[-1] in _STOP_NAME_WORDS or tokens[-1] in _DANGLING_PERSON_TOKENS):
         tokens.pop()
@@ -221,16 +296,23 @@ def normalize_arabic_entity(
         return ""
 
     if entity_type == "PERSON":
+        tokens[0] = _strip_person_proclitic(tokens[0])
+        tokens[-1] = _strip_person_pronominal_suffix(tokens[-1])
         # Strip leading isnad verbs/particles accidentally attached to nasab patterns
-        while tokens and tokens[0] in NASAB_LEFT_BLOCKLIST:
+        while tokens and (tokens[0] in NASAB_LEFT_BLOCKLIST or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
         if not tokens:
             return ""
+        # Reject kunyah/nasab followed by stop word/particle (e.g. "أبو إذا", "أبو لك")
+        if len(tokens) >= 2 and tokens[0] in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد"):
+            if tokens[1] in _STOP_NAME_WORDS or len(tokens[1]) < 2:
+                return ""
         # Reject dangling single kunyah/nasab/theophoric tokens (e.g. standalone "أبو", "بن", "عبد")
         if len(tokens) == 1 and (
             tokens[0] in _DANGLING_PERSON_TOKENS
             or tokens[0] in _THEOPHORIC_SECOND_PARTS
             or tokens[0] in NASAB_LEFT_BLOCKLIST
+            or tokens[0] in _STOP_NAME_WORDS
             or len(tokens[0]) < 3
         ):
             return ""
@@ -248,9 +330,9 @@ def normalize_arabic_entity(
             if tokens[idx] == "ابن":
                 tokens[idx] = "بن"
         # Trim trailing dangling connector
-        while tokens and tokens[-1] in _DANGLING_PERSON_TOKENS:
+        while tokens and (tokens[-1] in _DANGLING_PERSON_TOKENS or tokens[-1] in _STOP_NAME_WORDS):
             tokens.pop()
-        if not tokens or (len(tokens) == 1 and tokens[0] in _DANGLING_PERSON_TOKENS):
+        if not tokens or (len(tokens) == 1 and (tokens[0] in _DANGLING_PERSON_TOKENS or tokens[0] in _STOP_NAME_WORDS)):
             return ""
         if len(tokens) > 4:
             tokens = tokens[:4]
@@ -419,6 +501,7 @@ def load_corpus_passages(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAG
 _NER_WORKER = r'''
 import json
 import os
+import re
 import sys
 from pathlib import Path
 import torch
@@ -426,6 +509,8 @@ from transformers import pipeline
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 os.environ["HF_HOME"] = cfg["hf_cache_dir"]
+min_score = float(cfg.get("min_ner_score", 0.72))
+_TASHKIL_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 
 device = 0 if torch.cuda.is_available() else -1
 ner = pipeline(
@@ -439,14 +524,34 @@ results = []
 for text in cfg["texts"]:
     ents = []
     try:
-        preds = ner(text[:1200])
+        # Strip tashkil before MSA-trained CAMeLBERT NER with exact offset mapping back to original text
+        raw_slice = text[:1600]
+        clean_chars = []
+        offsets = []
+        for i, ch in enumerate(raw_slice):
+            if _TASHKIL_RE.match(ch):
+                continue
+            clean_chars.append(ch)
+            offsets.append(i)
+        clean_text = "".join(clean_chars)[:1200]
+        preds = ner(clean_text)
         for p in preds:
+            score = float(p.get("score", 1.0))
+            if score < min_score:
+                continue
             grp = str(p.get("entity_group") or p.get("entity") or "").upper()
             word = str(p.get("word") or "").strip()
+            ps = p.get("start")
+            pe = p.get("end")
+            if isinstance(ps, int) and isinstance(pe, int) and 0 <= ps < pe <= len(offsets):
+                orig_s = offsets[ps]
+                orig_e = offsets[pe - 1] + 1
+            else:
+                orig_s, orig_e = ps, pe
             if "PER" in grp:
-                ents.append({"text": word, "type": "PERSON", "start": p.get("start"), "end": p.get("end")})
+                ents.append({"text": word, "type": "PERSON", "start": orig_s, "end": orig_e, "score": round(score, 4)})
             elif "LOC" in grp:
-                ents.append({"text": word, "type": "LOC", "start": p.get("start"), "end": p.get("end")})
+                ents.append({"text": word, "type": "LOC", "start": orig_s, "end": orig_e, "score": round(score, 4)})
     except Exception:
         pass
     results.append(ents)
@@ -517,23 +622,34 @@ def build_network_metrics(
         import networkx as nx  # type: ignore[import-not-found]
 
         G = nx.DiGraph()
+        pr_graph = nx.DiGraph()
         for nid, meta in nodes_meta.items():
             G.add_node(
                 nid,
                 entity_type=meta["entity_type"],
                 mentions=int(meta["mentions"]),
             )
+            pr_graph.add_node(nid)
         for e in filtered_edges:
+            w = int(e["weight"])
+            kind = str(e["edge_kind"])
             G.add_edge(
                 e["source"],
                 e["target"],
-                weight=int(e["weight"]),
-                edge_kind=str(e["edge_kind"]),
+                weight=w,
+                edge_kind=kind,
                 verbs=",".join(sorted(e.get("verbs", set()))),
             )
+            pr_graph.add_edge(e["source"], e["target"], weight=w)
+            # Treat co-occurrence edges as symmetric/undirected for PageRank so last-mentioned nodes don't become sinks
+            if kind == "cooccurrence":
+                if pr_graph.has_edge(e["target"], e["source"]):
+                    pr_graph[e["target"]][e["source"]]["weight"] += w
+                else:
+                    pr_graph.add_edge(e["target"], e["source"], weight=w)
 
-        pr = nx.pagerank(G, weight="weight") if G.number_of_nodes() > 0 else {}
-        bw = nx.betweenness_centrality(G, weight="weight", normalized=True) if G.number_of_nodes() > 1 else {n: 0.0 for n in G.nodes()}
+        pr = nx.pagerank(pr_graph, weight="weight") if pr_graph.number_of_nodes() > 0 else {}
+        bw = nx.betweenness_centrality(pr_graph, weight="weight", normalized=True) if pr_graph.number_of_nodes() > 1 else {n: 0.0 for n in pr_graph.nodes()}
 
         ug = G.to_undirected()
         comm_map: Dict[str, int] = {}
@@ -579,6 +695,8 @@ def build_network_metrics(
         for e in filtered_edges:
             u, v, w = e["source"], e["target"], int(e["weight"])
             adj[u].append((v, w))
+            if str(e.get("edge_kind")) == "cooccurrence":
+                adj[v].append((u, w))
             undirected[u].add(v)
             undirected[v].add(u)
             deg_map[u] += 1
@@ -788,26 +906,27 @@ def _render_network_chart(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
 
+        configure_matplotlib_arabic_font()
         top_persons = [r for r in entity_rows if r["entity_type"] == "PERSON"][:10]
         top_locs = [r for r in entity_rows if r["entity_type"] == "LOC"][:10]
 
         fig, axes = plt.subplots(1, 2, figsize=(11, 4.8))
         if top_persons:
             axes[0].barh(
-                [shape_arabic_text(r["canonical_name"]) for r in top_persons][::-1],
+                [format_arabic_label(r["canonical_name"]) for r in top_persons][::-1],
                 [r["pagerank"] for r in top_persons][::-1],
                 color="#2563eb",
             )
-        axes[0].set_title(shape_arabic_text("Top Figures by PageRank"))
+        axes[0].set_title(format_arabic_label("Top Figures by PageRank"))
         axes[0].set_xlabel("PageRank")
 
         if top_locs:
             axes[1].barh(
-                [shape_arabic_text(r["canonical_name"]) for r in top_locs][::-1],
+                [format_arabic_label(r["canonical_name"]) for r in top_locs][::-1],
                 [r["mentions"] for r in top_locs][::-1],
                 color="#0d9488",
             )
-        axes[1].set_title(shape_arabic_text("Top Literary Geography (LOC)"))
+        axes[1].set_title(format_arabic_label("Top Literary Geography (LOC)"))
         axes[1].set_xlabel("Mentions")
 
         fig.tight_layout()
@@ -868,7 +987,9 @@ def run(
         meta["mentions"] += 1
         meta["books"].add(book)
         if len(meta["citations"]) < 10:
-            meta["citations"].append((citation, excerpt))
+            pair = (citation, excerpt)
+            if pair not in meta["citations"]:
+                meta["citations"].append(pair)
 
     def _add_edge(u: str, v: str, kind: str, verb: str = "") -> None:
         if not u or not v or u == v:
@@ -899,9 +1020,8 @@ def run(
         text = passage["text"]
         book = passage["book_title"]
         cit = passage["citation"]
-        excerpt = text[:160]
 
-        passage_entities: List[Tuple[str, str]] = []
+        raw_passage_entities: List[Tuple[str, str]] = []
         seen_in_passage: Set[str] = set()
 
         combined_raw = list(ner_ents) + extract_rule_based_entities(text, include_locations=include_locations)
@@ -916,10 +1036,15 @@ def run(
             )
             if not canon or len(canon) < 2:
                 continue
-            _register_node(canon, etype, book, cit, excerpt)
             if canon not in seen_in_passage:
                 seen_in_passage.add(canon)
-                passage_entities.append((canon, etype))
+                raw_passage_entities.append((canon, etype))
+
+        # Span-merge sub-names (e.g. drop زيد when أبو زيد is present in same passage)
+        passage_entities = resolve_passage_entities(raw_passage_entities)
+        for canon, etype in passage_entities:
+            kwic = _extract_kwic_excerpt(text, canon)
+            _register_node(canon, etype, book, cit, kwic)
 
         # Isnad directed transmission edges
         for chain in extract_isnad_chains(text):
@@ -927,9 +1052,9 @@ def run(
             tgt = chain["to"]
             verb = chain["verb"]
             if src:
-                _register_node(src, "PERSON", book, cit, excerpt)
+                _register_node(src, "PERSON", book, cit, _extract_kwic_excerpt(text, src))
             if tgt:
-                _register_node(tgt, "PERSON", book, cit, excerpt)
+                _register_node(tgt, "PERSON", book, cit, _extract_kwic_excerpt(text, tgt))
             if src and tgt and src != tgt:
                 _add_edge(src, tgt, "isnad", verb=verb)
                 total_isnad_chains += 1
@@ -942,12 +1067,22 @@ def run(
                 v, _ = capped[j]
                 _add_edge(u, v, "cooccurrence")
 
+    min_mentions = max(1, int(ctx.params.get("min_mentions") or 1))
+    drop_singletons = bool(ctx.params.get("drop_singletons", False))
+    if min_mentions > 1:
+        nodes_meta = {k: v for k, v in nodes_meta.items() if int(v.get("mentions", 0)) >= min_mentions}
+        edge_weights = {
+            (u, v): m for (u, v), m in edge_weights.items() if u in nodes_meta and v in nodes_meta
+        }
+
     ctx.report_progress(70, "Menghitung PageRank, Betweenness Centrality, dan deteksi komunitas graf...")
     entity_rows, filtered_edges, graph_obj = build_network_metrics(
         nodes_meta,
         edge_weights,
         min_edge_weight=min_edge_weight,
     )
+    if drop_singletons:
+        entity_rows = [r for r in entity_rows if int(r.get("degree", 0)) > 0]
 
     out_dir = Path(ctx.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

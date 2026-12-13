@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, write_summary_markdown
 from uv_env import (
@@ -59,6 +60,40 @@ DEFAULT_TASK_PRESET = "ilal_nahwiyyah"
 DEFAULT_MAX_PAGES = 500
 CORPUS_EXTS = (".jsonl", ".parquet", ".txt", ".md", ".markdown", ".ara1")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+CANONICAL_16_BAHR: Tuple[str, ...] = (
+    "الطويل",
+    "المديد",
+    "البسيط",
+    "الوافر",
+    "الكامل",
+    "الهزج",
+    "الرجز",
+    "الرمل",
+    "السريع",
+    "المنسرح",
+    "الخفيف",
+    "المضارع",
+    "المقتضب",
+    "المجتث",
+    "المتقارب",
+    "المتدارك",
+)
+_BAHR_LOOKUP: Dict[str, str] = {}
+for _b in CANONICAL_16_BAHR:
+    _BAHR_LOOKUP[_b] = _b
+    if _b.startswith("ال"):
+        _BAHR_LOOKUP[_b[2:]] = _b
+
+_FICTIONAL_RAWIS: Tuple[str, ...] = (
+    "الحارث بن همام",
+    "حارث بن همام",
+    "عيسى بن هشام",
+    "ابو زيد السروجي",
+    "أبو زيد السروجي",
+    "ابو الفتح الاسكندري",
+    "أبو الفتح الإسكندري",
+)
 
 # ---------------------------------------------------------------------------
 # Strict JSON Schemas & System Prompts per Preset
@@ -116,15 +151,19 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
     "syawahid_syiriyyah": {
         "title": "Ekstraktor Syawahid Syi'riyyah (الشواهد الشعرية)",
         "system_prompt": (
-            "أنت محقق متخصص في الشواهد الشعرية في كتب النحو واللغة والبلاغة العربية. "
-            "استخرج كل بيت شعر أو شطر مستشهد به في النص مع تحديد الصدر والعجز واسم الشاعر (أو 'مجهول') "
-            "والبحر العروضي المحتمل وموطن الشاهد والقاعدة النحوية أو اللغوية المستشهد لها. "
+            "أنت محقق متخصص في الشواهد الشعرية في كتب النحو واللغة والأدب العربي. "
+            "استخرج كل بيت شعر أو شطر شعر في النص مع تحديد الصدر (shatr_awal) والعجز (shatr_thani) بدقة "
+            "دون تقطيع الصدر إلى جزأين أو إسقاط العجز. "
+            "فرّق بين الراوي القصصي الخيالي (مثل الحارث بن همام أو عيسى بن هشام) وبين الشاعر الحقيقي: "
+            "لا تضع الراوي في poet_name بل اكتب اسم الشاعر الحقيقي بصيغة الرفع (مثل 'أبو عبادة' لا 'أبي عبادة') أو 'مجهول'. "
+            "قيّد bahr_hint بأحد البحور الستة عشر الفصحى فقط أو null إذا لم يتبين البحر يقيناً. "
+            "اجعل witness_phrase و grammatical_point قيمتهما null إذا كان النص أدبياً (مثل المقامات) ولم يُستشهد فيه بالبيت لقاعدة نحوية أو لغوية صريحة. "
             "أعد النتيجة بصيغة JSON مطابقة تماماً للمخطط المطلوب دون أي نص إضافي."
         ),
         "user_prompt_template": (
             "الكتاب: {book_title} | المؤلف: {author} | الموضع: {citation}\n"
             "النص:\n{text}\n\n"
-            "استخرج الشواهد الشعرية الواردة في هذا المقطع بصيغة JSON."
+            "استخرج الأبيات والشواهد الشعرية الواردة في هذا المقطع بصيغة JSON."
         ),
         "json_schema": {
             "type": "object",
@@ -136,13 +175,16 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
                         "type": "object",
                         "properties": {
                             "shatr_awal": {"type": "string"},
-                            "shatr_thani": {"type": "string"},
+                            "shatr_thani": {"type": ["string", "null"]},
                             "poet_name": {"type": "string"},
-                            "bahr_hint": {"type": "string"},
-                            "witness_phrase": {"type": "string"},
-                            "grammatical_point": {"type": "string"},
+                            "bahr_hint": {
+                                "type": ["string", "null"],
+                                "enum": [*CANONICAL_16_BAHR, None],
+                            },
+                            "witness_phrase": {"type": ["string", "null"]},
+                            "grammatical_point": {"type": ["string", "null"]},
                         },
-                        "required": ["shatr_awal", "poet_name", "witness_phrase", "grammatical_point"],
+                        "required": ["shatr_awal", "poet_name"],
                     },
                 },
             },
@@ -354,22 +396,63 @@ def load_corpus_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> Li
     return pages[:limit]
 
 
+def _resolve_drive_checkpoint_folder_id(drive_io: Any) -> Optional[str]:
+    """Resolve an internal Drive folder for temporary checkpoints (never root outputs/)."""
+    folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
+    if folder_ids.get("checkpoints"):
+        return str(folder_ids["checkpoints"])
+    job_out_id = folder_ids.get("job_output")
+    if job_out_id and hasattr(drive_io, "ensure_subfolder"):
+        try:
+            sub_id = str(drive_io.ensure_subfolder(job_out_id, "_checkpoints"))
+            folder_ids["checkpoints"] = sub_id
+            return sub_id
+        except Exception:
+            pass
+    return None
+
+
+def _cleanup_drive_checkpoint(ctx: Any, ckpt_name: str) -> None:
+    """Remove temporary Drive checkpoint JSONL once final outputs have been generated."""
+    drive_io = getattr(ctx, "drive_io", None)
+    if drive_io is None or not hasattr(drive_io, "list_files") or not hasattr(drive_io, "delete_file"):
+        return
+    folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
+    checked: set[str] = set()
+    for key in ("checkpoints", "job_output", "outputs"):
+        parent_id = folder_ids.get(key)
+        if not parent_id or parent_id in checked:
+            continue
+        checked.add(parent_id)
+        try:
+            for item in drive_io.list_files(parent_id, name_equals=ckpt_name, page_size=10):
+                if item.get("id"):
+                    drive_io.delete_file(str(item["id"]))
+        except Exception:
+            continue
+
+
 def _hydrate_checkpoint_from_drive(
     ctx: Any,
     output_jsonl: Path,
     ckpt_name: str,
 ) -> bool:
-    """Download existing checkpoint JSONL from Drive checkpoints/outputs folder when resuming."""
+    """Download existing checkpoint JSONL from Drive checkpoints folder when resuming."""
     if output_jsonl.exists() and output_jsonl.stat().st_size > 0:
         return True
     drive_io = getattr(ctx, "drive_io", None)
     if drive_io is None or not hasattr(drive_io, "list_files") or not hasattr(drive_io, "download_file"):
         return False
     folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
-    for key in ("checkpoints", "outputs", "job_output"):
-        parent_id = folder_ids.get(key)
-        if not parent_id:
-            continue
+    candidate_ids: List[str] = []
+    ckpt_fid = _resolve_drive_checkpoint_folder_id(drive_io)
+    if ckpt_fid:
+        candidate_ids.append(ckpt_fid)
+    for key in ("checkpoints", "job_output", "outputs"):
+        pid = folder_ids.get(key)
+        if pid and pid not in candidate_ids:
+            candidate_ids.append(str(pid))
+    for parent_id in candidate_ids:
         try:
             matches = drive_io.list_files(parent_id, name_equals=ckpt_name, page_size=5)
             if matches:
@@ -390,7 +473,7 @@ def _persist_incremental_checkpoint(
     output_jsonl: Path,
     event: Dict[str, Any],
 ) -> None:
-    """Persist 50-page worker progress via ctx.save_checkpoint and Drive upload when available."""
+    """Persist 50-page worker progress via ctx.save_checkpoint and internal Drive folder."""
     ckpt_payload = {
         "recipe": RECIPE_META["name"],
         "completed_pages": int(event.get("completed_pages") or 0),
@@ -409,16 +492,21 @@ def _persist_incremental_checkpoint(
 
     drive_io = getattr(ctx, "drive_io", None)
     if drive_io is not None and output_jsonl.exists() and hasattr(drive_io, "upload_file_resumable"):
-        folder_ids = getattr(drive_io, "drive_folder_ids", None) or {}
-        parent_id = folder_ids.get("checkpoints") or folder_ids.get("outputs")
+        parent_id = _resolve_drive_checkpoint_folder_id(drive_io)
         if parent_id:
             try:
-                drive_io.upload_file_resumable(
+                ckpt_name = f"{getattr(ctx, 'job_id', 'job')}_extractions_ckpt.jsonl"
+                uploaded = drive_io.upload_file_resumable(
                     output_jsonl,
                     parent_id=parent_id,
-                    name=f"{getattr(ctx, 'job_id', 'job')}_extractions_ckpt.jsonl",
+                    name=ckpt_name,
                     mime_type="application/x-ndjson",
                 )
+                new_id = str((uploaded or {}).get("id") or "")
+                if new_id and hasattr(drive_io, "list_files") and hasattr(drive_io, "delete_file"):
+                    for old in drive_io.list_files(parent_id, name_equals=ckpt_name, page_size=10):
+                        if str(old.get("id") or "") != new_id:
+                            drive_io.delete_file(str(old["id"]))
             except Exception:
                 pass
 
@@ -498,6 +586,131 @@ def run_vllm_worker_subprocess(
 # Aggregation, Parquet Export & Reporting
 # ---------------------------------------------------------------------------
 
+def normalize_bahr_hint(raw_bahr: Any) -> Optional[str]:
+    """Constrain bahr_hint to one of the 16 canonical Arabic meters or None."""
+    if raw_bahr is None:
+        return None
+    cleaned = strip_tashkil(str(raw_bahr)).strip()
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"^(?:البحر|بحر|مجزوء|مشطور|منهوك)\s+", "", cleaned).strip()
+    cleaned = re.sub(r"^(?:ال)?(?:طويل|مديد|بسيط|وافر|كامل|هزج|رجز|رمل|سريع|منسرح|خفيف|مضارع|مقتضب|مجتث|متقارب|متدارك)$", lambda m: m.group(0), cleaned)
+    return _BAHR_LOOKUP.get(cleaned)
+
+
+def normalize_poet_name(raw_name: Any) -> str:
+    """Normalize poet_name to marfu' form and reject fictional Maqamat narrators."""
+    text = str(raw_name or "").strip()
+    if not text:
+        return "مجهول"
+    plain = re.sub(r"\s+", " ", strip_tashkil(text)).strip()
+    if not plain or plain in ("غير معروف", "غير محدد", "لا يوجد", "none", "null"):
+        return "مجهول"
+    for rawi in _FICTIONAL_RAWIS:
+        if strip_tashkil(rawi) in plain:
+            return "مجهول"
+    # Normalize oblique kunyah at beginning of name to marfu' (أبي/أبا -> أبو, ذي/ذا -> ذو)
+    plain = re.sub(r"^(?:أبي|أبا|ابي|ابا)\s+", "أبو ", plain)
+    plain = re.sub(r"^(?:ذي|ذا)\s+", "ذو ", plain)
+    return plain
+
+
+def validate_hemistich_balance(
+    shatr_awal: Optional[str],
+    shatr_thani: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    """Check whether shatr_awal and shatr_thani have plausible balanced hemistich lengths."""
+    s1 = strip_tashkil(str(shatr_awal or "")).strip()
+    s2 = strip_tashkil(str(shatr_thani or "")).strip()
+    if not s1:
+        return False, "shatr_awal_empty"
+    if not s2:
+        return True, None
+    len1 = len(re.sub(r"\s+", "", s1))
+    len2 = len(re.sub(r"\s+", "", s2))
+    if len1 == 0 or len2 == 0:
+        return False, "hemistich_empty"
+    ratio = min(len1, len2) / max(len1, len2)
+    if ratio < 0.45:
+        return False, f"hemistich_length_imbalance(ratio={ratio:.2f})"
+    return True, None
+
+
+def sanitize_syawahid_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Post-process extracted syawahid_syiriyyah item to prevent hallucinations."""
+    out = dict(item)
+    out["bahr_hint"] = normalize_bahr_hint(out.get("bahr_hint"))
+    out["poet_name"] = normalize_poet_name(out.get("poet_name"))
+
+    for opt_field in ("shatr_thani", "witness_phrase", "grammatical_point"):
+        val = out.get(opt_field)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if not stripped or strip_tashkil(stripped).lower() in ("لا يوجد", "غير محدد", "غير موجود", "none", "null", "n/a", "-"):
+                out[opt_field] = None
+            else:
+                out[opt_field] = stripped
+
+    balanced, warn = validate_hemistich_balance(out.get("shatr_awal"), out.get("shatr_thani"))
+    out["hemistich_balanced"] = balanced
+    if warn:
+        out["hemistich_warning"] = warn
+    return out
+
+
+def _truncate_word_boundary(text: str, max_chars: int = 160) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[:max_chars].rfind(" ")
+    if cut < int(max_chars * 0.5):
+        cut = max_chars
+    return clean[:cut].rstrip(" ،؛:,.") + "…"
+
+
+def format_extraction_summary_line(row: Dict[str, Any], preset: str) -> str:
+    """Format a structured, human-readable Markdown bullet instead of raw truncated JSON."""
+    cit = row.get("citation") or row.get("page_id") or ""
+    if preset == "syawahid_syiriyyah":
+        s1 = str(row.get("shatr_awal") or "").strip()
+        s2 = str(row.get("shatr_thani") or "").strip()
+        verse = f"{s1}  //  {s2}" if s2 else s1
+        poet = str(row.get("poet_name") or "مجهول").strip()
+        bahr = str(row.get("bahr_hint") or "غير محدد").strip()
+        parts = [f"- {cit} | {verse}", f"الشاعر: {poet}", f"البحر: {bahr}"]
+        witness = row.get("witness_phrase")
+        if witness:
+            parts.append(f"الشاهد: {_truncate_word_boundary(str(witness), 60)}")
+        return " | ".join(parts)
+    if preset == "ilal_nahwiyyah":
+        cat = str(row.get("illah_type") or row.get("category") or "other")
+        topic = _truncate_word_boundary(str(row.get("rule_topic") or ""), 60)
+        illah = _truncate_word_boundary(str(row.get("illah_text") or ""), 120)
+        return f"- {cit} [{cat}] **{topic}**: {illah}"
+    if preset == "speech_acts":
+        macro = str(row.get("macro_type") or row.get("category") or "")
+        sub = str(row.get("subtype") or "")
+        utt = _truncate_word_boundary(str(row.get("utterance") or ""), 90)
+        force = _truncate_word_boundary(str(row.get("pragmatic_force") or ""), 70)
+        label = f"{macro}/{sub}" if sub else macro
+        return f"- {cit} [{label}] {utt} ({force})"
+
+    cat = str(row.get("category") or preset)
+    try:
+        payload = json.loads(str(row.get("payload_json") or "{}"))
+        if isinstance(payload, dict):
+            kv = [
+                f"{k}={_truncate_word_boundary(str(v), 50)}"
+                for k, v in list(payload.items())[:4]
+                if v not in (None, "")
+            ]
+            if kv:
+                return f"- {cit} [{cat}]: " + "; ".join(kv)
+    except Exception:
+        pass
+    return f"- {cit} [{cat}]: {_truncate_word_boundary(str(row.get('payload_json') or ''), 140)}"
+
+
 def aggregate_extractions(
     output_jsonl: Path,
     task_spec: Dict[str, Any],
@@ -540,6 +753,8 @@ def aggregate_extractions(
                     for idx, item in enumerate(items, start=1):
                         if not isinstance(item, dict):
                             continue
+                        if task_spec.get("preset") == "syawahid_syiriyyah":
+                            item = sanitize_syawahid_item(item)
                         cat_val = str(item.get(category_field) or "") if category_field else ""
                         if cat_val:
                             category_counts[cat_val] += 1
@@ -556,7 +771,7 @@ def aggregate_extractions(
                             "payload_json": json.dumps(item, ensure_ascii=False),
                         }
                         for k, v in item.items():
-                            if k not in flat and isinstance(v, (str, int, float, bool)):
+                            if k not in flat and (v is None or isinstance(v, (str, int, float, bool))):
                                 flat[k] = v
                         rows.append(flat)
                 elif isinstance(parsed, dict):
@@ -734,12 +949,10 @@ def run(ctx: Any) -> None:
         encoding="utf-8",
     )
 
-    sample_lines: List[str] = []
-    for r in rows[:12]:
-        cit = r.get("citation") or r.get("page_id")
-        cat = r.get("category") or task_spec["preset"]
-        payload_preview = str(r.get("payload_json") or "")[:180]
-        sample_lines.append(f"- {cit} [{cat}]: {payload_preview}")
+    sample_lines: List[str] = [
+        format_extraction_summary_line(r, task_spec["preset"])
+        for r in rows[:12]
+    ]
 
     cat_lines = [
         f"- {k}: {v}" for k, v in list(stats["category_distribution"].items())[:12]
@@ -790,4 +1003,5 @@ def run(ctx: Any) -> None:
             "report.pdf — laporan ringkas",
         ],
     )
+    _cleanup_drive_checkpoint(ctx, f"{getattr(ctx, 'job_id', 'job')}_extractions_ckpt.jsonl")
     ctx.report_progress(100, f"Meja K selesai: {stats['total_items_extracted']} entri diekstrak.")

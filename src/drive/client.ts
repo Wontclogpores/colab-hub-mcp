@@ -368,7 +368,7 @@ export class DriveClient {
     opts: { offsetBytes?: number; maxBytes?: number; timeoutMs?: number } = {}
   ): Promise<{ bytes: Uint8Array; totalBytes: number | null }> {
     const offset = Math.max(0, Math.floor(opts.offsetBytes ?? 0));
-    const maxBytes = Math.max(1, Math.min(65_536, Math.floor(opts.maxBytes ?? 32_768)));
+    const maxBytes = Math.max(1, Math.min(262_145, Math.floor(opts.maxBytes ?? 32_768)));
     const end = offset + maxBytes - 1;
     const controller = opts.timeoutMs ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs) : undefined;

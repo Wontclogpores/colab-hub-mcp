@@ -74,6 +74,7 @@ export type SubmissionValidationResult =
       jobName: string;
       defaultMaxRuntimeMinutes: number;
       dependsOnJobId: string | null;
+      onlyExistingLocked: boolean;
       stages: StageSubmitInput[];
     }
   | { ok: false; isError: false; requiresConfirmation: true; message: string }
@@ -92,6 +93,7 @@ export function validateAndNormalizeSubmission(
   }
 ): SubmissionValidationResult {
   const confirmHighCost = args.confirm_high_cost === true;
+  const onlyExistingLocked = args.only_existing_locked === true;
   const defaultMin = opts.defaultMaxRuntimeMinutes;
   const rawStages = Array.isArray(args.stages) ? (args.stages as Array<Record<string, unknown>>) : null;
 
@@ -285,6 +287,9 @@ export function validateAndNormalizeSubmission(
     }
     if (rawPreemptRecovery !== undefined && rawPreemptRecovery !== null) {
       params._preempt_recovery = rawPreemptRecovery;
+    }
+    if (onlyExistingLocked || s.only_existing_locked === true) {
+      params._only_existing_locked = true;
     }
     const customCode =
       typeof s.custom_code === "string"
@@ -1361,6 +1366,8 @@ export function validateAndNormalizeSubmission(
     jobName,
     defaultMaxRuntimeMinutes: defaultMin,
     dependsOnJobId,
+    onlyExistingLocked:
+      onlyExistingLocked || normalizedStages.some((st) => st.params?._only_existing_locked === true),
     stages: normalizedStages,
   };
 }

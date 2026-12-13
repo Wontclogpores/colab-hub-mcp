@@ -21,7 +21,7 @@
 ## 2. Daftar Lengkap 12 Anti-Timeout MCP Tools
 
 ### 1. `list_capabilities` *(Latensi: `<5 ms`, Stateless Edge)*
-Mengembalikan katalog **16/16 recipe aktif** (6 Wave 1 + 10 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
+Mengembalikan katalog **25/25 recipe aktif** (6 Wave 1 + 19 Wave 2) di 4 Zona beserta skema parameter dan profil GPU yang disarankan. Dilayani langsung dari stateless Worker tanpa membangunkan Durable Object (sedangkan `tools/list` mengembalikan JSON pre-serialized dan tool stateful dipanggil via native DO RPC).
 - **Parameter:**
   - `zone?: "media" | "docs" | "turats" | "ai"`
   - `recipe?: string`
@@ -43,7 +43,7 @@ Menampilkan isi folder di `Drive:/Colab-Hub/` (hanya file dengan `trashed = fals
 Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, maks 5 tahap) secara atomik ke SQLite DO dan menjadwalkan `alarm(+250ms)`. **Tidak pernah menunggu booting GPU Colab atau API Telegram.**
 - **Parameter (Single Job):**
   - `name: string` *(wajib)*
-  - `recipe: string` — salah satu dari 16 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `merge_corpora`, `obsidian_vault_builder`, `video_multimodal_intel`, `audio_lecture_pipeline`, `ocr_pdf_to_drive`, `download_to_drive`, `bootstrap_hub`, `custom_script`, dst.)
+  - `recipe: string` — salah satu dari 25 recipe aktif (panggil `list_capabilities` untuk daftar lengkap, termasuk `hyperframes_render`, `lab_vllm_linguistic_miner`, `lab_balaghah_rhetoric`, `lab_diachronic_lexicon`, `lab_nahwu_syntax_profiler`, `merge_corpora`, `obsidian_vault_builder`, `video_multimodal_intel`, dst.)
   - `gpu_profile?: "cpu" | "cpu_highram" | "t4" | "t4_highmem" | "l4" | "l4_highmem" | "g4" | "a100" | "a100_highmem"`
   - `fallback_policy?: "smart_gpu" | "step_down_cpu" | "strict"` — kebijakan fallback aman bila GPU target tidak tersedia (memblokir step-down tidak aman seperti `omni` ke T4/T4-HM/CPU atau `scene_vlm`/`hybrid` ke CPU)
   - `retention_mode?: "persistent" | "ephemeral"` — override mode tahan GPU per job (`persistent` membiarkan runtime idle di pool; `ephemeral` langsung mematikan runtime setelah job selesai)
@@ -57,6 +57,7 @@ Mendaftarkan satu job tunggal **atau** pipeline multi-tahap (`stages: [...]`, ma
   - `output_subpath?: string` — subfolder kustom di bawah `Colab-Hub/outputs/` (mendukung nested path seperti `"turats/run1"`)
   - `max_runtime_minutes?: number` — dibatasi `5..360`, default `90`
   - `confirm_high_cost?: boolean` — wajib `true` jika memakai `g4` / `a100` / `a100_highmem` atau `max_runtime_minutes > 120` (jika belum, mengembalikan `isError: false` dengan `requires_confirmation: true`)
+  - `only_existing_locked?: boolean` — jika `true`, menolak pengiriman job kecuali ada runtime GPU terkunci (`locked`) yang sedang `idle`, dan **tidak pernah** membuat runtime Colab baru.
 - **Parameter (Pipeline Multi-Tahap):**
   - `stages: Stage[]` (1–5 tahap; tahap `i > 0` otomatis mendapat `depends_on_job_id` ke tahap `i - 1` dan default `drive_input: "$PREV_OUTPUT"`).
 - **Batas Payload:** `custom_code <= 64 KB`, `params_json <= 80 KB`, `stages.length <= 5`.
@@ -80,13 +81,14 @@ Membaca `SUMMARY_FOR_GEMINI.md` langsung via `jobs.summary_file_id` menggunakan 
   - `job_id: string` *(wajib)*
 
 ### 8. `read_drive_artifact` *(Latensi: `~400 ms`)*
-Membaca file artifak teks/JSON/JSONL/CSV/Markdown (seperti `analysis.json`, `index_manifest.json`, `profile.json`) dari folder output Drive milik suatu job menggunakan Drive API `Range` header. Menolak file biner murni (berdasarkan ekstensi/MIME maupun deteksi NUL byte) dengan pesan jelas, dan mengembalikan `truncated`, `total_bytes`, serta `next_offset` untuk paginasi.
+Membaca file artifak teks/JSON/JSONL/CSV/Markdown (seperti `analysis.json`, `index_manifest.json`, `profile.json`) dari folder output Drive milik suatu job menggunakan Drive API `Range` header, atau mengembalikan gambar pratinjau inline (`PNG`/`JPEG`/`WebP` ≤ **256 KiB**) bila `as_image: true`. Untuk mode teks, menolak file biner murni dan mengembalikan `truncated`, `total_bytes`, serta `next_offset` untuk paginasi.
 - **Parameter:**
   - `job_id: string` *(wajib)*
   - `filename?: string` — nama file di folder output job (wajib bila `file_id` tidak diberikan)
   - `file_id?: string` — ID file Drive langsung (opsional, menimpa pencarian `filename`)
+  - `as_image?: boolean` — jika `true`, membaca gambar `<= 256 KiB` sebagai MCP image content block tanpa duplikasi ke `structuredContent`
   - `offset_bytes?: number` — offset awal byte (default `0`)
-  - `max_bytes?: number` — jumlah byte yang dibaca (default `32768`, maks `65536`)
+  - `max_bytes?: number` — jumlah byte yang dibaca pada mode teks (default `32768`, maks `65536`)
 
 ### 9. `run_quick_cell` *(Latensi: `1–45 dtk`)*
 Menjalankan cuplikan Python ringan (maks **16 KB**) secara langsung pada runtime aktif di `active_runtimes` yang berstatus `state === 'idle'` (otomatis menolak runtime `busy` agar tidak menabrak job berjalan). Dieksekusi melalui wrapper Python dengan environment bersih tanpa membocorkan secret Worker/HF, menyensor pola token (`hf_*`, `ya29.*`, `ghp_*`, `Bearer`, `X-Job-Secret`) dari `stdout`/`stderr`, dan memperbarui `active_runtimes.last_active_at` sehingga `idle_sec` ter-reset.

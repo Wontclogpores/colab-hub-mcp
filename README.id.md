@@ -61,7 +61,7 @@ flowchart TB
 
 ## Peta Kemampuan 4 Zona (`Colab-Hub` — 25/25 Recipe Aktif, 12 MCP Tools)
 
-Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (termasuk Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan opsi `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, stress test Batch A/B, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
+Seluruh **25 recipe** (6 Wave 1 + 19 Wave 2) di [src/recipes/registry.ts](src/recipes/registry.ts) telah diimplementasikan, teruji otomatis di CI (**360 test**: 137 Vitest + 223 Python `unittest`, termasuk audit hardening 10 recipe Turats & Obsidian v1.9, cache `.tar.zst` idempoten, guard `only_existing_locked`, Zone 1 `hyperframes_render` + `FireRedTTS3`, Zone 3 Turats Batch A + Meja E/F/G/K, worker terisolasi `/tmp/venv_vllm` *guided JSON*, cross-pipeline chaining `depends_on_job_id`, fan-in `drive_inputs`/`$STAGE_N` + `merge_corpora`, preemption auto-recovery `rehunt_strict`, telemetri heartbeat VRAM/RAM/disk, `read_drive_artifact` dengan `as_image <= 256 KB`, `run_quick_cell`, GPU Auto-Hunter & per-profile cooldown, long-running checkpoint/soft-slice yield, & matriks keamanan allowlist `HF_TOKEN`), dan berstatus `runnable: true`.
 
 ### Wave 1 — Infrastruktur Inti, Media, OCR & Ekstraksi Turats (6 Recipe)
 

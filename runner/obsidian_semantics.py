@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Union
@@ -10,6 +12,25 @@ from typing import Callable, Dict, List, Optional, Union
 import numpy as np
 
 from obsidian_ingest import SectionRecord, sanitize_obsidian_slug
+
+_GENERIC_SECTION_TITLE_RE = re.compile(
+    r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]",
+    re.IGNORECASE,
+)
+_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_KEYPHRASE_TOKEN_RE = re.compile(r"[\u0621-\u064A]{3,}|[A-Za-z]{4,}")
+_THEME_STOPWORDS = frozenset(
+    {
+        "في", "من", "على", "إلى", "الى", "عن", "أن", "ان", "إن", "كان", "كانت", "هذا", "هذه",
+        "ذلك", "تلك", "التي", "الذي", "الذين", "وهو", "وهي", "كما", "لكن", "حتى", "منه", "منها",
+        "فيه", "فيها", "عليه", "عليها", "إليه", "قال", "يقول", "قالت", "قالوا", "فقال", "ثم",
+        "فإن", "وإن", "ولا", "وما", "وقد", "فقد", "ولم", "فلم", "ولكن", "ليس", "غير", "عند",
+        "بين", "بعد", "قبل", "مع", "كل", "بعض", "أنه", "أنها", "إنه", "إنها", "لما", "إذا",
+        "اذا", "حيث", "أبو", "أبي", "ابن", "حدثنا", "الحارث", "همام", "عيسى", "هشام",
+        "bagian", "halaman", "page", "section", "chunk", "yang", "dan", "dari", "untuk", "dengan",
+        "this", "that", "with", "from", "have", "were", "their", "about",
+    }
+)
 
 
 @dataclass
@@ -19,6 +40,7 @@ class RelatedLink:
     target_note_stem: str
     target_title: str
     similarity: float
+    target_book_title: str = ""
 
 
 @dataclass
@@ -27,6 +49,7 @@ class ThemeCluster:
     label: str
     slug: str
     member_uids: List[str]
+    representative_uid: str = ""
 
 
 def _l2_normalize(arr: np.ndarray) -> np.ndarray:
@@ -169,6 +192,7 @@ def build_cross_book_links(
                     target_note_stem=note_stems[tgt.section_uid],
                     target_title=tgt.section_title,
                     similarity=round(score, 4),
+                    target_book_title=tgt.book_title or tgt.book_slug,
                 )
             )
         result[src.section_uid] = links
@@ -197,12 +221,57 @@ def _numpy_kmeans(embeddings: np.ndarray, k: int, max_iter: int = 30) -> np.ndar
     return labels
 
 
+def _book_mean_center(sections: List[SectionRecord], embeddings: np.ndarray) -> np.ndarray:
+    """Subtract per-book mean vector when >= 2 books exist to reduce author/stylometric clustering bias."""
+    by_book: Dict[str, List[int]] = {}
+    for i, sec in enumerate(sections):
+        by_book.setdefault(sec.book_slug, []).append(i)
+    if len(by_book) < 2:
+        return embeddings
+    centered = embeddings.astype(np.float32).copy()
+    for idxs in by_book.values():
+        if len(idxs) >= 2:
+            book_mean = centered[idxs].mean(axis=0, keepdims=True)
+            centered[idxs] = centered[idxs] - book_mean
+    return _l2_normalize(centered)
+
+
+def _extract_ctfidf_theme_label(
+    member_indices: List[int],
+    sections: List[SectionRecord],
+    doc_freq: Counter[str],
+    total_docs: int,
+    fallback: str,
+) -> str:
+    """Extract top Arabic/Latin c-TF-IDF keyphrases for a theme cluster."""
+    cluster_tf: Counter[str] = Counter()
+    for idx in member_indices:
+        raw = f"{sections[idx].section_title} {sections[idx].text[:2500]}"
+        clean = _DIACRITICS_RE.sub("", raw)
+        for tok in _KEYPHRASE_TOKEN_RE.findall(clean):
+            low = tok.lower()
+            if low in _THEME_STOPWORDS:
+                continue
+            cluster_tf[tok] += 1
+    if not cluster_tf:
+        return fallback
+    scored: List[tuple[float, str]] = []
+    for term, tf in cluster_tf.items():
+        df = max(1, doc_freq.get(term, 1))
+        idf = math.log(1.0 + (total_docs / float(df)))
+        scored.append((tf * idf, term))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    top_terms = [t for _, t in scored[:3]]
+    return " — ".join(top_terms) if top_terms else fallback
+
+
 def cluster_sections_into_themes(
     sections: List[SectionRecord],
     embeddings: np.ndarray,
     num_themes: Union[int, str] = "auto",
+    min_cluster_size: int = 2,
 ) -> List[ThemeCluster]:
-    """Cluster sections into semantic themes and derive faithful labels from representative headings."""
+    """Cluster sections into semantic themes with book mean-centering, min_cluster_size, and c-TF-IDF labels."""
     n = len(sections)
     if n == 0:
         return []
@@ -212,6 +281,10 @@ def cluster_sections_into_themes(
     else:
         k = max(1, min(12, round(math.sqrt(n / 2.0))))
         k = min(k, n)
+    if min_cluster_size >= 2 and n >= min_cluster_size * 2:
+        k = min(k, n // min_cluster_size)
+
+    cluster_vecs_all = _book_mean_center(sections, embeddings)
 
     if k <= 1 or n < 2:
         labels = np.zeros(n, dtype=np.int64)
@@ -220,9 +293,35 @@ def cluster_sections_into_themes(
             from sklearn.cluster import KMeans  # type: ignore[import-not-found]
 
             km = KMeans(n_clusters=k, n_init=10, random_state=42)
-            labels = km.fit_predict(embeddings)
+            labels = km.fit_predict(cluster_vecs_all)
         except Exception:
-            labels = _numpy_kmeans(embeddings, k)
+            labels = _numpy_kmeans(cluster_vecs_all, k)
+
+    # Enforce min_cluster_size >= 2 by merging singleton clusters into their nearest non-singleton centroid
+    if min_cluster_size >= 2 and n >= min_cluster_size * 2:
+        counts = Counter(int(x) for x in labels)
+        valid_cids = [cid for cid, cnt in counts.items() if cnt >= min_cluster_size]
+        if valid_cids and len(valid_cids) < len(counts):
+            valid_centroids: Dict[int, np.ndarray] = {}
+            for cid in valid_cids:
+                idxs = [i for i, lbl in enumerate(labels) if int(lbl) == cid]
+                cvec = cluster_vecs_all[idxs].mean(axis=0)
+                cnorm = np.linalg.norm(cvec)
+                valid_centroids[cid] = cvec / cnorm if cnorm > 1e-12 else cvec
+            for i, lbl in enumerate(labels):
+                if int(lbl) not in valid_centroids:
+                    best_cid = max(
+                        valid_cids,
+                        key=lambda cid: float(np.dot(cluster_vecs_all[i], valid_centroids[cid])),
+                    )
+                    labels[i] = best_cid
+
+    # Precompute document frequency across sections for c-TF-IDF theme naming
+    doc_freq: Counter[str] = Counter()
+    for sec in sections:
+        clean = _DIACRITICS_RE.sub("", f"{sec.section_title} {sec.text[:2500]}")
+        seen_in_doc = {t for t in _KEYPHRASE_TOKEN_RE.findall(clean) if t.lower() not in _THEME_STOPWORDS}
+        doc_freq.update(seen_in_doc)
 
     clusters: List[ThemeCluster] = []
     used_slugs: set[str] = set()
@@ -232,16 +331,27 @@ def cluster_sections_into_themes(
         if not member_indices:
             continue
         theme_num += 1
-        cluster_vecs = embeddings[member_indices]
+        cluster_vecs = cluster_vecs_all[member_indices]
         centroid = cluster_vecs.mean(axis=0)
         norm = np.linalg.norm(centroid)
         if norm > 1e-12:
             centroid = centroid / norm
-        # Pick the most central section's heading as the faithful theme label (no LLM hallucination)
+        # Pick the medoid section (closest to cluster centroid)
         sims = cluster_vecs @ centroid
         rep_idx = member_indices[int(np.argmax(sims))]
         rep_sec = sections[rep_idx]
-        raw_label = rep_sec.section_title.strip() or f"Tema {theme_num}"
+        candidate_heading = rep_sec.section_title.strip()
+        is_generic = (not candidate_heading) or bool(_GENERIC_SECTION_TITLE_RE.search(candidate_heading))
+        if is_generic:
+            raw_label = _extract_ctfidf_theme_label(
+                member_indices=member_indices,
+                sections=sections,
+                doc_freq=doc_freq,
+                total_docs=n,
+                fallback=f"Tema {theme_num}",
+            )
+        else:
+            raw_label = candidate_heading
         base_slug = sanitize_obsidian_slug(raw_label, fallback=f"Tema_{theme_num:02d}", max_len=50)
         slug = base_slug
         suffix = 2
@@ -256,6 +366,7 @@ def cluster_sections_into_themes(
                 label=raw_label[:80],
                 slug=f"Tema_{theme_num:02d}_{slug}",
                 member_uids=[sections[i].section_uid for i in member_indices],
+                representative_uid=rep_sec.section_uid,
             )
         )
     return clusters

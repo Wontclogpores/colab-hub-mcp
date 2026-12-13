@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -76,7 +78,9 @@ class DriveIO:
         self.token_refresh_interval_sec = token_refresh_interval_sec
         self._access_token: Optional[str] = None
         self._token_fetched_at: float = 0.0
+        self._token_lock = threading.Lock()
         self.extra_tokens: Dict[str, str] = {}
+        self.cache_events: List[Dict[str, Any]] = []
         self.use_zstd = os.name == "posix" and shutil.which("zstd") is not None
 
     @property
@@ -88,64 +92,65 @@ class DriveIO:
         force_refresh: bool = False,
         max_reauth_wait_sec: float = 900.0,
     ) -> str:
-        now = time.monotonic()
-        if (
-            not force_refresh
-            and self._access_token
-            and (now - self._token_fetched_at) < self.token_refresh_interval_sec
-        ):
-            return self._access_token
+        with self._token_lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._access_token
+                and (now - self._token_fetched_at) < self.token_refresh_interval_sec
+            ):
+                return self._access_token
 
-        url = f"{self.worker_base_url}/api/jobs/{urllib.parse.quote(self.job_id)}/tokens"
-        deadline = time.monotonic() + max_reauth_wait_sec
+            url = f"{self.worker_base_url}/api/jobs/{urllib.parse.quote(self.job_id)}/tokens"
+            deadline = time.monotonic() + max_reauth_wait_sec
 
-        while True:
-            req = urllib.request.Request(
-                url,
-                method="POST",
-                data=b"{}",
-                headers={
-                    "X-Job-Secret": self.job_secret,
-                    "Content-Type": "application/json",
-                    "User-Agent": "ColabHubRunner/1.0",
-                },
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    tok = payload.get("drive_access_token")
-                    if not tok:
-                        raise RuntimeError("Token broker response missing drive_access_token")
-                    self._access_token = tok
-                    self._token_fetched_at = time.monotonic()
-                    for k in ("hf_token", "shamela_mcp_url", "shamela_mcp_token"):
-                        if payload.get(k):
-                            self.extra_tokens[k] = str(payload[k])
-                    return tok
-            except urllib.error.HTTPError as e:
-                body_bytes = e.read()
-                if e.code == 401:
-                    raise JobRevokedError("Job secret revoked (401 Unauthorized)") from e
-                if e.code in (429, 500, 502, 503, 504):
-                    retry_after = 30.0 if e.code == 503 else 5.0
-                    try:
-                        err_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
-                        retry_after = float(err_json.get("retry_after_sec", retry_after))
-                    except Exception:
-                        pass
+            while True:
+                req = urllib.request.Request(
+                    url,
+                    method="POST",
+                    data=b"{}",
+                    headers={
+                        "X-Job-Secret": self.job_secret,
+                        "Content-Type": "application/json",
+                        "User-Agent": "ColabHubRunner/1.0",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        tok = payload.get("drive_access_token")
+                        if not tok:
+                            raise RuntimeError("Token broker response missing drive_access_token")
+                        self._access_token = tok
+                        self._token_fetched_at = time.monotonic()
+                        for k in ("hf_token", "shamela_mcp_url", "shamela_mcp_token"):
+                            if payload.get(k):
+                                self.extra_tokens[k] = str(payload[k])
+                        return tok
+                except urllib.error.HTTPError as e:
+                    body_bytes = e.read()
+                    if e.code == 401:
+                        raise JobRevokedError("Job secret revoked (401 Unauthorized)") from e
+                    if e.code in (429, 500, 502, 503, 504):
+                        retry_after = 30.0 if e.code == 503 else 5.0
+                        try:
+                            err_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+                            retry_after = float(err_json.get("retry_after_sec", retry_after))
+                        except Exception:
+                            pass
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                f"Token broker HTTP {e.code} wait window expired"
+                            ) from e
+                        sleep_s = min(max(0.01, retry_after), max(0.01, deadline - time.monotonic()))
+                        time.sleep(sleep_s)
+                        continue
+                    raise RuntimeError(f"Token broker HTTP {e.code}: {body_bytes[:200]!r}") from e
+                except (urllib.error.URLError, TimeoutError, OSError) as e:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            f"Token broker HTTP {e.code} wait window expired"
-                        ) from e
-                    sleep_s = min(max(0.01, retry_after), max(0.01, deadline - time.monotonic()))
-                    time.sleep(sleep_s)
+                        raise RuntimeError(f"Token broker network error: {e}") from e
+                    time.sleep(min(5.0, max(0.01, deadline - time.monotonic())))
                     continue
-                raise RuntimeError(f"Token broker HTTP {e.code}: {body_bytes[:200]!r}") from e
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Token broker network error: {e}") from e
-                time.sleep(min(5.0, max(0.01, deadline - time.monotonic())))
-                continue
 
     def _drive_request(
         self,
@@ -542,8 +547,75 @@ class DriveIO:
         return downloaded
 
     # ------------------------------------------------------------------
-    # Duplicate-safe atomic cache sync (Spec Section 10 #4)
+    # Duplicate-safe atomic cache sync (Spec Section 10 #4 + S1 idempotency)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _cache_marker_path(dst_dir: Path, bundle_name: str) -> Path:
+        safe_bundle = re.sub(r"[^A-Za-z0-9_.-]+", "_", bundle_name.strip()) or "bundle"
+        return dst_dir / f".colab_hub_cache_{safe_bundle}.json"
+
+    @staticmethod
+    def _is_cache_marker_name(name: str) -> bool:
+        return name.startswith(".colab_hub_cache_") and name.endswith(".json")
+
+    @classmethod
+    def _dir_has_cache_payload(cls, dst_dir: Path) -> bool:
+        if not dst_dir.exists() or not dst_dir.is_dir():
+            return False
+        for item in dst_dir.iterdir():
+            if not cls._is_cache_marker_name(item.name):
+                return True
+        return False
+
+    @classmethod
+    def _write_cache_marker(
+        cls,
+        dst_dir: Path,
+        bundle_name: str,
+        *,
+        sha256: str,
+        archive_name: str,
+    ) -> None:
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            marker = cls._cache_marker_path(dst_dir, bundle_name)
+            marker.write_text(
+                json.dumps(
+                    {
+                        "bundle": bundle_name,
+                        "sha256": sha256,
+                        "archive_name": archive_name,
+                        "synced_at": round(time.time(), 3),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _record_cache_event(
+        self,
+        bundle_name: str,
+        status: str,
+        elapsed_s: float,
+        dst_dir: Path,
+    ) -> None:
+        ev = {
+            "bundle": bundle_name,
+            "status": status,
+            "elapsed_s": round(float(elapsed_s), 3),
+            "dst_dir": str(dst_dir),
+        }
+        self.cache_events.append(ev)
+        try:
+            sys.stdout.write(
+                f"[cache_sync] bundle={bundle_name} status={status} elapsed={elapsed_s:.2f}s dst={dst_dir}\n"
+            )
+            sys.stdout.flush()
+        except Exception:
+            pass
+
     def _compress_dir(
         self,
         src_dir: Path,
@@ -552,10 +624,30 @@ class DriveIO:
     ) -> None:
         cmd: Optional[List[str]] = None
         if self.use_zstd:
-            cmd = ["tar", "-I", "zstd -T0 -3", "-cf", str(archive_path), "-C", str(src_dir), "."]
+            cmd = [
+                "tar",
+                "--exclude=.colab_hub_cache_*.json",
+                "-I",
+                "zstd -T0 -3",
+                "-cf",
+                str(archive_path),
+                "-C",
+                str(src_dir),
+                ".",
+            ]
         elif os.name == "posix" and (shutil.which("pigz") or shutil.which("gzip")) and shutil.which("tar"):
             comp = "pigz -1" if shutil.which("pigz") else "gzip -1"
-            cmd = ["tar", "-I", comp, "-cf", str(archive_path), "-C", str(src_dir), "."]
+            cmd = [
+                "tar",
+                "--exclude=.colab_hub_cache_*.json",
+                "-I",
+                comp,
+                "-cf",
+                str(archive_path),
+                "-C",
+                str(src_dir),
+                ".",
+            ]
 
         if cmd is not None:
             proc = subprocess.Popen(cmd)
@@ -569,6 +661,8 @@ class DriveIO:
         else:
             with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
                 for item in src_dir.iterdir():
+                    if self._is_cache_marker_name(item.name):
+                        continue
                     tf.add(item, arcname=item.name)
 
     def _extract_archive(self, archive_path: Path, dst_dir: Path) -> None:
@@ -660,17 +754,51 @@ class DriveIO:
             for item in self.list_files(cache_folder_id, name_equals=final_name, page_size=20):
                 if item["id"] != new_id:
                     self.delete_file(item["id"])
+            self._write_cache_marker(src_dir, bundle_name, sha256=digest, archive_name=final_name)
             return new_id
         finally:
             stop_evt.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
 
-    def sync_cache_bundle(self, bundle_name: str, dst_dir: Path) -> bool:
-        cache_folder_id = self.drive_folder_ids["cache"]
+    def sync_cache_bundle(
+        self,
+        bundle_name: str,
+        dst_dir: Path,
+        *,
+        force: bool = False,
+        verify_remote: bool = False,
+    ) -> bool:
+        t0 = time.monotonic()
         final_name = f"{bundle_name}{self.archive_ext}"
+        marker_path = self._cache_marker_path(dst_dir, bundle_name)
+
+        if not force and marker_path.exists() and self._dir_has_cache_payload(dst_dir):
+            local_sha = ""
+            try:
+                marker_data = json.loads(marker_path.read_text(encoding="utf-8"))
+                local_sha = str(marker_data.get("sha256", "")).strip()
+            except Exception:
+                local_sha = ""
+
+            if local_sha:
+                if not verify_remote:
+                    self._record_cache_event(bundle_name, "cache_hit_local", time.monotonic() - t0, dst_dir)
+                    return True
+                cache_folder_id = self.drive_folder_ids["cache"]
+                remote_matches = self.list_files(cache_folder_id, name_equals=final_name, page_size=1)
+                if remote_matches:
+                    remote_sha = (remote_matches[0].get("appProperties") or {}).get("sha256", "")
+                    if remote_sha and remote_sha == local_sha:
+                        self._record_cache_event(
+                            bundle_name, "cache_hit_local", time.monotonic() - t0, dst_dir
+                        )
+                        return True
+
+        cache_folder_id = self.drive_folder_ids["cache"]
         matches = self.list_files(cache_folder_id, name_equals=final_name, page_size=1)
         if not matches:
+            self._record_cache_event(bundle_name, "cache_miss", time.monotonic() - t0, dst_dir)
             return False
 
         latest = matches[0]
@@ -683,12 +811,17 @@ class DriveIO:
                 if not expected_sha or actual_sha != expected_sha:
                     raise ValueError("SHA-256 mismatch")
                 self._extract_archive(local_arch, dst_dir)
+                self._write_cache_marker(
+                    dst_dir, bundle_name, sha256=actual_sha, archive_name=final_name
+                )
+                self._record_cache_event(bundle_name, "cache_hit_drive", time.monotonic() - t0, dst_dir)
                 return True
             except Exception:
                 # Self-heal: delete corrupt archive from Drive and clean local dst
                 self.delete_file(latest["id"])
                 if dst_dir.exists():
                     shutil.rmtree(dst_dir, ignore_errors=True)
+                self._record_cache_event(bundle_name, "cache_miss", time.monotonic() - t0, dst_dir)
                 return False
 
     # ------------------------------------------------------------------
@@ -743,9 +876,13 @@ class DriveIO:
         exclude_names: Optional[set[str]] = None,
         replace_existing: bool = False,
         preserve_subdirs: bool = False,
+        exclude_prefixes: Tuple[str, ...] = (),
+        exclude_suffixes: Tuple[str, ...] = (),
+        exclude_dirs: Optional[set[str]] = None,
+        max_workers: int = 6,
     ) -> List[Dict[str, Any]]:
         excluded = exclude_names or set()
-        uploaded: List[Dict[str, Any]] = []
+        excluded_dirs = exclude_dirs or set()
         folder_cache: Dict[Tuple[str, ...], str] = {(): parent_id}
 
         def _ensure_rel_folder(rel_parts: Tuple[str, ...]) -> str:
@@ -756,10 +893,30 @@ class DriveIO:
             folder_cache[rel_parts] = fid
             return fid
 
+        def _should_skip(path: Path) -> bool:
+            name = path.name
+            if name in excluded:
+                return True
+            if exclude_prefixes and any(name.startswith(pref) for pref in exclude_prefixes):
+                return True
+            if exclude_suffixes and any(name.endswith(suf) for suf in exclude_suffixes):
+                return True
+            if excluded_dirs:
+                rel_parts = path.relative_to(local_dir).parts[:-1]
+                if any(part in excluded_dirs for part in rel_parts):
+                    return True
+            return False
+
         files = sorted(
-            (p for p in local_dir.rglob("*") if p.is_file() and p.name not in excluded),
+            (p for p in local_dir.rglob("*") if p.is_file() and not _should_skip(p)),
             key=lambda p: (len(p.relative_to(local_dir).parts) > 1, p.relative_to(local_dir).as_posix()),
         )
+        if not files:
+            return []
+
+        # Pre-resolve all target folders sequentially to avoid duplicate folder creation races
+        upload_plan: List[Tuple[Path, str, str, str]] = []
+        target_folders: set[str] = set()
         for path in files:
             rel_path = path.relative_to(local_dir)
             if preserve_subdirs and len(rel_path.parts) > 1:
@@ -770,28 +927,59 @@ class DriveIO:
                 target_parent = parent_id
                 upload_name = rel_path.as_posix().replace("/", "__")
                 reported_name = upload_name
+            target_folders.add(target_parent)
+            upload_plan.append((path, target_parent, upload_name, reported_name))
+
+        # Snapshot existing filenames per target folder once when replace_existing=True
+        existing_by_folder: Dict[str, Dict[str, List[str]]] = {}
+        if replace_existing:
+            for fid in target_folders:
+                by_name: Dict[str, List[str]] = {}
+                try:
+                    for item in self._list_all_children(fid):
+                        iname = str(item.get("name", ""))
+                        iid = str(item.get("id", ""))
+                        if iname and iid:
+                            by_name.setdefault(iname, []).append(iid)
+                except Exception:
+                    pass
+                existing_by_folder[fid] = by_name
+
+        def _upload_one(item: Tuple[Path, str, str, str]) -> Dict[str, Any]:
+            path, target_parent, upload_name, reported_name = item
             meta = self.upload_file_resumable(path, parent_id=target_parent, name=upload_name)
             fid = str(meta["id"])
             if replace_existing:
-                for old in self.list_files(target_parent, name_equals=upload_name, page_size=20):
-                    if str(old.get("id")) != fid:
-                        self.delete_file(str(old["id"]))
-            uploaded.append(
-                {
-                    "name": reported_name,
-                    "size_bytes": path.stat().st_size,
-                    "drive_id": fid,
-                    "url": f"https://drive.google.com/file/d/{fid}/view",
-                }
-            )
-        return uploaded
+                old_ids = existing_by_folder.get(target_parent, {}).get(upload_name, [])
+                for old_id in old_ids:
+                    if old_id != fid:
+                        try:
+                            self.delete_file(old_id)
+                        except Exception:
+                            pass
+            return {
+                "name": reported_name,
+                "size_bytes": path.stat().st_size,
+                "drive_id": fid,
+                "url": f"https://drive.google.com/file/d/{fid}/view",
+            }
+
+        workers = max(1, min(int(max_workers), len(upload_plan)))
+        if workers <= 1 or len(upload_plan) <= 2:
+            return [_upload_one(item) for item in upload_plan]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_upload_one, upload_plan))
 
     def upload_output_dir(self, output_dir: Path) -> List[Dict[str, Any]]:
         out_id = self.drive_folder_ids["job_output"]
         return self.upload_dir_to_folder(
             output_dir,
             parent_id=out_id,
-            exclude_names={"_checkpoint.json"},
+            exclude_names={"_checkpoint.json", "partial_tashkil.jsonl"},
+            exclude_prefixes=("partial_",),
+            exclude_suffixes=("_ckpt.jsonl",),
+            exclude_dirs={"_checkpoints", ".checkpoints"},
             replace_existing=True,
             preserve_subdirs=True,
         )

@@ -15,7 +15,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from corpus_loader import load_corpus_records
-from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
+from reporting import (
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    shape_arabic_text,
+    write_summary_markdown,
+)
 from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
@@ -52,33 +59,62 @@ def normalize_arabic_root_key(text: str) -> str:
     return "".join(_ARABIC_LETTER_RE.findall(s))
 
 
+def _canonicalize_masdar_to_triliteral(norm: str) -> Optional[str]:
+    """Derive triliteral root from common 4-letter masdar forms like بيان -> بين, كلام -> كلم."""
+    if len(norm) != 4:
+        return None
+    # Pattern فَعَال / فِعَال / فُعَال (long alif at index 2): بيان -> بين, صيام -> صيم, كلام -> كلم
+    if norm[2] == "ا" and norm[0] != "ا":
+        return norm[0] + norm[1] + norm[3]
+    # Pattern فَعُول / فَعِيل (long و/ي at index 2): دخول -> دخل, جميل -> جمل
+    if norm[2] in ("و", "ي") and norm[0] != "ا":
+        return norm[0] + norm[1] + norm[3]
+    # Pattern تفع/مفع/حيلة (ta marbuta collapsed to ه at end): حيلة -> حيله -> حيل
+    if norm[3] == "ه" and norm[0] != "ا":
+        return norm[:3]
+    return None
+
+
 def build_root_regex(term: str) -> re.Pattern[str]:
     """Build a word-level regex matching an Arabic lemma/root and its inflected derivations.
 
-    For 3-4 consonant roots (e.g. 'عشق', 'حبب', 'هوى'), allows standard Arabic clitics/prefixes
-    (ال، و، ف، ب، ك، ل، ي، ت، ن، ا، م، س، است) and short morphological infixes (ا، و، ي، ت، ن)
-    between root radicals, plus suffixes.
+    Prevents false subsequence matches across distinct roots (e.g. 'بيان' / ب-ي-ن will NEVER
+    match 'بنيان' / ب-ن-ي) while accurately capturing derived verb/noun templates ('نتبين', 'مبين').
     """
     norm = normalize_arabic_root_key(term)
     if not norm:
         return re.compile(r"(?!x)x")
 
+    # Derive canonical triliteral root when a 4-letter masdar/noun like بيان or حيلة is supplied
+    derived_tri = _canonicalize_masdar_to_triliteral(norm)
+    root_for_pattern = derived_tri if derived_tri else norm
+
     # Handle doubled final radical roots (e.g. حبب -> matches حب، يحب، محبة، أحباب)
     variants: List[str] = []
-    if len(norm) == 3 and norm[1] == norm[2]:
-        c1, c2 = re.escape(norm[0]), re.escape(norm[1])
-        variants.append(rf"{c1}[اويتن]?{c2}(?:[اويتن]?{c2})?")
-    elif 3 <= len(norm) <= 4:
-        # Handle weak final radical (و/ي/ا) e.g. هوى -> هوي / هوا / هو
-        radicals = [re.escape(ch) for ch in norm]
-        if norm[-1] in ("ي", "و", "ا"):
-            radicals[-1] = r"[اوياى]?"
-        body = "[اويتن]?".join(radicals)
-        variants.append(body)
+    if len(root_for_pattern) == 3 and root_for_pattern[1] == root_for_pattern[2]:
+        c1, c2 = re.escape(root_for_pattern[0]), re.escape(root_for_pattern[1])
+        variants.append(rf"{c1}[اوي]?{c2}(?:[اوي]?{c2})?")
+    elif len(root_for_pattern) == 3:
+        c1, c2, c3 = (re.escape(ch) for ch in root_for_pattern)
+        # Allow valid morphological infixes (ا/و/ي/ت) between C1-C2 (NEVER 'ن' so ب-ي-ن != ب-ن-ي)
+        # Handle hollow roots (middle و/ي/ا) e.g. بين -> بان/بيان/تبين/نتبين/مبين
+        if root_for_pattern[1] in ("ي", "و", "ا"):
+            c2_pat = r"[اوياى]"
+            variants.append(rf"{c1}[ات]?{c2_pat}[اوي]?{c3}")
+        elif root_for_pattern[2] in ("ي", "و", "ا"):
+            variants.append(rf"{c1}[اويت]?{c2}[اوي]?[اوياى]?")
+        else:
+            variants.append(rf"{c1}[اويت]?{c2}[اوي]?{c3}")
+    elif len(root_for_pattern) == 4:
+        radicals = [re.escape(ch) for ch in root_for_pattern]
+        variants.append("[اوي]?".join(radicals))
     else:
         variants.append(re.escape(norm))
 
-    prefix = r"(?:[وفبكل]?(?:ال)?|[وفبكل]?(?:است|مت|مست|ان|ات|ت|ي|ن|ا|م|س)?)"
+    if norm != root_for_pattern:
+        variants.append(re.escape(norm))
+
+    prefix = r"(?:[وفبكل]?(?:ال)?|[وفبكل]?(?:است|مست|مت|نت|يت|تت|ات|ان|ت|ي|ن|ا|م|س)?)"
     suffix = r"(?:ون|ين|ان|ات|هم|هن|كم|كن|ها|نا|تم|تن|وا|[هةيكتنان])*"
     pat = rf"^{prefix}(?:{'|'.join(variants)}){suffix}$"
     return re.compile(pat)
@@ -150,17 +186,21 @@ def load_corpus_passages(input_dir: Path, max_passages: int = 12_000) -> List[Di
     passages: List[Dict[str, Any]] = []
     for rec in records:
         cent = rec["century_h"]
+        dah = rec.get("death_ah")
+        if dah is None and isinstance(cent, int) and cent > 0:
+            dah = cent * 100
         passages.append(
             {
                 "page_id": rec["page_id"],
                 "book_id": rec["book_id"],
                 "book_title": rec["book_title"],
+                "author": rec.get("author", ""),
                 "source_file": rec["source_file"],
                 "page": rec["page"],
                 "volume": rec["volume"],
                 "citation": rec["citation"] or f"[{rec['book_title']}، ص {rec['page'] or 1}]",
                 "century_h": cent,
-                "death_ah": (cent * 100) if isinstance(cent, int) and cent > 0 else None,
+                "death_ah": dah,
                 "region": "unknown",
                 "text": str(rec["text"])[:3000],
             }
@@ -224,6 +264,14 @@ def find_term_occurrences(
                 window_text = text[win_start:win_end]
                 kwic_start = max(0, m.start() - 100)
                 kwic_end = min(len(text), m.end() + 100)
+                if kwic_start > 0:
+                    sp_l = text.find(" ", kwic_start, m.start())
+                    if sp_l != -1:
+                        kwic_start = sp_l + 1
+                if kwic_end < len(text):
+                    sp_r = text.rfind(" ", m.end(), kwic_end)
+                    if sp_r != -1:
+                        kwic_end = sp_r
                 kwic_snippet = (
                     text[kwic_start : m.start()]
                     + f"**{raw_tok}**"
@@ -420,10 +468,12 @@ def reduce_and_cluster_senses(
         }
 
     adaptive_min = max(2, int(min_cluster_size), int(0.03 * n))
-    if n >= 300:
+    if n < 50:
+        adaptive_min = max(2, min(int(min_cluster_size), max(2, n // 6)))
+    elif n >= 300:
         adaptive_min = max(adaptive_min, 12)
     eff_min = adaptive_min
-    if n < max(4, int(min_cluster_size)):
+    if n < max(4, eff_min):
         coords = _pca_2d(embs)
         labels = np.zeros(n, dtype=np.int32)
         return coords, labels, {
@@ -440,7 +490,7 @@ def reduce_and_cluster_senses(
         try:
             import umap  # type: ignore[import-not-found]
 
-            n_neighbors = max(2, min(15, n - 1))
+            n_neighbors = min(15, max(2, n // 3))
             reducer = umap.UMAP(
                 n_components=2,
                 n_neighbors=n_neighbors,
@@ -466,30 +516,34 @@ def reduce_and_cluster_senses(
             clusterer = hdbscan.HDBSCAN(
                 min_cluster_size=eff_min,
                 metric="euclidean",
-                cluster_selection_method="eom",
-                cluster_selection_epsilon=0.15,
+                cluster_selection_method="leaf" if n < 50 else "eom",
+                cluster_selection_epsilon=0.05 if n < 50 else 0.15,
             )
             raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
-            if np.any(raw_labels >= 0):
+            non_noise = int(np.sum(raw_labels >= 0))
+            n_clusters = len({int(x) for x in raw_labels if int(x) >= 0})
+            if non_noise > 0 and not (n < 50 and (non_noise / n < 0.6 or n_clusters < 2)):
                 labels = raw_labels
                 clusterer_used = "hdbscan"
             else:
-                fallback_reason = "hdbscan_all_noise"
+                fallback_reason = "hdbscan_small_sample_high_noise" if non_noise > 0 else "hdbscan_all_noise"
         except Exception:
             try:
                 from sklearn.cluster import HDBSCAN as SkHDBSCAN  # type: ignore[import-not-found]
 
                 clusterer = SkHDBSCAN(
                     min_cluster_size=eff_min,
-                    cluster_selection_method="eom",
-                    cluster_selection_epsilon=0.15,
+                    cluster_selection_method="leaf" if n < 50 else "eom",
+                    cluster_selection_epsilon=0.05 if n < 50 else 0.15,
                 )
                 raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
-                if np.any(raw_labels >= 0):
+                non_noise = int(np.sum(raw_labels >= 0))
+                n_clusters = len({int(x) for x in raw_labels if int(x) >= 0})
+                if non_noise > 0 and not (n < 50 and (non_noise / n < 0.6 or n_clusters < 2)):
                     labels = raw_labels
                     clusterer_used = "sklearn_hdbscan"
                 else:
-                    fallback_reason = "hdbscan_all_noise"
+                    fallback_reason = "hdbscan_small_sample_high_noise" if non_noise > 0 else "hdbscan_all_noise"
             except Exception:
                 fallback_reason = "hdbscan_unavailable"
 
@@ -499,9 +553,32 @@ def reduce_and_cluster_senses(
             clusterer_used = "single_cluster_fallback"
             fallback_reason = fallback_reason or "insufficient_for_split"
         else:
-            k = max(2, min(5, n // eff_min))
-            labels = _kmeans_fallback(coords, k=k)
-            clusterer_used = "kmeans_fallback"
+            # Cosine-space K-means with silhouette check for small samples
+            norms = np.linalg.norm(embs, axis=1, keepdims=True)
+            normed = embs / np.where(norms > 1e-8, norms, 1.0)
+            best_k_labels = None
+            best_sil = -1.0
+            max_k = max(2, min(5, n // max(2, eff_min)))
+            for k in range(2, max_k + 1):
+                cand = _kmeans_fallback(normed, k=k)
+                if len(set(cand.tolist())) < 2:
+                    continue
+                try:
+                    from sklearn.metrics import silhouette_score  # type: ignore[import-not-found]
+
+                    sil = float(silhouette_score(normed, cand, metric="cosine"))
+                except Exception:
+                    sil = 0.2
+                if sil > best_sil:
+                    best_sil = sil
+                    best_k_labels = cand
+            if best_k_labels is not None and best_sil >= 0.10:
+                labels = best_k_labels
+                clusterer_used = "cosine_kmeans_silhouette"
+            else:
+                labels = np.zeros(n, dtype=np.int32)
+                clusterer_used = "single_cluster_fallback"
+                fallback_reason = fallback_reason or "low_silhouette_single_sense"
 
     labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.85)
 
@@ -577,7 +654,22 @@ def compute_term_drift_and_awwal_istimal(
             }
         )
 
-    ordered_groups = sorted(by_group.keys(), key=lambda g: _group_sort_key(g, group_by))
+    group_min_date: Dict[str, Tuple[int, int]] = {}
+    for g, idxs in by_group.items():
+        deaths = [int(occurrences[i]["death_ah"]) for i in idxs if occurrences[i].get("death_ah") is not None]
+        cents = [int(occurrences[i]["century_h"]) for i in idxs if occurrences[i].get("century_h") is not None]
+        group_min_date[g] = (min(deaths) if deaths else 999999, min(cents) if cents else 9999)
+
+    chronological_verified = all(
+        group_min_date[g][0] < 999999 or group_min_date[g][1] < 9999 for g in by_group
+    )
+    if group_by == "century":
+        ordered_groups = sorted(by_group.keys(), key=lambda g: _group_sort_key(g, group_by))
+    else:
+        ordered_groups = sorted(
+            by_group.keys(),
+            key=lambda g: (group_min_date[g][0], group_min_date[g][1], g),
+        )
     group_dists: Dict[str, np.ndarray] = {}
     group_centroids: Dict[str, np.ndarray] = {}
     group_summaries: List[Dict[str, Any]] = []
@@ -585,8 +677,14 @@ def compute_term_drift_and_awwal_istimal(
     for g in ordered_groups:
         idxs = by_group[g]
         dist = np.zeros(len(unique_senses), dtype=np.float64)
+        clustered_n = 0
+        noise_n = 0
         for i in idxs:
             sid = int(labels[i])
+            if sid < 0:
+                noise_n += 1
+            else:
+                clustered_n += 1
             if sid in sense_to_idx:
                 dist[sense_to_idx[sid]] += 1.0
         if dist.sum() == 0.0:
@@ -596,10 +694,18 @@ def compute_term_drift_and_awwal_istimal(
         group_dists[g] = dist
         centroid = embeddings[idxs].mean(axis=0)
         group_centroids[g] = centroid
+        g_death = group_min_date[g][0] if group_min_date[g][0] < 999999 else None
+        g_cent = group_min_date[g][1] if group_min_date[g][1] < 9999 else None
         group_summaries.append(
             {
                 "group_key": g,
                 "count": len(idxs),
+                "total_count": len(idxs),
+                "clustered_count": clustered_n,
+                "noise_count": noise_n,
+                "low_sample_size": len(idxs) < 3,
+                "death_ah": g_death,
+                "century_h": g_cent,
                 "sense_distribution": {str(sid): round(float(dist[sense_to_idx[sid]]), 4) for sid in unique_senses},
             }
         )
@@ -609,7 +715,7 @@ def compute_term_drift_and_awwal_istimal(
         # Consecutive chronological transitions
         pairs = [(ordered_groups[i - 1], ordered_groups[i]) for i in range(1, len(ordered_groups))]
     else:
-        # Pairwise comparisons across books/regions (capped at 45 pairs for readability)
+        # Pairwise comparisons across books/regions (chronologically ordered, capped at 45 pairs)
         pairs = [
             (ordered_groups[i], ordered_groups[j])
             for i in range(len(ordered_groups))
@@ -625,6 +731,7 @@ def compute_term_drift_and_awwal_istimal(
                 "to_group": g2,
                 "jsd": round(jsd, 6),
                 "cosine_drift": round(cos_d, 6),
+                "low_sample_size": len(by_group[g1]) < 3 or len(by_group[g2]) < 3,
             }
         )
 
@@ -676,6 +783,12 @@ def compute_term_drift_and_awwal_istimal(
         "term": term,
         "total_occurrences": n,
         "num_senses": len([s for s in unique_senses if s >= 0]),
+        "chronological_order_verified": chronological_verified,
+        "chronological_warning": (
+            None
+            if chronological_verified
+            else "Metadata death_ah/century_h kosong pada sebagian/seluruh grup; urutan grup tidak dijamin kronologis."
+        ),
         "noise_count": int(np.sum(labels < 0)),
         "groups": group_summaries,
         "pairwise_drift": pairwise_drift,
@@ -859,6 +972,7 @@ def _render_diachronic_chart(
     except Exception:
         return None
 
+    configure_matplotlib_arabic_font()
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     # Left: UMAP scatter of the primary (most frequent) term's induced senses
@@ -870,7 +984,7 @@ def _render_diachronic_chart(
         ys = [r["umap_y"] for r in p_rows]
         sids = [r["sense_id"] for r in p_rows]
         scatter = axes[0].scatter(xs, ys, c=sids, cmap="tab10", alpha=0.8, s=26, edgecolors="none")
-        axes[0].set_title(shape_arabic_text(f"UMAP Sense Clusters: {p_term}"))
+        axes[0].set_title(format_arabic_label(f"UMAP Sense Clusters: {p_term}"))
         axes[0].set_xlabel("Dim 1")
         axes[0].set_ylabel("Dim 2")
         try:
@@ -883,12 +997,12 @@ def _render_diachronic_chart(
 
     # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
     if term_metrics:
-        labels = [shape_arabic_text(m["term"]) for m in term_metrics]
+        labels = [format_arabic_label(m["term"]) for m in term_metrics]
         jsd_vals = [float(m["max_jsd"]) for m in term_metrics]
         bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color="#2563eb")
         axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
         axes[1].set_xlabel("Max Jensen-Shannon Divergence (JSD)")
-        axes[1].set_title(shape_arabic_text("Semantic Drift (JSD) per Target Term"))
+        axes[1].set_title(format_arabic_label("Semantic Drift (JSD) per Target Term"))
         for bar, val in zip(bars, jsd_vals[::-1]):
             axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=8)
     else:

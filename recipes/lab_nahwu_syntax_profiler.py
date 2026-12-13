@@ -13,8 +13,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
-from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
+from reporting import (
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    shape_arabic_text,
+    write_summary_markdown,
+)
 from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
@@ -31,8 +39,9 @@ DEFAULT_MAX_SENTENCES_PER_BOOK = 3000
 TRACKED_UD_RELS = ("nsubj", "obj", "obl", "advcl", "acl")
 CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
 
-_HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _SENT_SPLIT_RE = re.compile(r"(?<=[\.\!\؟\?\؛\n])\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[،,:])\s+")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 # Classical Arabic grammatical particle lexicons (normalized)
@@ -42,7 +51,19 @@ _SYART_PARTICLES_UNAMBIGUOUS = frozenset({
 _SYART_PARTICLES = _SYART_PARTICLES_UNAMBIGUOUS | frozenset({"ان"})
 _SYART_CONTEXT_PRONOUNS = frozenset({"من", "ما"})
 _ISTITHNA_PARTICLES = frozenset({"الا", "غير", "سوي", "سوى", "خلا", "عدا", "حاشا"})
+_ISTITHNA_NON_EXCEPTION_RAW = frozenset({"ألا", "ألّا", "ألاّ", "لئلا", "كيلا", "هلا", "أولا", "لولا"})
 _HAL_MARKERS = frozenset({"و", "قد", "وقد", "بينما", "اذ", "اذما"})
+_HAL_EXCLUDED_HEAD_VERBS = frozenset({
+    "كان", "يكون", "صار", "يصير", "اصبح", "يصبح", "امسي", "يمسي", "اضحي", "يضحي",
+    "ظل", "يظل", "بات", "يبيت", "ليس", "مازال", "لازال", "جعل", "يجعل", "انشا", "ينشئ",
+    "طفق", "اخذ", "ياخذ", "بدا", "يبدا", "شرع", "يشرع", "قام", "يقوم",
+    "ظن", "يظن", "حسب", "يحسب", "خال", "يخال", "زعم", "يزعم", "راي", "يري",
+    "علم", "يعلم", "وجد", "يجد", "قال", "يقول",
+})
+_TAQDIM_EXCLUDED_HEAD_VERBS = frozenset({"ليس", "ليست", "ليسوا", "لست", "لسنا"})
+_TAQDIM_EXCLUDED_DEPENDENTS = frozenset({
+    "الذي", "التي", "الذين", "اللذين", "اللتين", "اللاتي", "اللواتي", "من", "ما", "ماذا", "اين", "متي", "كيف",
+})
 _OPENING_PARTICLE_UPOS = frozenset({"CCONJ", "SCONJ", "PART", "INTJ"})
 _OPENING_PARTICLE_TOKENS = frozenset({"و", "ف", "ثم", "قد", "وقد", "فقد", "لقد", "بل", "لكن", "ولكن", "اما", "واما", "فاما", "انما", "الا", "لا", "ما", "لم", "لن"})
 
@@ -125,23 +146,41 @@ def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     return meta, raw[m.end() :]
 
 
-def split_arabic_sentences(text: str) -> List[str]:
-    """Split a passage into clean Arabic sentences suitable for UD parsing."""
+def split_arabic_sentences(text: str, max_clause_chars: int = 160) -> List[str]:
+    """Split a passage into clean Arabic sentences/clauses balanced across books for UD parsing."""
     raw_parts = _SENT_SPLIT_RE.split((text or "").strip())
     out: List[str] = []
     for part in raw_parts:
         s = re.sub(r"\s+", " ", part).strip()
         if len(s) < 6:
             continue
-        # Cap overly long unpunctuated stretches into ~350-char chunks at word boundaries
-        while len(s) > 380:
-            cut = s.rfind(" ", 0, 360)
-            if cut < 80:
-                cut = 360
-            out.append(s[:cut].strip())
-            s = s[cut:].strip()
-        if len(s) >= 6:
-            out.append(s)
+        # Harmonize long classical prose stretches by splitting on Arabic comma/colon when > max_clause_chars
+        sub_clauses = _CLAUSE_SPLIT_RE.split(s) if len(s) > max_clause_chars else [s]
+        buf = ""
+        merged_clauses: List[str] = []
+        for cl in sub_clauses:
+            cl = cl.strip()
+            if not cl:
+                continue
+            if buf and len(buf) + 1 + len(cl) <= max_clause_chars:
+                buf = f"{buf} {cl}"
+            else:
+                if buf:
+                    merged_clauses.append(buf)
+                buf = cl
+        if buf:
+            merged_clauses.append(buf)
+
+        for clause in merged_clauses:
+            cur = clause
+            while len(cur) > 260:
+                cut = cur.rfind(" ", 0, 240)
+                if cut < 60:
+                    cut = 240
+                out.append(cur[:cut].strip())
+                cur = cur[cut:].strip()
+            if len(cur) >= 6:
+                out.append(cur)
     return out
 
 
@@ -153,6 +192,7 @@ def load_corpus_sentences(
     records = load_corpus_records(input_dir, min_chars=6)
     sentences: List[Dict[str, Any]] = []
     per_book_count: Counter[str] = Counter()
+    seen_sent_keys: set[Tuple[str, str]] = set()
 
     for rec in records:
         book_id = str(rec["book_id"])
@@ -165,6 +205,11 @@ def load_corpus_sentences(
         for s_text in split_arabic_sentences(str(rec["text"])):
             if per_book_count[book_id] >= max_sentences_per_book:
                 break
+            dedup_norm = re.sub(r"\s+", " ", strip_tashkil(s_text)).strip()
+            s_key = (book_id, dedup_norm)
+            if s_key in seen_sent_keys:
+                continue
+            seen_sent_keys.add(s_key)
             per_book_count[book_id] += 1
             sentences.append(
                 {
@@ -172,6 +217,7 @@ def load_corpus_sentences(
                     "book_id": book_id,
                     "book_title": book_title,
                     "author": author,
+                    "death_ah": rec.get("death_ah"),
                     "century_h": cent,
                     "citation": citation,
                     "text": s_text,
@@ -309,33 +355,54 @@ def detect_constructions(
 
     hits: List[Dict[str, Any]] = []
 
-    # 1. Syart (Conditional clauses) — hamza-preserving check for إِنْ vs أَنْ masdariyyah
+    # 1. Syart (Conditional clauses) — handle cliticized adawat (ولو/فإن/وإذا/ومن) & reject مِنْ (ADP)
     has_syart_clause = False
     if "syart" in enabled_set:
         syart_hit = None
-        for w in words:
-            raw_no_harakat = _HARAKAT_TATWIL_RE.sub("", str(w.get("text") or "")).strip()
-            norm = normalize_arabic_token(str(w.get("lemma") or w.get("text") or ""))
+        for idx_w, w in enumerate(words):
+            raw_text = str(w.get("text") or "").strip()
+            raw_no_harakat = _HARAKAT_TATWIL_RE.sub("", raw_text).strip()
+            # Strip leading proclitic و/ف for cliticized particles (وَلَوْ، فَإِنْ، وَإِذَا، وَمَنْ)
+            raw_unclitic = raw_no_harakat[1:] if len(raw_no_harakat) >= 3 and raw_no_harakat[0] in ("و", "ف") else raw_no_harakat
+            norm = normalize_arabic_token(str(w.get("lemma") or raw_text))
+            tok_norm = normalize_arabic_token(raw_text)
+            unclitic_norm = normalize_arabic_token(raw_unclitic)
+            upos = str(w.get("upos") or "").upper()
             dep = _base_deprel(str(w.get("deprel") or ""))
             head = by_id.get(int(w.get("head") or 0))
             head_dep = _base_deprel(str(head.get("deprel") or "")) if head else ""
+
             # Reject complement clauses (ccomp / xcomp) — e.g. "فلا يلبث أن ينزل"
             if head_dep in ("ccomp", "xcomp"):
                 continue
             # Reject explicit أَنْ masdariyyah (alif with upper hamza)
             if raw_no_harakat in ("أن", "بأن", "لأن", "كأن", "فأن", "وأن"):
                 continue
-            if norm == "ان":
-                # Require hamza-below إن (or bare ان) with strict conditional structure (mark + advcl)
-                if raw_no_harakat in ("إن", "وإن", "فإن", "لئن", "ان") and dep == "mark" and head_dep == "advcl":
-                    syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": str(w.get("text") or "")}
+
+            if tok_norm == "ان" or unclitic_norm == "ان" or norm == "ان":
+                # Require hamza-below إن (or cliticized فإن/وإن/لئن) with conditional mark/advcl
+                if raw_no_harakat in ("إن", "وإن", "فإن", "لئن", "ان", "وان", "فان") and dep in ("mark", "advmod", "cc") and head_dep in ("advcl", "root", "conj", ""):
+                    if raw_no_harakat in ("إن", "وإن", "فإن", "لئن") or head_dep == "advcl":
+                        syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": raw_text}
+                        break
+            elif (
+                tok_norm in _SYART_PARTICLES_UNAMBIGUOUS
+                or unclitic_norm in _SYART_PARTICLES_UNAMBIGUOUS
+                or norm in _SYART_PARTICLES_UNAMBIGUOUS
+            ) and dep in ("mark", "advmod", "cc", "dep", "obl") and head_dep in ("advcl", "root", "conj", "parataxis", ""):
+                syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": raw_text}
+                break
+            elif tok_norm in _SYART_CONTEXT_PRONOUNS or unclitic_norm in _SYART_CONTEXT_PRONOUNS:
+                # Explicitly reject preposition مِنْ (upos == ADP or kasrah مِـ or deprel == case)
+                if upos == "ADP" or dep == "case" or raw_text.startswith("مِ") or raw_text.startswith("ومِ") or raw_text.startswith("فمِ"):
+                    continue
+                # Reject relative مَنْ maushulah (acl / nmod / preceded by ADP)
+                prev_upos = str(words[idx_w - 1].get("upos") or "").upper() if idx_w > 0 else ""
+                if dep in ("acl", "nmod", "obl") or head_dep in ("acl", "nmod") or prev_upos == "ADP":
+                    continue
+                if head_dep == "advcl" and dep in ("nsubj", "obj", "mark"):
+                    syart_hit = {"type": "syart", "subtype": "ism_syart", "trigger": raw_text}
                     break
-            elif norm in _SYART_PARTICLES_UNAMBIGUOUS and dep in ("mark", "advmod", "cc", "dep") and head_dep in ("advcl", "root", "conj", ""):
-                syart_hit = {"type": "syart", "subtype": "adawat_syart", "trigger": str(w.get("text") or "")}
-                break
-            elif norm in _SYART_CONTEXT_PRONOUNS and head_dep == "advcl" and dep in ("nsubj", "obj", "mark"):
-                syart_hit = {"type": "syart", "subtype": "ism_syart", "trigger": str(w.get("text") or "")}
-                break
         if syart_hit:
             has_syart_clause = True
             hits.append(syart_hit)
@@ -353,57 +420,87 @@ def detect_constructions(
             upos = str(w.get("upos") or "").upper()
             wid = int(w.get("id") or 0)
             head = by_id.get(int(w.get("head") or 0))
+            if not head or upos in ("ADP", "PART", "CCONJ", "SCONJ", "PUNCT", "SYM", "PRON"):
+                continue
+            head_norm = normalize_arabic_token(str(head.get("lemma") or head.get("text") or ""))
+            feats = str(w.get("feats") or "")
             w_text_clean = _HARAKAT_TATWIL_RE.sub("", str(w.get("text") or "")).strip()
-            if dep == "advcl" and head and wid > int(head.get("id") or 0):
+
+            if dep == "advcl" and wid > int(head.get("id") or 0):
                 # Reject sequential فـ-clauses (e.g. فنغني) and syart clauses
                 if w_text_clean.startswith("ف") and len(w_text_clean) >= 4:
                     continue
                 c_norms = {normalize_arabic_token(str(c.get("text") or "")) for c in children_of.get(wid, [])}
                 if c_norms & _SYART_PARTICLES:
                     continue
-                if c_norms & _HAL_MARKERS:
-                    hal_hit = {"type": "hal", "subtype": "waw_al_hal", "trigger": str(w.get("text") or "")}
-                    break
-                # Without explicit waw al-hal, require imperfect verb (ي/ت/ن/أ prefix) or participial ADJ
-                feats = str(w.get("feats") or "")
+                # Distinguish waw al-hal from waw al-'atf: require قد/وقد/بينما/إذ or imperfect/ADJ predicate
                 is_imperfect = (
                     "Aspect=Imp" in feats
                     or (upos == "VERB" and len(w_text_clean) >= 4 and w_text_clean[0] in ("ي", "ت", "ن", "أ"))
                 )
+                if c_norms & {"قد", "وقد", "بينما", "اذ", "اذما"}:
+                    hal_hit = {"type": "hal", "subtype": "waw_al_hal", "trigger": str(w.get("text") or "")}
+                    break
+                if "و" in c_norms and (upos == "ADJ" or is_imperfect):
+                    hal_hit = {"type": "hal", "subtype": "waw_al_hal", "trigger": str(w.get("text") or "")}
+                    break
                 if upos == "ADJ" or is_imperfect:
                     hal_hit = {"type": "hal", "subtype": "hal_clause", "trigger": str(w.get("text") or "")}
                     break
-            if dep == "xcomp" and upos in ("ADJ", "NOUN") and head and str(head.get("upos") or "").upper() == "VERB":
+            if (
+                dep == "xcomp"
+                and upos in ("ADJ", "VERB")
+                and str(head.get("upos") or "").upper() == "VERB"
+                and head_norm not in _HAL_EXCLUDED_HEAD_VERBS
+                and "Case=Nom" not in feats
+            ):
                 hal_hit = {"type": "hal", "subtype": "hal_mufrad", "trigger": str(w.get("text") or "")}
                 break
         if hal_hit:
             hits.append(hal_hit)
 
-    # 3. Istithna (Exception constructions) — exclude short negation idhafah like "غير مزوّد"
+    # 3. Istithna (Exception constructions) — preserve hamza distinction & reject fragments/adjectival غير
     if "istithna" in enabled_set:
         content_len = sum(1 for tok in words if str(tok.get("upos") or "").upper() not in ("PUNCT", "SYM"))
         for w in words:
-            norm = normalize_arabic_token(str(w.get("text") or ""))
+            raw_text = str(w.get("text") or "").strip()
+            raw_no_harakat = _HARAKAT_TATWIL_RE.sub("", raw_text).strip()
+            # Reject non-exception hamza forms (ألا / ألّا / لئلا / كيلا) BEFORE alif normalization
+            if raw_no_harakat in _ISTITHNA_NON_EXCEPTION_RAW:
+                continue
+            # Reject corrupted sub-word fragments (e.g. 'عْدا' from 'وعدا' or 'ْلا' from 'أهلا')
+            if len(raw_no_harakat) < 3 or (raw_text and raw_text[0] in "\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652"):
+                continue
+            norm = normalize_arabic_token(raw_text)
             lemma_norm = normalize_arabic_token(str(w.get("lemma") or ""))
+            upos = str(w.get("upos") or "").upper()
+            dep = _base_deprel(str(w.get("deprel") or ""))
             wid = int(w.get("id") or 0)
-            if norm in _ISTITHNA_PARTICLES or lemma_norm in _ISTITHNA_PARTICLES:
-                if norm in ("غير", "سوي", "سوى") or lemma_norm in ("غير", "سوي", "سوى"):
-                    # Exclude short negation idhafah without mustatsna minhu (e.g. "غير مزوّد")
-                    if wid <= 2 or content_len <= 4:
-                        continue
-                    head = by_id.get(int(w.get("head") or 0))
-                    if head and _base_deprel(str(w.get("deprel") or "")) in ("amod", "nmod"):
-                        continue
-                hits.append(
-                    {
-                        "type": "istithna",
-                        "subtype": "adat_istithna",
-                        "trigger": str(w.get("text") or ""),
-                    }
-                )
+
+            if norm == "الا":
+                # Require hamza-below إلا (or bare الا) with particle/adposition/sconj/cconj POS
+                if raw_no_harakat not in ("إلا", "الا") or upos in ("NOUN", "PROPN", "VERB", "ADJ"):
+                    continue
+                hits.append({"type": "istithna", "subtype": "adat_istithna", "trigger": raw_text})
+                break
+            if norm in ("غير", "سوي", "سوى") or lemma_norm in ("غير", "سوي", "سوى"):
+                if wid <= 2 or content_len <= 4:
+                    continue
+                if dep in ("amod", "nmod", "advmod", "obl"):
+                    continue
+                # Exclude prepositional/negation phrases like بغير / من غير
+                c_deps = {_base_deprel(str(c.get("deprel") or "")) for c in children_of.get(wid, [])}
+                if "case" in c_deps:
+                    continue
+                hits.append({"type": "istithna", "subtype": "adat_istithna", "trigger": raw_text})
+                break
+            if norm in ("خلا", "عدا", "حاشا") and upos in ("ADP", "PART", "SCONJ", "VERB"):
+                if wid <= 2 or content_len <= 4:
+                    continue
+                hits.append({"type": "istithna", "subtype": "adat_istithna", "trigger": raw_text})
                 break
 
-    # 4. Taqdim wa Ta'khir (Fronting: obj/obl before verb, or khabar before mubtada)
+    # 4. Taqdim wa Ta'khir (Fronting: obj/obl before VERB with verified linear order)
     if "taqdim" in enabled_set and not has_syart_clause:
         for w in words:
             dep = _base_deprel(str(w.get("deprel") or ""))
@@ -413,7 +510,18 @@ def detect_constructions(
             if not head:
                 continue
             head_upos = str(head.get("upos") or "").upper()
-            if dep == "obj" and head_upos == "VERB" and wid < hid:
+            if head_upos != "VERB":
+                continue
+            head_norm = normalize_arabic_token(str(head.get("lemma") or head.get("text") or ""))
+            dep_norm = normalize_arabic_token(str(w.get("text") or ""))
+            if head_norm in _TAQDIM_EXCLUDED_HEAD_VERBS or dep_norm in _TAQDIM_EXCLUDED_DEPENDENTS:
+                continue
+            # Verify linear character order when available in Stanza output
+            w_sc = w.get("start_char")
+            h_sc = head.get("start_char")
+            if isinstance(w_sc, int) and isinstance(h_sc, int) and w_sc >= h_sc:
+                continue
+            if dep == "obj" and wid < hid:
                 hits.append(
                     {
                         "type": "taqdim",
@@ -422,7 +530,7 @@ def detect_constructions(
                     }
                 )
                 break
-            if dep == "obl" and head_upos == "VERB" and wid < hid:
+            if dep == "obl" and wid < hid:
                 # Require explicit prepositional `case` child on obl (jar wa majrur muqaddam)
                 has_case_child = any(
                     _base_deprel(str(c.get("deprel") or "")) == "case"
@@ -437,21 +545,6 @@ def detect_constructions(
                         }
                     )
                     break
-            # Khabar muqaddam: nominal/prepositional root precedes its nsubj (mubtada mu'akhkhar)
-            if (
-                dep == "nsubj"
-                and int(head.get("head") or 0) == 0
-                and head_upos in ("NOUN", "ADJ", "ADP", "ADV")
-                and hid < wid
-            ):
-                hits.append(
-                    {
-                        "type": "taqdim",
-                        "subtype": "khabar_before_mubtada",
-                        "trigger": f"{head.get('text', '')} -> {w.get('text', '')}",
-                    }
-                )
-                break
 
     return hits
 
@@ -601,6 +694,7 @@ def profile_parsed_sentences(
 _STANZA_WORKER = r'''
 import json
 import os
+import re
 import sys
 from pathlib import Path
 import stanza
@@ -637,11 +731,13 @@ except Exception:
         verbose=False,
     )
 
+_TASHKIL_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+
 parsed_out = []
 for start in range(0, len(sentences), batch_size):
     batch = sentences[start : start + batch_size]
-    # Join sentences with double newline so tokenize_no_ssplit preserves 1-to-1 alignment
-    joined = "\n\n".join(s["text"].replace("\n", " ") for s in batch)
+    # Strip tashkil before Stanza PADT (MSA-trained MWT splitter corrupts vocalized tokens)
+    joined = "\n\n".join(_TASHKIL_RE.sub("", s["text"].replace("\n", " ")) for s in batch)
     doc = nlp(joined)
     for item, sent_obj in zip(batch, doc.sentences):
         words = [
@@ -650,8 +746,11 @@ for start in range(0, len(sentences), batch_size):
                 "text": str(w.text),
                 "lemma": str(w.lemma or w.text),
                 "upos": str(w.upos or "X"),
+                "feats": str(w.feats or ""),
                 "head": int(w.head),
                 "deprel": str(w.deprel or "dep"),
+                "start_char": int(w.start_char) if getattr(w, "start_char", None) is not None else None,
+                "end_char": int(w.end_char) if getattr(w, "end_char", None) is not None else None,
             }
             for w in sent_obj.words
         ]
@@ -757,11 +856,12 @@ def _render_syntax_chart(profile_rows: List[Dict[str, Any]], output_dir: Path) -
     except Exception:
         return None
 
+    configure_matplotlib_arabic_font()
     top_rows = profile_rows[:12]
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     if top_rows:
-        labels = [shape_arabic_text(str(r["group_key"])[:28]) for r in top_rows]
+        labels = [format_arabic_label(str(r["group_key"])[:28]) for r in top_rows]
         y_pos = np.arange(len(labels))
         fi_vals = [float(r["filiyyah_ratio"]) * 100.0 for r in top_rows]
         is_vals = [float(r["ismiyyah_ratio"]) * 100.0 for r in top_rows]

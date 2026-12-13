@@ -69,12 +69,17 @@ CLASSICAL_BUHUR_TEMPLATES: Dict[str, List[str]] = {
         "10101101011010101101110",   # مستفعلن فاعلن مستفعلن فعلن
         "10101101011010101101010",   # مستفعلن فاعلن مستفعلن فعْلن
         "110110111010101101110",     # متفعلن فعلن مستفعلن فعلن
+        "1010110101101010110",       # مجزوء البسيط: مستفعلن فاعلن مستفعلن
+        "101011011101010110",        # مجزوء البسيط (خبن)
     ],
     "الوافر": [
         "1101110110111011010",       # مفاعلتن مفاعلتن فعولن
         "1101010110101011010",       # مفاعلْتن مفاعلْتن فعولن (asb)
         "1101110110101011010",       # مفاعلتن مفاعلْتن فعولن
         "1101010110111011010",       # مفاعلْتن مفاعلتن فعولن
+        "11011101101110",            # مجزوء الوافر: مفاعلتن مفاعلتن
+        "11010101101110",            # مجزوء الوافر (عصب الأول)
+        "11011101101010",            # مجزوء الوافر (عصب الثاني)
     ],
     "الكامل": [
         "111011011101101110110",     # متفاعلن متفاعلن متفاعلن
@@ -83,15 +88,28 @@ CLASSICAL_BUHUR_TEMPLATES: Dict[str, List[str]] = {
         "111011011101101010110",
         "101011010101101110110",
         "11101101110110111010",      # مقطوع
+        "11101101110110",            # مجزوء الكامل: متفاعلن متفاعلن
+        "10101101110110",            # مجزوء الكامل (إضمار الأول)
+        "11101101010110",            # مجزوء الكامل (إضمار الثاني)
+        "10101101010110",            # مجزوء الكامل (إضمار التفعيلتين)
+        "1110110111011010",          # مجزوء الكامل المرفل
+        "1110110111010",             # مجزوء الكامل المقطوع
     ],
     "الهزج": ["11010101101010"],
     "الرجز": [
         "101011010101101010110",     # مستفعلن x3
         "11011010101101010110",      # متفعلن مستفعلن مستفعلن
+        "10101101010110",            # مجزوء الرجز: مستفعلن مستفعلن
+        "1101101010110",             # مجزوء الرجز (خبن)
+        "1010110110110",             # مجزوء الرجز (خبن الثاني)
+        "10101101010110101010",      # مشطور الرجز (مقطوع)
     ],
     "الرمل": [
         "101101010110101011010",     # فاعلاتن فاعلاتن فاعلاتن
         "1011010101101010110",       # فاعلاتن فاعلاتن فاعلن (mahdhuf)
+        "10110101011010",            # مجزوء الرمل: فاعلاتن فاعلاتن
+        "1110101011010",             # مجزوء الرمل (خبن)
+        "1011010111010",             # مجزوء الرمل (خبن الثاني)
     ],
     "السريع": [
         "1010110101011010110",       # مستفعلن مستفعلن فاعلن
@@ -102,6 +120,9 @@ CLASSICAL_BUHUR_TEMPLATES: Dict[str, List[str]] = {
         "101101010101101011010",     # فاعلاتن مستفعلن فاعلاتن
         "111101010101101011010",     # فعلاتن مستفعلن فاعلاتن
         "10110101101101011010",      # فاعلاتن متفعلن فاعلاتن
+        "10110101010110",            # مجزوء الخفيف: فاعلاتن مستفعلن
+        "1110101010110",             # مجزوء الخفيف (خبن)
+        "1011010110110",             # مجزوء الخفيف (خبن الثاني)
     ],
     "المضارع": ["11010101011010"],
     "المقتضب": ["10101011010110"],
@@ -110,6 +131,8 @@ CLASSICAL_BUHUR_TEMPLATES: Dict[str, List[str]] = {
         "11010110101101011010",      # فعولن x4
         "1101011010110101101",       # فعولن x3 فعول
         "110101101011010110",        # فعولن x3 فعو
+        "110101101011010",           # مجزوء المتقارب: فعولن x3
+        "1101011010110",             # مجزوء المتقارب المحذوف
     ],
     "المتدارك": [
         "10110101101011010110",      # فاعلن x4
@@ -157,6 +180,35 @@ ISM_MAUSHUL_MAP: Dict[str, Tuple[str, str]] = {
     "التي": ("أَلْلَتِي", "لْلَتِي"),
     "الذين": ("أَلْلَذِينَ", "لْلَذِينَ"),
 }
+
+# Classical Arabic words containing an unpronounced/hidden alif (alif mahdzufah)
+# Note: "الله" and "اللهم" retain leading 'ا' so non-al-ta'rif checks remain valid.
+ALIF_MAHDZUFAH_MAP: Dict[str, str] = {
+    "الله": "الْلَاه",
+    "اللهم": "الْلَاهُمْمَ",
+    "إله": "إِلَاه",
+    "اله": "إِلَاه",
+    "إلهي": "إِلَاهِي",
+    "لكن": "لَاكِنْ",
+    "لكنه": "لَاكِنْنَهُ",
+    "لكنها": "لَاكِنْنَهَا",
+    "لكنهم": "لَاكِنْنَهُمْ",
+    "هذا": "هَاذَا",
+    "هذه": "هَاذِهِ",
+    "هذان": "هَاذَانِ",
+    "هذين": "هَاذَيْنِ",
+    "هؤلاء": "هَاؤُلَاءِ",
+    "ذلك": "ذَالِكَ",
+    "ذلكم": "ذَالِكُمْ",
+    "أولئك": "أُولَائِكَ",
+    "اولئك": "أُولَائِكَ",
+    "طه": "طَاهَا",
+    "داود": "دَاوُود",
+}
+
+RARE_BUHUR = frozenset({"الهزج", "المضارع", "المقتضب"})
+UNKNOWN_BAHR_LABEL = "غير محدد"
+UNKNOWN_CONFIDENCE_THRESHOLD = 0.55
 
 _VALID_INPUT_MODES = ("auto", "poetry_only", "mixed_prose")
 
@@ -211,8 +263,8 @@ def _kitabah_arudhiyyah(text: str) -> str:
 
     # Remove orphan diacritics/shaddah/sukun at word start (prevents la yubda'u bi-sakin violation)
     s = re.sub(r"(?:^|(?<=\s))[\u064B-\u065F\u0670]+", "", s)
-    # Normalize harakah-before-shaddah -> shaddah-before-harakah so shaddah expansion applies cleanly
-    s = re.sub(r"([\u064E\u064F\u0650])\u0651", "\u0651\\1", s)
+    # Normalize harakah or tanwin before shaddah -> shaddah before harakah/tanwin so expansion order is exact
+    s = re.sub(r"([\u064B-\u0650])\u0651", "\u0651\\1", s)
     # Expand alif maddah (آ -> أَا)
     s = s.replace("آ", "أَا")
 
@@ -238,6 +290,13 @@ def _kitabah_arudhiyyah(text: str) -> str:
         if bare in ISM_MAUSHUL_MAP:
             out_words.append(ISM_MAUSHUL_MAP[bare][0 if idx == 0 else 1])
             continue
+        if bare in ALIF_MAHDZUFAH_MAP:
+            out_words.append(ALIF_MAHDZUFAH_MAP[bare])
+            continue
+        if bare == "الرحمن":
+            prefix = "أَ" if idx == 0 else ""
+            out_words.append(prefix + "رْرَحْمَان")
+            continue
 
         if bare.startswith("ال") and len(bare) > 2 and bare not in NON_AL_TARIF_WORDS:
             m = re.match(
@@ -252,13 +311,38 @@ def _kitabah_arudhiyyah(text: str) -> str:
                     w = prefix + nxt + SUKUN + nxt + rest
                 else:
                     w = prefix + "لْ" + nxt + rest
-        elif bare.startswith("لل") and len(bare) > 3 and not any(c in HARAKAT or c == SUKUN for c in w[:3]):
-            # Unvocalized li- + al- (e.g. للأرامل -> لِلْأرامل, للناس -> لِنْناس)
-            nxt = w[2]
-            if nxt in SHAMSIYYAH:
-                w = "لِ" + nxt + SUKUN + nxt + w[3:].lstrip(SHADDAH)
-            else:
-                w = "لِلْ" + w[2:]
+        elif (
+            len(bare) > 3
+            and bare[0] in ("ب", "و", "ف", "ك")
+            and bare[1:3] == "ال"
+            and bare[1:] not in NON_AL_TARIF_WORDS
+        ):
+            # Proclitic (ب/و/ف/ك) + definite article ال: elide washl alif and assimilate shamsiyyah
+            m_proc = re.match(
+                r"^([بوفك][\u064E\u064F\u0650]?)ا[\u064B-\u0652\u0670]*ل[\u064B-\u0652\u0670]*([\u0621-\u063A\u0641-\u064A])(.*)$",
+                w,
+            )
+            if m_proc:
+                proc_part, nxt, rest = m_proc.group(1), m_proc.group(2), m_proc.group(3)
+                if len(proc_part) == 1:
+                    proc_part = proc_part + ("\u0650" if proc_part == "ب" else "\u064E")
+                if nxt in SHAMSIYYAH:
+                    rest = rest.lstrip(SHADDAH)
+                    w = proc_part + nxt + SUKUN + nxt + rest
+                else:
+                    w = proc_part + "لْ" + nxt + rest
+        elif bare.startswith("لل") and len(bare) > 3 and bare not in ("الله", "اللهم"):
+            # Preposition li- + al- (vocalized or unvocalized, e.g. لِلشَّمْسِ / للأرامل)
+            m_ll = re.match(
+                r"^ل[\u064E\u064F\u0650]?ل[\u064B-\u0652\u0670]*([\u0621-\u063A\u0641-\u064A])(.*)$",
+                w,
+            )
+            if m_ll:
+                nxt, rest = m_ll.group(1), m_ll.group(2)
+                if nxt in SHAMSIYYAH:
+                    w = "لِ" + nxt + SUKUN + nxt + rest.lstrip(SHADDAH)
+                else:
+                    w = "لِلْ" + nxt + rest
 
         # Expand shaddah only on an immediately preceding Arabic consonant letter
         expanded: List[str] = []
@@ -321,7 +405,11 @@ def _arudhi_to_binary(kitabah: str) -> str:
         bits.append("0")
 
     result = "".join(bits)
+    # Reject/collapse phonologically impossible triple-sukun ('000') runs
+    while "000" in result:
+        result = result.replace("000", "00")
     assert not result.startswith("0"), f"Prosodic pattern cannot start with sukun ('0'): {result}"
+    assert "000" not in result, f"Prosodic pattern cannot contain illegal '000': {result}"
     return result
 
 
@@ -347,12 +435,16 @@ def _pattern_similarity(a: str, b: str) -> float:
 
 def _match_bahr(pattern: str) -> Tuple[str, float]:
     if not pattern:
-        return ("غير محدد", 0.0)
+        return (UNKNOWN_BAHR_LABEL, 0.0)
     best_name = CLASSICAL_BUHUR[0][0]
     best_score = 0.0
+    best_adj = -1.0
     for name, templates in CLASSICAL_BUHUR_TEMPLATES.items():
         score = max(_pattern_similarity(pattern, canon) for canon in templates)
-        if score > best_score:
+        # Tiny prior penalty on ultra-rare meters only to break near-ties with common majzu' meters
+        adj = score - (0.005 if name in RARE_BUHUR else 0.0)
+        if adj > best_adj:
+            best_adj = adj
             best_score = score
             best_name = name
     return (best_name, round(best_score, 4))
@@ -360,16 +452,19 @@ def _match_bahr(pattern: str) -> Tuple[str, float]:
 
 def _match_bahr_pair(p_sadr: str, p_ajuz: str) -> Tuple[str, float]:
     if not p_sadr:
-        return ("غير محدد", 0.0)
+        return (UNKNOWN_BAHR_LABEL, 0.0)
     if not p_ajuz:
         return _match_bahr(p_sadr)
     best_name = CLASSICAL_BUHUR[0][0]
     best_score = 0.0
+    best_adj = -1.0
     for name, templates in CLASSICAL_BUHUR_TEMPLATES.items():
         s_score = max(_pattern_similarity(p_sadr, canon) for canon in templates)
         a_score = max(_pattern_similarity(p_ajuz, canon) for canon in templates)
         comb = 0.5 * (s_score + a_score)
-        if comb > best_score:
+        adj = comb - (0.005 if name in RARE_BUHUR else 0.0)
+        if adj > best_adj:
+            best_adj = adj
             best_score = comb
             best_name = name
     return (best_name, round(best_score, 4))
@@ -397,16 +492,18 @@ def parse_byt5_arudh_output(raw: str) -> Dict[str, Any]:
 
 
 def _extract_rawi(text: str) -> str:
-    """Extract the rhyming consonant (rawi) after stripping Shamela meter tags and washl letters."""
+    """Extract the rhyming consonant (rawi) after stripping harakat, Shamela tags, and washl letters."""
     cleaned = _SHAMELA_METER_TAG_RE.sub(" ", text or "")
+    cleaned = ARABIC_DIACRITICS_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\u0640", "")
     cleaned = re.sub(r"[\(\)\[\]\{\}«»]", " ", cleaned)
     words = ARABIC_WORD_RE.findall(cleaned)
     if not words:
         return ""
     last_word = words[-1]
     stripped_pronominal = False
-    # Strip trailing pronominal washl suffixes (ها / هم / هن / كم / نا) if base stem has >= 2 letters
-    for suf in ("ها", "هم", "هن", "كم", "نا"):
+    # Strip trailing pronominal washl suffixes (ها / هم / هن / كم / نا / وا) if base stem has >= 2 letters
+    for suf in ("ها", "هم", "هن", "كم", "نا", "وا"):
         if last_word.endswith(suf) and len(last_word) - len(suf) >= 2:
             last_word = last_word[: -len(suf)]
             stripped_pronominal = True
@@ -416,9 +513,9 @@ def _extract_rawi(text: str) -> str:
         return ""
     if stripped_pronominal:
         return letters[-1]
-    # Strip trailing weak ithlaq vowel (alif/waw/ya/alif-maqsura) or ha' al-sakt/wasl
+    # Strip trailing washl letters: alif ithlaq (ا/ى), waw ithlaq (و), ya' mutakallim/ithlaq (ي), ha' dhamir (ه)
     if len(letters) >= 2 and letters[-1] in WEAK_ITHLAQ_LETTERS:
-        if len(letters) >= 3 and letters[-1] == "ا" and letters[-2] == "ه" and letters[-3] not in WEAK_ITHLAQ_LETTERS:
+        if len(letters) >= 3 and letters[-1] in ("ا", "ي", "و") and letters[-2] == "ه" and letters[-3] not in WEAK_ITHLAQ_LETTERS:
             return letters[-3]
         if letters[-2] not in WEAK_ITHLAQ_LETTERS:
             return letters[-2]
@@ -558,6 +655,8 @@ def scan_arabic_verse(line: str, allow_midpoint_infer: bool = True) -> Dict[str,
     if vocalized_ratio < 0.35 and zero_ratio < 0.15 and calibrated_conf > 0.50:
         calibrated_conf = 0.50
 
+    effective_bahr = bahr if calibrated_conf >= UNKNOWN_CONFIDENCE_THRESHOLD else UNKNOWN_BAHR_LABEL
+
     kitabah = f"{k_sadr} *** {k_ajuz}" if k_ajuz else k_sadr
     full_pat = f"{p_sadr} {p_ajuz}".strip()
     assert not p_sadr.startswith("0") and (not p_ajuz or not p_ajuz.startswith("0"))
@@ -568,13 +667,74 @@ def scan_arabic_verse(line: str, allow_midpoint_infer: bool = True) -> Dict[str,
         "ajuz": ajuz,
         "kitabah_arudhiyyah": kitabah,
         "pattern": full_pat,
-        "bahr": bahr,
+        "bahr": effective_bahr,
         "rawi": _extract_rawi(ajuz or sadr),
         "confidence": calibrated_conf,
         "vocalized_ratio": vocalized_ratio,
         "evaluation_mode": evaluation_mode,
         "scansion_reliability": scansion_reliability,
     }
+
+
+def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> List[Dict[str, Any]]:
+    """Harmonize meter labels across consecutive verses belonging to the same qasidah (same rawi & length)."""
+    if len(scanned) < min_run:
+        return scanned
+
+    def _hemi_len(v: Dict[str, Any]) -> int:
+        parts = str(v.get("pattern") or "").split()
+        if not parts:
+            return 0
+        return sum(len(p) for p in parts) // len(parts)
+
+    n = len(scanned)
+    i = 0
+    while i < n:
+        rawi_i = str(scanned[i].get("rawi") or "")
+        len_i = _hemi_len(scanned[i])
+        if not rawi_i or len_i == 0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            rawi_j = str(scanned[j].get("rawi") or "")
+            len_j = _hemi_len(scanned[j])
+            if rawi_j == rawi_i and abs(len_j - len_i) <= 4:
+                j += 1
+            else:
+                break
+        run_len = j - i
+        if run_len >= min_run:
+            # Sum similarity scores across every meter for all verses in this qasidah run
+            meter_totals: Dict[str, float] = {name: 0.0 for name in CLASSICAL_BUHUR_TEMPLATES}
+            verse_scores: List[Dict[str, float]] = []
+            for k in range(i, j):
+                parts = str(scanned[k].get("pattern") or "").split()
+                p_s = parts[0] if parts else ""
+                p_a = parts[1] if len(parts) > 1 else ""
+                v_map: Dict[str, float] = {}
+                for name, templates in CLASSICAL_BUHUR_TEMPLATES.items():
+                    s_sc = max(_pattern_similarity(p_s, t) for t in templates) if p_s else 0.0
+                    a_sc = max(_pattern_similarity(p_a, t) for t in templates) if p_a else s_sc
+                    comb = 0.5 * (s_sc + a_sc)
+                    adj = comb - (0.005 if name in RARE_BUHUR else 0.0)
+                    v_map[name] = comb
+                    meter_totals[name] += adj
+                verse_scores.append(v_map)
+            consensus_bahr = max(meter_totals, key=lambda m: meter_totals[m])
+            mean_consensus = sum(vm[consensus_bahr] for vm in verse_scores) / run_len
+            if mean_consensus >= 0.70:
+                for offset, k in enumerate(range(i, j)):
+                    cur_bahr = str(scanned[k].get("bahr") or "")
+                    if cur_bahr != consensus_bahr:
+                        cur_score = verse_scores[offset].get(cur_bahr, 0.0)
+                        cons_score = verse_scores[offset].get(consensus_bahr, 0.0)
+                        if cur_bahr == UNKNOWN_BAHR_LABEL or (cur_score - cons_score) <= 0.12:
+                            scanned[k]["bahr_before_voting"] = cur_bahr
+                            scanned[k]["bahr"] = consensus_bahr
+                            scanned[k]["qasidah_voted"] = True
+        i = j
+    return scanned
 
 
 def sanitize_line(line: str, preserve_hemistich_sep: bool = True) -> Optional[str]:
@@ -829,7 +989,9 @@ def compute_burrows_delta(
 
     fw_list = list(dict.fromkeys(function_words or DEFAULT_HURUF_MAANI))
     mfw = [w for w, _ in corpus_counts.most_common(max(10, n_mfw))]
-    features = list(dict.fromkeys(fw_list + mfw))
+    mfw_set = set(mfw)
+    extra_fw = [w for w in fw_list if w not in mfw_set and corpus_counts[w] > 0]
+    features = list(dict.fromkeys(mfw + extra_fw))
     features = [f for f in features if corpus_counts[f] > 0]
     if not features:
         features = list(corpus_counts.keys())[:20]
@@ -889,15 +1051,49 @@ def compute_burrows_delta(
             med = pair_vals[mid] if len(pair_vals) % 2 == 1 else 0.5 * (pair_vals[mid - 1] + pair_vals[mid])
             dist_matrix[a][b] = round(med, 4)
 
-    return {
+    total_chunks = len(all_chunk_freqs)
+    metric_scope = (
+        "chunk_level_zscore_cosine_delta"
+        if total_chunks > len(doc_names)
+        else "document_level_zscore_cosine_delta"
+    )
+    sorted_top_fw = sorted(
+        [(w, corpus_counts[w]) for w in fw_list if corpus_counts[w] > 0],
+        key=lambda item: (-item[1], item[0]),
+    )[:15]
+
+    result: Dict[str, Any] = {
         "documents": doc_names,
         "metric": metric,
+        "metric_scope": metric_scope,
         "feature_count": len(features),
+        "feature_composition": {
+            "n_mfw_requested": int(n_mfw),
+            "mfw_count": len([w for w in mfw if corpus_counts[w] > 0]),
+            "extra_function_words_count": len(extra_fw),
+            "total_features": len(features),
+        },
+        "total_chunks": total_chunks,
+        "chunks_per_document": {n: len(doc_chunks[n]) for n in doc_names},
         "distance_matrix": dist_matrix,
-        "top_function_words": [
-            (w, corpus_counts[w]) for w in fw_list if corpus_counts[w] > 0
-        ][:15],
+        "top_function_words": sorted_top_fw,
     }
+    if len(doc_names) == 2:
+        if total_chunks > 2:
+            result["two_document_note"] = (
+                f"Z-scores were standardized across {total_chunks} chunks (2,500-word windows) "
+                "rather than 2 whole-document vectors; hence chunk-level Cosine Delta can differ from 2.0."
+            )
+        else:
+            result["two_document_note"] = (
+                "Only 2 whole-document vectors were available; Z-score Cosine Delta for N=2 vectors is degenerately 2.0."
+            )
+    if len(doc_names) < 3:
+        result["pca"] = {
+            "status": "skipped",
+            "reason": f"PCA requires >= 3 documents (found {len(doc_names)}).",
+        }
+    return result
 
 
 def compute_intra_document_rolling_delta(
@@ -1150,6 +1346,7 @@ def run(ctx: Any) -> None:
 
         ctx.report_progress(25, f"Menjalankan taqti' 'arudhi untuk {len(selected_verses)} bait (mode={effective_mode})...")
         scanned = [scan_arabic_verse(ln) for ln in selected_verses]
+        scanned = apply_qasidah_voting(scanned)
         backend_used = "deterministic_khalil_16bahr"
 
         if arudh_model and scanned:
@@ -1246,8 +1443,18 @@ def run(ctx: Any) -> None:
                         f"Tahqiq al-nisbah for `{target_doc}`: closest match = `{ranking[0]['document']}` (Delta = {ranking[0]['delta']})."
                     )
             else:
+                fc = stylo.get("feature_composition") or {}
+                comp_note = (
+                    f" ({fc.get('mfw_count', n_mfw)} MFW + {fc.get('extra_function_words_count', 0)} function words)"
+                    if fc
+                    else ""
+                )
+                pca_note = ""
+                if (stylo.get("pca") or {}).get("status") == "skipped":
+                    pca_note = f" PCA skipped: {stylo['pca']['reason']}"
                 highlights.append(
-                    f"Stylometry computed across {len(clean_docs)} documents using {stylo['feature_count']} features."
+                    f"Stylometry ({stylo.get('metric_scope', 'cosine_delta')}) computed across {len(clean_docs)} documents "
+                    f"using {stylo['feature_count']} features{comp_note}.{pca_note}"
                 )
             analysis["stylometry"] = stylo
         elif len(clean_docs) == 1:

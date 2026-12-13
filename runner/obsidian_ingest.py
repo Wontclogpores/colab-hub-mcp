@@ -30,6 +30,9 @@ _CITATION_RE = re.compile(r"\[ج\s*\d+\s*/\s*ص\s*\d+\]")
 _OPENITI_MILESTONE_RE = re.compile(r"^###\s+\|+\s*(.+?)\s*$")
 _OPENITI_PAGE_RE = re.compile(r"PageV(\d+)P(\d+)")
 _FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?", re.DOTALL)
+_ARABIC_CHAPTER_HEADING_RE = re.compile(
+    r"^\s*(?:المقامة\s+[^\n]{2,60}|المجلس\s+[^\n]{2,60}|الباب\s+[^\n]{2,60}|باب\s+[^\n]{2,60}|فصل\s+[^\n]{2,60})\s*$"
+)
 
 
 @dataclass
@@ -72,8 +75,34 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _snap_split_long_paragraph(para: str, max_section_chars: int) -> List[str]:
+    """Split an overly long paragraph on sentence boundaries rather than mid-word/mid-sentence."""
+    remaining = para.strip()
+    if len(remaining) <= max_section_chars:
+        return [remaining] if remaining else []
+    parts: List[str] = []
+    floor = int(max_section_chars * 0.60)
+    while len(remaining) > max_section_chars:
+        window = remaining[:max_section_chars]
+        cut = -1
+        for sep in ("\n", ".", "؟", "!", "؛", "،", " "):
+            pos = window.rfind(sep)
+            if pos >= floor:
+                cut = pos + len(sep)
+                break
+        if cut <= 0:
+            cut = max_section_chars
+        seg = remaining[:cut].strip()
+        if seg:
+            parts.append(seg)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
 def _split_paragraphs_bounded(text: str, max_section_chars: int) -> List[str]:
-    """Split text along paragraph boundaries so each chunk stays <= max_section_chars when possible."""
+    """Split text along paragraph and sentence boundaries so each chunk stays <= max_section_chars."""
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     if not paragraphs:
         return []
@@ -86,8 +115,7 @@ def _split_paragraphs_bounded(text: str, max_section_chars: int) -> List[str]:
                 chunks.append("\n\n".join(buf))
                 buf = []
                 cur_len = 0
-            for start in range(0, len(para), max_section_chars):
-                chunks.append(para[start : start + max_section_chars])
+            chunks.extend(_snap_split_long_paragraph(para, max_section_chars))
             continue
         added = len(para) + (2 if buf else 0)
         if buf and cur_len + added > max_section_chars:
@@ -184,6 +212,7 @@ def _ingest_shamela_jsonl(
         buf_lines: List[str] = []
         buf_cites: List[str] = []
         buf_len = 0
+        buf_heading = ""
         part_num = 1
 
         for r in rows:
@@ -194,24 +223,42 @@ def _ingest_shamela_jsonl(
             page = r.get("page") or r.get("page_num") or 1
             cite = f"[ج {juz} / ص {page}]"
             entry = f"### {cite}\n{txt}"
+            first_line = txt.splitlines()[0].strip() if txt.splitlines() else ""
+            detected_heading = first_line if _ARABIC_CHAPTER_HEADING_RE.match(first_line) else ""
             if split_strategy == "pages":
-                raw_blocks.append((f"Halaman {cite}", [cite], entry))
+                block_title = detected_heading or f"Halaman {cite}"
+                raw_blocks.append((block_title, [cite], entry))
                 continue
-            if buf_lines and buf_len + len(entry) + 2 > max_section_chars:
+            if detected_heading and buf_lines:
                 first_c = buf_cites[0] if buf_cites else f"Bagian {part_num}"
-                raw_blocks.append((f"Bagian {part_num} {first_c}", list(buf_cites), "\n\n".join(buf_lines)))
+                block_title = buf_heading or f"Bagian {part_num} {first_c}"
+                raw_blocks.append((block_title, list(buf_cites), "\n\n".join(buf_lines)))
                 part_num += 1
                 buf_lines = [entry]
                 buf_cites = [cite]
                 buf_len = len(entry)
+                buf_heading = detected_heading
+                continue
+            if buf_lines and buf_len + len(entry) + 2 > max_section_chars:
+                first_c = buf_cites[0] if buf_cites else f"Bagian {part_num}"
+                block_title = buf_heading or f"Bagian {part_num} {first_c}"
+                raw_blocks.append((block_title, list(buf_cites), "\n\n".join(buf_lines)))
+                part_num += 1
+                buf_lines = [entry]
+                buf_cites = [cite]
+                buf_len = len(entry)
+                buf_heading = detected_heading
             else:
+                if detected_heading and not buf_heading:
+                    buf_heading = detected_heading
                 buf_lines.append(entry)
                 buf_cites.append(cite)
                 buf_len += len(entry) + 2
 
         if buf_lines:
             first_c = buf_cites[0] if buf_cites else f"Bagian {part_num}"
-            raw_blocks.append((f"Bagian {part_num} {first_c}", list(buf_cites), "\n\n".join(buf_lines)))
+            block_title = buf_heading or f"Bagian {part_num} {first_c}"
+            raw_blocks.append((block_title, list(buf_cites), "\n\n".join(buf_lines)))
 
         sections = _make_sections_from_blocks(slug, title, author, "shamela", raw_blocks, max_section_chars)
         if sections:
@@ -262,6 +309,13 @@ def _ingest_markdown(
                     cur_lines = []
                 cur_title = hm.group(2).strip()
                 cur_lines.append(line)
+                continue
+            if _ARABIC_CHAPTER_HEADING_RE.match(line.strip()):
+                if cur_lines:
+                    raw_blocks.append((cur_title, [], "\n".join(cur_lines)))
+                    cur_lines = []
+                cur_title = line.strip()
+                cur_lines.append(f"## {cur_title}")
                 continue
         cur_lines.append(line)
 

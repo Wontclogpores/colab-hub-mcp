@@ -131,31 +131,64 @@ def _generate_preview_chart(
     books: List[BookDocument],
     themes: List[ThemeCluster],
     link_count: int,
+    related_links: Optional[Dict[str, List[Any]]] = None,
 ) -> None:
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        import reporting as _reporting
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.5), dpi=120)
-        fig.suptitle(f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)", fontsize=11)
+        _reporting.configure_matplotlib_arabic_font()
 
-        book_labels = [b.book_slug[:24] for b in books[:10]]
-        book_counts = [len(b.sections) for b in books[:10]]
-        ax1.barh(book_labels[::-1], book_counts[::-1], color="#3b82f6")
-        ax1.set_title("Sections per Book")
-        ax1.set_xlabel("Sections")
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.6), dpi=120)
+        fig.suptitle(
+            _reporting.format_arabic_label(
+                f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)"
+            ),
+            fontsize=11,
+        )
 
-        theme_labels = [f"T{t.theme_id}: {t.slug.split('_', 2)[-1][:18]}" for t in themes[:10]]
+        shown_books = books[:10]
+        book_labels = [_reporting.format_arabic_label((b.book_title or b.book_slug)[:24]) for b in shown_books]
+        if related_links and len(shown_books) >= 2 and link_count > 0:
+            slug_to_idx = {b.book_slug: i for i, b in enumerate(shown_books)}
+            uid_to_slug = {s.section_uid: b.book_slug for b in shown_books for s in b.sections}
+            mat = np.zeros((len(shown_books), len(shown_books)), dtype=np.float32)
+            for src_uid, links in related_links.items():
+                src_slug = uid_to_slug.get(src_uid)
+                if src_slug not in slug_to_idx:
+                    continue
+                si = slug_to_idx[src_slug]
+                for lk in links:
+                    ti = slug_to_idx.get(lk.target_book_slug)
+                    if ti is not None:
+                        mat[si, ti] += 1.0
+            im = ax1.imshow(mat, cmap="Blues", aspect="auto")
+            ax1.set_xticks(range(len(shown_books)))
+            ax1.set_yticks(range(len(shown_books)))
+            ax1.set_xticklabels(book_labels, rotation=25, ha="right", fontsize=8)
+            ax1.set_yticklabels(book_labels, fontsize=8)
+            ax1.set_title("Cross-Book Link Matrix")
+            fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
+        else:
+            book_counts = [len(b.sections) for b in shown_books]
+            ax1.barh(book_labels[::-1], book_counts[::-1], color="#3b82f6")
+            ax1.set_title("Sections per Book")
+            ax1.set_xlabel("Sections")
+
+        theme_labels = [
+            _reporting.format_arabic_label(f"T{t.theme_id}: {t.label[:20]}")
+            for t in themes[:10]
+        ]
         theme_counts = [len(t.member_uids) for t in themes[:10]]
         ax2.barh(theme_labels[::-1], theme_counts[::-1], color="#8b5cf6")
         ax2.set_title("Sections per Theme")
         ax2.set_xlabel("Sections")
 
         fig.tight_layout()
-        fig.savefig(out_path, format="png", bbox_inches="tight")
-        plt.close(fig)
+        _reporting.save_preview_chart(fig, out_path.parent, filename=out_path.name)
     except Exception:
         _write_fallback_png(out_path)
 
@@ -296,6 +329,7 @@ def run(ctx: Any) -> None:
             books=books,
             themes=themes,
             link_count=stats["link_count"],
+            related_links=related_links,
         )
 
         summary_lines = [

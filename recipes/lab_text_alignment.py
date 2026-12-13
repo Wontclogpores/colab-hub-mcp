@@ -14,8 +14,16 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
+from arabic_text import normalize_for_lexical_matching
 from corpus_loader import load_corpus_records
-from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, write_summary_markdown
+from reporting import (
+    configure_matplotlib_arabic_font,
+    format_arabic_label,
+    render_report_pdf,
+    save_preview_chart,
+    shape_arabic_text,
+    write_summary_markdown,
+)
 from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
@@ -27,12 +35,19 @@ RECIPE_META = {
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
 DEFAULT_MIN_NGRAM_CONTAINMENT = 0.45
-DEFAULT_MIN_SEMANTIC_SIM = 0.72
+DEFAULT_MIN_SEMANTIC_SIM = 0.78
+DEFAULT_MATCH_MODE = "or"
+DEFAULT_MAX_PAIRS_PER_PASSAGE = 5
 DEFAULT_WINDOW_WORDS = 60
 DEFAULT_WINDOW_STRIDE = 30
 DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+
+_VALID_MATCH_MODES = ("or", "and")
+_MAQAMAH_HEADING_RE = re.compile(
+    r"(?=(?:^|\n|(?<=[.؟!؛])\s+)\s*(?:المقامة\s+[^\n]{2,60}|المجلس\s+[^\n]{2,60}|الباب\s+[^\n]{2,60}|فصل\s+[^\n]{2,60}))"
+)
 
 _HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _NON_WORD_RE = re.compile(r"[^\u0621-\u064A0-9A-Za-z\s]+")
@@ -46,12 +61,40 @@ _LARGE_PRIME = 4_294_967_311
 
 
 def normalize_arabic_lexical(text: str) -> str:
-    """Normalize Arabic text for lexical matching by removing harakat, tatwil, and orthographic variants."""
-    s = _HARAKAT_TATWIL_RE.sub("", text or "")
-    s = re.sub(r"[إأآٱ]", "ا", s)
-    s = s.replace("ة", "ه").replace("ى", "ي")
-    s = _NON_WORD_RE.sub(" ", s)
-    return _MULTI_SPACE_RE.sub(" ", s).strip()
+    """Normalize Arabic text for lexical matching via shared arabic_text.normalize_for_lexical_matching."""
+    return normalize_for_lexical_matching(text or "")
+
+
+def chunk_on_maqamah_and_sentence_boundaries(text: str, max_chars: int = 2000) -> List[str]:
+    """Split text at Maqamah/chapter headings and snap long chunks to sentence boundaries."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    raw_sections = [s.strip() for s in _MAQAMAH_HEADING_RE.split(raw) if s and s.strip()]
+    if not raw_sections:
+        raw_sections = [raw]
+
+    chunks: List[str] = []
+    for sec in raw_sections:
+        remaining = sec
+        while len(remaining) > max_chars:
+            window = remaining[:max_chars]
+            floor = int(max_chars * 0.60)
+            cut = -1
+            for sep in ("\n\n", "\n", ".", "؟", "!", "؛", "،", " "):
+                pos = window.rfind(sep)
+                if pos >= floor:
+                    cut = pos + len(sep)
+                    break
+            if cut <= 0:
+                cut = max_chars
+            part = remaining[:cut].strip()
+            if part:
+                chunks.append(part)
+            remaining = remaining[cut:].strip()
+        if remaining:
+            chunks.append(remaining)
+    return chunks or [raw[:max_chars]]
 
 
 def build_shingles(normalized_text: str, word_n: int = 3, char_n: int = 5) -> Set[str]:
@@ -236,13 +279,41 @@ def detect_semantic_alignments(
     embeddings: np.ndarray,
     min_semantic_sim: float = DEFAULT_MIN_SEMANTIC_SIM,
     cross_book_only: bool = True,
+    csls_k: int = 10,
+    min_csls_margin: float = 0.0,
 ) -> Dict[Tuple[int, int], float]:
-    """Stage B: Dense cosine similarity over normalized bge-m3 embeddings."""
+    """Stage B: Dense cosine similarity with CSLS hubness mitigation over normalized bge-m3 embeddings."""
     n = len(passages)
     if n < 2 or embeddings.size == 0:
         return {}
     vecs = _l2_normalize(embeddings)
     sim_mat = vecs @ vecs.T
+
+    # Compute CSLS local neighborhood mean r_i when corpus is large enough (>= 10 passages)
+    apply_csls = n >= 10
+    r_mean: Optional[np.ndarray] = None
+    if apply_csls:
+        k = min(csls_k, max(2, n - 1))
+        masked = sim_mat.copy()
+        np.fill_diagonal(masked, -2.0)
+        if cross_book_only:
+            book_ids = [p["book_id"] for p in passages]
+            for i in range(n):
+                for j in range(n):
+                    if book_ids[i] == book_ids[j]:
+                        masked[i, j] = -2.0
+        # Top-k mean per row (fallback to non-masked if a book has no cross-book neighbors)
+        r_vals = np.zeros(n, dtype=np.float32)
+        for i in range(n):
+            valid = masked[i][masked[i] > -1.5]
+            if valid.size == 0:
+                r_vals[i] = 0.0
+            else:
+                kk = min(k, valid.size)
+                top_k_vals = np.partition(valid, valid.size - kk)[-kk:]
+                r_vals[i] = float(np.mean(top_k_vals))
+        r_mean = r_vals
+
     matches: Dict[Tuple[int, int], float] = {}
     for i in range(n):
         row = sim_mat[i]
@@ -250,8 +321,13 @@ def detect_semantic_alignments(
             if cross_book_only and passages[i]["book_id"] == passages[j]["book_id"]:
                 continue
             score = float(row[j])
-            if score >= min_semantic_sim:
-                matches[(i, j)] = round(score, 6)
+            if score < min_semantic_sim:
+                continue
+            if apply_csls and r_mean is not None:
+                csls_val = 2.0 * score - float(r_mean[i]) - float(r_mean[j])
+                if csls_val < min_csls_margin and score < 0.92:
+                    continue
+            matches[(i, j)] = round(score, 6)
     return matches
 
 
@@ -269,21 +345,26 @@ def _format_citation(rec: Dict[str, Any], fallback_idx: int) -> str:
 
 
 def load_multibook_corpus(input_dir: Path, max_passages: int = DEFAULT_MAX_PASSAGES) -> List[Dict[str, Any]]:
-    """Load multi-book passages via shared runner/corpus_loader.py with strict format precedence."""
+    """Load multi-book passages via shared runner/corpus_loader.py with Maqamah/sentence boundary chunking."""
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
     for idx, rec in enumerate(records, start=1):
-        passages.append(
-            {
-                "page_id": rec["page_id"],
-                "book_id": rec["book_id"],
-                "book_title": rec["book_title"],
-                "juz": rec["volume"],
-                "page": rec["page"] if rec["page"] is not None else idx,
-                "citation": rec["citation"] or f"[{rec['book_title']}، #{idx}]",
-                "text": str(rec["text"])[:2000],
-            }
-        )
+        sub_chunks = chunk_on_maqamah_and_sentence_boundaries(str(rec["text"]), max_chars=2000)
+        for sub_idx, chunk_txt in enumerate(sub_chunks):
+            pid = rec["page_id"] if len(sub_chunks) == 1 else f"{rec['page_id']}#s{sub_idx + 1}"
+            passages.append(
+                {
+                    "page_id": pid,
+                    "book_id": rec["book_id"],
+                    "book_title": rec["book_title"],
+                    "juz": rec["volume"],
+                    "page": rec["page"] if rec["page"] is not None else idx,
+                    "citation": rec["citation"] or f"[{rec['book_title']}، #{idx}]",
+                    "text": chunk_txt,
+                }
+            )
+            if len(passages) >= max_passages:
+                return passages
     return passages
 
 
@@ -410,14 +491,17 @@ def _render_alignment_matrix_chart(
     alignments: List[Dict[str, Any]],
     books: List[str],
     output_dir: Path,
+    min_semantic_sim: float = DEFAULT_MIN_SEMANTIC_SIM,
+    cache_dir: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Render an RTL-safe inter-book similarity matrix PNG via runner/reporting.py."""
+    """Render an RTL-safe inter-book similarity matrix + score distribution chart via runner/reporting.py."""
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
 
+        configure_matplotlib_arabic_font(cache_dir=cache_dir)
         top_books = books[:12] if books else ["(no books)"]
         idx_map = {b: i for i, b in enumerate(top_books)}
         size = len(top_books)
@@ -431,15 +515,35 @@ def _render_alignment_matrix_chart(
                 if i != j:
                     mat[j, i] += 1.0
 
-        fig, ax = plt.subplots(figsize=(8.5, 6.5))
-        im = ax.imshow(mat, cmap="YlOrRd", aspect="auto")
-        labels = [shape_arabic_text(b[:28]) for b in top_books]
-        ax.set_xticks(range(size))
-        ax.set_yticks(range(size))
-        ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
-        ax.set_yticklabels(labels, fontsize=8)
-        ax.set_title(shape_arabic_text("Inter-Book Alignment Matrix (Tanassus & Muqabalah)"), fontsize=11)
-        fig.colorbar(im, ax=ax, label="Aligned Pairs")
+        fig, (ax_mat, ax_hist) = plt.subplots(1, 2, figsize=(11.5, 5.2))
+        im = ax_mat.imshow(mat, cmap="YlOrRd", aspect="auto")
+        labels = [format_arabic_label(b, max_chars=28) for b in top_books]
+        ax_mat.set_xticks(range(size))
+        ax_mat.set_yticks(range(size))
+        ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
+        ax_mat.set_yticklabels(labels, fontsize=8)
+        ax_mat.set_title(shape_arabic_text("Inter-Book Alignment Matrix"), fontsize=10)
+        fig.colorbar(im, ax=ax_mat, label="Aligned Pairs", fraction=0.046, pad=0.04)
+
+        scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
+        if scores:
+            ax_hist.hist(scores, bins=min(20, max(5, len(scores))), color="#2563eb", alpha=0.85, edgecolor="white")
+        else:
+            ax_hist.text(0.5, 0.5, "No aligned pairs", ha="center", va="center", transform=ax_hist.transAxes)
+        ax_hist.axvline(
+            max(0.0, float(min_semantic_sim)),
+            color="#dc2626",
+            linestyle="--",
+            linewidth=1.4,
+            label=f"min_semantic_sim={min_semantic_sim:.2f}",
+        )
+        max_x = max([1.0, max(scores) + 0.05] if scores else [1.0])
+        ax_hist.set_xlim(left=0.0, right=max_x)
+        ax_hist.set_xlabel("Combined Alignment Score (>= 0.0)")
+        ax_hist.set_ylabel("Pairs")
+        ax_hist.set_title("Alignment Score Distribution", fontsize=10)
+        ax_hist.legend(fontsize=8, loc="upper left")
+
         fig.tight_layout()
         return save_preview_chart(fig, output_dir, filename="preview_chart.png")
     except Exception:
@@ -469,7 +573,21 @@ def run(
         else DEFAULT_MIN_SEMANTIC_SIM
     )
     cross_book_only = bool(ctx.params.get("cross_book_only", True))
+    match_mode = str(ctx.params.get("match_mode") or DEFAULT_MATCH_MODE).strip().lower()
+    if match_mode not in _VALID_MATCH_MODES:
+        raise ValueError(f"match_mode tidak valid: '{match_mode}'. Gunakan 'or' atau 'and'.")
     max_pairs = max(1, min(10_000, int(ctx.params.get("max_pairs") or DEFAULT_MAX_PAIRS)))
+    max_pairs_per_passage = max(
+        1,
+        min(
+            500,
+            int(
+                ctx.params.get("max_pairs_per_passage")
+                if ctx.params.get("max_pairs_per_passage") is not None
+                else DEFAULT_MAX_PAIRS_PER_PASSAGE
+            ),
+        ),
+    )
     embedding_model = str(ctx.params.get("embedding_model") or DEFAULT_EMBEDDING_MODEL).strip()
     max_passages = max(2, min(15_000, int(ctx.params.get("max_passages") or DEFAULT_MAX_PASSAGES)))
 
@@ -514,7 +632,10 @@ def run(
             jac = lexical_hits[(i, j)]
         sem = semantic_hits.get((i, j), 0.0)
         is_lexical = jac >= min_ngram_jaccard or cont >= DEFAULT_MIN_NGRAM_CONTAINMENT
-        if is_lexical and sem >= min_semantic_sim:
+        is_semantic = sem >= min_semantic_sim
+        if match_mode == "and" and not (is_lexical and is_semantic):
+            continue
+        if is_lexical and is_semantic:
             kind = "both"
         elif is_lexical:
             kind = "verbatim_lexical"
@@ -524,6 +645,8 @@ def run(
         combined = round(max(lex_signal, sem) + (0.15 * min(lex_signal, sem)), 6)
         alignments.append(
             {
+                "source_page_id": p1["page_id"],
+                "target_page_id": p2["page_id"],
                 "source_book": p1["book_title"],
                 "target_book": p2["book_title"],
                 "source_book_id": p1["book_id"],
@@ -541,7 +664,23 @@ def run(
         )
 
     alignments.sort(key=lambda r: (r["combined_score"], r["ngram_jaccard"], r["semantic_sim"]), reverse=True)
-    alignments = alignments[:max_pairs]
+    # Hubness mitigation: cap how many pairs any single passage can appear in
+    if max_pairs_per_passage > 0:
+        passage_deg: Dict[str, int] = defaultdict(int)
+        filtered_alignments: List[Dict[str, Any]] = []
+        for al in alignments:
+            s_key = str(al.get("source_page_id") or al["source_citation"])
+            t_key = str(al.get("target_page_id") or al["target_citation"])
+            if passage_deg[s_key] >= max_pairs_per_passage or passage_deg[t_key] >= max_pairs_per_passage:
+                continue
+            passage_deg[s_key] += 1
+            passage_deg[t_key] += 1
+            filtered_alignments.append(al)
+            if len(filtered_alignments) >= max_pairs:
+                break
+        alignments = filtered_alignments
+    else:
+        alignments = alignments[:max_pairs]
 
     out_dir = Path(ctx.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -559,6 +698,8 @@ def run(
         "books": unique_books,
         "min_ngram_jaccard": min_ngram_jaccard,
         "min_semantic_sim": min_semantic_sim,
+        "match_mode": match_mode,
+        "max_pairs_per_passage": max_pairs_per_passage,
         "cross_book_only": cross_book_only,
         "total_alignments": len(alignments),
         "counts_by_type": counts_by_type,
@@ -567,10 +708,24 @@ def run(
     (out_dir / "alignments.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     _write_parquet(alignments, out_dir / "alignments.parquet")
 
-    chart_path = _render_alignment_matrix_chart(alignments, unique_books, out_dir)
+    chart_path = _render_alignment_matrix_chart(
+        alignments,
+        unique_books,
+        out_dir,
+        min_semantic_sim=min_semantic_sim,
+        cache_dir=Path(ctx.cache_dir) if getattr(ctx, "cache_dir", None) else None,
+    )
+    def _snip(txt: str, limit: int = 110) -> str:
+        clean = _MULTI_SPACE_RE.sub(" ", str(txt or "")).strip()
+        if len(clean) <= limit:
+            return clean
+        cut = clean[:limit].rfind(" ")
+        return (clean[:cut] if cut > limit // 2 else clean[:limit]).rstrip(" ،؛:,.") + "…"
+
     top_quote_lines = [
         f"- [{a['alignment_type']}] {a['source_citation']} <-> {a['target_citation']} "
-        f"(jaccard={a['ngram_jaccard']:.3f}, sem={a['semantic_sim']:.3f}): {a['source_text'][:120]}"
+        f"(combined={a['combined_score']:.3f}, jaccard={a['ngram_jaccard']:.3f}, sem={a['semantic_sim']:.3f}) | "
+        f"src: \"{_snip(a['source_text'])}\" <-> tgt: \"{_snip(a['target_text'])}\""
         for a in alignments[:10]
     ]
     render_report_pdf(
@@ -599,6 +754,8 @@ def run(
             "books_count": len(unique_books),
             "min_ngram_jaccard": min_ngram_jaccard,
             "min_semantic_sim": min_semantic_sim,
+            "match_mode": match_mode,
+            "max_pairs_per_passage": max_pairs_per_passage,
             "cross_book_only": cross_book_only,
             "total_alignments": len(alignments),
             "embedding_model": embedding_model,

@@ -450,7 +450,9 @@ export const RECIPES: readonly RecipeDefinition[] = [
       "Intertextuality (Tanassus & Muqabalah) detector across multi-book corpora via 2-stage MinHash/LSH n-gram shingling + GPU bge-m3 dense cosine similarity with RTL matrix chart & PDF report.",
     params_schema: {
       min_ngram_jaccard: "number (0.0-1.0, default 0.35)",
-      min_semantic_sim: "number (0.0-1.0, default 0.72)",
+      min_semantic_sim: "number (0.0-1.0, default 0.78)",
+      match_mode: "'or' | 'and' (default 'or')",
+      max_pairs_per_passage: "number (1-500, default 5, hubness cap per passage)",
       cross_book_only: "boolean (default true)",
       max_pairs: "number (1-10000, default 500)",
       embedding_model: "string (default 'BAAI/bge-m3')",
@@ -479,6 +481,8 @@ export const RECIPES: readonly RecipeDefinition[] = [
     params_schema: {
       ner_model: "string (default 'CAMeL-Lab/bert-base-arabic-camelbert-mix-ner')",
       min_edge_weight: "number (default 1)",
+      min_mentions: "number (default 1, filter entities with fewer mentions)",
+      drop_singletons: "boolean (default false, drop degree-0 isolated nodes)",
       max_passages: "number (default 3000)",
       include_locations: "boolean (default true)",
       export_obsidian_notes: "boolean (default true)",

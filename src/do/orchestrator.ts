@@ -49,6 +49,7 @@ import {
   huntBackoffMs,
   IDLE_VERIFY_INTERVAL_MS,
   isLockableGpuProfile,
+  isRuntimeCompatibleForJob,
   listActiveRuntimes,
   pickReusableRuntime,
   registerActiveRuntime,
@@ -914,6 +915,75 @@ export class OrchestratorCore {
       const depCheck = validateDependsOnJobId(this.sql, validated.dependsOnJobId);
       if (!depCheck.ok) {
         return { isError: true, data: { error: depCheck.error } };
+      }
+    }
+
+    if (validated.onlyExistingLocked) {
+      const lockedIdle =
+        this.sql
+          .exec<ActiveRuntimeRow>(
+            `SELECT * FROM active_runtimes
+             WHERE pool = 'gpu' AND locked = 1 AND state = 'idle'
+             ORDER BY last_active_at DESC
+             LIMIT 1`
+          )
+          .toArray()[0] ?? null;
+
+      if (!lockedIdle) {
+        const lockedAny =
+          this.sql
+            .exec<ActiveRuntimeRow>(
+              `SELECT * FROM active_runtimes
+               WHERE pool = 'gpu' AND locked = 1
+               ORDER BY last_active_at DESC
+               LIMIT 1`
+            )
+            .toArray()[0] ?? null;
+        return {
+          isError: true,
+          data: {
+            code: "no_locked_idle_gpu",
+            error: lockedAny
+              ? `GPU ter-lock (${lockedAny.gpu_profile}, ${lockedAny.runtime_name}) sedang berstatus '${lockedAny.state}'. Job ditolak karena only_existing_locked=true.`
+              : "Tidak ada GPU Colab yang sedang ter-lock dan idle. Job ditolak karena only_existing_locked=true (tidak akan menyalakan runtime baru).",
+            locked_runtime: lockedAny
+              ? {
+                  runtime_name: lockedAny.runtime_name,
+                  gpu_profile: lockedAny.gpu_profile,
+                  state: lockedAny.state,
+                  current_job_id: lockedAny.current_job_id,
+                }
+              : null,
+          },
+        };
+      }
+
+      const firstStage = validated.stages[0]!;
+      const stageParamsJson = JSON.stringify(
+        firstStage.custom_code !== undefined
+          ? { ...(firstStage.params ?? {}), custom_code: firstStage.custom_code }
+          : (firstStage.params ?? {})
+      );
+      const stageFallback = extractJobFallbackPolicy(stageParamsJson, prefs.fallback_policy);
+      const probeJob = {
+        recipe: firstStage.recipe,
+        gpu_profile: firstStage.gpu_profile,
+        pool: profileToPool(firstStage.gpu_profile),
+        params_json: stageParamsJson,
+      } as JobRow;
+      if (!isRuntimeCompatibleForJob(lockedIdle, probeJob, stageFallback, this.sql)) {
+        return {
+          isError: true,
+          data: {
+            code: "locked_gpu_incompatible",
+            error: `GPU ter-lock (${lockedIdle.gpu_profile}) tidak kompatibel dengan stage '${firstStage.recipe}' (profil diminta: ${firstStage.gpu_profile}, fallback: ${stageFallback}).`,
+            locked_runtime: {
+              runtime_name: lockedIdle.runtime_name,
+              gpu_profile: lockedIdle.gpu_profile,
+              state: lockedIdle.state,
+            },
+          },
+        };
       }
     }
 
@@ -2058,7 +2128,7 @@ export class OrchestratorCore {
       .toArray();
 
     for (const j of running) {
-      const started = j.started_at ?? j.created_at;
+      const started = j.started_at ?? j.provision_started_at ?? j.created_at;
       if (now >= started + j.max_runtime_sec * 1000) {
         const rel = releaseRuntimeForJob(
           this.sql,
@@ -2795,6 +2865,40 @@ export class OrchestratorCore {
     );
     const reusable = pickReusableRuntime(this.sql, job, fallbackPolicy, now);
 
+    const onlyExistingLocked = (() => {
+      try {
+        const p = JSON.parse(job.params_json) as Record<string, unknown>;
+        return p._only_existing_locked === true;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (onlyExistingLocked && (!reusable || reusable.locked !== 1 || reusable.pool !== "gpu")) {
+      this.tx(() => {
+        this.sql.exec(
+          `UPDATE jobs
+           SET status = 'cancelled',
+               progress_msg = 'Dibatalkan: GPU ter-lock tidak tersedia (only_existing_locked)',
+               error_msg = 'Dibatalkan: only_existing_locked=true tetapi tidak ada GPU ter-lock idle yang kompatibel.',
+               finished_at = ?,
+               tg_notify_pending = 1
+           WHERE id = ?`,
+          now,
+          job.id
+        );
+        this.sql.exec(
+          `UPDATE jobs
+           SET status = 'blocked_by_failure',
+               progress_msg = 'Diblokir: tahap sebelumnya dibatalkan (only_existing_locked)'
+           WHERE pipeline_id = ? AND stage_index > ? AND status = 'queued'`,
+          job.pipeline_id,
+          job.stage_index
+        );
+      });
+      return;
+    }
+
     // If no reusable runtime is available and pool is at cap because of an unlocked idle runtime,
     // evict that incompatible unlocked idle runtime first so the next tick provisions cleanly.
     if (!reusable) {
@@ -2917,9 +3021,10 @@ export class OrchestratorCore {
 
         const jobUpd = this.sql.exec(
           `UPDATE jobs
-           SET status = 'starting', provision_started_at = ?, provision_attempts = ?,
-               next_provision_at = NULL, runtime_name = ?, runtime_cleanup_state = 'active',
-               job_secret_hash = ?, progress_msg = 'Memakai ulang GPU yang sudah siap...'
+           SET status = 'starting', provision_started_at = ?, started_at = NULL, last_heartbeat_at = NULL,
+               provision_attempts = ?, next_provision_at = NULL, runtime_name = ?,
+               runtime_cleanup_state = 'active', job_secret_hash = ?,
+               progress_msg = 'Memakai ulang GPU yang sudah siap...'
            WHERE id = ? AND status = 'queued'`,
           now,
           nextAttempt,
@@ -2941,12 +3046,27 @@ export class OrchestratorCore {
       });
       if (!claimed) return;
 
-      const execRes = await this.colab.executeCode(
+      let execRes = await this.colab.executeCode(
         tok.accessToken,
         reusable.runtime_name,
         makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
         20_000
       );
+      if (!execRes.ok && execRes.timedOut === true) {
+        appendJobLog(
+          this.sql,
+          job.id,
+          "warn",
+          `Bootstrap timeout pada reuse ${reusable.runtime_name}; mencoba ulang 1x...`,
+          now
+        );
+        execRes = await this.colab.executeCode(
+          tok.accessToken,
+          reusable.runtime_name,
+          makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
+          20_000
+        );
+      }
 
       if (!execRes.ok && execRes.notFound) {
         // Preempted while idle: drop stale runtime row and re-queue job for fresh VM creation.
@@ -3089,7 +3209,8 @@ export class OrchestratorCore {
     const nextAttempt = job.provision_attempts + 1;
     const claimed = this.sql.exec(
       `UPDATE jobs
-       SET status = 'starting', provision_started_at = ?, provision_attempts = ?, next_provision_at = NULL,
+       SET status = 'starting', provision_started_at = ?, started_at = NULL, last_heartbeat_at = NULL,
+           provision_attempts = ?, next_provision_at = NULL,
            progress_msg = 'Menyalakan runtime Colab...'
        WHERE id = ? AND status = 'queued'`,
       now,
@@ -3384,12 +3505,27 @@ export class OrchestratorCore {
       );
     });
 
-    const execRes = await this.colab.executeCode(
+    let execRes = await this.colab.executeCode(
       tok.accessToken,
       runtimeName,
       makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
       20_000
     );
+    if (!execRes.ok && execRes.timedOut === true) {
+      appendJobLog(
+        this.sql,
+        job.id,
+        "warn",
+        `Bootstrap timeout pada ${runtimeName}; mencoba ulang 1x...`,
+        now
+      );
+      execRes = await this.colab.executeCode(
+        tok.accessToken,
+        runtimeName,
+        makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
+        20_000
+      );
+    }
     const bootstrapSucceeded = execRes.ok && execRes.output.includes("BOOTSTRAP_OK");
     if (!bootstrapSucceeded) {
       const detail = execRes.ok

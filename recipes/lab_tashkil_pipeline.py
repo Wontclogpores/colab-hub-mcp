@@ -30,6 +30,163 @@ PARTIAL_FILENAME = "partial_tashkil.jsonl"
 _HARAKAT_RE = re.compile(r"[\u064B-\u065F\u0670]")
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
 _WORD_SPLIT_RE = re.compile(r"(\s+)")
+_HARAKAT_CHAR_SET = frozenset([*(chr(c) for c in range(0x064B, 0x0660)), "\u0670"])
+
+
+def _canonical_base_char(ch: str) -> str:
+    """Fold orthographic variants solely for character-level alignment (never written to output)."""
+    if ch in ("أ", "إ", "آ", "ٱ", "ا"):
+        return "ا"
+    if ch in ("ة", "ه"):
+        return "ه"
+    if ch in ("ى", "ي"):
+        return "ي"
+    if ch in ("ؤ", "ئ", "ء"):
+        return "ء"
+    return ch
+
+
+def _extract_base_and_marks(text: str) -> List[Tuple[str, str]]:
+    """Split text into [(base_char, following_harakat_str), ...] ignoring standalone leading marks."""
+    pairs: List[Tuple[str, str]] = []
+    for ch in text or "":
+        if ch in _HARAKAT_CHAR_SET:
+            if pairs:
+                b, m = pairs[-1]
+                pairs[-1] = (b, m + ch)
+        else:
+            pairs.append((ch, ""))
+    return pairs
+
+
+def _project_word_harakat(orig_word: str, diac_word: str, preserve_existing: bool) -> str:
+    """Project ONLY harakat marks from `diac_word` onto `orig_word` without mutating base letters."""
+    orig_pairs = _extract_base_and_marks(orig_word)
+    diac_pairs = [(b, m) for b, m in _extract_base_and_marks(diac_word) if not b.isspace()]
+    diac_len = len(diac_pairs)
+    j = 0
+    out: List[str] = []
+    for ob, om in orig_pairs:
+        ob_norm = _canonical_base_char(ob)
+        matched_idx = -1
+        for k in range(j, min(diac_len, j + 4)):
+            if _canonical_base_char(diac_pairs[k][0]) == ob_norm:
+                matched_idx = k
+                break
+        if matched_idx != -1:
+            pm = diac_pairs[matched_idx][1]
+            j = matched_idx + 1
+        else:
+            pm = om
+        mark = om if (preserve_existing and om) else (pm if _ARABIC_LETTER_RE.match(ob) else om)
+        out.append(ob + mark)
+    return "".join(out)
+
+
+def align_harakat_onto_original(
+    original: str,
+    diacritized: str,
+    *,
+    preserve_existing: bool = True,
+) -> Tuple[str, int, int]:
+    """Project ONLY harakat marks (U+064B-U+065F, U+0670) from `diacritized` onto `original`.
+
+    Guarantees:
+    - Base letters (ة, ى, أ/إ/آ, consonants), newlines (`\\n`), and punctuation spacing in `original`
+      are NEVER mutated.
+    - When `preserve_existing=True`, words in `original` that already contain harakat are kept
+      verbatim; unvocalized words receive projected harakat from `diacritized`.
+
+    Returns `(aligned_text, preserved_word_count, diacritized_word_count)`.
+    """
+    if not original:
+        return "", 0, 0
+    if not diacritized:
+        orig_words = [t for t in _WORD_SPLIT_RE.split(original) if t and not t.isspace()]
+        return original, len(orig_words), 0
+
+    orig_tokens = _WORD_SPLIT_RE.split(original)
+    orig_words = [t for t in orig_tokens if t and not t.isspace()]
+    diac_words = [t for t in _WORD_SPLIT_RE.split(diacritized) if t and not t.isspace()]
+
+    # Fast, isolated word-by-word alignment when token counts match (prevents cross-word drift)
+    if len(orig_words) == len(diac_words):
+        out_parts: List[str] = []
+        w_idx = 0
+        preserved_words = 0
+        diacritized_words = 0
+        for tok in orig_tokens:
+            if not tok or tok.isspace():
+                out_parts.append(tok)
+                continue
+            o_word = orig_words[w_idx]
+            d_word = diac_words[w_idx]
+            w_idx += 1
+            has_ar = bool(_ARABIC_LETTER_RE.search(o_word))
+            if preserve_existing and _HARAKAT_RE.search(o_word):
+                out_parts.append(o_word)
+                if has_ar:
+                    preserved_words += 1
+            else:
+                out_parts.append(_project_word_harakat(o_word, d_word, preserve_existing=preserve_existing))
+                if has_ar:
+                    diacritized_words += 1
+        return "".join(out_parts), preserved_words, diacritized_words
+
+    # Fallback: character-level non-whitespace alignment (handles punctuation tokenization drift like 'قال :')
+    orig_pairs = _extract_base_and_marks(original)
+    diac_non_ws = [(b, m) for b, m in _extract_base_and_marks(diacritized) if not b.isspace()]
+    diac_len = len(diac_non_ws)
+
+    projected_marks: List[str] = [""] * len(orig_pairs)
+    j = 0
+    for i, (ob, om) in enumerate(orig_pairs):
+        if ob.isspace():
+            projected_marks[i] = om
+            continue
+        ob_norm = _canonical_base_char(ob)
+        matched_idx = -1
+        for k in range(j, min(diac_len, j + 4)):
+            if _canonical_base_char(diac_non_ws[k][0]) == ob_norm:
+                matched_idx = k
+                break
+        if matched_idx != -1:
+            projected_marks[i] = diac_non_ws[matched_idx][1]
+            j = matched_idx + 1
+        else:
+            projected_marks[i] = om
+
+    out_chars: List[str] = []
+    preserved_words = 0
+    diacritized_words = 0
+    idx = 0
+    n = len(orig_pairs)
+    while idx < n:
+        if orig_pairs[idx][0].isspace():
+            out_chars.append(orig_pairs[idx][0] + orig_pairs[idx][1])
+            idx += 1
+            continue
+        w_start = idx
+        while idx < n and not orig_pairs[idx][0].isspace():
+            idx += 1
+        w_span = orig_pairs[w_start:idx]
+        word_has_existing = any(bool(m) for _, m in w_span)
+        word_has_arabic = any(_ARABIC_LETTER_RE.match(b) for b, _ in w_span)
+
+        if preserve_existing and word_has_existing:
+            for b, om in w_span:
+                out_chars.append(b + om)
+            if word_has_arabic:
+                preserved_words += 1
+        else:
+            for offset, (b, om) in enumerate(w_span):
+                pm = projected_marks[w_start + offset]
+                mark = om if (preserve_existing and om) else (pm if _ARABIC_LETTER_RE.match(b) else om)
+                out_chars.append(b + mark)
+            if word_has_arabic:
+                diacritized_words += 1
+
+    return "".join(out_chars), preserved_words, diacritized_words
 
 
 def strip_harakat(text: str) -> str:
@@ -44,41 +201,12 @@ def count_harakat_stats(text: str) -> Tuple[int, int]:
 
 
 def merge_preserve_existing_harakat(original: str, diacritized: str) -> Tuple[str, int, int]:
-    """Merge diacritized text with original while preserving words that already contain harakat.
+    """Merge diacritized text with original at word/character level while preserving existing harakat.
 
+    Never mutates base letters (ة/ى/أ), newlines, or punctuation spacing.
     Returns (merged_text, preserved_word_count, diacritized_word_count).
     """
-    orig_tokens = _WORD_SPLIT_RE.split(original or "")
-    diac_tokens = _WORD_SPLIT_RE.split(diacritized or "")
-
-    # Align non-whitespace word lists
-    orig_words = [t for t in orig_tokens if t and not t.isspace()]
-    diac_words = [t for t in diac_tokens if t and not t.isspace()]
-    if len(orig_words) != len(diac_words):
-        # Fallback: preserve whole string if already heavily vocalized (>= 35% harakat/letter)
-        letters, marks = count_harakat_stats(original)
-        if letters > 0 and (marks / letters) >= 0.35:
-            return original, len(orig_words), 0
-        return diacritized, 0, len(diac_words)
-
-    out_parts: List[str] = []
-    w_idx = 0
-    preserved = 0
-    applied = 0
-    for tok in orig_tokens:
-        if not tok or tok.isspace():
-            out_parts.append(tok)
-            continue
-        o_word = orig_words[w_idx]
-        d_word = diac_words[w_idx]
-        w_idx += 1
-        if _HARAKAT_RE.search(o_word):
-            out_parts.append(o_word)
-            preserved += 1
-        else:
-            out_parts.append(d_word)
-            applied += 1
-    return "".join(out_parts), preserved, applied
+    return align_harakat_onto_original(original, diacritized, preserve_existing=True)
 
 
 def resolve_vram_batch_size(requested: Optional[int], vram_gb: Optional[float] = None) -> int:
@@ -296,29 +424,41 @@ def _ensure_camel_data():
 
 
 def _run_camel(items):
+    import re as _re
+    import torch
     from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
     from camel_tools.tokenizers.word import simple_word_tokenize
 
+    use_gpu = bool(torch.cuda.is_available())
     try:
-        disambig = BERTUnfactoredDisambiguator.pretrained("msa")
+        disambig = BERTUnfactoredDisambiguator.pretrained("msa", use_gpu=use_gpu)
     except Exception:
         _ensure_camel_data()
-        disambig = BERTUnfactoredDisambiguator.pretrained("msa")
+        disambig = BERTUnfactoredDisambiguator.pretrained("msa", use_gpu=use_gpu)
+    _NO_SPACE_BEFORE = _re.compile(r"\s+([.,:؛،؟!\)\]»])")
+    _NO_SPACE_AFTER = _re.compile(r"([\(\[«])\s+")
     out = []
     for text in items:
-        words = simple_word_tokenize(text)
-        if not words:
-            out.append(text)
-            continue
-        disambig_res = disambig.disambiguate(words)
-        diac_words = []
-        for w, d in zip(words, disambig_res):
-            if d.analyses:
-                diac = d.analyses[0].analysis.get("diac") or w
-                diac_words.append(diac)
-            else:
-                diac_words.append(w)
-        out.append(" ".join(diac_words))
+        # Process line-by-line to preserve poetry hemistichs and paragraph newlines
+        rebuilt_lines = []
+        for line in (text or "").split("\n"):
+            words = simple_word_tokenize(line)
+            if not words:
+                rebuilt_lines.append(line)
+                continue
+            disambig_res = disambig.disambiguate(words)
+            diac_words = []
+            for w, d in zip(words, disambig_res):
+                if d.analyses:
+                    diac = d.analyses[0].analysis.get("diac") or w
+                    diac_words.append(diac)
+                else:
+                    diac_words.append(w)
+            joined = " ".join(diac_words)
+            joined = _NO_SPACE_BEFORE.sub(r"\1", joined)
+            joined = _NO_SPACE_AFTER.sub(r"\1", joined)
+            rebuilt_lines.append(joined)
+        out.append("\n".join(rebuilt_lines))
     return out
 
 
@@ -497,9 +637,9 @@ def run(
             if preserve_existing:
                 final_text, preserved_w, applied_w = merge_preserve_existing_harakat(orig_text, diac_text)
             else:
-                final_text = diac_text
-                preserved_w = 0
-                applied_w = len([w for w in final_text.split() if w])
+                final_text, preserved_w, applied_w = align_harakat_onto_original(
+                    orig_text, diac_text, preserve_existing=False
+                )
 
             letters_before, marks_before = count_harakat_stats(orig_text)
             _, marks_after = count_harakat_stats(final_text)
@@ -573,6 +713,23 @@ def run(
     if not parquet_ok:
         # Ensure artifact file exists even in minimal CI env without pyarrow/pandas
         parquet_path.write_bytes(b"PAR1\x00\x00\x00\x00PAR1")
+
+    # Remove temporary partial checkpoint file locally and on Drive after final outputs are written
+    try:
+        if partial_path.exists():
+            partial_path.unlink()
+    except OSError:
+        pass
+    dio = getattr(ctx, "drive_io", None)
+    if dio is not None and hasattr(dio, "list_files") and hasattr(dio, "delete_file"):
+        out_id = (getattr(dio, "drive_folder_ids", None) or {}).get("job_output")
+        if out_id:
+            try:
+                for item in dio.list_files(out_id, name_equals=PARTIAL_FILENAME, page_size=10):
+                    if item.get("id"):
+                        dio.delete_file(str(item["id"]))
+            except Exception:
+                pass
 
     total_letters = sum(int(r.get("arabic_letters", 0)) for r in final_records)
     total_before = sum(int(r.get("harakat_before", 0)) for r in final_records)

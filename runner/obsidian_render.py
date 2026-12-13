@@ -33,13 +33,24 @@ _RTL_CSS_SNIPPET = """/* Colab-Hub Obsidian RTL Typography & Arabic Readability 
 .markdown-source-view.is-rtl,
 .colab-hub-rtl {
   direction: rtl;
-  text-align: right;
+  unicode-bidi: plaintext;
+  text-align: start;
   line-height: 1.85;
   font-family: "Amiri", "Scheherazade New", "Noto Naskh Arabic", serif;
+}
+.colab-hub-rtl p,
+.colab-hub-rtl li,
+.colab-hub-rtl blockquote,
+.colab-hub-rtl h1,
+.colab-hub-rtl h2,
+.colab-hub-rtl h3 {
+  unicode-bidi: plaintext;
+  text-align: start;
 }
 .colab-hub-rtl code,
 .colab-hub-rtl pre {
   direction: ltr;
+  unicode-bidi: isolate;
   text-align: left;
 }
 """
@@ -259,9 +270,13 @@ def _build_canvas_json(
                         "toSide": "left",
                     }
                 )
-        # Add up to 1 representative section node per theme within 60-node cap
+        # Add up to 1 representative (medoid) section node per theme within 60-node cap
         if remaining_budget > 0 and theme.member_uids:
-            rep_uid = theme.member_uids[0]
+            rep_uid = (
+                theme.representative_uid
+                if (getattr(theme, "representative_uid", "") and theme.representative_uid in sections_by_uid)
+                else theme.member_uids[0]
+            )
             if rep_uid in sections_by_uid and rep_uid not in sec_node_ids:
                 sec = sections_by_uid[rep_uid]
                 sid = f"sec_{len(sec_node_ids)}"
@@ -396,8 +411,13 @@ def render_vault(
                 lines.append(_RELATED_FOOTER_MARKER.rstrip("\n"))
                 for lk in links:
                     pct = int(round(lk.similarity * 100))
+                    tgt_book_display = (
+                        getattr(lk, "target_book_title", "")
+                        or (sections_by_uid[lk.target_uid].book_title if lk.target_uid in sections_by_uid else "")
+                        or lk.target_book_slug
+                    )
                     lines.append(
-                        f"- [[{lk.target_note_stem}|{_sanitize_alias(lk.target_title)}]] — *{lk.target_book_slug}* ({pct}%)"
+                        f"- [[{lk.target_note_stem}|{_sanitize_alias(lk.target_title)}]] — *{tgt_book_display}* ({pct}%)"
                     )
 
             (book_dir / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

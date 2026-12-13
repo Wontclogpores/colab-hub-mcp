@@ -110,6 +110,47 @@ def _format_citation(rec: Dict[str, Any], fallback_id: str) -> str:
     return fallback_id
 
 
+def normalize_target_root_variants(raw_root: str, disambig: Any = None) -> Tuple[str, set]:
+    """Normalize a user-supplied target_root (dotted 'ب.ي.ن', undotted 'بين', or masdar 'بيان').
+
+    Returns `(canonical_root, match_candidates)` so both dotted/undotted roots and masdar inputs
+    match all derivations cleanly.
+    """
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]", "", raw_root or "").strip()
+    cleaned = re.sub(r"[إأآٱ]", "ا", cleaned).replace("ى", "ي")
+    if not cleaned:
+        return "", set()
+    undotted = cleaned.replace(".", "").replace(" ", "")
+    candidates = {undotted}
+    if "." in cleaned:
+        candidates.add(cleaned)
+
+    canonical = undotted
+    # If input looks like a 4+ letter surface/masdar form (e.g. 'بيان'), ask CAMeL disambiguator first
+    if disambig is not None and "." not in cleaned and len(undotted) >= 4:
+        try:
+            res = disambig.disambiguate([cleaned])
+            if res and res[0].analyses:
+                r_raw = str(res[0].analyses[0].analysis.get("root") or "")
+                r_clean = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", r_raw)
+                r_clean = re.sub(r"[إأآٱ]", "ا", r_clean).replace("ى", "ي").replace(".", "").strip()
+                if r_clean and len(r_clean) >= 3 and r_clean.upper() not in ("NTWS", "OOV", "UNK"):
+                    canonical = r_clean
+                    candidates.add(r_clean)
+        except Exception:
+            pass
+
+    # Deterministic fallback for common 4-letter masdar patterns (بيان -> بين, كلام -> كلم)
+    if len(canonical) == 4 and canonical[2] in ("ا", "و", "ي") and canonical[0] != "ا":
+        tri = canonical[0] + canonical[1] + canonical[3]
+        canonical = tri
+        candidates.add(tri)
+
+    if len(canonical) in (3, 4):
+        candidates.add(".".join(canonical))
+    return canonical, candidates
+
+
 def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict[str, Any]]:
     """Load Arabic corpus passages via shared runner/corpus_loader.py with strict format precedence."""
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
@@ -119,7 +160,13 @@ def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict
             {
                 "page_id": rec["page_id"],
                 "doc_id": rec["book_id"],
+                "book_id": rec["book_id"],
                 "book_title": rec["book_title"],
+                "author": rec.get("author", ""),
+                "death_ah": rec.get("death_ah"),
+                "juz": rec.get("juz", rec.get("volume")),
+                "volume": rec.get("volume"),
+                "page": rec.get("page"),
                 "chapter": rec["chapter"],
                 "source_file": rec["source_file"],
                 "citation": _format_citation(
@@ -213,7 +260,7 @@ if stage == "morphology":
                     }
                 )
     disambig_mode = cfg.get("disambiguator", "bert")
-    target_root = _norm_ar(cfg.get("target_root") or "")
+    raw_target_root = str(cfg.get("target_root") or "").strip()
 
     # Resolve camel_data inside the active uv venv bin directory (not bare PATH)
     venv_camel_data = Path(sys.executable).parent / ("camel_data.exe" if os.name == "nt" else "camel_data")
@@ -229,22 +276,57 @@ if stage == "morphology":
         except Exception:
             pass
 
+    import torch as _torch
+    use_gpu = bool(_torch.cuda.is_available())
+    disambig_device = "cuda" if use_gpu else "cpu"
     disambig = None
     try:
         if disambig_mode == "bert":
             from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
-            disambig = BERTUnfactoredDisambiguator.pretrained("msa")
+            disambig = BERTUnfactoredDisambiguator.pretrained("msa", use_gpu=use_gpu)
         else:
             from camel_tools.disambig.mle import MLEDisambiguator
             disambig = MLEDisambiguator.pretrained("calima-msa-r13")
+            disambig_device = "cpu"
     except Exception:
         try:
             from camel_tools.disambig.mle import MLEDisambiguator
             disambig = MLEDisambiguator.pretrained("calima-msa-r13")
+            disambig_device = "cpu"
         except Exception:
             disambig = None
+            disambig_device = "none"
+
+    print(f"[lab_morphology_semantics] disambiguator={disambig_mode} device={disambig_device} use_gpu={use_gpu}", flush=True)
+
+    # Normalize target_root (supports 'ب.ي.ن', 'بين', or masdar 'بيان' -> canonical triliteral 'بين')
+    target_root = _norm_camel_root(raw_target_root)
+    target_candidates = {target_root} if target_root else set()
+    if raw_target_root:
+        if disambig is not None and "." not in raw_target_root and len(target_root) >= 4:
+            try:
+                tr_res = disambig.disambiguate([raw_target_root])
+                if tr_res and tr_res[0].analyses:
+                    r_cand = _norm_camel_root(str(tr_res[0].analyses[0].analysis.get("root") or ""))
+                    if _is_valid_root(r_cand):
+                        target_root = r_cand
+                        target_candidates.add(r_cand)
+            except Exception:
+                pass
+        if len(target_root) == 4 and target_root[2] in ("ا", "و", "ي") and target_root[0] != "ا":
+            tri = target_root[0] + target_root[1] + target_root[3]
+            target_root = tri
+            target_candidates.add(tri)
+        if len(target_root) in (3, 4):
+            target_candidates.add(".".join(target_root))
 
     from camel_tools.tokenizers.word import simple_word_tokenize
+
+    _FUNCTION_STOP_ROOTS = frozenset({
+        "من", "انن", "فو", "لو", "الو", "في", "علي", "الي", "عن", "كون", "كان", "ليس",
+        "هذا", "ذلك", "التي", "الذي", "قد", "لم", "لن", "ما", "لا", "ان", "او", "ثم",
+    })
+    _FUNCTION_POS = frozenset({"prep", "conj", "conj_sub", "part", "part_neg", "part_verb", "part_fut", "part_interrog", "pron", "pron_dem", "pron_rel", "pron_interrog", "punc"})
 
     matched = []
     root_freq = Counter()
@@ -265,11 +347,11 @@ if stage == "morphology":
                         a = dw.analyses[0].analysis
                         r = _norm_camel_root(str(a.get("root") or ""))
                         l = _norm_ar(str(a.get("lex") or ""))
-                        pos = str(a.get("pos") or "unk")
+                        pos = str(a.get("pos") or "unk").lower()
                         if _is_valid_root(r):
                             roots.append(r)
                             root_freq[r] += 1
-                            if pos in _CONTENT_POS:
+                            if pos in _CONTENT_POS and pos not in _FUNCTION_POS and r not in _FUNCTION_STOP_ROOTS:
                                 content_root_freq[r] += 1
                             else:
                                 function_root_freq[r] += 1
@@ -285,12 +367,19 @@ if stage == "morphology":
                 if len(nt) >= 3 and _is_valid_root(nt):
                     roots.append(nt)
                     root_freq[nt] += 1
-                    content_root_freq[nt] += 1
+                    if nt not in _FUNCTION_STOP_ROOTS:
+                        content_root_freq[nt] += 1
 
         is_hit = True
-        if target_root:
+        if target_candidates:
             norm_text = _norm_ar(p["text"])
-            is_hit = (target_root in roots) or (target_root in lemmas) or (target_root in norm_text)
+            root_set = set(roots)
+            lemma_set = set(lemmas)
+            is_hit = bool(
+                (target_candidates & root_set)
+                or (target_candidates & lemma_set)
+                or any(c and "." not in c and c in norm_text for c in target_candidates)
+            )
         if is_hit:
             matched.append(
                 {
@@ -301,9 +390,11 @@ if stage == "morphology":
                 }
             )
 
+    display_roots = content_root_freq.most_common(25) or root_freq.most_common(25)
     highlights = [
-        f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}`).",
-        f"Top roots: {', '.join(f'{r} ({c})' for r, c in root_freq.most_common(6)) or 'n/a'}.",
+        f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}` from input `{raw_target_root or 'ALL'}`).",
+        f"Disambiguator: `{disambig_mode if disambig is not None else 'surface_fallback'}` on `{disambig_device}`.",
+        f"Top content roots: {', '.join(f'{r} ({c})' for r, c in display_roots[:6]) or 'n/a'}.",
     ]
     if disambig is None:
         highlights.append("WARNING: CAMeL Tools disambiguator unavailable — fell back to surface_fallback.")
@@ -311,8 +402,11 @@ if stage == "morphology":
     out_obj = {
         "total_passages": len(passages),
         "matched_count": len(matched),
+        "target_root_input": raw_target_root,
+        "target_root_canonical": target_root,
         "disambiguator_used": disambig_mode if disambig is not None else "surface_fallback",
-        "top_roots": root_freq.most_common(25),
+        "disambiguator_device": disambig_device,
+        "top_roots": display_roots,
         "top_content_roots": content_root_freq.most_common(25),
         "top_function_roots": function_root_freq.most_common(15),
         "pos_distribution": dict(pos_freq.most_common(15)),
@@ -326,13 +420,33 @@ if stage == "morphology":
         rows = [
             {
                 "doc_id": m["doc_id"],
+                "book_id": m.get("book_id") or m["doc_id"],
+                "book_title": m.get("book_title") or m["doc_id"],
+                "author": m.get("author", ""),
+                "death_ah": m.get("death_ah"),
+                "juz": m.get("juz", m.get("volume")),
+                "page": m.get("page"),
                 "citation": m["citation"],
                 "century_h": m.get("century_h"),
                 "text": m["text"],
                 "roots": " ".join(m.get("roots") or []),
             }
             for m in matched
-        ] or [{"doc_id": "", "citation": "", "century_h": None, "text": "", "roots": ""}]
+        ] or [
+            {
+                "doc_id": "",
+                "book_id": "",
+                "book_title": "",
+                "author": "",
+                "death_ah": None,
+                "juz": None,
+                "page": None,
+                "citation": "",
+                "century_h": None,
+                "text": "",
+                "roots": "",
+            }
+        ]
         pl.DataFrame(rows).write_parquet(output_dir / "results.parquet")
         reporting.render_report_pdf(
             output_dir,
@@ -394,24 +508,45 @@ elif stage == "semantics":
     rows = [
         {
             "doc_id": m["doc_id"],
+            "book_id": m.get("book_id") or m["doc_id"],
+            "book_title": m.get("book_title") or m["doc_id"],
+            "author": m.get("author", ""),
+            "death_ah": m.get("death_ah"),
+            "juz": m.get("juz", m.get("volume")),
+            "page": m.get("page"),
             "citation": m["citation"],
             "century_h": m.get("century_h"),
             "text": m["text"],
             "roots": " ".join(m.get("roots") or []),
         }
         for m in matched
-    ] or [{"doc_id": "", "citation": "", "century_h": None, "text": "", "roots": ""}]
+    ] or [
+        {
+            "doc_id": "",
+            "book_id": "",
+            "book_title": "",
+            "author": "",
+            "death_ah": None,
+            "juz": None,
+            "page": None,
+            "citation": "",
+            "century_h": None,
+            "text": "",
+            "roots": "",
+        }
+    ]
     pl.DataFrame(rows).write_parquet(output_dir / "results.parquet")
 
+    reporting.configure_matplotlib_arabic_font()
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     if centuries:
         axes[0].bar([f"{c}H" for c in centuries], [len(by_cent[c]) for c in centuries], color="#2563eb")
-        axes[0].set_title(reporting.shape_arabic_text(f"Occurrences by Century ({target_root})"))
+        axes[0].set_title(reporting.format_arabic_label(f"Occurrences by Century ({target_root})"))
     else:
         top_r = morph_data.get("top_roots") or []
         if top_r:
-            axes[0].barh([reporting.shape_arabic_text(r) for r, _ in top_r[:10]][::-1], [c for _, c in top_r[:10]][::-1], color="#2563eb")
-        axes[0].set_title(reporting.shape_arabic_text("Top Morphological Roots"))
+            axes[0].barh([reporting.format_arabic_label(r) for r, _ in top_r[:10]][::-1], [c for _, c in top_r[:10]][::-1], color="#2563eb")
+        axes[0].set_title(reporting.format_arabic_label("Top Morphological Roots"))
 
     if drift:
         axes[1].plot([f"{d['from_h']}H->{d['to_h']}H" for d in drift], [d["cosine_shift"] for d in drift], marker="o", color="#dc2626")

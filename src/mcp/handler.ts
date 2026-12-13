@@ -88,6 +88,11 @@ export const MCP_TOOLS = [
         output_subpath: { type: "string" },
         max_runtime_minutes: { type: "number" },
         confirm_high_cost: { type: "boolean" },
+        only_existing_locked: {
+          type: "boolean",
+          description:
+            "When true, rejects submission unless a locked GPU runtime is currently idle and never provisions a new Colab runtime.",
+        },
         stages: {
           type: "array",
           maxItems: 5,

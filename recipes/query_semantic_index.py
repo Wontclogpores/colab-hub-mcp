@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from arabic_text import strip_tashkil
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
 
@@ -174,6 +175,11 @@ def load_metadata_records(input_dir: Path) -> List[Dict[str, Any]]:
     return md_records
 
 
+_CITATION_PARSE_RE = re.compile(
+    r"\[(?:(?P<title>[^،\[\]]+)\s*[،,]\s*)?(?:ج\s*(?P<juz>\d+)\s*/\s*)?ص\s*(?P<page>\d+)\]"
+)
+
+
 def _normalize_metadata_rows(rows: List[Dict[str, Any]], fallback_book: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, rec in enumerate(rows, start=1):
@@ -181,14 +187,29 @@ def _normalize_metadata_rows(rows: List[Dict[str, Any]], fallback_book: str) -> 
         if not text:
             continue
         book_id = str(rec.get("book_id") or rec.get("doc_id") or rec.get("book_slug") or fallback_book)
-        book_title = str(rec.get("book_title") or rec.get("title") or book_id)
+        raw_title = str(rec.get("book_title") or rec.get("title") or "").strip()
+        juz = rec.get("juz") if rec.get("juz") is not None else (rec.get("vol") if rec.get("vol") is not None else rec.get("volume"))
+        page = rec.get("page") if rec.get("page") is not None else (rec.get("page_num") if rec.get("page_num") is not None else rec.get("page_id"))
+        citation = rec.get("citation")
+        if citation and (not raw_title or raw_title.isdigit() or juz is None or page is None):
+            cm = _CITATION_PARSE_RE.search(str(citation))
+            if cm:
+                if (not raw_title or raw_title.isdigit()) and cm.group("title"):
+                    raw_title = cm.group("title").strip()
+                if juz is None and cm.group("juz"):
+                    juz = int(cm.group("juz"))
+                if page is None and cm.group("page"):
+                    page = int(cm.group("page"))
+        book_title = raw_title or book_id
         item = {
             "row_index": len(out),
             "book_id": book_id,
             "book_title": book_title,
-            "juz": rec.get("juz") or rec.get("vol") or rec.get("volume"),
-            "page": rec.get("page") or rec.get("page_num") or rec.get("page_id") or idx,
-            "citation": rec.get("citation"),
+            "author": str(rec.get("author") or ""),
+            "death_ah": rec.get("death_ah"),
+            "juz": juz,
+            "page": page if page is not None else idx,
+            "citation": citation,
             "century_h": rec.get("century_h"),
             "text": text,
             "content_sha256": str(
@@ -434,16 +455,18 @@ def render_query_results_markdown(
                     score_txt = f"sim={h['similarity_score']:.4f}"
                     if h.get("rerank_score") is not None:
                         score_txt += f", rerank={h['rerank_score']:.4f}"
+                    quoted = str(h["text"]).replace("\r\n", "\n").replace("\n", "\n  > ")
                     lines.append(f"- **{h['formatted_citation']}** ({score_txt})")
-                    lines.append(f"  > {h['text']}")
+                    lines.append(f"  > {quoted}")
                 lines.append("")
         else:
             for rank, h in enumerate(hits, start=1):
                 score_txt = f"sim={h['similarity_score']:.4f}"
                 if h.get("rerank_score") is not None:
                     score_txt += f", rerank={h['rerank_score']:.4f}"
+                quoted = str(h["text"]).replace("\r\n", "\n").replace("\n", "\n   > ")
                 lines.append(f"{rank}. **{h['formatted_citation']}** ({score_txt})")
-                lines.append(f"   > {h['text']}")
+                lines.append(f"   > {quoted}")
             lines.append("")
     return "\n".join(lines).strip() + "\n"
 
@@ -521,7 +544,8 @@ def run_semantic_queries(
             )
 
         if use_reranker and candidates:
-            pairs = [(q_text, c["text"][:1500]) for c in candidates]
+            q_norm = strip_tashkil(q_text)
+            pairs = [(q_norm, strip_tashkil(c["text"][:1500])) for c in candidates]
             rr_scores = do_rerank(pairs, reranker_model, cache_dir)
             for c, rr in zip(candidates, rr_scores):
                 c["rerank_score"] = round(float(rr), 6)
@@ -533,8 +557,16 @@ def run_semantic_queries(
         grouped_hits: Optional[Dict[str, List[Dict[str, Any]]]] = None
         if group_by_book:
             grouped_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-            for h in top_hits:
-                grouped_map[str(h["book_title"])].append(h)
+            for rank, h in enumerate(top_hits, start=1):
+                grouped_map[str(h["book_title"])].append(
+                    {
+                        "doc_index": h["doc_index"],
+                        "hit_rank": rank,
+                        "formatted_citation": h["formatted_citation"],
+                        "similarity_score": h["similarity_score"],
+                        "rerank_score": h["rerank_score"],
+                    }
+                )
             grouped_hits = dict(grouped_map)
 
         entry: Dict[str, Any] = {

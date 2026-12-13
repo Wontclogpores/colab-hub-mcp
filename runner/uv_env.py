@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -97,6 +99,27 @@ def ensure_recipe_venv(
         install_args.extend(packages)
 
     if packages:
+        sig_payload = {
+            "packages": sorted(str(p).strip() for p in packages),
+            "system_site_packages": bool(system_site_packages),
+            "constraints_sha256": (
+                hashlib.sha256(constraints_path.read_bytes()).hexdigest()
+                if constraints_path and constraints_path.exists()
+                else ""
+            ),
+        }
+        sig_hash = hashlib.sha256(
+            json.dumps(sig_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        marker_path = venv_dir / ".colab_hub_uv_sig.json"
+        if marker_path.exists():
+            try:
+                existing_sig = json.loads(marker_path.read_text(encoding="utf-8"))
+                if existing_sig.get("sig_hash") == sig_hash:
+                    return python_bin
+            except Exception:
+                pass
+
         res = subprocess.run(
             [uv, "pip", "install", "--python", str(python_bin), *install_args],
             env=uv_env,
@@ -107,6 +130,13 @@ def ensure_recipe_venv(
         if res.returncode != 0:
             detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-800:]
             raise RuntimeError(f"uv pip install gagal (exit {res.returncode}): {detail}")
+        try:
+            marker_path.write_text(
+                json.dumps({"sig_hash": sig_hash, **sig_payload}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     return python_bin
 
