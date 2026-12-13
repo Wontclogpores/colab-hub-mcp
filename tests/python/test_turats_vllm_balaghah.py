@@ -460,12 +460,12 @@ class TestMejaFBalaghahRhetoric(unittest.TestCase):
                 def __init__(self, cmd, **kwargs):
                     cfg = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
                     in_pages = json.loads(Path(cfg["pages_path"]).read_text(encoding="utf-8"))
-                    first_pid = in_pages[0]["page_id"] if in_pages else "jahiz_01"
+                    jahiz_pid = next((p["page_id"] for p in in_pages if "قناع المعنى" in p.get("text", "")), in_pages[-1]["page_id"])
                     out_jsonl = Path(cfg["output_jsonl"])
                     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
                     recs = [
                         {
-                            "page_id": first_pid,
+                            "page_id": jahiz_pid,
                             "parsed": {
                                 "has_majaz": True,
                                 "items": [
@@ -541,7 +541,160 @@ class TestMejaFBalaghahRhetoric(unittest.TestCase):
             summary_md = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
             self.assertIn("المقامة الصنعانية", summary_md)
             self.assertIn("باب البيان", summary_md)
+            self.assertNotIn("- - ", summary_md)
             self.assertGreaterEqual(len(checkpoints), 1)
+
+    def test_bal001_jinas_rejects_repetition_stopwords_inflections_and_fragments(self):
+        # Identical repetition differing only in final i'rab or definite article must NOT be jinas_tamm
+        rep_text = "سمعت القَصِيدَةِ ثم أنشدت القَصِيدَةُ. وجاء الشَّيْخُ إلى شَيْخٍ ينشد شِعْرَ بعد شِعْرِ."
+        res_rep = lab_balaghah_rhetoric.detect_jinas(rep_text)
+        self.assertEqual(res_rep["jinas_tamm_count"], 0)
+        self.assertGreaterEqual(res_rep["lexical_repetition_count"], 3)
+
+        # True internal harakat contrast (muharraf) should still be detected
+        muharraf_text = "البِرّ خير من البُرّ في زمن القحط."
+        res_muh = lab_balaghah_rhetoric.detect_jinas(muharraf_text)
+        self.assertGreaterEqual(res_muh["jinas_tamm_count"], 1)
+
+        # Stopwords, proclitic variants, verbal/pronominal inflections, and ellipsis fragments must NOT be jinas_naqis
+        noise_text = (
+            "فقلت له وقلت لصاحبي، فلكل امرئ ولكل قوم شأن، وفي الدار واي شيء. "
+            "وقد ثملنا كما ثملوا، ولبس سراويلا مثل سراويلها. "
+            "فانظر إلى الأخ... الإر... في البيت."
+        )
+        res_noise = lab_balaghah_rhetoric.detect_jinas(noise_text)
+        self.assertEqual(res_noise["jinas_naqis_count"], 0)
+        self.assertEqual(res_noise["jinas_tamm_count"], 0)
+
+    def test_bal002_format_arabic_label_uses_reshaper_and_bidi(self):
+        import reporting
+
+        fake_reshaper = SimpleNamespace(reshape=lambda s: f"R({s})")
+        fake_bidi_algo = SimpleNamespace(get_display=lambda s: f"B({s})")
+        fake_bidi = SimpleNamespace(algorithm=fake_bidi_algo)
+        with mock.patch.dict(sys.modules, {"arabic_reshaper": fake_reshaper, "bidi": fake_bidi, "bidi.algorithm": fake_bidi_algo}):
+            shaped = reporting.format_arabic_label("مقامات بديع الزمان الهمذاني")
+            self.assertEqual(shaped, "B(R(مقامات بديع الزمان الهمذاني))")
+            # Pure ASCII stays untouched
+            self.assertEqual(reporting.format_arabic_label("Saj' Density"), "Saj' Density")
+
+    def test_bal003_bal004_bal006_language_leak_phrase_validation_and_context_fallback(self):
+        # Language leak detection (CJK & English monologue)
+        self.assertTrue(lab_balaghah_rhetoric._has_language_leak("واجه了许多困难和挑战"))
+        self.assertTrue(lab_balaghah_rhetoric._has_language_leak("استعارة shrinking here, let's correct it"))
+        self.assertFalse(lab_balaghah_rhetoric._has_language_leak("تشبيه مرسل صُرّح فيه بأداة التشبيه الكاف."))
+
+        # Phrase validation rejects hallucinated typo
+        page_text = "هذا كتاب البيان والتبيان فيه أزرق كعين السِّنَّوْرِ وصافٍ كقضيب البِلَّوْرِ."
+        self.assertTrue(lab_balaghah_rhetoric._phrase_exists_in_page("أزرق كعين السنور", page_text))
+        self.assertFalse(lab_balaghah_rhetoric._phrase_exists_in_page("التبية", page_text))
+
+        # BAL-006: Empty tenor/vehicle falls back to source sentence snippet, never ' -> '
+        ctx_fallback = lab_balaghah_rhetoric._build_majaz_context(
+            {"phrase": "أزرق كعين السِّنَّوْرِ", "tenor_mushabbah": "", "vehicle_mushabbah_bih": ""},
+            page_text,
+        )
+        self.assertNotEqual(ctx_fallback.strip(), "->")
+        self.assertIn("السنور" if "السنور" in ctx_fallback else "أزرق", ctx_fallback)
+
+    def test_bal005_json_repair_and_language_leak_check_in_worker(self):
+        schema = lab_balaghah_rhetoric.MAJAZ_JSON_SCHEMA
+        # Trailing comma + truncated closing brackets should be repaired cleanly
+        broken_json = '{"has_majaz": true, "items": [{"majaz_type": "tasybih", "phrase": "نور اليقين", "explanation": "تشبيه بليغ",}]'
+        parsed, err = vllm_batch_worker.parse_and_validate_json_output(broken_json, json_schema=schema)
+        self.assertIsNone(err)
+        assert parsed is not None
+        self.assertEqual(len(parsed["items"]), 1)
+
+        # Worker language leak detector catches CJK/English
+        self.assertTrue(
+            vllm_batch_worker.has_language_leak_in_parsed(
+                {"has_majaz": True, "items": [{"explanation": "这是借代،其中..."}]}
+            )
+        )
+        self.assertFalse(
+            vllm_batch_worker.has_language_leak_in_parsed(
+                {"has_majaz": True, "items": [{"explanation": "استعارة مكنية جميلة."}]}
+            )
+        )
+
+    def test_bal007_saj_strict_rhyme_does_not_merge_mismatched_endings(self):
+        # -ور chain followed by -جر and -كر must NOT merge حجر/ذكر into rhyme_ور
+        text_1 = (
+            "كان الفتى مصرور، يجوب البحور، دقيق الخصور، يطن كالزنبور، يشرق بالنور، "
+            "فوقع على حجر، ولم يبق له ذكر."
+        )
+        res_1 = lab_balaghah_rhetoric.detect_saj(text_1, min_run=2)
+        ur_chains = [ch for ch in res_1["chains"] if ch["rhyme"] == "ور"]
+        self.assertEqual(len(ur_chains), 1)
+        self.assertEqual(ur_chains[0]["length"], 5)
+        self.assertNotIn("حجر", ur_chains[0]["end_words"])
+        self.assertNotIn("ذكر", ur_chains[0]["end_words"])
+
+        # -تر and -ار must remain two distinct chains, not merged into one 4-clause chain
+        text_2 = "كشف الستر، وأرخى الوتر، وجاء الإنذار، فنادى حذار."
+        res_2 = lab_balaghah_rhetoric.detect_saj(text_2, min_run=2)
+        rhymes = [ch["rhyme"] for ch in res_2["chains"]]
+        self.assertIn("تر", rhymes)
+        self.assertIn("ار", rhymes)
+        for ch in res_2["chains"]:
+            self.assertEqual(ch["length"], 2)
+
+    def test_bal008_bal009_stratified_sampling_and_device_tag_format(self):
+        # Device tag has no trailing slash when subtype is empty
+        self.assertEqual(lab_balaghah_rhetoric._format_device_tag("majaz_mursal", ""), "[majaz_mursal]")
+        self.assertEqual(lab_balaghah_rhetoric._format_device_tag("saj", "rhyme_ور"), "[saj/rhyme_ور]")
+
+        # Stratified sampling pulls across all groups & devices instead of first 12 linear items
+        synthetic = []
+        for i in range(15):
+            synthetic.append(
+                {
+                    "group_key": "مقامات الحريري",
+                    "device": "saj",
+                    "subtype": "rhyme_ار",
+                    "citation": f"[الحريري ص 1 #{i}]",
+                    "phrase": "النهار / الأبصار",
+                    "context": "سياق الحريري",
+                    "explanation": "سجع متوازن",
+                }
+            )
+        synthetic.append(
+            {
+                "group_key": "مقامات الهمذاني",
+                "device": "jinas",
+                "subtype": "jinas_qalb",
+                "citation": "[الهمذاني ص 12]",
+                "phrase": "الصفائح / الصحائف",
+                "context": "سياق الهمذاني",
+                "explanation": "جناس قلب",
+            }
+        )
+        synthetic.append(
+            {
+                "group_key": "مقامات الهمذاني",
+                "device": "tasybih",
+                "subtype": "تشبيه مرسل",
+                "citation": "[الهمذاني ص 119]",
+                "phrase": "صافٍ كقضيب البلور",
+                "context": "الماء -> قضيب البلور",
+                "explanation": "تشبيه مرسل بالكاف",
+            }
+        )
+        sampled = lab_balaghah_rhetoric._select_stratified_samples(synthetic, max_total=6)
+        sampled_groups = {s["group_key"] for s in sampled}
+        sampled_devices = {s["device"] for s in sampled}
+        self.assertIn("مقامات الحريري", sampled_groups)
+        self.assertIn("مقامات الهمذاني", sampled_groups)
+        self.assertTrue({"saj", "jinas", "tasybih"}.issubset(sampled_devices))
+
+    def test_bal010_shamela_poetry_spacing_normalizer(self):
+        raw = "بَانَاوَقَطَّعُوا عَهْدِي\nمَأْنُوسِوَلَسْتُ أَنْسَى\nأَطْيَبَهَاوَالْكُوسُ تَدُورُ"
+        fixed = lab_balaghah_rhetoric.normalize_shamela_poetry_spacing(raw)
+        self.assertIn("بَانَا وَقَطَّعُوا", fixed)
+        self.assertIn("مَأْنُوسِ وَلَسْتُ", fixed)
+        self.assertIn("أَطْيَبَهَا وَالْكُوسُ", fixed)
+        self.assertEqual(len(fixed.splitlines()), 3)
 
 
 if __name__ == "__main__":

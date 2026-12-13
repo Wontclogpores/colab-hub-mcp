@@ -300,11 +300,75 @@ def _fallback_validate_schema(instance: Any, schema: Dict[str, Any], path: str =
     return None
 
 
+_CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
+_ENGLISH_LEAK_RE = re.compile(r"[A-Za-z]{4,}")
+_ALLOWED_LATIN_ENUMS = frozenset({"istiarah", "tasybih", "kinayah", "majaz_mursal", "qiyas", "takhfif", "sama", "istihsan"})
+
+
+def has_language_leak_in_parsed(parsed: Any) -> bool:
+    """Detect CJK/Mandarin or English monologue leakage inside parsed Arabic explanation/phrase fields."""
+    if not isinstance(parsed, dict):
+        return False
+    items = parsed.get("items")
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("explanation", "phrase", "illah_text", "example_quote"):
+            val = item.get(key)
+            if not isinstance(val, str) or not val:
+                continue
+            if _CJK_LEAK_RE.search(val):
+                return True
+            for m in _ENGLISH_LEAK_RE.finditer(val):
+                if m.group(0).lower() not in _ALLOWED_LATIN_ENUMS:
+                    return True
+    return False
+
+
+def _try_repair_json(candidate: str) -> Optional[Any]:
+    """Attempt to repair slightly malformed JSON using json_repair if available, else stdlib heuristics."""
+    s = (candidate or "").strip()
+    if not s:
+        return None
+    try:
+        import json_repair  # type: ignore[import-not-found]
+
+        repaired = json_repair.loads(s)
+        if isinstance(repaired, dict):
+            return repaired
+    except Exception:
+        pass
+
+    # Lightweight stdlib repair: strip trailing commas before } or ] and close unclosed braces/brackets
+    cleaned = re.sub(r",\s*([}\]])", r"\1", s)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+
+    # If truncated mid-array/object, trim back to last complete '}' and balance delimiters
+    last_brace = cleaned.rfind("}")
+    if last_brace > 0:
+        trimmed = cleaned[: last_brace + 1]
+        trimmed = re.sub(r",\s*([}\]])", r"\1", trimmed)
+        open_curly = trimmed.count("{") - trimmed.count("}")
+        open_sq = trimmed.count("[") - trimmed.count("]")
+        if open_curly >= 0 and open_sq >= 0:
+            attempt = trimmed + ("]" * open_sq) + ("}" * open_curly)
+            try:
+                return json.loads(attempt)
+            except Exception:
+                pass
+    return None
+
+
 def parse_and_validate_json_output(
     raw_text: str,
     json_schema: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Extract JSON object from LLM response and optionally validate against JSON Schema."""
+    """Extract JSON object from LLM response, applying json repair fallback, and optionally validate against JSON Schema."""
     text = (raw_text or "").strip()
     if not text:
         return None, "empty_output"
@@ -317,11 +381,17 @@ def parse_and_validate_json_output(
         end = candidate.rfind("}")
         if start != -1 and end > start:
             candidate = candidate[start : end + 1]
+        elif start != -1:
+            candidate = candidate[start:]
 
     try:
         parsed = json.loads(candidate)
     except Exception as exc:
-        return None, f"json_decode_error: {exc}"
+        repaired = _try_repair_json(candidate)
+        if repaired is not None:
+            parsed = repaired
+        else:
+            return None, f"json_decode_error: {exc}"
 
     if not isinstance(parsed, dict):
         return None, f"expected_object_got_{type(parsed).__name__}"
@@ -468,6 +538,15 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     processed_now = 0
     valid_json_count = 0
     invalid_json_count = 0
+    retry_recovered_count = 0
+    failed_pages: List[Dict[str, str]] = []
+    reject_language_leak = bool(cfg.get("reject_language_leak", False))
+    max_retries = max(0, int(cfg.get("max_retries", 1)))
+    retry_sampling_params = _build_sampling_params(json_schema=json_schema, temperature=0.0, max_tokens=max_tokens)
+    retry_system_prompt = (
+        system_prompt
+        + "\nتنبيه صارم: أعد كائن JSON صالحاً فقط وفق المخطط المطلوب، واكتب جميع الشروحات بالعربية الفصحى الخالصة دون أي أحرف صينية أو إنجليزية أو تعليقات جانبية."
+    )
 
     chunks = _chunk_sequence(pending_pages, checkpoint_every)
     for chunk_idx, chunk in enumerate(chunks, start=1):
@@ -485,16 +564,59 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
         outputs = llm.generate(prompts, sampling_params)
 
+        # First pass parse + identify candidates for automatic 1x retry (parse error or language leak)
+        chunk_results: List[Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Optional[str], bool]] = []
+        retry_indices: List[int] = []
+        for idx_in_chunk, (page, out) in enumerate(zip(chunk, outputs)):
+            raw_text = ""
+            if getattr(out, "outputs", None):
+                raw_text = str(out.outputs[0].text or "")
+            parsed, err = parse_and_validate_json_output(raw_text, json_schema=json_schema)
+            leaked = bool(reject_language_leak and err is None and has_language_leak_in_parsed(parsed))
+            chunk_results.append((page, raw_text, parsed, err, leaked))
+            if max_retries > 0 and (err is not None or leaked):
+                retry_indices.append(idx_in_chunk)
+
+        if retry_indices:
+            retry_prompts = []
+            for r_idx in retry_indices:
+                r_page = chunk_results[r_idx][0]
+                r_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
+                    system_prompt=retry_system_prompt,
+                    user_prompt_template=user_prompt_template,
+                    page=r_page,
+                    max_model_len=profile["max_model_len"],
+                    max_tokens=max_tokens,
+                    tokenizer=tokenizer,
+                )
+                retry_prompts.append(r_prompt)
+            retry_outputs = llm.generate(retry_prompts, retry_sampling_params)
+            for r_idx, r_out in zip(retry_indices, retry_outputs):
+                r_page = chunk_results[r_idx][0]
+                r_raw = str(r_out.outputs[0].text or "") if getattr(r_out, "outputs", None) else ""
+                r_parsed, r_err = parse_and_validate_json_output(r_raw, json_schema=json_schema)
+                r_leaked = bool(reject_language_leak and r_err is None and has_language_leak_in_parsed(r_parsed))
+                if r_err is None and not r_leaked:
+                    retry_recovered_count += 1
+                    chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, False)
+                elif r_err is None and chunk_results[r_idx][3] is not None:
+                    # Recovered valid JSON even if leak check flagged an item (recipe post-processor will filter leaked items)
+                    retry_recovered_count += 1
+                    chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, r_leaked)
+
         with output_jsonl.open("a", encoding="utf-8") as fh:
-            for page, out in zip(chunk, outputs):
-                raw_text = ""
-                if getattr(out, "outputs", None):
-                    raw_text = str(out.outputs[0].text or "")
-                parsed, err = parse_and_validate_json_output(raw_text, json_schema=json_schema)
+            for page, raw_text, parsed, err, leaked in chunk_results:
                 if err is None:
                     valid_json_count += 1
                 else:
                     invalid_json_count += 1
+                    failed_pages.append(
+                        {
+                            "page_id": str(page.get("page_id") or ""),
+                            "citation": str(page.get("citation") or ""),
+                            "error": str(err)[:160],
+                        }
+                    )
 
                 record = {
                     "page_id": str(page.get("page_id") or ""),
@@ -506,6 +628,7 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     "source_file": str(page.get("source_file") or ""),
                     "parsed": parsed,
                     "schema_error": err,
+                    "language_leak": leaked,
                     "raw_response": raw_text if err is not None else "",
                 }
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -520,6 +643,8 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "total_chunks": len(chunks),
             "valid_json_count": valid_json_count,
             "invalid_json_count": invalid_json_count,
+            "retry_recovered_count": retry_recovered_count,
+            "failed_pages": failed_pages[:50],
             "model_id": profile["model_id"],
             "tier": profile["tier"],
         }
@@ -539,6 +664,8 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "processed_now": processed_now,
         "valid_json_count": valid_json_count,
         "invalid_json_count": invalid_json_count,
+        "retry_recovered_count": retry_recovered_count,
+        "failed_pages": failed_pages[:50],
     }
     emit({"type": "done", **summary})
     return summary

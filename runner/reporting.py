@@ -52,6 +52,34 @@ def truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "") -> str:
     return prefix + suffix
 
 
+def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
+    """Ensure arabic-reshaper and python-bidi are importable, optionally installing them at runtime."""
+    has_reshaper = importlib.util.find_spec("arabic_reshaper") is not None
+    has_bidi = importlib.util.find_spec("bidi") is not None
+    if has_reshaper and has_bidi:
+        return True
+    if not auto_install:
+        return False
+    try:
+        import subprocess
+        import sys
+
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "arabic-reshaper>=3.0.0,<4.0.0", "python-bidi>=0.6.0,<1.0.0"],
+            check=False,
+            timeout=90,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        importlib.invalidate_caches()
+        return (
+            importlib.util.find_spec("arabic_reshaper") is not None
+            and importlib.util.find_spec("bidi") is not None
+        )
+    except Exception:
+        return False
+
+
 def shape_arabic_text(text: str) -> str:
     """Reshape and apply BiDi display ordering to Arabic text when optional libs exist."""
     if not text:
@@ -63,6 +91,15 @@ def shape_arabic_text(text: str) -> str:
         return str(get_display(arabic_reshaper.reshape(text)))
     except Exception:
         return text
+
+
+def format_arabic_label(text: str) -> str:
+    """Format an Arabic or mixed label for Matplotlib rendering via arabic_reshaper + python-bidi."""
+    if not text:
+        return ""
+    if _HAS_ARABIC_RE.search(text):
+        return shape_arabic_text(text)
+    return text
 
 
 def _downscale_png_with_pillow(path: Path, max_bytes: int) -> None:
@@ -297,6 +334,7 @@ def _render_pdf_fpdf2(
     image_paths: Optional[List[Path]],
     rtl: bool,
     font_path: Path,
+    image_captions: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Render report PDF via fpdf2 with optional HarfBuzz RTL shaping and Unicode /ToUnicode preservation."""
     from fpdf import FPDF  # type: ignore
@@ -350,7 +388,8 @@ def _render_pdf_fpdf2(
         if not img_p.exists():
             continue
         pdf.add_page()
-        _write_line(img_p.name, 7.0, 11)
+        caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
+        _write_line(caption, 7.0, 11)
         pdf.ln(2)
         pdf.set_x(pdf.l_margin)
         pdf.image(str(img_p), w=min(180.0, float(pdf.epw)))
@@ -367,6 +406,7 @@ def render_report_pdf(
     filename: str = "report.pdf",
     rtl: bool = False,
     cache_dir: Optional[Path] = None,
+    image_captions: Optional[Dict[str, str]] = None,
 ) -> Path:
     """Render a multi-section PDF report using fpdf2 (HarfBuzz Arabic), Matplotlib PdfPages, or stdlib PDF-1.4 fallback."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -375,7 +415,7 @@ def render_report_pdf(
 
     if font_path is not None:
         try:
-            if _render_pdf_fpdf2(out_path, title, sections, image_paths, rtl, font_path):
+            if _render_pdf_fpdf2(out_path, title, sections, image_paths, rtl, font_path, image_captions=image_captions):
                 return out_path
         except Exception:
             pass
@@ -426,7 +466,8 @@ def render_report_pdf(
                 fig_i, ax = plt.subplots(figsize=(8.27, 6.0))
                 ax.imshow(img)
                 ax.axis("off")
-                ax.set_title(fmt(img_p.name), fontsize=11, **fp_kw)
+                caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
+                ax.set_title(fmt(caption), fontsize=11, **fp_kw)
                 pdf.savefig(fig_i, bbox_inches="tight")
                 plt.close(fig_i)
         return out_path
@@ -456,7 +497,8 @@ def write_summary_markdown(
     if highlights:
         parts.append("## Key Findings")
         for item in highlights:
-            parts.append(f"- {item}")
+            clean_item = re.sub(r"^\s*-\s+", "", str(item))
+            parts.append(f"- {clean_item}")
         parts.append("")
 
     artifacts = [

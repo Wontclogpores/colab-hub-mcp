@@ -27,6 +27,9 @@ import numpy as np
 
 from corpus_loader import load_corpus_records
 from reporting import (
+    ensure_arabic_shaping_libs,
+    find_arabic_font,
+    format_arabic_label,
     render_report_pdf,
     save_preview_chart,
     shape_arabic_text,
@@ -74,12 +77,35 @@ _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 _ARABIC_STOPWORDS = frozenset(
     {
         "في", "من", "الي", "علي", "عن", "مع", "ان", "انما", "او", "ام", "بل", "ثم",
-        "قد", "لقد", "كان", "كانت", "يكون", "قال", "قالت", "يقول", "هذا", "هذه",
-        "ذلك", "تلك", "الذي", "التي", "الذين", "وهو", "وهي", "وهم", "فان", "وان",
+        "قد", "لقد", "كان", "كانت", "كانوا", "كنت", "كنا", "كنتم", "يكون", "تكون",
+        "اكون", "نكون", "يكونوا", "فكان", "وكان",
+        "قال", "قالت", "قالوا", "قلت", "قلنا", "يقول", "تقول", "اقول", "نقول",
+        "فقال", "وقال", "فقالت", "وقالت", "فقلت", "وقلت",
+        "هذا", "هذه", "وهذا", "فهذا", "وهذه", "فهذه",
+        "ذلك", "تلك", "وذلك", "فذلك", "وتلك", "فتلك",
+        "الذي", "التي", "الذين", "والذي", "والتي", "فالذي", "فالتي",
+        "هو", "هي", "هم", "هن", "انا", "انت", "انتم", "نحن",
+        "وهو", "وهي", "وهم", "فهو", "فهي", "فهم",
+        "فان", "وان", "انه", "انها", "انهم", "انك", "اني", "انني", "فاني", "واني",
+        "فانه", "وانه", "لانه", "لانها", "لانهم",
         "وما", "فما", "ولا", "فلا", "كما", "لما", "اذا", "اذ", "حيث", "بين", "عند",
-        "بعد", "قبل", "غير", "كل", "بعض", "ليس", "ليست", "حتي", "نحو", "مثل", "فقد",
-        "وقد", "عليك", "عليه", "عليهم", "منه", "منها", "منهم", "فيه", "فيها", "فيهم",
-        "له", "لها", "لهم", "به", "بها", "بهم", "التي", "الذي", "كانوا", "يكونوا",
+        "عندي", "عندك", "عنده", "عندها", "عندهم",
+        "بعد", "قبل", "غير", "كل", "لكل", "بكل", "فلكل", "ولكل", "كلها", "كلهم",
+        "بعض", "بعضها", "بعضهم", "اي", "واي", "فاي", "وفي", "ففي",
+        "ليس", "ليست", "وليس", "فليس", "حتي", "نحو", "مثل", "فقد", "وقد",
+        "عليك", "عليه", "عليها", "عليهم", "اليه", "اليها", "اليهم", "اليك",
+        "منه", "منها", "منهم", "منك", "مني", "عنه", "عنها", "عنهم", "عنك", "عني",
+        "فيه", "فيها", "فيهم", "فيك", "له", "لها", "لهم", "لك", "لي",
+        "به", "بها", "بهم", "بك", "بي", "لدي", "لديه", "لديها",
+    }
+)
+
+# Curated Classical Arabic homonym stems eligible for Jinas Tamm when contrasting in form/context
+_CLASSICAL_HOMONYM_STEMS = frozenset(
+    {
+        "ساعة", "ساعه", "دار", "عين", "يحيي", "يحي", "مغرب", "شام", "خال",
+        "صلي", "قضي", "عصر", "طرف", "سائل", "جوار", "عبر", "ارض", "باس",
+        "نجم", "رمح", "منايا", "جني", "ذو", "بر", "جد", "صفح", "غروب",
     }
 )
 
@@ -145,6 +171,39 @@ def normalize_arabic(text: str) -> str:
     s = re.sub(r"[إأآٱ]", "ا", s)
     s = s.replace("ى", "ي")
     return s.strip()
+
+
+def normalize_shamela_poetry_spacing(text: str) -> str:
+    """Insert missing spaces between glued Shamela poetry hemistichs (syatr) while preserving line breaks."""
+    if not text:
+        return ""
+    out_lines: List[str] = []
+    for ln in text.splitlines():
+        s = ln
+        # 1. Tanwin only occurs at word end: split if directly followed by an Arabic letter
+        s = re.sub(r"([\u064B-\u064D])([\u0621-\u064A\u0671])", r"\1 \2", s)
+        # 2. Ta marbutah (ة) only occurs at word end: split if directly followed by an Arabic letter
+        s = re.sub(r"(ة[\u064B-\u065F\u0670]*)([\u0621-\u064A\u0671])", r"\1 \2", s)
+        # 3. Glued hemistich ending in long alif (ا) or vowelized letter before conjunction + new word
+        #    e.g. أَطْيَبَهَاوَالْكُوسُ -> أَطْيَبَهَا وَالْكُوسُ, بَانَاوَقَطَّعُوا -> بَانَا وَقَطَّعُوا
+        s = re.sub(
+            r"([\u0621-\u064A][\u064B-\u065F\u0670]*ا)(و[\u064E]?ال[\u0652]?|ف[\u064E]?ال[\u0652]?)",
+            r"\1 \2",
+            s,
+        )
+        s = re.sub(
+            r"((?:[\u0621-\u064A][\u064B-\u065F\u0670]*){3,})(وَ(?:ال|لَ|قَ|مَا|إِ|أَ|هَ|كُ|فِي|مِن|عَلَ|لَا|[\u0621-\u064A][\u064E-\u0652][\u0621-\u064A][\u0651]))",
+            r"\1 \2",
+            s,
+        )
+        # 4. Vocalized word ending in kasrah/dhammah/fathah directly before وَ + stem (e.g. مَأْنُوسِوَلَسْتُ)
+        s = re.sub(
+            r"((?:[\u0621-\u064A][\u064B-\u065F\u0670]*){2,}[\u0621-\u064A][\u064E-\u0650])(وَ(?:ال|لَ|قَ|مَا|إِ|أَ|لَسْت|لَيْس))",
+            r"\1 \2",
+            s,
+        )
+        out_lines.append(s)
+    return "\n".join(out_lines)
 
 
 def strip_light_affixes(token: str) -> str:
@@ -241,7 +300,7 @@ def _filter_prose_lines_for_saj(text: str) -> str:
 
 def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
     """Detect Saj' (rhymed prose fawashil) density and extract rhyming clause chains."""
-    prose_text = _filter_prose_lines_for_saj(text)
+    prose_text = _filter_prose_lines_for_saj(normalize_shamela_poetry_spacing(text))
     raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(prose_text) if c.strip()]
     clauses: List[Tuple[str, str, str]] = []  # (clause_text, last_word_norm, rhyme_key)
     for cl in raw_clauses:
@@ -269,20 +328,19 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
         while j < total_clauses:
             rhyme_j = clauses[j][2]
             word_j = clauses[j][1]
-            # Exact 2-char rhyme match (exclude pure pronominal suffix pairs like عليهم/منهم)
-            exact_2 = rhyme_j == rhyme_i and not (
-                rhyme_i in _SAJ_PRONOMINAL_2CHAR and word_i.endswith(rhyme_i) and word_j.endswith(rhyme_j)
-            )
-            # 1-consonant final rawiyy fallback: forbid weak letters & common inflectional/pronominal suffixes
-            single_1 = (
+            # Strict 2-char fashilah match: rawi + preceding mad/consonant must match,
+            # excluding pure pronominal 2-char suffix pairs (e.g. عليهم / منهم).
+            # Prevents loose 1-char merges like -ور with -جر/-كر or -تر with -ار or -دح with -مح.
+            exact_2 = (
                 len(rhyme_i) >= 2
-                and len(rhyme_j) >= 2
-                and rhyme_i[-1] == rhyme_j[-1]
-                and rhyme_i[-1] not in _SAJ_INFLECTIONAL_1CHAR
-                and rhyme_i not in _SAJ_PRONOMINAL_2CHAR
-                and rhyme_j not in _SAJ_PRONOMINAL_2CHAR
+                and rhyme_j == rhyme_i
+                and not (
+                    rhyme_i in _SAJ_PRONOMINAL_2CHAR
+                    and word_i.endswith(rhyme_i)
+                    and word_j.endswith(rhyme_j)
+                )
             )
-            if exact_2 or single_1:
+            if exact_2:
                 j += 1
             else:
                 break
@@ -312,13 +370,67 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
 
 
 def _strip_article_only(w: str) -> str:
-    if w.startswith(("وال", "فال", "بال", "كال")) and len(w) >= 6:
-        return w[3:]
-    if w.startswith("ال") and len(w) >= 5:
-        return w[2:]
-    if len(w) >= 5 and w[0] in ("و", "ف"):
-        return w[1:]
-    return w
+    """Strip common Arabic proclitics (و، ف، ب، ل، ك، ال) and pronominal/verbal inflectional suffixes for Jinas."""
+    s = w
+    # 1. Strip compound proclitics (e.g. وال، فال، بال، كال، فل، ول، لل)
+    for pref in ("وال", "فال", "بال", "كال", "لل", "فل", "ول", "وب", "فب"):
+        if s.startswith(pref):
+            cand = s[len(pref) :]
+            if len(cand) >= 3 or cand in _ARABIC_STOPWORDS:
+                s = cand
+                break
+    else:
+        if s.startswith("ال") and (len(s) >= 5 or s[2:] in _ARABIC_STOPWORDS):
+            s = s[2:]
+        elif len(s) >= 4 and s[0] in ("و", "ف", "ب", "ل", "ك"):
+            cand = s[1:]
+            if cand in _ARABIC_STOPWORDS or (cand.startswith("ال") and len(cand) >= 5):
+                s = cand[2:] if cand.startswith("ال") and len(cand) >= 5 else cand
+            elif s[0] in ("و", "ف") and len(cand) >= 3:
+                s = cand
+        elif len(s) == 3 and s[0] in ("و", "ف", "ب", "ل", "ك") and s[1:] in _ARABIC_STOPWORDS:
+            s = s[1:]
+
+    # Second pass if stripping و/ف exposed another proclitic/article (e.g., فلكل -> لكل -> كل)
+    if s.startswith("ال") and len(s) >= 5:
+        s = s[2:]
+    elif len(s) >= 3 and s[0] in ("ب", "ل", "ك") and s[1:] in _ARABIC_STOPWORDS:
+        s = s[1:]
+
+    if s in _ARABIC_STOPWORDS:
+        return s
+
+    # 2. Strip pronominal & verbal inflectional suffixes (e.g. ثملنا/ثملوا -> ثمل, سراويلا/سراويلها -> سراويل)
+    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "وا", "تم", "تن", "ون", "ين", "ان", "ني"):
+        if s.endswith(suf) and len(s) - len(suf) >= 3:
+            s = s[: -len(suf)]
+            break
+    if len(s) >= 4 and s[-1] in ("ه", "ك", "ي", "ا", "ت") and s not in _CLASSICAL_HOMONYM_STEMS:
+        # Strip single-letter accusative tanwin-alif or pronominal suffix if stem stays >= 3
+        if s[-1] == "ا" and s[-2] not in ("ء", "ا", "و", "ي"):
+            s = s[:-1]
+        elif s[-1] in ("ه", "ك") and len(s) >= 4:
+            s = s[:-1]
+
+    return s
+
+
+def _internal_harakat_signature(raw_word: str) -> str:
+    """Extract internal (non-final) harakat signature to distinguish true jinas muharraf (بِرّ/بُرّ) from final i'rab."""
+    # Strip definite article prefix in raw form if present
+    rw = re.sub(r"^(?:[وفبلك][\u064B-\u065F\u0670]*)?ال[\u064B-\u065F\u0670]*", "", raw_word)
+    # Remove trailing harakat/tanwin attached to the final base letter (case ending / i'rab)
+    rw = re.sub(r"[\u064B-\u065F\u0670]+$", "", rw)
+    # Also remove any trailing single-letter pronominal/feminine suffix and its harakat
+    harakat_chars = re.findall(r"[\u064E-\u0650\u0652]", rw)
+    return "".join(harakat_chars)
+
+
+def _is_fragment_near_ellipsis(sent: str, start: int, end: int) -> bool:
+    """Return True if token span is immediately adjacent to ellipsis/truncation markers (e.g. 'الإر...')."""
+    before = sent[max(0, start - 3) : start]
+    after = sent[end : min(len(sent), end + 3)]
+    return ("..." in before or "..." in after or "…" in before or "…" in after or ".." in before or ".." in after)
 
 
 _RAW_ARABIC_WORD_RE = re.compile(r"[\u0621-\u064A\u0671\u064B-\u065F\u0670]+")
@@ -326,15 +438,24 @@ _RAW_ARABIC_WORD_RE = re.compile(r"[\u0621-\u064A\u0671\u064B-\u065F\u0670]+")
 
 def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
     """Detect Jinas Tamm (homograph/paronomasia), Jinas Naqis (consonantal edit distance), and Jinas Qalb (anagram)."""
-    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text or "") if s.strip()]
+    clean_text = normalize_shamela_poetry_spacing(text or "")
+    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(clean_text) if s.strip()]
     tamm_hits: List[Dict[str, Any]] = []
     naqis_hits: List[Dict[str, Any]] = []
     lexical_repetition_count = 0
     seen_pairs: set[Tuple[str, str, str]] = set()
 
     for sent in sentences:
-        raw_words = [m.group(0) for m in _RAW_ARABIC_WORD_RE.finditer(sent)]
-        words = [normalize_arabic(rw) for rw in raw_words]
+        matches = list(_RAW_ARABIC_WORD_RE.finditer(sent))
+        raw_words: List[str] = []
+        words: List[str] = []
+        for m in matches:
+            if _is_fragment_near_ellipsis(sent, m.start(), m.end()):
+                continue
+            rw = m.group(0)
+            nw = normalize_arabic(rw)
+            raw_words.append(rw)
+            words.append(nw)
         if len(words) < 2:
             continue
         for idx, w1 in enumerate(words):
@@ -359,23 +480,24 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
                 if pair_key in seen_pairs:
                     continue
 
-                # 1. Jinas Tamm: require morphological/article contrast (w1 != w2, e.g. الساعة / ساعة)
-                # OR explicit harakat contrast (e.g. البِرّ / البُرّ). Plain identical repetition is tracked separately.
+                # 1. Jinas Tamm: identical stem (s1 == s2) is ONLY Jinas Tamm if:
+                #    (a) internal/stem harakat contrast (e.g. البِرّ / البُرّ, NOT final i'rab like القصيدةِ / القصيدةُ), OR
+                #    (b) curated Classical Arabic homonym with contrasting form (e.g. الساعة / ساعة).
+                #    Otherwise treat as lexical repetition (takrar), NOT jinas_tamm.
                 if s1 == s2:
-                    has_harakat_contrast = (
-                        bool(_HARAKAT_TATWIL_RE.search(raw_w1))
-                        and bool(_HARAKAT_TATWIL_RE.search(raw_w2))
-                        and raw_w1 != raw_w2
-                    )
-                    if w1 == w2 and not has_harakat_contrast:
+                    sig1 = _internal_harakat_signature(raw_w1)
+                    sig2 = _internal_harakat_signature(raw_w2)
+                    has_internal_harakat_contrast = bool(sig1 and sig2 and sig1 != sig2)
+                    is_known_homonym = (s1 in _CLASSICAL_HOMONYM_STEMS) and (w1 != w2)
+                    if not has_internal_harakat_contrast and not is_known_homonym:
                         lexical_repetition_count += 1
                         continue
                     seen_pairs.add(pair_key)
                     tamm_hits.append(
                         {
                             "subtype": "jinas_tamm",
-                            "word_a": raw_w1 if has_harakat_contrast else w1,
-                            "word_b": raw_w2 if has_harakat_contrast else w2,
+                            "word_a": raw_w1 if has_internal_harakat_contrast else w1,
+                            "word_b": raw_w2 if has_internal_harakat_contrast else w2,
                             "edit_distance": 0,
                             "context": sent[:180],
                         }
@@ -396,7 +518,7 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
                     )
                     continue
 
-                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 (len >= 3),
+                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 (clean stem len >= 3),
                 # excluding trivial inflectional prefix/suffix and mudhara'ah conjugations (يقول / تقول)
                 if abs(len(s1) - len(s2)) <= 1:
                     dist = _levenshtein_distance(s1, s2)
@@ -410,12 +532,20 @@ def detect_jinas(text: str, window_size: int = 12) -> Dict[str, Any]:
                             and s2[0] in _MUDHARAAH_PREFIXES
                         ):
                             continue
-                        # Exclude single-letter conjunction prefix only (e.g., علم / وعلم)
+                        # Exclude single-letter conjunction/preposition prefix only (e.g., علم / وعلم, قلت / فقلت)
                         if (s1[1:] == s2 and s1[0] in ("و", "ف", "ب", "ل", "ك")) or (
                             s2[1:] == s1 and s2[0] in ("و", "ف", "ب", "ل", "ك")
                         ):
                             continue
-                        # Exclude trivial feminine/pronominal suffix only (e.g. عالم / عالمة)
+                        # Exclude same stem differing only in single-letter proclitic (e.g. فقلت / وقلت)
+                        if (
+                            len(s1) == len(s2)
+                            and s1[1:] == s2[1:]
+                            and s1[0] in ("و", "ف", "ب", "ل", "ك")
+                            and s2[0] in ("و", "ف", "ب", "ل", "ك")
+                        ):
+                            continue
+                        # Exclude trivial feminine/pronominal/verbal suffix only (e.g. عالم / عالمة)
                         if (s1[:-1] == s2 and s1[-1] in ("ة", "ه", "ا", "ي", "ت")) or (
                             s2[:-1] == s1 and s2[-1] in ("ة", "ه", "ا", "ي", "ت")
                         ):
@@ -667,18 +797,117 @@ MAJAZ_JSON_SCHEMA: Dict[str, Any] = {
 }
 
 MAJAZ_SYSTEM_PROMPT = (
-    "أنت عالم متخصص في علم البيان والبلاغة العربية (الاستعارة، التشبيه، الكناية، المجاز المرسل). "
-    "استخرج الصور البيانية والمجازات الواضحة من النص العربي، وحدد نوع كل صورة بدقة: "
-    "istiarah (استعارة)، tasybih (تشبيه)، kinayah (كناية)، أو majaz_mursal (مجاز مرسل)، "
-    "مع ذكر العبارة، والمشبه والمشبه به إن وجدا، وشرح بلاغي موجز دقيق. "
-    "أعد النتيجة بصيغة JSON مطابقة تماماً للمخطط دون أي نص إضافي."
+    "أنت عالم متخصص في علم البيان والبلاغة العربية (الاستعارة، التشبيه، الكناية، المجاز المرسل).\n"
+    "قواعد صارمة يجب الالتزام بها حرفياً:\n"
+    "1. اكتب جميع الشروحات والحقول باللغة العربية الفصحى فقط. يُمنع منعاً باتاً استخدام أي أحرف صينية أو إنجليزية أو تعليقات جانبية أو تفكير بصوت عالٍ.\n"
+    "2. قاعدة التمييز بين التشبيه والاستعارة: إذا وُجدت أداة تشبيه (مثل: كـ، مثل، كأن، شبه، نظير) وذُكر طرفا التشبيه (المشبه والمشبه به) فالتصنيف الواجب هو tasybih وليس istiarah أبداً.\n"
+    "3. استخدم فقط المصطلحات البلاغية المعتبرة في حقل subtype: استعارة تصريحية، استعارة مكنية، تشبيه بليغ، تشبيه مرسل، تشبيه مجمل، تشبيه تمثيلي، مجاز مرسل، كناية عن صفة، كناية عن موصوف، كناية عن نسبة.\n"
+    "4. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار، ولا تستخرج الأبيات الحرفية أو الألغاز العادية بوصفها مجازاً.\n"
+    "5. اذكر المشبه في tenor_mushabbah والمشبه به في vehicle_mushabbah_bih كلما أمكن، وأعد النتيجة بصيغة JSON مطابقة تماماً للمخطط دون أي نص إضافي.\n\n"
+    "أمثلة توضيحية:\n"
+    "- مثال 1 (تشبيه): العبارة «ماء صافٍ كقضيب البلّور» -> majaz_type: \"tasybih\", subtype: \"تشبيه مرسل\", tenor_mushabbah: \"الماء الصافي\", vehicle_mushabbah_bih: \"قضيب البلور\", explanation: \"تشبيه مرسل صُرّح فيه بأداة التشبيه الكاف تشبيهاً لصفاء الماء بالبلور.\"\n"
+    "- مثال 2 (استعارة): العبارة «كشف لك قناع المعنى» -> majaz_type: \"istiarah\", subtype: \"استعارة مكنية\", tenor_mushabbah: \"المعنى\", vehicle_mushabbah_bih: \"وجه مقنّع\", explanation: \"استعارة مكنية شُبّه فيها المعنى بشخص يرتدي قناعاً وحُذف المشبه به ورُمز له بالقناع.\"\n"
+    "- مثال 3 (كناية): العبارة «فلان كثير الرماد» -> majaz_type: \"kinayah\", subtype: \"كناية عن صفة\", tenor_mushabbah: \"كثرة الرماد\", vehicle_mushabbah_bih: \"الكرم والجود\", explanation: \"كناية عن صفة الكرم؛ لأن كثرة الرماد تستلزم كثرة إيقاد النار لإطعام الضيوف.\""
 )
 
 MAJAZ_USER_TEMPLATE = (
     "الكتاب: {book_title} | المؤلف: {author} | الموضع: {citation}\n"
     "النص:\n{text}\n\n"
-    "استخرج الاستعارات والتشبيهات والكنايات الواردة في هذا النص بصيغة JSON."
+    "استخرج الاستعارات والتشبيهات والكنايات والمجازات المرسلة الواردة في هذا النص بصيغة JSON بالعربية الفصحى فقط."
 )
+
+_CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
+_ENGLISH_LEAK_RE = re.compile(r"[A-Za-z]{4,}")
+_ALLOWED_MAJAZ_LATIN = frozenset({"istiarah", "tasybih", "kinayah", "majaz_mursal"})
+
+
+def _has_language_leak(text: str) -> bool:
+    """Return True if text contains CJK characters or non-enum English monologue fragments."""
+    if not text:
+        return False
+    if _CJK_LEAK_RE.search(text):
+        return True
+    for m in _ENGLISH_LEAK_RE.finditer(text):
+        if m.group(0).lower() not in _ALLOWED_MAJAZ_LATIN:
+            return True
+    return False
+
+
+def _phrase_exists_in_page(phrase: str, page_text: str) -> bool:
+    """Verify LLM-extracted phrase appears in the source page text after harakat/punctuation normalization."""
+    norm_phrase = " ".join(tokenize_arabic_words(phrase))
+    if not norm_phrase:
+        return False
+    norm_page = " ".join(tokenize_arabic_words(page_text))
+    if not norm_page:
+        return False
+    if norm_phrase in norm_page:
+        return True
+    # Allow minor ellipsis/quote trimming: require >= 75% of phrase tokens to appear in order within a local window
+    p_tokens = norm_phrase.split()
+    if len(p_tokens) <= 1:
+        return False
+    page_tokens = norm_page.split()
+    matched = 0
+    pos = 0
+    for tok in p_tokens:
+        try:
+            found_at = page_tokens.index(tok, pos)
+            matched += 1
+            pos = found_at + 1
+        except ValueError:
+            continue
+    return (matched / float(len(p_tokens))) >= 0.75
+
+
+def _extract_sentence_context(phrase: str, page_text: str, radius: int = 80) -> str:
+    """Extract a +-radius char snippet around `phrase` from `page_text` as context fallback."""
+    clean_page = re.sub(r"\s+", " ", (page_text or "")).strip()
+    if not clean_page:
+        return ""
+    raw_phrase = (phrase or "").strip()
+    if raw_phrase and raw_phrase in clean_page:
+        idx = clean_page.find(raw_phrase)
+        start = max(0, idx - radius)
+        end = min(len(clean_page), idx + len(raw_phrase) + radius)
+        return clean_page[start:end].strip()
+
+    # Fallback: locate first normalized Arabic word of phrase in page
+    p_words = tokenize_arabic_words(raw_phrase)
+    if p_words:
+        target = p_words[0]
+        for m in _RAW_ARABIC_WORD_RE.finditer(clean_page):
+            if normalize_arabic(m.group(0)) == target:
+                start = max(0, m.start() - radius)
+                end = min(len(clean_page), m.end() + radius)
+                return clean_page[start:end].strip()
+    return clean_page[: min(len(clean_page), radius * 2)].strip()
+
+
+def _build_majaz_context(item: Dict[str, Any], page_text: str) -> str:
+    """Build non-empty context string from tenor/vehicle fields, falling back to source sentence snippet."""
+    tenor = str(
+        item.get("tenor_mushabbah")
+        or item.get("musyabbah")
+        or item.get("mushabbah")
+        or item.get("source")
+        or ""
+    ).strip()
+    vehicle = str(
+        item.get("vehicle_mushabbah_bih")
+        or item.get("musyabbah_bih")
+        or item.get("mushabbah_bih")
+        or item.get("target")
+        or ""
+    ).strip()
+    if tenor and vehicle:
+        return f"{tenor} -> {vehicle}"
+    if tenor or vehicle:
+        pair_part = tenor or vehicle
+        snippet = _extract_sentence_context(str(item.get("phrase") or ""), page_text, radius=60)
+        return f"{pair_part} | {snippet}" if snippet else pair_part
+    snippet = _extract_sentence_context(str(item.get("phrase") or ""), page_text, radius=80)
+    return snippet or str(item.get("phrase") or "").strip()
 
 
 def _run_majaz_vllm_stage(
@@ -686,8 +915,8 @@ def _run_majaz_vllm_stage(
     pages: List[Dict[str, Any]],
     requested_model_id: Optional[str],
     vram_gb: float,
-) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
-    """Run Layer (b) vLLM batch worker in /tmp/venv_vllm and map Majaz items by page_id."""
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Any], Dict[str, Any]]:
+    """Run Layer (b) vLLM batch worker in /tmp/venv_vllm and map validated Majaz items by page_id."""
     profile = select_vllm_model_profile(vram_gb=vram_gb, requested_model_id=requested_model_id)
     constraints_path = resolve_constraints_path("vllm.txt")
     venv_python = ensure_vllm_venv(
@@ -731,6 +960,8 @@ def _run_majaz_vllm_stage(
         "checkpoint_every": CHECKPOINT_EVERY_PAGES,
         "temperature": 0.0,
         "max_tokens": 1024,
+        "max_retries": 1,
+        "reject_language_leak": True,
         "hf_home": str(ctx.cache_dir / "hf_vllm"),
     }
 
@@ -808,7 +1039,16 @@ def _run_majaz_vllm_stage(
         except Exception:
             pass
 
+    page_text_map: Dict[str, str] = {str(p.get("page_id") or ""): str(p.get("text") or "") for p in pages}
+    page_citation_map: Dict[str, str] = {str(p.get("page_id") or ""): str(p.get("citation") or "") for p in pages}
+
     majaz_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    valid_json_count = 0
+    invalid_json_count = 0
+    failed_pages: List[str] = []
+    language_leak_filtered_count = 0
+    phrase_mismatch_filtered_count = 0
+
     if majaz_jsonl.exists():
         with majaz_jsonl.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -819,20 +1059,43 @@ def _run_majaz_vllm_stage(
                     rec = json.loads(s)
                 except Exception:
                     continue
-                if rec.get("schema_error") is not None:
-                    continue
                 pid = str(rec.get("page_id") or "")
+                if rec.get("schema_error") is not None:
+                    invalid_json_count += 1
+                    cit = str(rec.get("citation") or page_citation_map.get(pid) or pid)
+                    failed_pages.append(cit)
+                    continue
+                valid_json_count += 1
                 parsed = rec.get("parsed")
+                p_text = page_text_map.get(pid, "")
                 if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
                     for item in parsed["items"]:
-                        if isinstance(item, dict):
-                            majaz_by_page[pid].append(item)
+                        if not isinstance(item, dict):
+                            continue
+                        phrase = str(item.get("phrase") or "").strip()
+                        explanation = str(item.get("explanation") or "").strip()
+                        # BAL-003: Filter out CJK/English language leak items
+                        if _has_language_leak(explanation) or _has_language_leak(phrase):
+                            language_leak_filtered_count += 1
+                            continue
+                        # BAL-004: Verify extracted phrase exists in source page text
+                        if p_text and not _phrase_exists_in_page(phrase, p_text):
+                            phrase_mismatch_filtered_count += 1
+                            continue
+                        majaz_by_page[pid].append(item)
         try:
             majaz_jsonl.unlink(missing_ok=True)
         except Exception:
             pass
 
-    return majaz_by_page, profile
+    vllm_stats: Dict[str, Any] = {
+        "valid_json_count": valid_json_count,
+        "invalid_json_count": invalid_json_count,
+        "failed_pages": failed_pages,
+        "language_leak_filtered_count": language_leak_filtered_count,
+        "phrase_mismatch_filtered_count": phrase_mismatch_filtered_count,
+    }
+    return majaz_by_page, profile, vllm_stats
 
 
 # ---------------------------------------------------------------------------
@@ -890,7 +1153,7 @@ def load_balaghah_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> 
         out = dict(rec)
         if not out.get("chapter"):
             out["chapter"] = f"{out.get('book_title') or 'unknown'} #{(idx - 1) // 10 + 1}"
-        out["text"] = str(out.get("text") or "")[:2400]
+        out["text"] = normalize_shamela_poetry_spacing(str(out.get("text") or ""))[:2400]
         pages.append(out)
     return pages
 
@@ -909,6 +1172,7 @@ def _resolve_group_key(page: Dict[str, Any], group_by: str) -> str:
 def render_balaghah_preview_chart(
     profile_rows: List[Dict[str, Any]],
     output_dir: Path,
+    cache_dir: Optional[Path] = None,
 ) -> Path:
     """Render 2-panel chart: Badi' density heatmap per chapter/group + Matbu' vs Masnu' score bars."""
     try:
@@ -916,6 +1180,7 @@ def render_balaghah_preview_chart(
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+        from matplotlib.font_manager import FontProperties  # type: ignore[import-not-found]
     except Exception:
         # Minimal 1x1 PNG fallback when matplotlib is absent in lightweight CI environments
         out_path = output_dir / "preview_chart.png"
@@ -925,8 +1190,15 @@ def render_balaghah_preview_chart(
         )
         return out_path
 
+    # Ensure arabic-reshaper & python-bidi are available in Colab/Linux runtime before shaping labels
+    is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
+    ensure_arabic_shaping_libs(auto_install=is_colab)
+    arabic_font_path = find_arabic_font(cache_dir=cache_dir, allow_download=True)
+    arabic_fp = FontProperties(fname=str(arabic_font_path)) if arabic_font_path is not None else None
+    ytick_kw: Dict[str, Any] = {"fontproperties": arabic_fp} if arabic_fp is not None else {}
+
     top_rows = profile_rows[:18]
-    labels = [shape_arabic_text(str(r["group_key"])[:28]) for r in top_rows]
+    labels = [format_arabic_label(str(r["group_key"])[:32]) for r in top_rows]
     metrics_cols = ["saj_density", "jinas_per_100w", "tibaq_per_100w", "majaz_per_100w"]
     col_titles = ["Saj'\nDensity", "Jinas\n/100w", "Tibaq\n/100w", "Majaz\n/100w"]
 
@@ -944,8 +1216,8 @@ def render_balaghah_preview_chart(
     ax1.set_xticks(range(len(col_titles)))
     ax1.set_xticklabels(col_titles, fontsize=9)
     ax1.set_yticks(range(len(labels)))
-    ax1.set_yticklabels(labels, fontsize=8)
-    ax1.set_title("Badi' & Majaz Density Heatmap", fontsize=11, fontweight="bold")
+    ax1.set_yticklabels(labels, fontsize=9, **ytick_kw)
+    ax1.set_title(format_arabic_label("Badi' & Majaz Density Heatmap"), fontsize=11, fontweight="bold")
     for i in range(len(top_rows)):
         for j in range(len(metrics_cols)):
             val = matrix[i, j]
@@ -959,15 +1231,92 @@ def render_balaghah_preview_chart(
     ax2.barh(y_pos, matbu_vals, color="#2E7D32", alpha=0.85, label="Matbu' (Natural)")
     ax2.barh(y_pos, masnu_vals, left=matbu_vals, color="#C62828", alpha=0.85, label="Masnu' (Ornate)")
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels(labels, fontsize=8)
+    ax2.set_yticklabels(labels, fontsize=9, **ytick_kw)
     ax2.invert_yaxis()
     ax2.set_xlim(0.0, 1.0)
     ax2.set_xlabel("Stylistic Proportion (0.0 - 1.0)")
-    ax2.set_title("Matbu' vs Masnu' Stylistic Index", fontsize=11, fontweight="bold")
+    ax2.set_title(format_arabic_label("Matbu' vs Masnu' Stylistic Index"), fontsize=11, fontweight="bold")
     ax2.legend(loc="lower right", fontsize=8)
 
     fig.tight_layout()
     return save_preview_chart(fig, output_dir, filename="preview_chart.png")
+
+
+def _format_device_tag(device: str, subtype: str) -> str:
+    dev = (device or "").strip()
+    sub = (subtype or "").strip()
+    return f"[{dev}/{sub}]" if sub else f"[{dev}]"
+
+
+def _select_stratified_samples(
+    examples: List[Dict[str, Any]],
+    max_total: int = 12,
+) -> List[Dict[str, Any]]:
+    """Select balanced samples across all group_keys and rhetorical device categories."""
+    if not examples or max_total <= 0:
+        return []
+
+    device_order = ("saj", "jinas", "tibaq", "muqabalah", "istiarah", "tasybih", "kinayah", "majaz_mursal")
+
+    def _quality_key(ex: Dict[str, Any]) -> Tuple[int, int, int]:
+        expl = str(ex.get("explanation") or "")
+        phrase = str(ex.get("phrase") or "")
+        ctx_str = str(ex.get("context") or "").strip()
+        clean_lang = 0 if (_has_language_leak(expl) or _has_language_leak(phrase)) else 1
+        has_ctx = 1 if (ctx_str and ctx_str != "->") else 0
+        has_expl = 1 if len(expl.strip()) >= 8 else 0
+        return (clean_lang, has_ctx, has_expl)
+
+    buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    groups_seen: List[str] = []
+    devices_seen: List[str] = []
+    for ex in examples:
+        gk = str(ex.get("group_key") or "unknown")
+        dev = str(ex.get("device") or "other")
+        if gk not in groups_seen:
+            groups_seen.append(gk)
+        if dev not in devices_seen:
+            devices_seen.append(dev)
+        buckets[(gk, dev)].append(ex)
+
+    for key in buckets:
+        buckets[key].sort(key=_quality_key, reverse=True)
+
+    ordered_devices = [d for d in device_order if d in devices_seen] + [d for d in devices_seen if d not in device_order]
+
+    selected: List[Dict[str, Any]] = []
+    selected_ids: set[int] = set()
+    cursors: Dict[Tuple[str, str], int] = defaultdict(int)
+
+    # Round-robin: iterate over devices, cycling through groups so every group & device is represented
+    round_num = 0
+    while len(selected) < max_total:
+        added_this_round = False
+        for dev in ordered_devices:
+            if len(selected) >= max_total:
+                break
+            # Rotate group order per device/round for diversity
+            rot = (round_num + ordered_devices.index(dev)) % max(1, len(groups_seen))
+            rotated_groups = groups_seen[rot:] + groups_seen[:rot]
+            for gk in rotated_groups:
+                if len(selected) >= max_total:
+                    break
+                b_list = buckets.get((gk, dev))
+                if not b_list:
+                    continue
+                c_idx = cursors[(gk, dev)]
+                if c_idx < len(b_list):
+                    cand = b_list[c_idx]
+                    cursors[(gk, dev)] = c_idx + 1
+                    if id(cand) not in selected_ids:
+                        selected.append(cand)
+                        selected_ids.add(id(cand))
+                        added_this_round = True
+        if not added_this_round:
+            break
+        round_num += 1
+
+    return selected
 
 
 def _write_rhetoric_parquet(rows: List[Dict[str, Any]], out_path: Path) -> bool:
@@ -1044,9 +1393,16 @@ def run(ctx: Any) -> None:
 
     majaz_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     vllm_profile: Optional[Dict[str, Any]] = None
+    vllm_stats: Dict[str, Any] = {
+        "valid_json_count": 0,
+        "invalid_json_count": 0,
+        "failed_pages": [],
+        "language_leak_filtered_count": 0,
+        "phrase_mismatch_filtered_count": 0,
+    }
     if enable_majaz_llm:
         ctx.report_progress(40, "Lapis (b) Neural Majaz: menjalankan vLLM di /tmp/venv_vllm untuk isti'arah, tasybih & kinayah...")
-        majaz_by_page, vllm_profile = _run_majaz_vllm_stage(
+        majaz_by_page, vllm_profile, vllm_stats = _run_majaz_vllm_stage(
             ctx=ctx,
             pages=pages,
             requested_model_id=str(requested_model_id).strip() if requested_model_id else None,
@@ -1144,12 +1500,12 @@ def run(ctx: Any) -> None:
                     {
                         "layer": "neural_vllm",
                         "device": mtype,
-                        "subtype": str(mj.get("subtype") or ""),
+                        "subtype": str(mj.get("subtype") or "").strip(),
                         "group_key": g_key,
                         "citation": p["citation"],
-                        "phrase": str(mj.get("phrase") or ""),
-                        "context": str(mj.get("tenor_mushabbah") or "") + " -> " + str(mj.get("vehicle_mushabbah_bih") or ""),
-                        "explanation": str(mj.get("explanation") or ""),
+                        "phrase": str(mj.get("phrase") or "").strip(),
+                        "context": _build_majaz_context(mj, p["text"]),
+                        "explanation": str(mj.get("explanation") or "").strip(),
                     }
                 )
 
@@ -1198,7 +1554,7 @@ def run(ctx: Any) -> None:
         for ex in examples:
             fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    render_balaghah_preview_chart(profile_rows, ctx.output_dir)
+    render_balaghah_preview_chart(profile_rows, ctx.output_dir, cache_dir=ctx.cache_dir)
 
     avg_saj = round(float(np.mean([r["saj_density"] for r in profile_rows])) if profile_rows else 0.0, 4)
     avg_masnu = round(float(np.mean([r["masnu_score"] for r in profile_rows])) if profile_rows else 0.0, 4)
@@ -1208,30 +1564,39 @@ def run(ctx: Any) -> None:
     total_muqabalah = sum(r["muqabalah_count"] for r in profile_rows)
     total_majaz = sum(r["majaz_total"] for r in profile_rows)
 
-    group_lines = [
-        f"- {r['group_key']}: saj'={r['saj_density']:.2f}, jinas={r['jinas_tamm_count']+r['jinas_naqis_count']}, "
+    group_items = [
+        f"{r['group_key']}: saj'={r['saj_density']:.2f}, jinas={r['jinas_tamm_count']+r['jinas_naqis_count']}, "
         f"tibaq={r['tibaq_count']}, majaz={r['majaz_total']}, gaya={r['style_label']} (matbu'={r['matbu_score']:.2f} vs masnu'={r['masnu_score']:.2f})"
         for r in profile_rows[:12]
     ]
-    sample_ex_lines = [
-        f"- [{ex['device']}/{ex['subtype']}] {ex['citation']}: {ex['phrase']} — {ex['explanation']}"
-        for ex in examples[:12]
+    stratified_pdf_samples = _select_stratified_samples(examples, max_total=12)
+    stratified_md_samples = _select_stratified_samples(examples, max_total=10)
+    sample_pdf_items = [
+        f"{_format_device_tag(ex['device'], ex.get('subtype', ''))} {ex['citation']}: {ex['phrase']} — {ex['explanation']}"
+        for ex in stratified_pdf_samples
+    ]
+    sample_md_items = [
+        f"{_format_device_tag(ex['device'], ex.get('subtype', ''))} {ex['citation']}: {ex['phrase']} — {ex['explanation']}"
+        for ex in stratified_md_samples
     ]
 
+    summary_lines = [
+        f"Total Halaman: {len(pages)} | Grup ({group_by}): {len(profile_rows)}",
+        f"Rata-rata Kepadatan Saj': {avg_saj:.3f} | Jinas: {total_jinas} | Tibaq: {total_tibaq} | Muqabalah: {total_muqabalah}",
+        f"Lapis Neural Majaz: {'Aktif (' + str((vllm_profile or {}).get('model_id', '')) + ')' if enable_majaz_llm else 'Nonaktif (Deterministik saja)'} | Total Majaz: {total_majaz}",
+        f"Rata-rata Gaya: Matbu'={avg_matbu:.2f} vs Masnu'={avg_masnu:.2f}",
+    ]
+    if enable_majaz_llm and vllm_stats["invalid_json_count"] > 0:
+        failed_preview = ", ".join(vllm_stats["failed_pages"][:10])
+        suffix = f" (+{len(vllm_stats['failed_pages']) - 10} lainnya)" if len(vllm_stats["failed_pages"]) > 10 else ""
+        summary_lines.append(
+            f"Peringatan Parsing JSON vLLM: {vllm_stats['invalid_json_count']} halaman gagal parse ({failed_preview}{suffix})."
+        )
+
     sections = [
-        (
-            "Ringkasan Laboratorium Balaghah (Meja F)",
-            "\n".join(
-                [
-                    f"Total Halaman: {len(pages)} | Grup ({group_by}): {len(profile_rows)}",
-                    f"Rata-rata Kepadatan Saj': {avg_saj:.3f} | Jinas: {total_jinas} | Tibaq: {total_tibaq} | Muqabalah: {total_muqabalah}",
-                    f"Lapis Neural Majaz: {'Aktif (' + str((vllm_profile or {}).get('model_id', '')) + ')' if enable_majaz_llm else 'Nonaktif (Deterministik saja)'} | Total Majaz: {total_majaz}",
-                    f"Rata-rata Gaya: Matbu'={avg_matbu:.2f} vs Masnu'={avg_masnu:.2f}",
-                ]
-            ),
-        ),
-        ("Profil Badi' per Grup", "\n".join(group_lines or ["- Tidak ada grup."])),
-        ("Sampel Temuan Balaghah", "\n".join(sample_ex_lines or ["- Tidak ada contoh."])),
+        ("Ringkasan Laboratorium Balaghah (Meja F)", "\n".join(summary_lines)),
+        ("Profil Badi' per Grup", "\n".join([f"- {it}" for it in group_items] or ["- Tidak ada grup."])),
+        ("Sampel Temuan Balaghah", "\n".join([f"- {it}" for it in sample_pdf_items] or ["- Tidak ada contoh."])),
     ]
 
     render_report_pdf(
@@ -1239,9 +1604,24 @@ def run(ctx: Any) -> None:
         title="Meja F — Laboratorium Balaghah, Badi' & Deteksi Majaz",
         sections=sections,
         image_paths=[ctx.output_dir / "preview_chart.png"],
+        image_captions={
+            "preview_chart.png": "Gambar 1. Peta Kepadatan Badi' & Indeks Gaya Matbu' vs Masnu'",
+        },
         rtl=True,
         cache_dir=ctx.cache_dir,
     )
+
+    notes_list = [
+        "rhetoric_profile.parquet — profil badi' & skor matbu'/masnu' per grup",
+        "rhetoric_examples.jsonl — daftar kutipan saj', jinas, tibaq, muqabalah & majaz",
+        "preview_chart.png — heatmap kepadatan badi' & perbandingan matbu' vs masnu'",
+        "report.pdf — laporan visual",
+    ]
+    if enable_majaz_llm and vllm_stats["invalid_json_count"] > 0:
+        failed_preview = ", ".join(vllm_stats["failed_pages"][:15])
+        notes_list.append(
+            f"PERINGATAN: {vllm_stats['invalid_json_count']} halaman gagal parsing JSON vLLM setelah retry: {failed_preview}"
+        )
 
     write_summary_markdown(
         output_dir=ctx.output_dir,
@@ -1257,15 +1637,14 @@ def run(ctx: Any) -> None:
             "enable_majaz_llm": enable_majaz_llm,
             "majaz_model_id": str((vllm_profile or {}).get("model_id", "")),
             "total_majaz": total_majaz,
+            "vllm_valid_json_pages": vllm_stats["valid_json_count"],
+            "vllm_invalid_json_pages": vllm_stats["invalid_json_count"],
+            "vllm_language_leak_filtered": vllm_stats["language_leak_filtered_count"],
+            "vllm_phrase_mismatch_filtered": vllm_stats["phrase_mismatch_filtered_count"],
             "avg_matbu_score": avg_matbu,
             "avg_masnu_score": avg_masnu,
         },
-        highlights=(group_lines or ["- Tidak ada data."]) + (sample_ex_lines[:8] or []),
-        notes=[
-            "rhetoric_profile.parquet — profil badi' & skor matbu'/masnu' per grup",
-            "rhetoric_examples.jsonl — daftar kutipan saj', jinas, tibaq, muqabalah & majaz",
-            "preview_chart.png — heatmap kepadatan badi' & perbandingan matbu' vs masnu'",
-            "report.pdf — laporan visual",
-        ],
+        highlights=(group_items or ["Tidak ada data."]) + (sample_md_items or []),
+        notes=notes_list,
     )
     ctx.report_progress(100, f"Meja F selesai: {len(examples)} temuan balaghah dari {len(pages)} halaman.")
