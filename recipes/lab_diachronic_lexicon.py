@@ -1674,13 +1674,14 @@ def _render_diachronic_chart(
                 color=["#d97706" if v is not None else "#e2e8f0" for v in raw_drifts[::-1]],
                 label=ar("Max Cosine Drift"),
             )
-            axes[1].set_yticks(y)
-            axes[1].set_yticklabels(labels[::-1])
+            if hasattr(axes[1], "set_yticks"):
+                axes[1].set_yticks(y)
+                axes[1].set_yticklabels(labels[::-1])
+                axes[1].legend(loc="lower right", fontsize=9.5, frameon=True)
             max_metric = max(max(jsd_vals, default=0.0), max(drift_vals, default=0.0), 0.25)
             axes[1].set_xlim(0.0, max(1.0, max_metric * 1.22))
             axes[1].set_xlabel(ar("Semantic Drift Magnitude (JSD / Cosine Drift)"), fontsize=10)
             axes[1].set_title(ar("Semantic Drift (JSD & Cosine) per Term"), fontsize=11, fontweight="bold")
-            axes[1].legend(loc="lower right", fontsize=9.5, frameon=True)
             if hasattr(axes[1], "tick_params"):
                 axes[1].tick_params(axis="both", labelsize=10)
             for bar, raw_v, val in zip(bars_jsd, raw_jsds[::-1], jsd_vals):
