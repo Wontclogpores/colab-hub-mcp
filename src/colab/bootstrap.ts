@@ -51,12 +51,37 @@ export function buildBootstrapPython(
   const hasGh = Boolean(opts.githubToken && opts.githubToken.trim());
 
   const lines: string[] = [
-    "import base64, os, signal, subprocess, time, urllib.request",
+    "import base64, os, signal, subprocess, sys, time, urllib.request",
+    "try:",
+    "    import fcntl",
+    "except ImportError:",
+    "    fcntl = None",
     "os.makedirs('/tmp/colab_hub/runner', exist_ok=True)",
     "os.makedirs('/tmp/colab_hub/recipes/constraints', exist_ok=True)",
     "os.makedirs('/tmp/colab_hub_logs', exist_ok=True)",
-    "# Single-instance runner guard: gracefully stop any leftover runner on reused VM",
+    "_lock_f = open('/tmp/colab_bootstrap.lock', 'w', encoding='utf-8')",
+    "if fcntl is not None:",
+    "    fcntl.flock(_lock_f.fileno(), fcntl.LOCK_EX)",
+    "# Single-instance runner guard: skip duplicate bootstrap for same job_id or stop leftover runner on reused VM",
     "_pid_path = '/tmp/colab_runner.pid'",
+    "_jid_path = '/tmp/colab_runner.job_id'",
+    `_CUR_JOB_ID = ${pyQuote(config.job_id)}`,
+    "_same_job_alive = False",
+    "if os.path.exists(_pid_path) and os.path.exists(_jid_path):",
+    "    try:",
+    "        _old_pid = int(open(_pid_path, 'r', encoding='utf-8').read().strip())",
+    "        _old_jid = open(_jid_path, 'r', encoding='utf-8').read().strip()",
+    "        if _old_pid > 0 and _old_jid == _CUR_JOB_ID:",
+    "            os.kill(_old_pid, 0)",
+    "            _same_job_alive = True",
+    "    except Exception:",
+    "        _same_job_alive = False",
+    "if _same_job_alive:",
+    "    print('BOOTSTRAP_OK')",
+    "    if fcntl is not None:",
+    "        fcntl.flock(_lock_f.fileno(), fcntl.LOCK_UN)",
+    "    _lock_f.close()",
+    "    sys.exit(0)",
     "if os.path.exists(_pid_path):",
     "    try:",
     "        _old_pid = int(open(_pid_path, 'r', encoding='utf-8').read().strip())",
@@ -198,7 +223,14 @@ export function buildBootstrapPython(
   lines.push("    os.symlink(_log_path, '/tmp/job.log')");
   lines.push("except Exception:");
   lines.push("    pass");
-  lines.push("subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, stdout=_log, stderr=subprocess.STDOUT)");
+  lines.push("with open(_jid_path, 'w', encoding='utf-8') as _jf:");
+  lines.push("    _jf.write(_CUR_JOB_ID)");
+  lines.push("_proc = subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, stdout=_log, stderr=subprocess.STDOUT)");
+  lines.push("with open(_pid_path, 'w', encoding='utf-8') as _pf:");
+  lines.push("    _pf.write(str(_proc.pid))");
+  lines.push("if fcntl is not None:");
+  lines.push("    fcntl.flock(_lock_f.fileno(), fcntl.LOCK_UN)");
+  lines.push("_lock_f.close()");
   lines.push("print('BOOTSTRAP_OK')");
 
   return lines.join("\n");

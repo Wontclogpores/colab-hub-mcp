@@ -8,6 +8,7 @@ import re
 import shutil
 import unicodedata
 import zipfile
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,16 +18,25 @@ from obsidian_semantics import RelatedLink, ThemeCluster
 _FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?", re.DOTALL)
 _CITATION_RE = re.compile(r"\[ج\s*\d+\s*/\s*ص\s*\d+\]")
 _RELATED_FOOTER_MARKER = "\n---\n## Bagian Terkait di Buku Lain\n"
+_NON_VAULT_WRAPPER_NAMES = frozenset({"SUMMARY_FOR_GEMINI.md", "preview_chart.png", "_checkpoint.json"})
+_INVALID_TAG_CHARS_RE = re.compile(r"[^\w\-/]", re.UNICODE)
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+
+_SYSTEM_GRAPH_COLORS = {
+    "peta_utama": {"a": 1, "rgb": 16763904},   # bright amber
+    "peta_tema": {"a": 1, "rgb": 9055202},     # indigo-violet
+    "catatan_saya": {"a": 1, "rgb": 2067276},  # emerald
+}
 
 _GRAPH_PALETTE = [
     {"a": 1, "rgb": 3447003},   # blue
     {"a": 1, "rgb": 15105570},  # orange
-    {"a": 1, "rgb": 3066993},   # green
-    {"a": 1, "rgb": 10181046},  # purple
     {"a": 1, "rgb": 15158332},  # red
     {"a": 1, "rgb": 1752220},   # teal
-    {"a": 1, "rgb": 15844367},  # gold
     {"a": 1, "rgb": 12320855},  # pink
+    {"a": 1, "rgb": 5763719},   # lime-green (distinct from 2067276)
+    {"a": 1, "rgb": 13565952},  # crimson
+    {"a": 1, "rgb": 2588365},   # navy
 ]
 
 _RTL_CSS_SNIPPET = """/* Colab-Hub Obsidian RTL Typography & Arabic Readability */
@@ -104,12 +114,43 @@ def _is_colab_hub_markdown(path: Path) -> bool:
     return meta.get("generated_by") == "colab-hub"
 
 
+def _sanitize_obsidian_tag(raw: str) -> str:
+    """Sanitize a YAML frontmatter tag so only Obsidian-valid chars (letters, digits, _, -, /) remain."""
+    s = _nfc(raw).replace("—", "-").replace("–", "-").replace(" ", "_")
+    s = _INVALID_TAG_CHARS_RE.sub("-", s)
+    s = _MULTI_DASH_RE.sub("-", s)
+    parts = [p.strip("-_") for p in s.split("/") if p.strip("-_")]
+    return "/".join(parts) or "tag"
+
+
+def resolve_vault_root(download_dir: Path, max_depth: int = 2) -> Path:
+    """Locate the actual Obsidian vault root inside a downloaded Drive job output wrapper (BFS up to max_depth)."""
+    if not download_dir.exists() or not download_dir.is_dir():
+        return download_dir
+
+    queue: deque[Tuple[Path, int]] = deque([(download_dir, 0)])
+    fallback_buku_dir: Optional[Path] = None
+    while queue:
+        cur, depth = queue.popleft()
+        if (cur / ".colab_hub" / "manifest.json").is_file():
+            return cur
+        if fallback_buku_dir is None and (cur / "01_Buku").is_dir():
+            fallback_buku_dir = cur
+        if depth < max_depth:
+            for child in sorted(cur.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    queue.append((child, depth + 1))
+
+    return fallback_buku_dir or download_dir
+
+
 def load_existing_vault_for_update(
     existing_vault_dir: Path,
 ) -> Tuple[List[BookDocument], Optional[Path], bool]:
     """Load Colab-Hub-owned books and cached embeddings from an existing vault directory (read-only)."""
     if not existing_vault_dir.exists() or not existing_vault_dir.is_dir():
         raise ValueError(f"Folder vault lama tidak ditemukan: {existing_vault_dir}")
+    existing_vault_dir = resolve_vault_root(existing_vault_dir, max_depth=2)
     all_files = [p for p in existing_vault_dir.rglob("*") if p.is_file()]
     if not all_files:
         raise ValueError(f"Folder vault lama kosong (0 file): {existing_vault_dir}")
@@ -186,8 +227,19 @@ def load_existing_vault_for_update(
 
 def _copy_user_owned_files(existing_vault_dir: Path, vault_dir: Path) -> None:
     """Copy all user-authored files and existing .obsidian/ settings into the fresh vault snapshot."""
+    existing_vault_dir = resolve_vault_root(existing_vault_dir, max_depth=2)
+    manifest_file = existing_vault_dir / ".colab_hub" / "manifest.json"
+    has_manifest = manifest_file.is_file()
+    prev_canvas_name = ""
+    if has_manifest:
+        try:
+            prev_canvas_name = str(json.loads(manifest_file.read_text(encoding="utf-8")).get("canvas_name") or "")
+        except Exception:
+            prev_canvas_name = ""
     for src in existing_vault_dir.rglob("*"):
         if not src.is_file():
+            continue
+        if src.suffix.lower() == ".zip" or src.name in _NON_VAULT_WRAPPER_NAMES:
             continue
         rel = src.relative_to(existing_vault_dir)
         top = rel.parts[0] if rel.parts else ""
@@ -199,6 +251,8 @@ def _copy_user_owned_files(existing_vault_dir: Path, vault_dir: Path) -> None:
         if top == "01_Buku" and _is_colab_hub_markdown(src):
             continue
         if len(rel.parts) == 1 and _is_colab_hub_markdown(src):
+            continue
+        if has_manifest and len(rel.parts) == 1 and prev_canvas_name and src.name == prev_canvas_name:
             continue
         # Copy 03_Catatan_Saya/, .obsidian/, personal top-level notes/canvas, and any non-owned note verbatim
         dst = vault_dir / rel
@@ -377,9 +431,9 @@ def render_vault(
             if t_cluster and t_cluster not in book_themes_seen:
                 book_themes_seen.append(t_cluster)
 
-            tags = [f"buku/{book_slug}"]
+            tags = [_sanitize_obsidian_tag(f"buku/{book_slug}")]
             if t_cluster:
-                tags.append(f"tema/{_nfc(t_cluster.slug)}")
+                tags.append(_sanitize_obsidian_tag(f"tema/{_nfc(t_cluster.slug)}"))
 
             cssclasses_line = 'cssclasses: ["colab-hub-rtl"]\n' if rtl else ""
             fm = (
@@ -537,27 +591,51 @@ def render_vault(
         encoding="utf-8",
     )
 
-    # 6. Write .obsidian/ config (without clobbering existing user files)
+    # 6. Write .obsidian/ config (merge book colorGroups on update while preserving custom user groups)
     obs_dir = vault_dir / ".obsidian"
     obs_dir.mkdir(parents=True, exist_ok=True)
     graph_path = obs_dir / "graph.json"
-    if not graph_path.exists():
-        color_groups = [
-            {"query": "tag:#peta-utama", "color": {"a": 1, "rgb": 15844367}},
-            {"query": "tag:#peta-tema", "color": {"a": 1, "rgb": 10181046}},
-            {"query": "path:03_Catatan_Saya", "color": {"a": 1, "rgb": 3066993}},
-        ]
-        for idx, book in enumerate(books[:12]):
-            color_groups.append(
-                {
-                    "query": f"path:01_Buku/{book.book_slug}",
-                    "color": _GRAPH_PALETTE[idx % len(_GRAPH_PALETTE)],
-                }
-            )
-        graph_path.write_text(
-            json.dumps({"colorGroups": color_groups, "showTags": False, "showAttachments": False}, indent=2),
-            encoding="utf-8",
+    existing_graph_cfg: Dict[str, Any] = {}
+    custom_color_groups: List[Dict[str, Any]] = []
+    if graph_path.exists():
+        try:
+            loaded_graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_graph, dict):
+                existing_graph_cfg = loaded_graph
+                for cg in loaded_graph.get("colorGroups") or []:
+                    if not isinstance(cg, dict):
+                        continue
+                    q = str(cg.get("query") or "")
+                    if not (
+                        q.startswith("path:01_Buku/")
+                        or q == "tag:#peta-utama"
+                        or q == "tag:#peta-tema"
+                        or q == "path:03_Catatan_Saya"
+                    ):
+                        custom_color_groups.append(cg)
+        except Exception:
+            existing_graph_cfg = {}
+
+    color_groups: List[Dict[str, Any]] = [
+        {"query": "tag:#peta-utama", "color": _SYSTEM_GRAPH_COLORS["peta_utama"]},
+        {"query": "tag:#peta-tema", "color": _SYSTEM_GRAPH_COLORS["peta_tema"]},
+        {"query": "path:03_Catatan_Saya", "color": _SYSTEM_GRAPH_COLORS["catatan_saya"]},
+    ]
+    for idx, book in enumerate(books[:24]):
+        color_groups.append(
+            {
+                "query": f"path:01_Buku/{book.book_slug}",
+                "color": _GRAPH_PALETTE[idx % len(_GRAPH_PALETTE)],
+            }
         )
+    color_groups.extend(custom_color_groups)
+    graph_payload = {
+        "showTags": False,
+        "showAttachments": False,
+        **existing_graph_cfg,
+        "colorGroups": color_groups,
+    }
+    graph_path.write_text(json.dumps(graph_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if rtl:
         snip_dir = obs_dir / "snippets"
@@ -598,7 +676,23 @@ def render_vault(
         encoding="utf-8",
     )
 
-    # 8. Optional .zip archive
+    # 8. Guard assertions & optional .zip archive
+    nested_zips = [p for p in vault_dir.rglob("*.zip") if p.is_file()]
+    if nested_zips:
+        raise RuntimeError(
+            f"Guard assertion failed: ditemukan {len(nested_zips)} file .zip bersarang di dalam staging vault: "
+            f"{[str(p.relative_to(vault_dir)) for p in nested_zips[:5]]}"
+        )
+    home_maps = [
+        p for p in vault_dir.rglob("00_Peta_Utama*.md")
+        if p.is_file() and _is_colab_hub_markdown(p)
+    ]
+    if len(home_maps) != 1:
+        raise RuntimeError(
+            f"Guard assertion failed: diharapkan tepat 1 file 00_Peta_Utama*.md milik Colab-Hub, ditemukan {len(home_maps)}: "
+            f"{[str(p.relative_to(vault_dir)) for p in home_maps[:5]]}"
+        )
+
     zip_out: Optional[str] = None
     if export_zip_path is not None:
         export_zip_path.parent.mkdir(parents=True, exist_ok=True)

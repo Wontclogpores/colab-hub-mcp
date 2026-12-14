@@ -433,5 +433,11 @@ describe("Base64 detached bootstrap generator", () => {
     );
     expect(pyT4).toContain("os.environ['OMP_NUM_THREADS'] = '2'");
     expect(pyT4).toContain("os.environ['MKL_NUM_THREADS'] = '2'");
+
+    // Patch V3.1B: bootstrap includes fcntl.flock and /tmp/colab_runner.job_id idempotency guard
+    expect(pyT4).toContain("/tmp/colab_bootstrap.lock");
+    expect(pyT4).toContain("fcntl.flock");
+    expect(pyT4).toContain("/tmp/colab_runner.job_id");
+    expect(pyT4).toContain("_same_job_alive");
   });
 });

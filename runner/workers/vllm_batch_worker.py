@@ -18,6 +18,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -37,6 +39,40 @@ VLLM_VENV_PACKAGES: Tuple[str, ...] = (
 def emit(obj: Dict[str, Any]) -> None:
     """Emit a structured event line consumed by the parent recipe's heartbeat reader."""
     print("@@COLAB_HUB_EVENT " + json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+class _HeartbeatEmitter:
+    """Background daemon thread emitting periodic heartbeat events during long model load/inference."""
+
+    def __init__(self, stage: str, model_id: str, interval_sec: float = 45.0) -> None:
+        self.stage = stage
+        self.model_id = model_id
+        self.interval_sec = max(0.05, float(interval_sec))
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._start_ts = 0.0
+
+    def __enter__(self) -> "_HeartbeatEmitter":
+        self._start_ts = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop_evt.wait(self.interval_sec):
+            emit(
+                {
+                    "type": "heartbeat",
+                    "stage": self.stage,
+                    "model_id": self.model_id,
+                    "elapsed_sec": round(time.monotonic() - self._start_ts, 1),
+                }
+            )
 
 
 def detect_gpu_vram_gb() -> float:
@@ -411,14 +447,14 @@ def parse_and_validate_json_output(
     return parsed, None
 
 
-def _build_sampling_params(
+def build_sampling_params_with_mode(
     json_schema: Optional[Dict[str, Any]],
     temperature: float,
     max_tokens: int,
     repetition_penalty: float = 1.1,
     presence_penalty: float = 0.4,
-) -> Any:
-    """Build vLLM SamplingParams with guided/structured JSON decoding across vLLM 0.6–0.10."""
+) -> Tuple[Any, str]:
+    """Build vLLM SamplingParams with guided/structured JSON decoding across vLLM 0.6–0.12+ and return mode."""
     from vllm import SamplingParams  # type: ignore[import-not-found]
 
     kwargs: Dict[str, Any] = {
@@ -427,20 +463,41 @@ def _build_sampling_params(
         "repetition_penalty": float(repetition_penalty),
         "presence_penalty": float(presence_penalty),
     }
+    mode = "none"
     if json_schema:
+        try:
+            from vllm.sampling_params import StructuredOutputsParams  # type: ignore[import-not-found]
+
+            sp_cand = SamplingParams(**kwargs, structured_outputs=StructuredOutputsParams(json=json_schema))
+            return sp_cand, "structured_outputs"
+        except Exception:
+            pass
         try:
             from vllm.sampling_params import GuidedDecodingParams  # type: ignore[import-not-found]
 
-            kwargs["guided_decoding"] = GuidedDecodingParams(json=json_schema)
+            sp_cand = SamplingParams(**kwargs, guided_decoding=GuidedDecodingParams(json=json_schema))
+            return sp_cand, "guided_decoding"
         except Exception:
-            try:
-                from vllm.sampling_params import StructuredOutputsParams  # type: ignore[import-not-found]
+            pass
+    return SamplingParams(**kwargs), mode
 
-                kwargs["structured_outputs"] = StructuredOutputsParams(json=json_schema)
-            except Exception:
-                # Fallback: rely on prompt + post-parse validation
-                pass
-    return SamplingParams(**kwargs)
+
+def _build_sampling_params(
+    json_schema: Optional[Dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    repetition_penalty: float = 1.1,
+    presence_penalty: float = 0.4,
+) -> Any:
+    """Build vLLM SamplingParams with guided/structured JSON decoding across vLLM 0.6–0.12+."""
+    sp, _mode = build_sampling_params_with_mode(
+        json_schema=json_schema,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+    )
+    return sp
 
 
 def load_completed_page_ids(output_jsonl: Path) -> set[str]:
@@ -535,16 +592,19 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if profile["quantization"]:
         llm_kwargs["quantization"] = profile["quantization"]
 
+    heartbeat_interval = float(cfg.get("heartbeat_interval_sec", 45.0))
     emit({"type": "loading_model", "model_id": profile["model_id"], "tier": profile["tier"], "vram_gb": profile["vram_gb"]})
-    llm = LLM(**llm_kwargs)
+    with _HeartbeatEmitter("loading_model", profile["model_id"], interval_sec=heartbeat_interval):
+        llm = LLM(**llm_kwargs)
     tokenizer = llm.get_tokenizer() if hasattr(llm, "get_tokenizer") else None
-    sampling_params = _build_sampling_params(
+    sampling_params, structured_mode = build_sampling_params_with_mode(
         json_schema=json_schema,
         temperature=temperature,
         max_tokens=max_tokens,
         repetition_penalty=repetition_penalty,
         presence_penalty=presence_penalty,
     )
+    emit({"type": "sampling_config", "structured_output_mode": structured_mode, "model_id": profile["model_id"]})
 
     total_pages = len(pages)
     processed_now = 0
@@ -554,7 +614,7 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
     failed_pages: List[Dict[str, str]] = []
     reject_language_leak = bool(cfg.get("reject_language_leak", False))
     max_retries = max(0, int(cfg.get("max_retries", 1)))
-    retry_sampling_params = _build_sampling_params(
+    retry_sampling_params, _ = build_sampling_params_with_mode(
         json_schema=json_schema,
         temperature=0.0,
         max_tokens=max_tokens,
@@ -580,7 +640,8 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
             )
             prompts.append(chat_prompt)
 
-        outputs = llm.generate(prompts, sampling_params)
+        with _HeartbeatEmitter(f"generating_chunk_{chunk_idx}", profile["model_id"], interval_sec=heartbeat_interval):
+            outputs = llm.generate(prompts, sampling_params)
 
         # First pass parse + identify candidates for automatic 1x retry (parse error or language leak)
         chunk_results: List[Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Optional[str], bool]] = []
@@ -665,6 +726,9 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "failed_pages": failed_pages[:50],
             "model_id": profile["model_id"],
             "tier": profile["tier"],
+            "structured_output_mode": structured_mode,
+            "output_jsonl": str(output_jsonl),
+            "completed_page_ids": sorted(load_completed_page_ids(output_jsonl)),
         }
         checkpoint_state_path.write_text(json.dumps(ckpt_state, ensure_ascii=False, indent=2), encoding="utf-8")
         emit(

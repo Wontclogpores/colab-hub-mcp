@@ -585,7 +585,7 @@ def find_term_occurrences(
     morph_disambiguator: Any = None,
     morph_analyzer: Any = None,
     precomputed_morph: Optional[Dict[int, List[Dict[str, str]]]] = None,
-    normalize_target_surface: bool = False,
+    normalize_target_surface: bool = True,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Locate target term occurrences across passages using CAMeL Tools lemma+POS disambiguation."""
     cleaned_terms = [t.strip() for t in target_terms if isinstance(t, str) and t.strip()]
@@ -891,6 +891,7 @@ def reduce_and_cluster_senses(
     min_cluster_size: int = DEFAULT_MIN_CLUSTER_SIZE,
     use_umap: bool = True,
     use_hdbscan: bool = True,
+    explicit_min_cluster_size: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Reduce contextual token vectors to 2D (UMAP -> PCA fallback) and induce senses (HDBSCAN -> fallback).
 
@@ -908,12 +909,16 @@ def reduce_and_cluster_senses(
             "fallback_reason": "empty",
         }
 
-    adaptive_min = max(2, int(min_cluster_size), int(0.03 * n))
-    if n < 50:
-        adaptive_min = max(2, min(int(min_cluster_size), max(2, n // 6)))
-    elif n >= 300:
-        adaptive_min = max(adaptive_min, 12)
-    eff_min = adaptive_min
+    user_min = max(2, int(min_cluster_size))
+    if explicit_min_cluster_size:
+        eff_min = user_min
+    else:
+        adaptive_min = max(2, user_min, int(0.03 * n))
+        if n < 50:
+            adaptive_min = max(2, min(user_min, max(2, n // 6)))
+        elif n >= 300:
+            adaptive_min = max(adaptive_min, 12)
+        eff_min = adaptive_min
     if n < max(4, eff_min):
         coords = _pca_2d(embs)
         labels = np.zeros(n, dtype=np.int32)
@@ -947,46 +952,65 @@ def reduce_and_cluster_senses(
         coords = _pca_2d(embs)
 
     clusterer_used = "kmeans_fallback"
+    cluster_selection_used = "leaf" if n < 50 else "eom"
     fallback_reason: Optional[str] = None
     labels: Optional[np.ndarray] = None
 
     if use_hdbscan:
+        def _run_hdbscan_impl(cls_obj: Any, backend_name: str, mcs: int, method: str, eps: float) -> Tuple[Optional[np.ndarray], Optional[str], str]:
+            try:
+                kw: Dict[str, Any] = {
+                    "min_cluster_size": mcs,
+                    "cluster_selection_method": method,
+                    "cluster_selection_epsilon": eps,
+                }
+                if backend_name == "hdbscan":
+                    kw["metric"] = "euclidean"
+                cl = cls_obj(**kw)
+                raw = np.asarray(cl.fit_predict(coords), dtype=np.int32)
+                nn = int(np.sum(raw >= 0))
+                nc = len({int(x) for x in raw if int(x) >= 0})
+                if nn > 0 and not (n < 50 and (nn / n < 0.6 or nc < 2)):
+                    return raw, None, method
+                return raw, ("hdbscan_small_sample_high_noise" if nn > 0 else "hdbscan_all_noise"), method
+            except Exception:
+                return None, "hdbscan_unavailable", method
+
+        hdb_cls: Any = None
+        hdb_backend = ""
         try:
             import hdbscan  # type: ignore[import-not-found]
 
-            clusterer = hdbscan.HDBSCAN(
-                min_cluster_size=eff_min,
-                metric="euclidean",
-                cluster_selection_method="leaf" if n < 50 else "eom",
-                cluster_selection_epsilon=0.05 if n < 50 else 0.15,
-            )
-            raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
-            non_noise = int(np.sum(raw_labels >= 0))
-            n_clusters = len({int(x) for x in raw_labels if int(x) >= 0})
-            if non_noise > 0 and not (n < 50 and (non_noise / n < 0.6 or n_clusters < 2)):
-                labels = raw_labels
-                clusterer_used = "hdbscan"
-            else:
-                fallback_reason = "hdbscan_small_sample_high_noise" if non_noise > 0 else "hdbscan_all_noise"
+            hdb_cls = hdbscan.HDBSCAN
+            hdb_backend = "hdbscan"
         except Exception:
             try:
                 from sklearn.cluster import HDBSCAN as SkHDBSCAN  # type: ignore[import-not-found]
 
-                clusterer = SkHDBSCAN(
-                    min_cluster_size=eff_min,
-                    cluster_selection_method="leaf" if n < 50 else "eom",
-                    cluster_selection_epsilon=0.05 if n < 50 else 0.15,
-                )
-                raw_labels = np.asarray(clusterer.fit_predict(coords), dtype=np.int32)
-                non_noise = int(np.sum(raw_labels >= 0))
-                n_clusters = len({int(x) for x in raw_labels if int(x) >= 0})
-                if non_noise > 0 and not (n < 50 and (non_noise / n < 0.6 or n_clusters < 2)):
-                    labels = raw_labels
-                    clusterer_used = "sklearn_hdbscan"
-                else:
-                    fallback_reason = "hdbscan_small_sample_high_noise" if non_noise > 0 else "hdbscan_all_noise"
+                hdb_cls = SkHDBSCAN
+                hdb_backend = "sklearn_hdbscan"
             except Exception:
                 fallback_reason = "hdbscan_unavailable"
+
+        if hdb_cls is not None:
+            init_method = "leaf" if n < 50 else "eom"
+            init_eps = 0.05 if n < 50 else 0.15
+            raw_labels, f_reason, cluster_selection_used = _run_hdbscan_impl(hdb_cls, hdb_backend, eff_min, init_method, init_eps)
+            n_clusters = len({int(x) for x in raw_labels if int(x) >= 0}) if raw_labels is not None else 0
+            # Prevent collapse to <= 1 cluster for n >= 20 by falling back to leaf selection (and user_min if not explicit)
+            if f_reason is None and n >= 20 and n_clusters <= 1:
+                leaf_mcs = user_min if not explicit_min_cluster_size else eff_min
+                leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, leaf_mcs, "leaf", 0.05)
+                leaf_clusters = len({int(x) for x in leaf_labels if int(x) >= 0}) if leaf_labels is not None else 0
+                if leaf_reason is None and leaf_clusters >= 2:
+                    raw_labels = leaf_labels
+                    eff_min = leaf_mcs
+                    cluster_selection_used = "leaf_fallback"
+            if f_reason is None and raw_labels is not None:
+                labels = raw_labels
+                clusterer_used = hdb_backend
+            else:
+                fallback_reason = f_reason
 
     if labels is None:
         if n < eff_min * 2:
@@ -1021,14 +1045,16 @@ def reduce_and_cluster_senses(
                 clusterer_used = "single_cluster_fallback"
                 fallback_reason = fallback_reason or "low_silhouette_single_sense"
 
-    labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.85)
+    labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.95)
 
     return coords, labels, {
         "reducer": reducer_used,
         "clusterer": clusterer_used,
+        "cluster_selection_method": cluster_selection_used,
         "fallback_reason": fallback_reason,
         "n_samples": n,
         "min_cluster_size": eff_min,
+        "explicit_min_cluster_size": explicit_min_cluster_size,
     }
 
 
@@ -1625,23 +1651,46 @@ def _render_diachronic_chart(
             axes[0].text(0.5, 0.5, ar("No occurrences matched"), ha="center", va="center", fontsize=10)
             axes[0].set_title(ar("UMAP Sense Clusters"), fontsize=11, fontweight="bold")
 
-        # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
+        # Right: Paired horizontal bar chart of Max JSD & Max Cosine Drift per target term
         if term_metrics:
             labels = [ar(m["term"], max_len=28) for m in term_metrics]
             raw_jsds = [m.get("max_jsd") for m in term_metrics]
-            jsd_vals = [float(v) if v is not None else 0.0 for v in raw_jsds]
-            bar_colors = ["#2563eb" if v is not None else "#cbd5e1" for v in raw_jsds]
-            bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color=bar_colors[::-1])
-            axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
-            axes[1].set_xlabel(ar("Max Jensen-Shannon Divergence (JSD)"), fontsize=10)
-            axes[1].set_title(ar("Semantic Drift (JSD) per Target Term"), fontsize=11, fontweight="bold")
+            raw_drifts = [m.get("max_cosine_drift") for m in term_metrics]
+            jsd_vals = [float(v) if v is not None else 0.0 for v in raw_jsds][::-1]
+            drift_vals = [float(v) if v is not None else 0.0 for v in raw_drifts][::-1]
+            y = np.arange(len(labels), dtype=np.float32)
+            bar_h = 0.36
+            bars_jsd = axes[1].barh(
+                y + bar_h / 2.0,
+                jsd_vals,
+                height=bar_h,
+                color=["#2563eb" if v is not None else "#cbd5e1" for v in raw_jsds[::-1]],
+                label=ar("Max JSD"),
+            )
+            bars_drift = axes[1].barh(
+                y - bar_h / 2.0,
+                drift_vals,
+                height=bar_h,
+                color=["#d97706" if v is not None else "#e2e8f0" for v in raw_drifts[::-1]],
+                label=ar("Max Cosine Drift"),
+            )
+            axes[1].set_yticks(y)
+            axes[1].set_yticklabels(labels[::-1])
+            max_metric = max(max(jsd_vals, default=0.0), max(drift_vals, default=0.0), 0.25)
+            axes[1].set_xlim(0.0, max(1.0, max_metric * 1.22))
+            axes[1].set_xlabel(ar("Semantic Drift Magnitude (JSD / Cosine Drift)"), fontsize=10)
+            axes[1].set_title(ar("Semantic Drift (JSD & Cosine) per Term"), fontsize=11, fontweight="bold")
+            axes[1].legend(loc="lower right", fontsize=9.5, frameon=True)
             if hasattr(axes[1], "tick_params"):
                 axes[1].tick_params(axis="both", labelsize=10)
-            for bar, raw_v, val in zip(bars, raw_jsds[::-1], jsd_vals[::-1]):
-                txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A (low n)")
-                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=10)
+            for bar, raw_v, val in zip(bars_jsd, raw_jsds[::-1], jsd_vals):
+                txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A")
+                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
+            for bar, raw_v, val in zip(bars_drift, raw_drifts[::-1], drift_vals):
+                txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A")
+                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
         else:
-            axes[1].set_title(ar("Semantic Drift (JSD)"), fontsize=11, fontweight="bold")
+            axes[1].set_title(ar("Semantic Drift (JSD & Cosine)"), fontsize=11, fontweight="bold")
 
         if any(not m.get("chronological_order_verified", True) for m in term_metrics):
             fig.suptitle(
@@ -1680,11 +1729,14 @@ def run(
         raise ValueError(f"group_by tidak valid: '{group_by}'. Pilihan: {', '.join(VALID_GROUP_BY)}.")
 
     model_name = str(ctx.params.get("model_name") or DEFAULT_MODEL_NAME).strip()
-    min_cluster_size = max(2, min(200, int(ctx.params.get("min_cluster_size") or DEFAULT_MIN_CLUSTER_SIZE)))
+    raw_min_cs = ctx.params.get("min_cluster_size")
+    explicit_mcs = raw_min_cs is not None
+    min_cluster_size = max(2, min(200, int(raw_min_cs if raw_min_cs is not None else DEFAULT_MIN_CLUSTER_SIZE)))
     max_occ = max(1, min(10_000, int(ctx.params.get("max_occurrences_per_term") or DEFAULT_MAX_OCCURRENCES_PER_TERM)))
     raw_skip_fm = ctx.params.get("skip_frontmatter")
     skip_frontmatter = True if raw_skip_fm is None else bool(raw_skip_fm)
-    normalize_target_surface = bool(ctx.params.get("normalize_target_surface", False))
+    raw_norm_surf = ctx.params.get("normalize_target_surface")
+    normalize_target_surface = True if raw_norm_surf is None else bool(raw_norm_surf)
     extra_book_meta = ctx.params.get("book_metadata") or ctx.params.get("shamela_metadata")
     if not isinstance(extra_book_meta, dict):
         extra_book_meta = None
@@ -1755,7 +1807,11 @@ def run(
         s_idx, e_idx = term_slices[term]
         t_occ = flat_occ[s_idx:e_idx]
         t_embs = all_embeddings[s_idx:e_idx] if e_idx > s_idx else np.zeros((0, 768), dtype=np.float32)
-        coords_2d, labels, cluster_meta = reduce_and_cluster_senses(t_embs, min_cluster_size=min_cluster_size)
+        coords_2d, labels, cluster_meta = reduce_and_cluster_senses(
+            t_embs,
+            min_cluster_size=min_cluster_size,
+            explicit_min_cluster_size=explicit_mcs,
+        )
         rows, metrics = compute_term_drift_and_awwal_istimal(
             term=term,
             occurrences=t_occ,

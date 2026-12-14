@@ -24,7 +24,8 @@ from obsidian_ingest import SectionRecord, sanitize_obsidian_slug, sanitize_tura
 DEFAULT_MIN_LINK_SIM = 0.65
 
 _GENERIC_SECTION_TITLE_RE = re.compile(
-    r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]",
+    r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]|"
+    r"^\s*(?:تنبيه(?:\s+(?:آخر|اخر))?|تنبيهات|فصل|باب|مسألة|مسالة|خاتمة|فائدة|تتمة|مقدمة|تمهيد|مبحث|ملحق)\s*(?:[\d\u0660-\u0669]+)?\s*[:\-–—.]*$",
     re.IGNORECASE,
 )
 _DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
@@ -52,6 +53,8 @@ _THEME_STOPWORDS = frozenset(
         "لذلك", "بذلك", "بهذا", "لهذا", "فهو", "فهي", "وهم", "فهم", "بما", "مما", "عما", "فيما",
         # Turats religious/structural boilerplate stopwords
         "الله", "تعالى", "تعالي", "رحمه", "صلى", "صلي", "وسلم", "قوله", "بيتا", "باب", "فصل",
+        "تنبيه", "تنبيهات", "اخر", "مسألة", "مسالة", "خاتمة", "كتابه", "مقدمة", "المقدمة",
+        "فائدة", "تتمة", "تمهيد", "مبحث", "ملحق",
         # HTML/MathML & generic boilerplate
         "math", "msup", "mrow", "mfrac", "msub", "mspace", "mtext", "html", "span", "href",
         "http", "https", "nbsp", "style", "class", "display", "inline",
@@ -324,15 +327,40 @@ def _extract_clean_tokens(raw_text: str, *, prefer_arabic_only: bool = True) -> 
     return [t for t in _LATIN_KEYPHRASE_TOKEN_RE.findall(cleaned) if not _is_stopword_token(t)]
 
 
+def _canonical_theme_key(tok: str) -> str:
+    """Normalize Arabic token (strip diacritics, unify alif/ya/ta-marbuta, strip leading ال) for dedup/filtering."""
+    s = _DIACRITICS_RE.sub("", normalize_nfc(tok)).lower()
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي").replace("ة", "ه")
+    if len(s) > 4 and s.startswith("ال"):
+        s = s[2:]
+    return s
+
+
+def _collect_book_meta_excluded_tokens(sections: List[SectionRecord]) -> set[str]:
+    """Collect normalized tokens from book titles and authors so they do not pollute theme labels."""
+    excluded: set[str] = set()
+    for sec in sections:
+        for meta_val in (sec.book_title, sec.author):
+            if not meta_val:
+                continue
+            for tok in _KEYPHRASE_TOKEN_RE.findall(_DIACRITICS_RE.sub("", normalize_nfc(meta_val))):
+                canon = _canonical_theme_key(tok)
+                if len(canon) >= 2:
+                    excluded.add(canon)
+    return excluded
+
+
 def _extract_ctfidf_theme_label(
     member_indices: List[int],
     sections: List[SectionRecord],
     doc_freq: Counter[str],
     total_docs: int,
     fallback: str,
+    excluded_tokens: Optional[set[str]] = None,
 ) -> str:
     """Extract top Arabic (or Latin if no Arabic exists) c-TF-IDF keyphrases for a theme cluster."""
     cluster_tf: Counter[str] = Counter()
+    excl = excluded_tokens or set()
     has_arabic = any(
         _ARABIC_KEYPHRASE_TOKEN_RE.search(_DIACRITICS_RE.sub("", strip_html_and_mathml(sections[idx].text[:2500])))
         for idx in member_indices
@@ -340,6 +368,8 @@ def _extract_ctfidf_theme_label(
     for idx in member_indices:
         raw = f"{sections[idx].section_title} {sections[idx].text[:2500]}"
         for tok in _extract_clean_tokens(raw, prefer_arabic_only=has_arabic):
+            if _canonical_theme_key(tok) in excl:
+                continue
             cluster_tf[tok] += 1
     if not cluster_tf:
         return fallback
@@ -349,7 +379,16 @@ def _extract_ctfidf_theme_label(
         idf = math.log(1.0 + (total_docs / float(df)))
         scored.append((tf * idf, term))
     scored.sort(key=lambda x: (-x[0], x[1]))
-    top_terms = [t for _, t in scored[:3]]
+    top_terms: List[str] = []
+    seen_canon: set[str] = set()
+    for _, term in scored:
+        canon = _canonical_theme_key(term)
+        if canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+        top_terms.append(term)
+        if len(top_terms) >= 3:
+            break
     return normalize_nfc(" — ".join(top_terms)) if top_terms else fallback
 
 
@@ -405,6 +444,7 @@ def cluster_sections_into_themes(
                     labels[i] = best_cid
 
     # Precompute document frequency across sections for c-TF-IDF theme naming
+    excluded_tokens = _collect_book_meta_excluded_tokens(sections)
     doc_freq: Counter[str] = Counter()
     for sec in sections:
         seen_in_doc = set(_extract_clean_tokens(f"{sec.section_title} {sec.text[:2500]}", prefer_arabic_only=False))
@@ -448,6 +488,7 @@ def cluster_sections_into_themes(
                 doc_freq=doc_freq,
                 total_docs=n,
                 fallback=f"Tema {theme_num}",
+                excluded_tokens=excluded_tokens,
             )
         else:
             raw_label = candidate_heading

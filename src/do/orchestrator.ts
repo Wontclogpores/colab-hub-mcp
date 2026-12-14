@@ -3480,22 +3480,29 @@ export class OrchestratorCore {
         tok.accessToken,
         reusable.runtime_name,
         makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
-        20_000
+        35_000
       );
       if (!execRes.ok && execRes.timedOut === true) {
-        appendJobLog(
-          this.sql,
-          job.id,
-          "warn",
-          `Bootstrap timeout pada reuse ${reusable.runtime_name}; mencoba ulang 1x...`,
-          now
-        );
-        execRes = await this.colab.executeCode(
-          tok.accessToken,
-          reusable.runtime_name,
-          makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
-          20_000
-        );
+        const hbCheck = this.sql
+          .exec<{ last_heartbeat_at: number | null }>(`SELECT last_heartbeat_at FROM jobs WHERE id = ?`, job.id)
+          .one();
+        if (hbCheck?.last_heartbeat_at) {
+          execRes = { ok: true, output: "BOOTSTRAP_OK (heartbeat_received)" };
+        } else {
+          appendJobLog(
+            this.sql,
+            job.id,
+            "warn",
+            `Bootstrap timeout pada reuse ${reusable.runtime_name}; mencoba ulang 1x...`,
+            now
+          );
+          execRes = await this.colab.executeCode(
+            tok.accessToken,
+            reusable.runtime_name,
+            makeBootstrap(rawJobSecret, driveRes.folders, driveRes.outFolderId),
+            35_000
+          );
+        }
       }
 
       if (!execRes.ok && execRes.notFound) {

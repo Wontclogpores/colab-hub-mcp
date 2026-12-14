@@ -526,7 +526,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       min_cluster_size: "number (2-200, default 5)",
       max_occurrences_per_term: "number (1-10000, default 1500)",
       skip_frontmatter: "boolean (default true, skip modern editor frontmatter like مقدمة المحقق)",
-      normalize_target_surface: "boolean (default false, strip الـ/tanwin on target token in context_window)",
+      normalize_target_surface: "boolean (default true, strip الـ/tanwin on target token in context_window)",
       book_metadata: "Record<string, {death_ah?: number, century_h?: number}> (optional Shamela book_id chronological fallback)",
       shamela_metadata: "Record<string, {death_ah?: number, century_h?: number}> (optional alias for book_metadata)",
       needs_hf_token: "boolean (default false, for gated HF models)",

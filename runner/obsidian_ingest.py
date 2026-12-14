@@ -38,6 +38,8 @@ IGNORED_FILENAMES = frozenset(
 )
 
 _ILLEGAL_SLUG_RE = re.compile(r'[/\\:*?"<>|^#\[\]\x00-\x1f]')
+_EMPTY_PAIR_RE = re.compile(r"(?:«\s*»|\(\s*\)|\[\s*\]|\{\s*\}|\"\"|'')")
+_DECORATIVE_QUOTES_DASHES_RE = re.compile(r"[«»\"'—–]+")
 _ARABIC_FOOTNOTE_DIGITS_RE = re.compile(r"[\u0660-\u0669]+")
 _TITLE_STRIP_PUNCT_RE = re.compile(r"[:؟.،]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -114,6 +116,8 @@ def sanitize_obsidian_slug(raw: str, fallback: str = "item", max_len: int = 80) 
     """Sanitize a string into an OS-safe, NFC-normalized, word-boundary-bounded Obsidian slug."""
     cleaned = strip_html_and_mathml(normalize_nfc(raw))
     cleaned = _ARABIC_FOOTNOTE_DIGITS_RE.sub("", cleaned)
+    cleaned = _EMPTY_PAIR_RE.sub(" ", cleaned)
+    cleaned = _DECORATIVE_QUOTES_DASHES_RE.sub(" ", cleaned)
     cleaned = _TITLE_STRIP_PUNCT_RE.sub(" ", cleaned)
     cleaned = _ILLEGAL_SLUG_RE.sub(" ", cleaned)
     cleaned = _WHITESPACE_RE.sub("_", cleaned).strip("._- ")

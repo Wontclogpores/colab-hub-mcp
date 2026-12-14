@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import textwrap
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -20,7 +21,7 @@ try:
 except ImportError:
     from runner.corpus_utils import find_local_hf_model_cache, normalize_nfc
 from obsidian_ingest import BookDocument, SectionRecord, _truncate_slug_on_word_boundary, ingest_sources, sanitize_obsidian_slug
-from obsidian_render import load_existing_vault_for_update, render_vault
+from obsidian_render import load_existing_vault_for_update, render_vault, resolve_vault_root
 from obsidian_semantics import (
     DEFAULT_MIN_LINK_SIM,
     ThemeCluster,
@@ -134,6 +135,18 @@ def _write_fallback_png(path: Path) -> None:
     path.write_bytes(sig + ihdr + idat + iend)
 
 
+def _wrap_ar_label(raw: str, width: int = 22, max_lines: int = 2) -> str:
+    """Wrap a long label into up to `max_lines` lines and apply `ar()` per line."""
+    text = normalize_nfc(str(raw or "")).strip()
+    if not text:
+        return ""
+    lines = textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [text]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1].rstrip() + "…"
+    return "\n".join(ar(ln) for ln in lines)
+
+
 def _generate_preview_chart(
     out_path: Path,
     vault_name: str,
@@ -151,7 +164,7 @@ def _generate_preview_chart(
 
         configure_arabic_matplotlib(cache_dir=cache_dir)
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.4), dpi=200)
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.8), dpi=200, constrained_layout=True)
         fig.suptitle(
             ar(f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)"),
             fontsize=12,
@@ -159,12 +172,12 @@ def _generate_preview_chart(
         )
 
         shown_books = books[:10]
-        book_labels = [ar(b.book_title or b.book_slug, max_len=28) for b in shown_books]
-        if related_links and len(shown_books) >= 2 and link_count > 0:
+        book_labels = [_wrap_ar_label(b.book_title or b.book_slug, width=20) for b in shown_books]
+        if len(shown_books) >= 2:
             slug_to_idx = {b.book_slug: i for i, b in enumerate(shown_books)}
             uid_to_slug = {s.section_uid: b.book_slug for b in shown_books for s in b.sections}
             mat = np.zeros((len(shown_books), len(shown_books)), dtype=np.float32)
-            for src_uid, links in related_links.items():
+            for src_uid, links in (related_links or {}).items():
                 src_slug = uid_to_slug.get(src_uid)
                 if src_slug not in slug_to_idx:
                     continue
@@ -176,8 +189,14 @@ def _generate_preview_chart(
             im = ax1.imshow(mat, cmap="Blues", aspect="auto")
             ax1.set_xticks(range(len(shown_books)))
             ax1.set_yticks(range(len(shown_books)))
-            ax1.set_xticklabels(book_labels, rotation=28, ha="right", fontsize=10)
-            ax1.set_yticklabels(book_labels, fontsize=10)
+            ax1.set_xticklabels(book_labels, rotation=28, ha="right", fontsize=9)
+            ax1.set_yticklabels(book_labels, fontsize=9)
+            max_val = float(mat.max()) if mat.size else 0.0
+            for i in range(len(shown_books)):
+                for j in range(len(shown_books)):
+                    val_int = int(mat[i, j])
+                    txt_col = "#ffffff" if (max_val > 0 and mat[i, j] > 0.55 * max_val) else "#111111"
+                    ax1.text(j, i, str(val_int), ha="center", va="center", fontsize=8.5, color=txt_col)
             ax1.set_title(ar("Cross-Book Link Matrix"), fontsize=11, fontweight="bold")
             fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04, label=ar("Links"))
         else:
@@ -186,10 +205,10 @@ def _generate_preview_chart(
             ax1.set_title(ar("Sections per Book"), fontsize=11, fontweight="bold")
             ax1.set_xlabel(ar("Sections"), fontsize=10)
             if hasattr(ax1, "tick_params"):
-                ax1.tick_params(axis="both", labelsize=10)
+                ax1.tick_params(axis="both", labelsize=9.5)
 
         theme_labels = [
-            ar(f"T{t.theme_id}: {t.label}", max_len=28)
+            _wrap_ar_label(f"T{t.theme_id}: {t.label}", width=22)
             for t in themes[:10]
         ]
         theme_counts = [len(t.member_uids) for t in themes[:10]]
@@ -197,9 +216,8 @@ def _generate_preview_chart(
         ax2.set_title(ar("Sections per Theme"), fontsize=11, fontweight="bold")
         ax2.set_xlabel(ar("Sections"), fontsize=10)
         if hasattr(ax2, "tick_params"):
-            ax2.tick_params(axis="both", labelsize=10)
+            ax2.tick_params(axis="both", labelsize=9.5)
 
-        fig.tight_layout()
         saved = save_figure_safely(
             fig,
             out_path.parent,
@@ -258,8 +276,9 @@ def run(ctx: Any) -> None:
             if not existing_vault_ref or not str(existing_vault_ref).strip():
                 raise ValueError("Mode 'update' memerlukan parameter existing_vault_drive_id.")
             ctx.report_progress(10, "Mengunduh vault Obsidian lama dari Drive (read-only)...")
-            existing_vault_dir = work_tmp / "existing_vault"
-            ctx.drive_io.download_folder_recursive(str(existing_vault_ref).strip(), existing_vault_dir)
+            raw_existing_dir = work_tmp / "existing_vault_raw"
+            ctx.drive_io.download_folder_recursive(str(existing_vault_ref).strip(), raw_existing_dir)
+            existing_vault_dir = resolve_vault_root(raw_existing_dir, max_depth=2)
             existing_books, existing_npz, _ = load_existing_vault_for_update(existing_vault_dir)
 
         inferred_name = ""

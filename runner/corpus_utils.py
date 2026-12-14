@@ -143,6 +143,8 @@ def filter_frontmatter_pages(
                         skipped_chapters.add(chap_norm)
                     continue
                 in_leading_frontmatter = False
+            if bool(rec.get("is_backmatter")) or bool(rec.get("is_frontmatter")):
+                continue
             book_kept.append(idx)
 
         if not book_kept:
@@ -302,8 +304,8 @@ _TELEGRAM_URL_RE = re.compile(
 )
 _ASCII_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOC_HEADER_RE = re.compile(
-    r"^(?:فهرس\s+(?:الموضوعات|الكتاب|المحتويات|الابواب|المسائل|الفصول|العام)|"
-    r"الفهرس(?:\s+(?:العام|الموضوعي))?|قائمة\s+المحتويات|المحتويات|"
+    r"^(?:فهرس(?:ت)?\s+(?:الموضوعات|الكتاب|المحتويات|الابواب|المسائل|الفصول|العام|الجزء(?:\s+\S+){0,3})|"
+    r"الفهرس(?:ت)?(?:\s+(?:العام|الموضوعي))?|قائمة\s+المحتويات|المحتويات|"
     r"ثبت\s+الموضوعات|كشاف\s+الموضوعات)\s*[:\-–—.]*$"
 )
 _TOC_DOT_PAGE_RE = re.compile(
@@ -495,7 +497,11 @@ def mark_frontmatter_pages(
                         skipped_chapters.add(chap_norm)
                     continue
                 in_leading = False
-            rec["is_frontmatter"] = bool(existing) if isinstance(existing, bool) else False
+            if is_toc_page(rec):
+                rec["is_backmatter"] = True
+                rec["is_frontmatter"] = True
+            else:
+                rec["is_frontmatter"] = bool(existing) if isinstance(existing, bool) else False
     return out
 
 

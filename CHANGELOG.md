@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.13] — 2026-12-14 (Patch V3.1B: Phase 2B Audit Delta Fixes)
+
+### Fixed & Improved
+- **Paket 1 — `obsidian_vault_builder` (`recipes/obsidian_vault_builder.py`, `runner/obsidian_render.py`, `runner/obsidian_ingest.py`, `runner/obsidian_semantics.py`):**
+  - Fixed `mode: "update"` wrapper-nesting bug via `resolve_vault_root()` (BFS up to depth 2 locating `.colab_hub/manifest.json` / `01_Buku/`), filtered out non-vault wrapper artifacts (`*.zip`, `SUMMARY_FOR_GEMINI.md`, `preview_chart.png`, `_checkpoint.json`), merged old + new books into one unified `01_Buku/` with cross-book wikilinks while preserving `03_Catatan_Saya/`, regenerated `.obsidian/graph.json` across all merged books with distinct `_SYSTEM_GRAPH_COLORS` RGBs, and added pre-zip guard assertions (0 nested `.zip`, exactly 1 Colab-Hub `00_Peta_Utama*.md`).
+  - Sanitized YAML `tags` (`_sanitize_obsidian_tag()`, eliminating invalid `—` U+2014) and stripped empty quote/bracket pairs (`«»`, `()`, `[]`) in `sanitize_obsidian_slug()`.
+  - Added Arabic structural heading stopwords (`تنبيه`, `فصل`, `باب`, `مسألة`, `خاتمة`, `كتابه`), `الـ`-prefix canonical deduplication, author/book-title token exclusion from c-TF-IDF theme labels, and `constrained_layout=True` + wrapped Arabic labels + full $N \times N$ Cross-Book Link Matrix in `preview_chart.png`.
+- **Paket 2 — `lab_balaghah_rhetoric` (`recipes/lab_balaghah_rhetoric.py`, `runner/workers/vllm_batch_worker.py`):**
+  - Enabled explicit structured JSON decoding (`StructuredOutputsParams` / `GuidedDecodingParams`) via `build_sampling_params_with_mode()`, added `maxItems: 6` & `max_tokens: 1536`, hardened `MAJAZ_SYSTEM_PROMPT` with negative few-shots (editorial intros, author bios, chapter headings, author-refuted examples, Persian text), and tightened `postprocess_majaz_items()` (exact normalized substring check, `[پچژگ]` Persian filter, `>= 2` meaningful Arabic words, and `device` vs `explanation` consistency check).
+  - Added `_HeartbeatEmitter` (45s periodic `heartbeat` events during cold-start HF download / `LLM(...)` init and chunk generation) and persisted real extraction records in `majaz_vllm_checkpoint.jsonl` + `completed_page_ids` in `majaz_vllm_checkpoint.json`.
+  - Fixed rule-based `tibaq_salb` (proclitic negation particles `ولم`/`فلم`/`ولا`/`فلا`/`وليس`/`وما` + scholar proper-name exclusion `السبكي`, `الجاحظ`, etc.), `saj'` (preserved pronominal `-ها`/`-نا`/`-ما` against `-ه`, skipped `:` intros, short headings, and numbered lists), and `preview_chart.png` (`sharey=True`, hidden right Y-axis labels, legend moved above panel 2).
+- **Paket 3 — `lab_diachronic_lexicon` & Bootstrap Guard (`recipes/lab_diachronic_lexicon.py`, `src/recipes/registry.ts`, `src/colab/bootstrap.ts`, `src/do/orchestrator.ts`):**
+  - Respected explicit user `min_cluster_size` in `reduce_and_cluster_senses()`, added automatic `cluster_selection_method="leaf"` fallback when `eom` collapses to `<= 1` cluster for `n >= 20`, and raised `_merge_similar_sense_clusters()` threshold to `0.95`.
+  - Changed `normalize_target_surface` default to `True` in `lab_diachronic_lexicon.py` and `src/recipes/registry.ts` to prevent tanwin/`الـ` morphological cluster splits.
+  - Upgraded `_render_diachronic_chart()` right panel to paired horizontal bars (`Max JSD` + `Max Cosine Drift`), and added `fcntl.flock` (`/tmp/colab_bootstrap.lock`) + `/tmp/colab_runner.job_id` idempotency guard + `35s` reuse timeout with `last_heartbeat_at` check in `orchestrator.ts` to prevent double-bootstrap.
+- **Paket 4 — `shamela_bulk_export` (`runner/corpus_utils.py`):**
+  - Expanded `_TOC_HEADER_RE` (`فهرست الجزء`, `فهرست/فهرس الموضوعات`) and marked mid/late-book inter-volume TOC pages with `is_backmatter=True` + `is_frontmatter=True` in `mark_frontmatter_pages()` so `filter_frontmatter_pages()` excludes them when `skip_frontmatter: true`.
+- **Tests:** Added `tests/python/test_patch_v3_1b_fixes.py` and expanded `tests/colab_bootstrap.test.ts`; verified 69 Python regression tests and 25 TypeScript tests passing.
+
+---
+
 ## [1.13.12] — 2026-12-14 (Centralized Arabic RTL Plotting, Matplotlib 3.11 Native BiDi Guard & Meja J Chart UX)
 
 ### Fixed & Improved
