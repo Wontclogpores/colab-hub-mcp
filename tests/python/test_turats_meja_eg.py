@@ -351,6 +351,232 @@ class TestMejaGNahwuSyntaxProfiler(unittest.TestCase):
             self.assertIn("hal", ctypes)
             self.assertTrue(all("ج " in c["citation"] and "ص " in c["citation"] for c in constructions))
 
+    def test_nahwu_false_positive_regressions_job_ty73z9n8(self):
+        """Regression suite for job_Ty73z9N8: taqdim, hal, ism_syart, and istithna precision."""
+        detect = lab_nahwu_syntax_profiler.detect_constructions
+
+        # --- 1. TAQDIM ---
+        # 1a. Proper name أحمد عارف حكمت misparsed as VERB
+        w_person = [
+            {"id": 1, "text": "أحمد", "lemma": "أحمد", "upos": "PROPN", "head": 3, "deprel": "obj"},
+            {"id": 2, "text": "عارف", "lemma": "عارف", "upos": "PROPN", "head": 1, "deprel": "flat"},
+            {"id": 3, "text": "حكمت", "lemma": "حكم", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_person, enabled=("taqdim",)), [])
+
+        # 1b. Subtitle with colon في الاصطلاح: عرف...
+        w_colon = [
+            {"id": 1, "text": "في", "lemma": "في", "upos": "ADP", "head": 2, "deprel": "case"},
+            {"id": 2, "text": "الاصطلاح", "lemma": "اصطلاح", "upos": "NOUN", "head": 4, "deprel": "obl"},
+            {"id": 3, "text": ":", "lemma": ":", "upos": "PUNCT", "head": 4, "deprel": "punct"},
+            {"id": 4, "text": "عرف", "lemma": "عرف", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_colon, enabled=("taqdim",)), [])
+
+        # 1c. Title phrase شيخ الإسلام ذكر
+        w_title = [
+            {"id": 1, "text": "شيخ", "lemma": "شيخ", "upos": "NOUN", "head": 3, "deprel": "obj"},
+            {"id": 2, "text": "الإسلام", "lemma": "إسلام", "upos": "NOUN", "head": 1, "deprel": "nmod"},
+            {"id": 3, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_title, enabled=("taqdim",)), [])
+
+        # 1d. Clause break with comma / CCONJ before verb
+        w_cc = [
+            {"id": 1, "text": "في", "lemma": "في", "upos": "ADP", "head": 2, "deprel": "case"},
+            {"id": 2, "text": "الكتاب", "lemma": "كتاب", "upos": "NOUN", "head": 4, "deprel": "obl"},
+            {"id": 3, "text": "و", "lemma": "و", "upos": "CCONJ", "head": 4, "deprel": "cc"},
+            {"id": 4, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_cc, enabled=("taqdim",)), [])
+
+        # 1e. Syart-jawab relation كفي -> دخل
+        w_syart_jawab = [
+            {"id": 1, "text": "كفي", "lemma": "كفى", "upos": "VERB", "head": 2, "deprel": "obl"},
+            {"id": 2, "text": "دخل", "lemma": "دخل", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_syart_jawab, enabled=("taqdim",)), [])
+
+        # 1f. Genuine taqdim must still pass
+        w_good_obj = [
+            {"id": 1, "text": "إياك", "lemma": "إيا", "upos": "PRON", "head": 2, "deprel": "obj"},
+            {"id": 2, "text": "نعبد", "lemma": "عبد", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_good_obj, enabled=("taqdim",))[0]["subtype"], "obj_before_verb")
+
+        w_good_obl = [
+            {"id": 1, "text": "في", "lemma": "في", "upos": "ADP", "head": 2, "deprel": "case"},
+            {"id": 2, "text": "الدار", "lemma": "دار", "upos": "NOUN", "head": 4, "deprel": "obl"},
+            {"id": 3, "text": "زيد", "lemma": "زيد", "upos": "PROPN", "head": 4, "deprel": "nsubj"},
+            {"id": 4, "text": "يقيم", "lemma": "أقام", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_good_obl, enabled=("taqdim",))[0]["subtype"], "obl_before_verb")
+
+        # --- 2. HAL ---
+        # 2a. Khabar of af'al naqishah / muqarabah / syuru' (صار, لم أزل, لم تكد, بدأت, كون, أوشك, عسى, شرع, طفق)
+        for v_tok, v_lem in (
+            ("صار", "صار"), ("أزل", "زال"), ("تكد", "كاد"), ("بدأت", "بدأ"),
+            ("كون", "كان"), ("ظل", "ظل"), ("أوشك", "أوشك"), ("عسى", "عسى"),
+            ("شرع", "شرع"), ("أخذ", "أخذ"), ("جعل", "جعل"), ("طفق", "طفق"),
+        ):
+            w_naqis = [
+                {"id": 1, "text": v_tok, "lemma": v_lem, "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 2, "text": "يكتب", "lemma": "كتب", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+            ]
+            self.assertEqual(detect(w_naqis, enabled=("hal",)), [], msg=v_tok)
+
+        # 2b. Jar-majrur في تذكرته parsed as advcl/hal_clause
+        w_jar_hal = [
+            {"id": 1, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "في", "lemma": "في", "upos": "ADP", "head": 3, "deprel": "case"},
+            {"id": 3, "text": "تذكرته", "lemma": "تذكرة", "upos": "NOUN", "feats": "Case=Gen", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_jar_hal, enabled=("hal",)), [])
+
+        # 2c. سببا labeled waw_al_hal without clause-initial و
+        w_sababan = [
+            {"id": 1, "text": "جعل", "lemma": "جعل", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "ذلك", "lemma": "ذلك", "upos": "DET", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "سببا", "lemma": "سبب", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_sababan, enabled=("hal",)), [])
+
+        # 2d. Shilah mawshul (فيما أعلم / كما ترى)
+        w_shilah1 = [
+            {"id": 1, "text": "قال", "lemma": "قال", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "فيما", "lemma": "فيما", "upos": "SCONJ", "head": 3, "deprel": "mark"},
+            {"id": 3, "text": "أعلم", "lemma": "علم", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_shilah1, enabled=("hal",)), [])
+
+        w_shilah2 = [
+            {"id": 1, "text": "حصل", "lemma": "حصل", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "ك", "lemma": "ك", "upos": "ADP", "head": 3, "deprel": "case"},
+            {"id": 3, "text": "ما", "lemma": "ما", "upos": "DET", "head": 1, "deprel": "obl"},
+            {"id": 4, "text": "ترى", "lemma": "رأى", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_shilah2, enabled=("hal",)), [])
+
+        # 2e. Genuine hal constructions must pass
+        w_waw_hal = [
+            {"id": 1, "text": "جاء", "lemma": "جاء", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "زيد", "lemma": "زيد", "upos": "PROPN", "head": 1, "deprel": "nsubj"},
+            {"id": 3, "text": "و", "lemma": "و", "upos": "CCONJ", "head": 5, "deprel": "cc"},
+            {"id": 4, "text": "هو", "lemma": "هو", "upos": "PRON", "head": 5, "deprel": "nsubj"},
+            {"id": 5, "text": "يضحك", "lemma": "ضحك", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_waw_hal, enabled=("hal",))[0]["subtype"], "waw_al_hal")
+
+        w_hal_clause = [
+            {"id": 1, "text": "جاء", "lemma": "جاء", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "زيد", "lemma": "زيد", "upos": "PROPN", "head": 1, "deprel": "nsubj"},
+            {"id": 3, "text": "يضحك", "lemma": "ضحك", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_hal_clause, enabled=("hal",))[0]["subtype"], "hal_clause")
+
+        # --- 3. ISM_SYART & ISTITHNA ---
+        # 3a. Ism mawshul & istifham must NOT trigger ism_syart
+        w_mawshul = [
+            {"id": 1, "text": "رأيت", "lemma": "رأى", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "من", "lemma": "من", "upos": "DET", "head": 3, "deprel": "nsubj"},
+            {"id": 3, "text": "جاء", "lemma": "جاء", "upos": "VERB", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_mawshul, enabled=("syart",)), [])
+
+        w_istifham = [
+            {"id": 1, "text": "من", "lemma": "من", "upos": "PRON", "head": 2, "deprel": "nsubj"},
+            {"id": 2, "text": "قال", "lemma": "قال", "upos": "VERB", "head": 3, "deprel": "advcl"},
+            {"id": 3, "text": "يكون", "lemma": "كان", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 4, "text": "؟", "lemma": "؟", "upos": "PUNCT", "head": 3, "deprel": "punct"},
+        ]
+        self.assertEqual(detect(w_istifham, enabled=("syart",)), [])
+
+        # 3b. Genuine 2-verb ism_syart must pass
+        w_ism_syart_ok = [
+            {"id": 1, "text": "من", "lemma": "من", "upos": "DET", "head": 2, "deprel": "nsubj"},
+            {"id": 2, "text": "يجتهد", "lemma": "اجتهد", "upos": "VERB", "head": 3, "deprel": "advcl"},
+            {"id": 3, "text": "ينجح", "lemma": "نجح", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_ism_syart_ok, enabled=("syart",))[0]["subtype"], "ism_syart")
+
+        # 3c. Istithna excludes وإلا فلا and غير مرة / غير قليل / غير بعيد
+        w_wa_illa_fala = [
+            {"id": 1, "text": "و", "lemma": "و", "upos": "CCONJ", "head": 2, "deprel": "cc"},
+            {"id": 2, "text": "إلا", "lemma": "إلا", "upos": "PART", "head": 3, "deprel": "mark"},
+            {"id": 3, "text": "فلا", "lemma": "لا", "upos": "PART", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_wa_illa_fala, enabled=("istithna",)), [])
+
+        for noun_next in ("مرة", "قليل", "بعيد"):
+            w_ghair_colloc = [
+                {"id": 1, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 2, "text": "ذلك", "lemma": "ذلك", "upos": "DET", "head": 1, "deprel": "obj"},
+                {"id": 3, "text": "غير", "lemma": "غير", "upos": "NOUN", "head": 1, "deprel": "obj"},
+                {"id": 4, "text": noun_next, "lemma": noun_next, "upos": "NOUN", "head": 3, "deprel": "nmod"},
+            ]
+            self.assertEqual(detect(w_ghair_colloc, enabled=("istithna",)), [], msg=noun_next)
+
+    def test_nahwu_skip_frontmatter_default_and_toggle(self):
+        """skip_frontmatter defaults to True and filters leading cover/copyright/editor pages."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            records = [
+                {
+                    "book_id": "b1",
+                    "book_title": "كتاب النحو",
+                    "page": 1,
+                    "text": "الكتاب: كتاب النحو\nالمؤلف: سيبويه\nالناشر: دار الكتب\nجميع الحقوق محفوظة.",
+                },
+                {
+                    "book_id": "b1",
+                    "book_title": "كتاب النحو",
+                    "page": 2,
+                    "text": "مقدمة المحقق في وصف النسخ ومنهج التحقيق.",
+                },
+                {
+                    "book_id": "b1",
+                    "book_title": "كتاب النحو",
+                    "page": 3,
+                    "text": "ذهب زيد إلى المسجد.",
+                },
+            ]
+            in_dir = tmp / "in"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            (in_dir / "book.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+
+            sents_default = lab_nahwu_syntax_profiler.load_corpus_sentences(in_dir)
+            self.assertEqual(len(sents_default), 1)
+            self.assertIn("ذهب زيد", sents_default[0]["text"])
+
+            sents_all = lab_nahwu_syntax_profiler.load_corpus_sentences(in_dir, skip_frontmatter=False)
+            self.assertGreater(len(sents_all), 1)
+
+            ctx, _ = _make_ctx(tmp, "lab_nahwu_syntax_profiler", {"max_sentences_per_book": 50})
+            (ctx.input_dir / "book.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+
+            def fake_parse(sents, _bs, _sd):
+                return [
+                    {
+                        **s,
+                        "words": [
+                            {"id": 1, "text": "ذهب", "lemma": "ذهب", "upos": "VERB", "head": 0, "deprel": "root"},
+                            {"id": 2, "text": "زيد", "lemma": "زيد", "upos": "PROPN", "head": 1, "deprel": "nsubj"},
+                        ],
+                    }
+                    for s in sents
+                ]
+
+            lab_nahwu_syntax_profiler.run(ctx, parse_fn=fake_parse)
+            summary = json.loads((ctx.output_dir / "syntax_summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["skip_frontmatter"])
+            self.assertEqual(summary["total_sentences_parsed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

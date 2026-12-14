@@ -552,6 +552,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       group_by: "'book' | 'author' | 'century' (default 'book')",
       extract_constructions: "('syart' | 'hal' | 'istithna' | 'taqdim')[] (default all 4)",
       batch_size: "number (optional VRAM-aware batch size, 0=auto, 1-512)",
+      skip_frontmatter: "boolean (default true, skip cover/copyright/editor frontmatter pages)",
       needs_hf_token: "boolean (default false, for gated HF models)",
     },
     outputs: [

@@ -281,6 +281,121 @@ class TestMejaITahqiqStemma(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lab_tahqiq_stemma.run(ctx)
 
+    def test_three_witness_distance_matrix_and_stemma_grouping(self):
+        """Regression for job_k8cyKmDg: 3 witnesses where أ and ج differ on 5/532 loci while ب differs on ~235 loci."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, _ = _make_ctx(
+                tmp,
+                {
+                    "base_witness": "ms_a.md",
+                    "witness_labels": {
+                        "ms_a.md": "أ",
+                        "ms_b.md": "ب",
+                        "ms_c.md": "ج",
+                    },
+                    "normalize_orthography": True,
+                    "export_apparatus_format": ["markdown"],
+                    "max_sections": 500,
+                },
+            )
+            # Build 532 words across 19 sections (28 words each)
+            base_words_pool = [
+                "قال", "الإمام", "العالم", "في", "كتابه", "المبارك", "عن", "أصول",
+                "الفقه", "ومسائل", "العلم", "الشرعي", "الذي", "ينفع", "الناس", "في",
+                "الدنيا", "والآخرة", "بإذن", "الله", "تعالى", "ورحمته", "الواسعة", "على",
+                "عباده", "الصالحين", "في", "كل",
+            ]
+            paras_a, paras_b, paras_c = [], [], []
+            c_diff_indices = {(0, 3), (4, 10), (8, 15), (12, 20), (16, 25)}
+            b_count = 0
+            for sec_i in range(19):
+                wa = list(base_words_pool)
+                wb = list(base_words_pool)
+                wc = list(base_words_pool)
+                for tok_i in range(len(wa)):
+                    if (sec_i, tok_i) in c_diff_indices:
+                        wc[tok_i] = "قول" if wa[tok_i] == "قال" else "كلام"
+                    if b_count < 235 and (tok_i % 2 == 0 or sec_i < 10):
+                        wb[tok_i] = "مختلف" + str(b_count % 7)
+                        b_count += 1
+                paras_a.append(" ".join(wa))
+                paras_b.append(" ".join(wb))
+                paras_c.append(" ".join(wc))
+
+            (ctx.input_dir / "ms_a.md").write_text("\n\n".join(paras_a), encoding="utf-8")
+            (ctx.input_dir / "ms_b.md").write_text("\n\n".join(paras_b), encoding="utf-8")
+            (ctx.input_dir / "ms_c.md").write_text("\n\n".join(paras_c), encoding="utf-8")
+
+            lab_tahqiq_stemma.run(ctx)
+
+            metrics = json.loads((ctx.output_dir / "stemma_metrics.json").read_text(encoding="utf-8"))
+            dm = metrics["distance_matrix"]
+            for s in ("أ", "ب", "ج"):
+                self.assertEqual(dm[s][s], 0.0)
+            self.assertLess(dm["أ"]["ج"], 0.05)
+            self.assertLess(dm["أ"]["ج"], dm["أ"]["ب"] / 10.0)
+            self.assertGreater(dm["أ"]["ب"], 0.30)
+
+            newick = (ctx.output_dir / "stemma.nwk").read_text(encoding="utf-8").strip()
+            upgma = metrics["upgma_newick"].strip()
+            for tree_str in (newick, upgma):
+                self.assertTrue(
+                    ("(أ:" in tree_str and ",ج:" in tree_str) or ("(ج:" in tree_str and ",أ:" in tree_str),
+                    f"Expected (أ, ج) to group together, got: {tree_str}",
+                )
+
+    def test_apparatus_lemma_strips_arabic_latin_punctuation_and_brackets(self):
+        """Punctuation and brackets must not stick to lemmas in variants.jsonl, critical_edition.md, or .typ."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, _ = _make_ctx(
+                tmp,
+                {
+                    "base_witness": "ms_a.md",
+                    "witness_labels": {"ms_a.md": "أ", "ms_b.md": "ب"},
+                    "normalize_orthography": True,
+                    "export_apparatus_format": ["markdown", "typst"],
+                },
+            )
+            (ctx.input_dir / "ms_a.md").write_text(
+                'قال الإمام "الغطاء،" في كتابه [اربقاء] عن (نص)؛ وهو هل؟ ثم "الانقياذ"!\n',
+                encoding="utf-8",
+            )
+            (ctx.input_dir / "ms_b.md").write_text(
+                'قال الإمام "الغطا،" في كتابه [الابقاء] عن (فص)؛ وهو بل؟ ثم "غليين."!\n',
+                encoding="utf-8",
+            )
+
+            lab_tahqiq_stemma.run(ctx)
+
+            forbidden_chars = set('،.؛:؟!"()[]«»')
+            variants = [
+                json.loads(line)
+                for line in (ctx.output_dir / "variants.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreaterEqual(len(variants), 3)
+            for v in variants:
+                self.assertFalse(any(ch in forbidden_chars for ch in v["base_reading"]), v["base_reading"])
+                for sig, r in v["readings"].items():
+                    self.assertFalse(any(ch in forbidden_chars for ch in r), f"{sig}: {r}")
+                for lemma_span in re_findall_guillemets(v["apparatus_note"]):
+                    self.assertFalse(any(ch in forbidden_chars for ch in lemma_span), lemma_span)
+
+            md_text = (ctx.output_dir / "critical_edition.md").read_text(encoding="utf-8")
+            typ_text = (ctx.output_dir / "critical_edition.typ").read_text(encoding="utf-8")
+            apparatus_section = md_text.split("## حاشية التحقيق", 1)[1]
+            for lemma_span in re_findall_guillemets(apparatus_section):
+                self.assertFalse(any(ch in forbidden_chars for ch in lemma_span), lemma_span)
+            for lemma_span in re_findall_guillemets(typ_text):
+                self.assertFalse(any(ch in forbidden_chars for ch in lemma_span), lemma_span)
+
+
+def re_findall_guillemets(text: str) -> list[str]:
+    import re
+    return re.findall(r"«([^»]*)»", text)
+
 
 if __name__ == "__main__":
     unittest.main()

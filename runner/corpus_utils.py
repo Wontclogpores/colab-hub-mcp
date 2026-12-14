@@ -33,10 +33,29 @@ MODERN_FRONTMATTER_MARKERS: Tuple[str, ...] = (
     "مقدمة الطبعة",
     "وصف النسخ",
     "بطاقة الكتاب",
+    "حقوق الطبع",
+    "جميع الحقوق محفوظة",
+    "رقم الإيداع",
+    "بيانات الكتاب",
+    "معلومات الكتاب",
+    "صفحة العنوان",
 )
 
 _NORMALIZED_FRONTMATTER_MARKERS: Tuple[str, ...] = tuple(
     _ALIF_RE.sub("ا", _TASHKIL_AND_TATWIL_RE.sub("", m)) for m in MODERN_FRONTMATTER_MARKERS
+)
+
+_BIBLIO_CARD_FIELDS: Tuple[str, ...] = (
+    "الكتاب:",
+    "المؤلف:",
+    "المحقق:",
+    "الناشر:",
+    "الطبعة:",
+    "عدد الاجزاء:",
+    "سنة النشر:",
+    "تاريخ النشر:",
+    "دار النشر",
+    "دار الكتب",
 )
 
 _MODEL_WEIGHT_GLOBS: Tuple[str, ...] = ("*.safetensors", "*.bin", "*.onnx", "*.pt")
@@ -64,7 +83,7 @@ def _normalize_for_frontmatter_match(text: str) -> str:
 
 
 def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
-    """Return True if a page/record opens with modern editor paratext markers."""
+    """Return True if a page/record opens with modern editor paratext or cover/copyright metadata."""
     if isinstance(record, str):
         chapter = ""
         text = record
@@ -75,7 +94,11 @@ def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
     snippet = _normalize_for_frontmatter_match(f"{chapter}\n{text[:350]}")
     if not snippet:
         return False
-    return any(marker in snippet for marker in _NORMALIZED_FRONTMATTER_MARKERS)
+    if any(marker in snippet for marker in _NORMALIZED_FRONTMATTER_MARKERS):
+        return True
+    biblio_snippet = _normalize_for_frontmatter_match(f"{chapter}\n{text[:450]}")
+    biblio_hits = sum(1 for field in _BIBLIO_CARD_FIELDS if field in biblio_snippet)
+    return biblio_hits >= 2
 
 
 def filter_frontmatter_pages(

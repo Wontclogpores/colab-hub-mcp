@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.9] — 2026-12-14 (Meja I Stemma Distance/Apparatus & Meja G Nahwu Precision Hardening)
+
+### Fixed
+- **Bagian A — Meja I (`recipes/lab_tahqiq_stemma.py`):**
+  - Replaced variant-only denominator in `compute_stemma_distance_matrix()` with full-loci token-span agreement distance `d(w1, w2) = diff_count / comparable` across all collated loci (`0.0` diagonal) plus Lachmannian `shared_innovations(w1, w2)` where `w1 == w2 != base`.
+  - Added distance tie-breaking in `_build_neighbor_joining_tree()` for equal Saitou-Nei `Q` values (including 3-witness topologies where all `Q` values are algebraically identical), ensuring close witnesses `(أ, ج)` cluster together while divergent `ب` separates.
+  - Added `_clean_apparatus_lemma()` to strip Arabic/Latin punctuation and brackets (`، . ؛ : ؟ ! " « » ( ) [ ]`) from apparatus lemmas in `format_apparatus_note()` (`critical_edition.md`, `critical_edition.typ`, `critical_edition.tex`) and `variants.jsonl` without altering main body text.
+- **Bagian B — Meja G (`recipes/lab_nahwu_syntax_profiler.py`, `runner/corpus_utils.py`, `src/recipes/registry.ts`, `src/recipes/validator.ts`):**
+  - Hardened `hal` detector: excluded all 21 *af'al naqishah / muqarabah / syuru'* lemmas + inflections + masdar `كون` (`_is_naqisah_token()`), enforced clause-initial `و` (`CCONJ`/`SCONJ`) for `waw_al_hal` (`_has_clause_initial_waw()`), rejected `NOUN`/`PROPN` majrur preceded by *harf jar* / `Case=Gen`, and rejected *shilah mawshul* (`فيما أعلم`, `كما ترى`, etc.).
+  - Hardened `taqdim` detector: enforced intact single clause without `: ؛ . ،` or coordinated `cc` breaks between `obj`/`obl` and `VERB`, rejected jawab-syart `VERB`s, rejected personal names misparsed as `VERB` (`أحمد عارف حكمت`), and rejected title/rubric phrases (`شيخ الإسلام`, `في الاصطلاح:`).
+  - Hardened `ism_syart` (`من/ما/مهما/أينما` requiring two distinct `VERB`s — fi'il syart + jawab syart — while rejecting *ism mawshul* and *istifham*) and `istithna` (excluding `وإلا فـ` jawab-syart and non-exception collocations `غير مرة`, `غير قليل`, `غير بعيد`).
+  - Added `skip_frontmatter: true` (default active) to `lab_nahwu_syntax_profiler` (`load_corpus_sentences()`, `run()`, `registry.ts`, `validator.ts`) and expanded `is_modern_frontmatter_page()` in `runner/corpus_utils.py` for cover/copyright/bibliographic cards.
+- **Tests:** Added regression tests in `tests/python/test_turats_meja_i_tahqiq.py` and `tests/python/test_turats_meja_eg.py`; verified `npm run check` (`tsc --noEmit` + 20 Vitest files / 152 tests + `wrangler deploy --dry-run`) and `python -m unittest discover -s tests/python -p "test_*.py"` (306 tests OK).
+
+---
+
 ## [1.13.8] — 2026-12-13 (Phase 0 Metadata/Sanitization, Obsidian Vault Hardening & Text Alignment TOC/RTL Fixes)
 
 ### Fixed

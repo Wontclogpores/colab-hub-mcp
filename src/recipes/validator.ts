@@ -1171,6 +1171,15 @@ export function validateAndNormalizeSubmission(
           };
         }
       }
+      if (params.skip_frontmatter !== undefined && params.skip_frontmatter !== null) {
+        if (typeof params.skip_frontmatter !== "boolean") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: skip_frontmatter harus berupa boolean.`,
+          };
+        }
+      }
     }
 
     if (recipeName === "lab_vllm_linguistic_miner") {

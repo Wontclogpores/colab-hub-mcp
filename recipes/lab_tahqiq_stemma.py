@@ -166,6 +166,10 @@ _PUNCT_EDGE_RE = re.compile(
     r"^[\s\u060C\u061B\u061F\u066A-\u066D\u06D4\u00AB\u00BB\"'`~!@#$%^&*()\-_=+\[\]{};:,.<>/?\\|،؛؟«»…]+|"
     r"[\s\u060C\u061B\u061F\u066A-\u066D\u06D4\u00AB\u00BB\"'`~!@#$%^&*()\-_=+\[\]{};:,.<>/?\\|،؛؟«»…]+$"
 )
+_APPARATUS_LEMMA_PUNCT_EDGE_RE = re.compile(
+    r"^[\s،.؛:؟!\"'«»()\[\]{}…\u201c\u201d\u2018\u2019\u060C\u061B\u061F\u06D4\-–—]+|"
+    r"[\s،.؛:؟!\"'«»()\[\]{}…\u201c\u201d\u2018\u2019\u060C\u061B\u061F\u06D4\-–—]+$"
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 _SECTION_SPLIT_RE = re.compile(r"(?:\n\s*\n+|\n(?=#{1,6}\s)|\n---+\s*\n)")
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
@@ -1602,6 +1606,19 @@ def collate_witnesses(
 # ---------------------------------------------------------------------------
 
 
+def _clean_apparatus_lemma(text: str) -> str:
+    """Strip inline markup and edge Arabic/Latin punctuation/brackets from word tokens for apparatus lemmas."""
+    if not text:
+        return ""
+    no_markup = _strip_inline_markup_for_alignment(text)
+    cleaned_tokens: List[str] = []
+    for raw_tok in _WHITESPACE_RE.split(no_markup.strip()):
+        tok = _APPARATUS_LEMMA_PUNCT_EDGE_RE.sub("", raw_tok)
+        if tok:
+            cleaned_tokens.append(tok)
+    return " ".join(cleaned_tokens)
+
+
 def format_apparatus_note(locus: Dict[str, Any]) -> str:
     """Format a standard Arabic critical apparatus note (ḥāshiyat al-taḥqīq) with lemma.
 
@@ -1613,7 +1630,7 @@ def format_apparatus_note(locus: Dict[str, Any]) -> str:
     - `زاد في (ب): «رحمه الله».`
     """
     base_sig = locus["base_siglum"]
-    base_lemma = _strip_inline_markup_for_alignment(str(locus.get("base_reading") or "")).strip()
+    base_lemma = _clean_apparatus_lemma(str(locus.get("base_reading") or ""))
     classifications: Dict[str, Dict[str, Any]] = locus["classifications"]
     readings: Dict[str, str] = locus["readings"]
 
@@ -1626,7 +1643,7 @@ def format_apparatus_note(locus: Dict[str, Any]) -> str:
         if vtype == "identical":
             continue
         sub = cls.get("sub_label", "")
-        raw_read = _strip_inline_markup_for_alignment(str(readings.get(sig, ""))).strip()
+        raw_read = _clean_apparatus_lemma(str(readings.get(sig, "")))
         key = (vtype, sub, raw_read)
         if key not in group_map:
             group_map[key] = []
@@ -1644,6 +1661,8 @@ def format_apparatus_note(locus: Dict[str, Any]) -> str:
                 tag = " [انتقال نظر]" if sub == "homoeoteleuton" else ""
                 parts.append(f"{prefix} {sig_str} سقط{tag}")
         elif vtype == "ziyadah":
+            if not raw_read:
+                continue
             z_prefix = "وزاد في" if idx > 0 else "زاد في"
             parts.append(f"{z_prefix} {sig_str}: «{raw_read}»")
         else:
@@ -1933,40 +1952,35 @@ def compute_stemma_distance_matrix(
     *,
     normalize_orthography: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, Dict[str, int]]]:
-    """Build weighted parsimony/Jaccard pairwise distance matrix from meaningful variants.
+    """Build full-loci pairwise Hamming/agreement distance matrix and Lachmannian shared innovations.
 
-    Shared omissions (saqt) and additions (ziyadah) carry higher phylogenetic weight
-    than single-dot tashif errors, clustering witnesses that share genealogical errors.
+    Computes `d(w1, w2) = diff_count / N_loci` across all comparable collated loci
+    (excluding loci covered by paragraph/long saqt or ignored metadata), and counts
+    `shared_innovations(w1, w2)` where `w1 == w2` and both differ from the base witness.
     """
     n = len(sigla)
     dist = np.zeros((n, n), dtype=float)
     shared_innovations: Dict[str, Dict[str, int]] = {s: {t: 0 for t in sigla} for s in sigla}
 
-    variant_loci = [loc for loc in loci if loc.get("is_variant")]
-    if not variant_loci or n < 2:
+    if not loci or n < 2:
         return dist, shared_innovations
+
+    _skip_sublabels = ("covered_by_paragraph_saqt", "covered_by_long_saqt", "ignored_metadata")
 
     for i in range(n):
         for j in range(i + 1, n):
             si, sj = sigla[i], sigla[j]
-            num = 0.0
-            den = 0.0
-            for loc in variant_loci:
-                base_sig = loc["base_siglum"]
+            comparable = 0
+            diff_count = 0
+            for loc in loci:
                 cls_map = loc["classifications"]
                 ci = cls_map.get(si, {})
                 cj = cls_map.get(sj, {})
-                if ci.get("sub_label") in ("covered_by_paragraph_saqt", "covered_by_long_saqt", "ignored_metadata"):
-                    continue
-                if cj.get("sub_label") in ("covered_by_paragraph_saqt", "covered_by_long_saqt", "ignored_metadata"):
-                    continue
-                wi = 0.0 if si == base_sig else _locus_weight(ci)
-                wj = 0.0 if sj == base_sig else _locus_weight(cj)
-                locus_w = max(wi, wj)
-                if locus_w <= 0.0:
-                    # Neither witness innovates relative to base at this locus
+                if ci.get("sub_label") in _skip_sublabels or cj.get("sub_label") in _skip_sublabels:
                     continue
 
+                span_len = max(1, int(loc.get("token_end", 0) or 0) - int(loc.get("token_start", 0) or 0))
+                comparable += span_len
                 ri = normalize_token_for_alignment(
                     loc["readings"].get(si, ""),
                     normalize_orthography=normalize_orthography,
@@ -1975,15 +1989,20 @@ def compute_stemma_distance_matrix(
                     loc["readings"].get(sj, ""),
                     normalize_orthography=normalize_orthography,
                 )
-                den += locus_w
                 if ri != rj:
-                    num += locus_w
-                elif wi > 0.0 and wj > 0.0:
-                    # Both witnesses share the exact same non-base innovation (error conjunctivus)
-                    shared_innovations[si][sj] += 1
-                    shared_innovations[sj][si] += 1
+                    diff_count += span_len
+                else:
+                    base_sig = loc["base_siglum"]
+                    if si != base_sig and sj != base_sig:
+                        rb = normalize_token_for_alignment(
+                            loc["readings"].get(base_sig, ""),
+                            normalize_orthography=normalize_orthography,
+                        )
+                        if ri != rb:
+                            shared_innovations[si][sj] += 1
+                            shared_innovations[sj][si] += 1
 
-            d_ij = (num / den) if den > 0.0 else 0.0
+            d_ij = (diff_count / comparable) if comparable > 0 else 0.0
             dist[i, j] = dist[j, i] = round(float(d_ij), 6)
 
     return dist, shared_innovations
@@ -2068,13 +2087,16 @@ def _build_neighbor_joining_tree(
         m = len(active)
         r_sum = {u: sum(d_map[(u, v)] for v in active if v != u) for u in active}
         best_q = float("inf")
+        best_d_tie = float("inf")
         best_pair = (active[0], active[1])
         for i in range(m):
             for j in range(i + 1, m):
                 u, v = active[i], active[j]
-                q_uv = (m - 2) * d_map[(u, v)] - r_sum[u] - r_sum[v]
-                if q_uv < best_q:
+                d_uv_cand = d_map[(u, v)]
+                q_uv = (m - 2) * d_uv_cand - r_sum[u] - r_sum[v]
+                if (q_uv < best_q - 1e-12) or (abs(q_uv - best_q) <= 1e-12 and d_uv_cand < best_d_tie):
                     best_q = q_uv
+                    best_d_tie = d_uv_cand
                     best_pair = (u, v)
 
         u, v = best_pair
@@ -2635,8 +2657,11 @@ def run(ctx: Any) -> None:
                 "token_start": loc["token_start"],
                 "token_end": loc["token_end"],
                 "base_siglum": loc["base_siglum"],
-                "base_reading": loc["base_reading"],
-                "readings": loc["readings"],
+                "base_reading": _clean_apparatus_lemma(str(loc["base_reading"] or "")),
+                "readings": {
+                    sig: _clean_apparatus_lemma(str(val or ""))
+                    for sig, val in loc["readings"].items()
+                },
                 "classifications": loc["classifications"],
                 "apparatus_note": loc["apparatus_note"],
             }
