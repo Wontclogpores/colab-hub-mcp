@@ -119,13 +119,21 @@ def shape_arabic_text(text: str) -> str:
         return s
 
 
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_INLINE_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+
+def _strip_inline_markdown(text: str) -> str:
+    """Remove inline Markdown code backticks and bold markers before PDF text rendering."""
+    if not text:
+        return ""
+    s = _INLINE_CODE_RE.sub(r"\1", str(text))
+    s = _INLINE_BOLD_RE.sub(r"\1", s)
+    return s.replace("`", "")
+
+
 def _clean_md_cell(cell: str) -> str:
-    s = cell.strip()
-    if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
-        s = s[1:-1].strip()
-    if len(s) >= 4 and s.startswith("**") and s.endswith("**"):
-        s = s[2:-2].strip()
-    return s
+    return _strip_inline_markdown(cell.strip()).strip()
 
 
 def _split_md_table_row(line: str) -> List[str]:
@@ -344,7 +352,7 @@ def _write_minimal_pdf(out_path: Path, title: str, sections: List[Tuple[str, str
                     row_s = " | ".join(r)
                     lines.extend(textwrap.wrap(row_s, width=82) or [""])
             else:
-                wrapped = textwrap.wrap(str(payload), width=82) or [""]
+                wrapped = textwrap.wrap(_strip_inline_markdown(str(payload)), width=82) or [""]
                 lines.extend(wrapped)
         lines.append("")
 
@@ -588,12 +596,15 @@ def _render_pdf_fpdf2(
 
     def _write_line(line: str, line_h: float, font_size: float) -> None:
         pdf.set_font("ArabicFont", size=font_size)
-        if not line.strip():
+        clean_line = _strip_inline_markdown(line)
+        if not clean_line.strip():
             pdf.ln(line_h * 0.6)
             return
-        rendered = _prepare_pdf_text(line)
+        rendered = _prepare_pdf_text(clean_line)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
+        if has_harfbuzz:
+            pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
 
     def _render_table(tbl: Dict[str, Any]) -> None:
         headers: List[str] = tbl["headers"]
@@ -645,6 +656,8 @@ def _render_pdf_fpdf2(
                         pdf.set_xy(x0 + 1.0, y0 + pad_y)
                         al = "C" if is_header else aligns[c_idx]
                         pdf.multi_cell(max(2.0, cw - 2.0), line_h, sc, align=al)
+                        if has_harfbuzz:
+                            pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
                     x0 += cw
             finally:
                 pdf.set_auto_page_break(prev_auto, margin=prev_b_margin)
@@ -771,13 +784,67 @@ def render_report_pdf(
                     fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top", **fp_kw)
                     y -= 0.03
                     for kind, payload in _parse_markdown_body_blocks(body):
-                        raw_lines = (
-                            ["  ".join(payload["headers"])] + ["  ".join(r) for r in payload["rows"]]
-                            if kind == "table"
-                            else [str(payload)]
-                        )
-                        for raw_line in raw_lines:
-                            for chunk in textwrap.wrap(raw_line, width=90) or [""]:
+                        if kind == "table":
+                            headers_t: List[str] = payload["headers"]
+                            rows_t: List[List[str]] = payload["rows"]
+                            aligns_t: List[str] = payload["alignments"]
+                            ncols_t = len(headers_t)
+                            if ncols_t == 0:
+                                continue
+                            max_lens_t = [
+                                max([len(headers_t[c])] + [len(r[c]) for r in rows_t])
+                                for c in range(ncols_t)
+                            ]
+                            weights_t = [max(4.0, min(28.0, float(ml))) for ml in max_lens_t]
+                            tot_wt = sum(weights_t) or float(ncols_t)
+                            tbl_x0 = 0.08
+                            tbl_w = 0.84
+                            col_ws = [tbl_w * (w / tot_wt) for w in weights_t]
+                            col_xs: List[float] = []
+                            cx = tbl_x0
+                            for cw in col_ws:
+                                col_xs.append(cx)
+                                cx += cw
+
+                            def _draw_mpl_table_row(cells_r: List[str], is_hdr: bool) -> None:
+                                nonlocal fig, y
+                                if y < 0.08:
+                                    pdf.savefig(fig)
+                                    plt.close(fig)
+                                    fig = plt.figure(figsize=(8.27, 11.69))
+                                    y = 0.94
+                                for c_i, raw_cell in enumerate(cells_r):
+                                    clean_c = _strip_inline_markdown(raw_cell)
+                                    al_code = "C" if is_hdr else aligns_t[c_i]
+                                    if al_code == "C":
+                                        ha = "center"
+                                        tx = col_xs[c_i] + col_ws[c_i] * 0.5
+                                    elif al_code == "R":
+                                        ha = "right"
+                                        tx = col_xs[c_i] + col_ws[c_i] - 0.004
+                                    else:
+                                        ha = "left"
+                                        tx = col_xs[c_i] + 0.004
+                                    cell_disp = fmt(clean_c)
+                                    fig.text(
+                                        tx,
+                                        y,
+                                        cell_disp,
+                                        fontsize=8.0,
+                                        fontweight="bold" if is_hdr else "normal",
+                                        ha=ha,
+                                        va="top",
+                                        **fp_kw,
+                                    )
+                                y -= 0.022
+
+                            _draw_mpl_table_row(headers_t, is_hdr=True)
+                            for row_t in rows_t:
+                                _draw_mpl_table_row(row_t, is_hdr=False)
+                            y -= 0.010
+                        else:
+                            clean_txt = _strip_inline_markdown(str(payload))
+                            for chunk in textwrap.wrap(clean_txt, width=90) or [""]:
                                 if y < 0.08:
                                     pdf.savefig(fig)
                                     plt.close(fig)

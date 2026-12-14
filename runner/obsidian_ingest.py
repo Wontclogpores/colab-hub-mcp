@@ -81,9 +81,10 @@ class BookDocument:
 
 
 def sanitize_turats_title(raw: str) -> str:
-    """Strip HTML/MathML, Arabic-Indic footnote digits ([\u0660-\u0669]+) and title punctuation (:؟.،) cleanly."""
+    """Strip HTML/MathML, Arabic-Indic footnote digits ([\u0660-\u0669]+), empty quotes («»), and title punctuation (:؟.،) cleanly."""
     cleaned = strip_html_and_mathml(normalize_nfc(raw))
     cleaned = _ARABIC_FOOTNOTE_DIGITS_RE.sub("", cleaned)
+    cleaned = _EMPTY_PAIR_RE.sub(" ", cleaned)
     cleaned = _TITLE_STRIP_PUNCT_RE.sub(" ", cleaned)
     return normalize_nfc(_WHITESPACE_RE.sub(" ", cleaned).strip())
 

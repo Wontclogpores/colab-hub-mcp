@@ -687,20 +687,53 @@ def detect_constructions(
                 # Reject interrogative sentences (istifham)
                 if has_question_mark:
                     continue
-                # Explicitly reject preposition مِنْ (upos == ADP or kasrah مِـ or deprel == case)
-                if upos == "ADP" or dep == "case" or raw_text.startswith(("مِ", "ومِ", "فمِ")):
-                    continue
-                # Reject relative مَنْ/ما maushulah (acl / nmod / preceded by ADP, VERB, or governing noun)
                 prev_w = words[idx_w - 1] if idx_w > 0 else None
                 prev_upos = str(prev_w.get("upos") or "").upper() if prev_w else ""
-                prev_norm = normalize_arabic_token(str(prev_w.get("text") or "")) if prev_w else ""
-                # Reject MWT-split إنما / كلما / بينما -> إن/كل/بين + ما
-                if tok_norm == "ما" and prev_w is not None:
-                    pw_sc, pw_ec = prev_w.get("start_char"), prev_w.get("end_char")
-                    w_sc = w.get("start_char")
-                    is_mwt_ma = isinstance(pw_ec, int) and isinstance(w_sc, int) and w_sc in (pw_sc, pw_ec)
-                    if dep == "fixed" or (is_mwt_ma and prev_norm in ("ان", "كل", "بين")):
+                prev_raw_no_h = _HARAKAT_TATWIL_RE.sub("", str(prev_w.get("text") or "")).strip() if prev_w else ""
+                prev_norm = normalize_arabic_token(prev_raw_no_h) if prev_w else ""
+
+                # Reject explicit kasrah مِنْ (مِـ / ومِـ / فمِـ)
+                if raw_text.startswith(("مِ", "ومِ", "فمِ")):
+                    continue
+
+                # Strict guard for ما: reject any harf jar / particle compound (فيما، مما، بما، عما، فلما، إلا ما)
+                is_ma_token = tok_norm == "ما" or unclitic_norm == "ما"
+                if is_ma_token:
+                    if raw_no_harakat in ("فيما", "مما", "بما", "عما", "لما", "فلما", "ولما", "كما", "انما", "إنما", "أنما"):
                         continue
+                    if prev_w is not None:
+                        pw_sc, pw_ec = prev_w.get("start_char"), prev_w.get("end_char")
+                        w_sc = w.get("start_char")
+                        is_mwt_ma = isinstance(pw_ec, int) and isinstance(w_sc, int) and w_sc in (pw_sc, pw_ec)
+                        if (
+                            dep == "fixed"
+                            or prev_upos == "ADP"
+                            or prev_norm in (_HAL_HARF_JAR | {"الا", "في", "من", "ب", "ل", "عن", "علي", "الي", "ك", "كل", "بين", "ان", "لما", "فلما", "ولما"})
+                            or (is_mwt_ma and prev_norm in ("ان", "كل", "بين", "في", "من", "ب", "ل", "عن", "ك", "ف", "و"))
+                        ):
+                            continue
+
+                # Check if مَن is followed immediately by a VERB (handles Stanza ADP tag on unvocalized من)
+                # Exclude MWT-split مِمَّا (من + ما) where the immediately following token is ما
+                is_man_token = tok_norm == "من" or unclitic_norm == "من"
+                man_followed_by_verb = False
+                if is_man_token:
+                    for j_chk in range(idx_w + 1, min(len(words), idx_w + 3)):
+                        j_up = str(words[j_chk].get("upos") or "").upper()
+                        if j_up in ("PUNCT", "SYM"):
+                            continue
+                        j_norm = normalize_arabic_token(str(words[j_chk].get("text") or ""))
+                        if j_norm == "ما":
+                            break
+                        if j_up == "VERB":
+                            man_followed_by_verb = True
+                        break
+
+                # Reject preposition مِنْ (ADP/case) UNLESS unvocalized مَن is clearly followed by a conditional VERB
+                if (upos == "ADP" or dep == "case") and not man_followed_by_verb:
+                    continue
+
+                # Reject relative مَنْ/ما maushulah (acl / nmod / preceded by ADP, VERB, or governing noun)
                 if (
                     dep in ("acl", "nmod", "obl")
                     or head_dep in ("acl", "nmod")
@@ -718,17 +751,24 @@ def detect_constructions(
                     ):
                         syart_hit = {"type": "syart", "subtype": "ism_syart", "trigger": raw_text}
                         break
-                # Linear-clause fallback: من/ما/مهما/أينما + VERB_1 (fi'il syart) + VERB_2 (jawab syart, <=12 tokens)
+                # Linear-clause fallback: من/ما/مهما/أينما + VERB_1 (fi'il syart) + VERB_2 (jawab syart)
                 can_open_syart = (
                     tok_norm in ("مهما", "اينما")
                     or unclitic_norm in ("مهما", "اينما")
                     or idx_w == 0
                     or (len(raw_no_harakat) >= 3 and raw_no_harakat[0] in ("و", "ف"))
-                    or prev_upos in ("PUNCT", "CCONJ", "SCONJ", "PART")
+                    or prev_upos in ("PUNCT", "CCONJ")
+                    or (not is_ma_token and prev_upos in ("SCONJ", "PART"))
                     or prev_norm in _ISM_SYART_INTRO_TOKENS
                     or (prev_w is not None and any(ch in _HAL_QUOTE_CHARS for ch in str(prev_w.get("text") or "")))
                 )
                 if can_open_syart:
+                    # Reject ما لا <verb> maushulah (e.g. ما لا ينصرف) unless a separate jawab verb exists
+                    next_non_punct_norm = ""
+                    for j_np in range(idx_w + 1, min(len(words), idx_w + 3)):
+                        if str(words[j_np].get("upos") or "").upper() not in ("PUNCT", "SYM"):
+                            next_non_punct_norm = normalize_arabic_token(str(words[j_np].get("text") or ""))
+                            break
                     v1_idx: Optional[int] = None
                     v1_id: Optional[int] = None
                     non_punct_seen = 0
@@ -750,6 +790,7 @@ def detect_constructions(
                     if v1_idx is not None:
                         v2_found = False
                         clause_steps = 0
+                        max_steps = 18 if is_man_token else 12
                         for k_idx in range(v1_idx + 1, len(words)):
                             kw = words[k_idx]
                             k_txt = str(kw.get("text") or "")
@@ -760,7 +801,7 @@ def detect_constructions(
                             if k_upos in ("PUNCT", "SYM"):
                                 continue
                             clause_steps += 1
-                            if clause_steps > 12:
+                            if clause_steps > max_steps:
                                 break
                             k_raw_no_h = _HARAKAT_TATWIL_RE.sub("", k_txt).strip()
                             k_uncl = k_raw_no_h[1:] if len(k_raw_no_h) >= 3 and k_raw_no_h[0] in ("و", "ف") else k_raw_no_h
@@ -770,6 +811,8 @@ def detect_constructions(
                                 prev_k = words[k_idx - 1] if k_idx > v1_idx else None
                                 prev_k_norm = normalize_arabic_token(str(prev_k.get("text") or "")) if prev_k else ""
                                 if k_dep == "conj" and int(kw.get("head") or 0) == v1_id and prev_k_norm == "و":
+                                    continue
+                                if is_ma_token and next_non_punct_norm == "لا" and k_dep in ("acl", "ccomp", "xcomp", "conj"):
                                     continue
                                 v2_found = True
                                 break
@@ -834,7 +877,7 @@ def detect_constructions(
             if (w_norm == "عز" and next_norm in ("جل", "وجل")) or (w_norm in ("جل", "وجل") and prev_norm == "عز"):
                 continue
 
-            # Reject isim/khabar of إنّ/أنّ/لأنّ & sisters, mudhaf ilaih after حيث/إذ, and quoted lexical citations
+            # Reject isim/khabar of إنّ/أنّ/لأنّ/كأنّ & sisters (direct head, ancestor chain up to 4 hops, or clause-local particle)
             w_children = children_of.get(wid, [])
             head_unclitic = head_norm[1:] if len(head_norm) >= 3 and head_norm[0] in ("و", "ف") else head_norm
             has_inna_child = any(
@@ -845,17 +888,56 @@ def detect_constructions(
                 )
                 for c in w_children
             )
+            has_inna_ancestor = False
+            anc = head
+            for _ in range(4):
+                if not anc:
+                    break
+                anc_id = int(anc.get("id") or 0)
+                anc_upos = str(anc.get("upos") or "").upper()
+                anc_raw = _HARAKAT_TATWIL_RE.sub("", str(anc.get("text") or "")).strip()
+                anc_norm = normalize_arabic_token(str(anc.get("lemma") or anc_raw))
+                anc_uncl = anc_norm[1:] if len(anc_norm) >= 3 and anc_norm[0] in ("و", "ف") else anc_norm
+                if (
+                    anc_upos in ("SCONJ", "PART", "CCONJ")
+                    and (
+                        anc_uncl in (_HAL_INNA_PARTICLES - {"كان"})
+                        or anc_raw in ("أن", "إن", "لأن", "بأن", "كأن", "لأنه", "لأنها", "بأنه", "كأنه")
+                        or _HAL_INNA_RAW_RE.match(anc_raw)
+                    )
+                ):
+                    has_inna_ancestor = True
+                    break
+                if any(
+                    _base_deprel(str(ac.get("deprel") or "")) in ("mark", "case", "cop")
+                    and (
+                        normalize_arabic_token(str(ac.get("text") or "")) in (_HAL_INNA_PARTICLES - {"كان"})
+                        or _HAL_INNA_RAW_RE.match(_HARAKAT_TATWIL_RE.sub("", str(ac.get("text") or "")).strip())
+                    )
+                    for ac in children_of.get(anc_id, [])
+                ):
+                    has_inna_ancestor = True
+                    break
+                anc = by_id.get(int(anc.get("head") or 0))
             has_near_inna = False
-            for j_back in range(idx_w - 1, max(-1, idx_w - 3), -1):
+            for j_back in range(idx_w - 1, max(-1, idx_w - 6), -1):
                 bw = words[j_back]
                 b_raw = _HARAKAT_TATWIL_RE.sub("", str(bw.get("text") or "")).strip()
                 b_norm = normalize_arabic_token(b_raw)
-                if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in b_raw) or b_norm == "و":
+                b_upos = str(bw.get("upos") or "").upper()
+                if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in b_raw) or (j_back < idx_w - 2 and b_norm == "و"):
                     break
-                if _HAL_INNA_RAW_RE.match(b_raw) or b_norm in (_HAL_INNA_PARTICLES - {"كان"}):
+                if (
+                    b_upos in ("SCONJ", "PART", "CCONJ")
+                    and (
+                        _HAL_INNA_RAW_RE.match(b_raw)
+                        or b_norm in (_HAL_INNA_PARTICLES - {"كان"})
+                        or b_raw.startswith(("لأن", "بأن", "كأن", "فإن", "وإن"))
+                    )
+                ) or (j_back >= idx_w - 2 and (_HAL_INNA_RAW_RE.match(b_raw) or b_norm in (_HAL_INNA_PARTICLES - {"كان"}))):
                     has_near_inna = True
                     break
-            if head_unclitic in (_HAL_INNA_PARTICLES - {"كان"}) or has_inna_child or has_near_inna:
+            if head_unclitic in (_HAL_INNA_PARTICLES - {"كان"}) or has_inna_child or has_inna_ancestor or has_near_inna:
                 continue
 
             prev_unclitic = prev_norm[1:] if len(prev_norm) >= 3 and prev_norm[0] in ("و", "ف") else prev_norm
@@ -1235,6 +1317,11 @@ def detect_constructions(
                     or (head_dep == "conj" and head_parent is not None and _base_deprel(str(head_parent.get("deprel") or "")) == "root")
                 )
                 if not is_main_verb:
+                    continue
+                # Reject obl_before_verb if leading token of fronted phrase has POS VERB (e.g. passive conditional كفي -> دخل)
+                if w_upos == "VERB" or (
+                    phrase_tokens and str(phrase_tokens[0].get("upos") or "").upper() == "VERB"
+                ):
                     continue
                 # Require explicit prepositional `case` child on obl (jar wa majrur muqaddam)
                 has_case_child = any(

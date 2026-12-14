@@ -512,13 +512,24 @@ def _filter_prose_lines_for_saj(text: str) -> str:
 
 
 def _is_pure_pronominal_or_ta_rhyme(w1: str, w2: str) -> bool:
-    """Return True if two words rhyme only on shared pronominal/ta-marbutah suffix without matching preceding consonant."""
+    """Return True if two words rhyme only on shared pronominal/ta-marbutah suffix without valid distinct rawi."""
     for suf in _SAJ_PRONOMINAL_TA_SUFFIXES:
         if w1.endswith(suf) and w2.endswith(suf):
             b1 = w1[: -len(suf)]
             b2 = w2[: -len(suf)]
             if len(b1) >= 2 and len(b2) >= 2:
-                return b1[-1] != b2[-1]
+                if b1[-1] != b2[-1]:
+                    return True
+                if suf == "ه":
+                    # Reject same-root pronominal -ه pairs (e.g. يفهمه / فهمه)
+                    if _is_same_root_inflection_or_plural(b1, b2):
+                        return True
+                    # Reject -ه preceded by weak vowel (ي/و/ا) when preceding consonant differs (e.g. يليه / يؤديه)
+                    if b1[-1] in ("ي", "و", "ا") and (
+                        len(b1) < 3 or len(b2) < 3 or b1[-2] != b2[-2]
+                    ):
+                        return True
+                return False
             return True
     return False
 
@@ -799,7 +810,8 @@ def _consonant_skeleton(stem: str) -> str:
 
 def _extract_jinas_morph_stem(word: str) -> str:
     """Extract morphological/consonantal stem for Jinas isytiqaq filtering."""
-    s = _strip_jinas_proclitics(normalize_arabic(word))
+    norm_w = normalize_arabic(word)
+    s = _strip_jinas_proclitics(norm_w) if len(norm_w) >= 4 else norm_w
     if len(s) >= 4 and s[0] == "ل" and not s.startswith("لا"):
         s = s[1:]
     for suf in (
@@ -821,6 +833,9 @@ def _extract_jinas_morph_stem(word: str) -> str:
         else:
             if len(s) == 5 and s[0] in ("ا", "ي", "ت", "ن", "م") and s[2] == "ت":
                 s = s[1] + s[3] + s[4]
+            elif len(s) in (4, 5) and s[1] == "ا" and (len(s) == 4 or s[-1] in ("ة", "ه", "ك", "ي", "ت", "ا")):
+                # Active participle فاعل / فاعلة (e.g. ماثل / ماثلة from الماثلة -> مثل)
+                s = s[0] + s[2] + s[3]
             elif len(s) >= 4 and s[0] in ("ي", "ت", "ا", "ن", "م"):
                 s = s[1:]
     for suf1 in ("ة", "ه", "ك", "ي", "ت", "ا"):
@@ -1315,17 +1330,19 @@ MAJAZ_SYSTEM_PROMPT = (
     "1. اكتب جميع الشروحات والحقول باللغة العربية الفصحى فقط. يُمنع منعاً باتاً استخدام أي أحرف صينية أو إنجليزية أو فارسية (مثل پ چ ژ گ) أو تعليقات جانبية.\n"
     "2. قاعدة حاسمة للتفريق بين التشبيه والاستعارة: إذا حضر المشبه والمشبه به معاً في العبارة (سواء بأداة تشبيه مثل: كـ، مثل، كأن، شبه، نظير، أو بدون أداة كالتشبيه البليغ)، فالتصنيف الواجب هو tasybih حتماً وليس istiarah أبداً. ويجب أن يتطابق majaz_type مع الشرح في explanation تطابقاً تاماً.\n"
     "3. لا تصنّف العبارة الواحدة في أكثر من نوع؛ استخرج بحد أقصى 6 مواضع مجازية هي الأوضح والأقوى في الصفحة.\n"
-    "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) نثر التقديم أو التحقيق أو الإسناد مثل «أنشد قول ابن لنكك»، (ب) تراجم المؤلفين وأخبارهم مثل «دمامة الجاحظ»، (ج) عناوين الأبواب وتعريفات المصطلحات البلاغية، (د) الأمثلة التي يبطلها المؤلف ويردّها مثل «ليس بشيء» أو «وهذا فاسد»، (هـ) النصوص غير العربية أو الفارسية مثل «دور باد».\n"
-    "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أرجع فوراً {\"has_majaz\": false, \"items\": []}.\n"
-    "6. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار.\n\n"
+    "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) نثر التقديم أو التحقيق أو الإسناد أو تعليق المحقق مثل «أنشد قول ابن لنكك»، (ب) تراجم المؤلفين وسنوات وفياتهم وأخبارهم مثل «فابن قتيبة المتوفى سنة ٢٧٦» أو «دمامة الجاحظ»، (ج) عناوين الأبواب والتعريفات اللغوية/المعجمية الحرفية مثل «النجم واحد وجمع»، (د) الأمثلة التي يبطلها المؤلف ويردّها مثل «ليس بشيء» أو «وهذا فاسد»، (هـ) النصوص غير العربية أو الفارسية مثل «دور باد» أو «ميل زنكي بمستي» أو «صرفا أو عقارا بايخست».\n"
+    "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أو إذا شككت هل المعنى مجازي حقاً أم حقيقي/حرفي، فأرجع فوراً {\"has_majaz\": false, \"items\": []}.\n"
+    "6. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار، واكتب في explanation شرحاً بلاغياً وافياً (جملة كاملة لا تقل عن 15 حرفاً) يوافق majaz_type تماماً.\n\n"
     "أمثلة توضيحية إيجابية:\n"
     "- تشبيه: «ماء صافٍ كقضيب البلّور» -> majaz_type: \"tasybih\", subtype: \"تشبيه مرسل\", tenor_mushabbah: \"الماء الصافي\", vehicle_mushabbah_bih: \"قضيب البلور\", explanation: \"تشبيه مرسل صُرّح فيه بأداة التشبيه الكاف تشبيهاً لصفاء الماء بالبلور.\"\n"
     "- استعارة: «كشف لك قناع المعنى» -> majaz_type: \"istiarah\", subtype: \"استعارة مكنية\", tenor_mushabbah: \"المعنى\", vehicle_mushabbah_bih: \"وجه مقنّع\", explanation: \"استعارة مكنية شُبّه فيها المعنى بشخص يرتدي قناعاً وحُذف المشبه به ورُمز له بالقناع.\"\n"
     "- كناية: «فلان كثير الرماد» -> majaz_type: \"kinayah\", subtype: \"كناية عن صفة\", tenor_mushabbah: \"كثرة الرماد\", vehicle_mushabbah_bih: \"الكرم والجود\", explanation: \"كناية عن صفة الكرم؛ لأن كثرة الرماد تستلزم كثرة إيقاد النار لإطعام الضيوف.\"\n\n"
     "أمثلة سلبية واجب إرجاع {\"has_majaz\": false, \"items\": []} لها (يُمنع استخراجها مجازاً):\n"
     "- جملة حرفية أو تقديم محقق: «أنشد قول ابن لنكك في دمامة الجاحظ.» -> {\"has_majaz\": false, \"items\": []}\n"
+    "- تعريف لغوي/معجمي حرفي: «النجم واحد وجمع.» -> {\"has_majaz\": false, \"items\": []}\n"
+    "- ترجمة مؤلف أو سنة وفاة أو تعليق محقق: «فابن قتيبة المتوفى سنة ٢٧٦ ذكر ذلك في كتابه.» -> {\"has_majaz\": false, \"items\": []}\n"
     "- عنوان باب أو تعريف أو نقض المؤلف: «باب في الاستعارة، وأما هذا المثال فليس بشيء.» -> {\"has_majaz\": false, \"items\": []}\n"
-    "- نص فارسي أو غير عربي: «دور باد» -> {\"has_majaz\": false, \"items\": []}\n"
+    "- نص فارسي أو غير عربي: «دور باد» أو «ميل زنكي بمستي» أو «صرفا أو عقارا بايخست» -> {\"has_majaz\": false, \"items\": []}\n"
     "- سلسلة إسناد أو أسماء: «حدثنا محمد بن إسحاق عن عبد الله بن عباس قال.» -> {\"has_majaz\": false, \"items\": []}"
 )
 
@@ -1427,6 +1444,53 @@ def _both_parties_explicit_in_phrase(phrase: str, tenor: str, vehicle: str) -> b
     return bool(p_toks & t_toks) and bool(p_toks & v_toks)
 
 
+_TASYBIH_ADAT_WORDS = frozenset({"مثل", "شبه", "نظير", "مثيل", "شبيه", "كمثل", "بمثل"})
+_TASYBIH_KAF_NON_ADAT = frozenset({
+    "كان", "كانت", "كانوا", "كانه", "كانها", "كانهم", "كتاب", "كتابه", "كتب", "كلام", "كلامه",
+    "كثير", "كثيرا", "كثيرة", "كبير", "كبيرا", "كبيرة", "كبر", "كبري", "كبار", "كبد", "كبت", "كبش",
+    "كريم", "كريما", "كريمة", "كشف", "كذلك", "كناية", "كيف", "كما", "كل", "كله", "كلها", "كلهم",
+    "كلما", "كف", "كفي", "كانتا", "كون", "كونه", "كلمة", "كلمات", "كلا", "كلاهما", "كاد", "كادت",
+    "كفاية", "كمال",
+})
+_KAANNA_RAW_RE = re.compile(r"(?:^|[\s،؛:«\"'(])(?:[وف])?كأن(?:ه|ها|هم|هن|هما|ك|كم|كن|ي|نا|ما)?(?=$|[\s،؛:»\"')\.])")
+
+
+def _has_explicit_tasybih_adat(phrase: str) -> bool:
+    """Return True if phrase contains an explicit Arabic simile particle (كأن، مثل، شبه، نظير، كـ)."""
+    if not phrase:
+        return False
+    raw_no_h = _HARAKAT_TATWIL_RE.sub("", phrase)
+    if _KAANNA_RAW_RE.search(raw_no_h):
+        return True
+    for w in tokenize_arabic_words(phrase):
+        if w in _TASYBIH_ADAT_WORDS:
+            return True
+        if w.startswith("كال") and len(w) >= 5:
+            return True
+        if w.startswith("ك") and len(w) >= 4 and w not in _TASYBIH_KAF_NON_ADAT and w not in _ARABIC_STOPWORDS:
+            # Exclude common ك-initial verbs/nouns that are not proclitic كـ + noun
+            if not w.startswith(("كت", "كل", "كث", "كر", "كش", "كن", "كو", "كي")):
+                return True
+    return False
+
+
+def _item_has_language_leak(item: Dict[str, Any]) -> bool:
+    """Check ALL string fields of a Majaz item for CJK, Persian-specific letters, or non-enum Latin leaks."""
+    for key, val in item.items():
+        if key == "majaz_type":
+            continue
+        if not isinstance(val, str) or not val:
+            continue
+        if key == "subtype":
+            # Allow transliterated subtype labels (e.g. makniyyah/baligh) while still blocking CJK/Persian
+            if _CJK_LEAK_RE.search(val) or _PERSIAN_CHARS_RE.search(val):
+                return True
+            continue
+        if _has_language_leak(val):
+            return True
+    return False
+
+
 def postprocess_majaz_items(
     items: Sequence[Dict[str, Any]],
     page_text: str = "",
@@ -1450,7 +1514,7 @@ def postprocess_majaz_items(
         item = dict(raw)
         phrase = str(item.get("phrase") or "").strip()
         explanation = str(item.get("explanation") or "").strip()
-        if _has_language_leak(explanation) or _has_language_leak(phrase):
+        if _item_has_language_leak(item):
             counts["language_leak_filtered_count"] += 1
             continue
         if _EDITORIAL_PHRASE_PREFIX_RE.search(phrase):
@@ -1466,40 +1530,62 @@ def postprocess_majaz_items(
         if page_text and not _phrase_exists_in_page(phrase, page_text):
             counts["phrase_mismatch_filtered_count"] += 1
             continue
+        if len(explanation) < 15:
+            counts["persian_or_short_filtered_count"] += 1
+            continue
 
         mtype = str(item.get("majaz_type") or "istiarah").strip().lower()
         tenor = str(item.get("tenor_mushabbah") or "").strip()
         vehicle = str(item.get("vehicle_mushabbah_bih") or "").strip()
         expl_norm = normalize_arabic(explanation)
         has_istiarah_kw = "استعارة" in expl_norm or "استعار" in expl_norm
-        has_tasybih_kw = "تشبيه" in expl_norm or "شبه" in expl_norm
+        has_tasybih_kw = "تشبيه" in expl_norm
         has_kinayah_kw = "كناية" in expl_norm or "كنى" in expl_norm or "لازم" in expl_norm
+        has_adat = _has_explicit_tasybih_adat(phrase)
 
-        if mtype == "istiarah" and tenor and vehicle and _both_parties_explicit_in_phrase(phrase, tenor, vehicle):
-            item["majaz_type"] = "tasybih"
-            mtype = "tasybih"
-            if not str(item.get("subtype") or "").strip() or "استعارة" in str(item.get("subtype") or ""):
-                item["subtype"] = "تشبيه بليغ"
-            counts["reclassified_to_tasybih_count"] += 1
-        elif mtype == "tasybih" and has_istiarah_kw and "تشبيه" not in expl_norm:
-            if tenor and vehicle and _both_parties_explicit_in_phrase(phrase, tenor, vehicle):
-                counts["device_explanation_dropped_count"] += 1
-                continue
-            item["majaz_type"] = "istiarah"
-            mtype = "istiarah"
-            if "مكنية" in expl_norm:
-                item["subtype"] = "استعارة مكنية"
-            elif "تصريحية" in expl_norm:
-                item["subtype"] = "استعارة تصريحية"
-            else:
-                item["subtype"] = "استعارة"
-            counts["device_explanation_reclassified_count"] += 1
-        elif mtype == "istiarah" and has_tasybih_kw and "تشبيه" in expl_norm and not has_istiarah_kw:
-            item["majaz_type"] = "tasybih"
-            mtype = "tasybih"
-            item["subtype"] = "تشبيه بليغ"
-            counts["device_explanation_reclassified_count"] += 1
-        elif mtype == "kinayah" and not has_kinayah_kw and (has_istiarah_kw or "تشبيه" in expl_norm):
+        if mtype == "istiarah":
+            if has_tasybih_kw and not has_istiarah_kw:
+                item["majaz_type"] = "tasybih"
+                mtype = "tasybih"
+                item["subtype"] = "تشبيه مرسل" if has_adat else "تشبيه بليغ"
+                counts["reclassified_to_tasybih_count"] += 1
+                counts["device_explanation_reclassified_count"] += 1
+            elif has_adat:
+                if has_istiarah_kw and not has_tasybih_kw:
+                    # Explicit simile particle contradicts explanation that only claims istiarah -> drop
+                    counts["device_explanation_dropped_count"] += 1
+                    continue
+                item["majaz_type"] = "tasybih"
+                mtype = "tasybih"
+                item["subtype"] = "تشبيه مرسل"
+                counts["reclassified_to_tasybih_count"] += 1
+        elif mtype == "tasybih":
+            if has_istiarah_kw and not has_tasybih_kw:
+                if has_adat or (tenor and vehicle and _both_parties_explicit_in_phrase(phrase, tenor, vehicle)):
+                    counts["device_explanation_dropped_count"] += 1
+                    continue
+                item["majaz_type"] = "istiarah"
+                mtype = "istiarah"
+                if "مكنية" in expl_norm:
+                    item["subtype"] = "استعارة مكنية"
+                elif "تصريحية" in expl_norm:
+                    item["subtype"] = "استعارة تصريحية"
+                else:
+                    item["subtype"] = "استعارة"
+                counts["device_explanation_reclassified_count"] += 1
+            elif has_adat:
+                cur_sub = str(item.get("subtype") or "").strip()
+                if not cur_sub or "بليغ" in cur_sub or "استعارة" in cur_sub:
+                    item["subtype"] = "تشبيه مرسل"
+        elif mtype == "kinayah" and not has_kinayah_kw and (has_istiarah_kw or has_tasybih_kw):
+            counts["device_explanation_dropped_count"] += 1
+            continue
+
+        # Final device-vs-explanation consistency gate: never emit contradictory items
+        if mtype == "tasybih" and has_istiarah_kw and not has_tasybih_kw:
+            counts["device_explanation_dropped_count"] += 1
+            continue
+        if mtype == "istiarah" and has_tasybih_kw and not has_istiarah_kw:
             counts["device_explanation_dropped_count"] += 1
             continue
 

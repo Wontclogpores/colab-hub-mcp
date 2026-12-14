@@ -337,12 +337,13 @@ def _fallback_validate_schema(instance: Any, schema: Dict[str, Any], path: str =
 
 
 _CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
+_PERSIAN_CHARS_RE = re.compile(r"[پچژگ]")
 _ENGLISH_LEAK_RE = re.compile(r"[A-Za-z]{4,}")
 _ALLOWED_LATIN_ENUMS = frozenset({"istiarah", "tasybih", "kinayah", "majaz_mursal", "qiyas", "takhfif", "sama", "istihsan"})
 
 
 def has_language_leak_in_parsed(parsed: Any) -> bool:
-    """Detect CJK/Mandarin or English monologue leakage inside parsed Arabic explanation/phrase fields."""
+    """Detect CJK/Mandarin, Persian-specific letters, or English monologue leakage inside ANY string field of parsed items."""
     if not isinstance(parsed, dict):
         return False
     items = parsed.get("items")
@@ -351,12 +352,15 @@ def has_language_leak_in_parsed(parsed: Any) -> bool:
     for item in items:
         if not isinstance(item, dict):
             continue
-        for key in ("explanation", "phrase", "illah_text", "example_quote"):
-            val = item.get(key)
+        for key, val in item.items():
+            if key in ("majaz_type", "illah_type"):
+                continue
             if not isinstance(val, str) or not val:
                 continue
-            if _CJK_LEAK_RE.search(val):
+            if _CJK_LEAK_RE.search(val) or _PERSIAN_CHARS_RE.search(val):
                 return True
+            if key == "subtype":
+                continue
             for m in _ENGLISH_LEAK_RE.finditer(val):
                 if m.group(0).lower() not in _ALLOWED_LATIN_ENUMS:
                     return True

@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.14] — 2026-12-14 (Patch V3.2: Phase 2B Final Bug Fixes)
+
+### Fixed & Improved
+- **Paket 1 — `lab_balaghah_rhetoric` & `vllm_batch_worker` (`recipes/lab_balaghah_rhetoric.py`, `runner/workers/vllm_batch_worker.py`):**
+  - Eliminated unilateral `istiarah` → `tasybih` (`تشبيه بليغ`) overwrite in `postprocess_majaz_items()` that caused `device` vs `explanation` contradictions; added `_has_explicit_tasybih_adat()` (`كأن`, `مثل`, `شبه`, `نظير`, `كـ`) so explicit-particle reclassifications receive `تشبيه مرسل`, dropped any item whose final `device` still contradicts `explanation`, and rejected short/empty explanations (`len(explanation.strip()) < 15`).
+  - Expanded language-leak filtering (`_item_has_language_leak()` and `vllm_batch_worker.has_language_leak_in_parsed()`) across all string fields (`phrase`, `context`, `tenor_mushabbah`, `vehicle_mushabbah_bih`, `explanation`, plus CJK/Persian `[پچژگ]` checks on `subtype`), and hardened `MAJAZ_SYSTEM_PROMPT` with explicit negative rules/examples rejecting lexical definitions (`النجم واحد وجمع`), author biographies/death dates (`المتوفى سنة ٢٧٦`), editorial commentary, and Persian quotes (`ميل زنكي بمستي`, `بايخست`).
+  - Closed two rule-based gaps: `_extract_jinas_morph_stem()` now recognizes `فاعل`/`فاعلة` participles so same-root *isytiqaq* pairs like `الممثلة / الماثلة` (`م-ث-ل`) are rejected from `jinas_naqis`, and `_is_pure_pronominal_or_ta_rhyme()` blocks `-ه` pronominal rhymes on same-root pairs (`يفهمه / فهمه`) and weak-vowel stems (`يليه / يؤديه`).
+- **Paket 2 — `lab_comparative_semitic` & `reporting.py` (`recipes/lab_comparative_semitic.py`, `runner/reporting.py`):**
+  - Removed hardcoded `"وقول": "وقل"` from `_HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT` and enforced layered definite-article proclitic stripping (`وبال`/`فبال`/`وكال`/`فكال`/`وال`/`فال`/`بال`/`كال`/`ولل`/`فلل`/`لل`/`ال`) plus balanced single-proclitic scoring (`و`/`ف`/`ب`/`ل`/`ك`) in `_strip_affixes_and_match_wazn()`, mapping `وقُولا`/`وقال`/`بقوله` cleanly to `قول` and blocking `والمعنى`/`العامة`/`الأبق` from leaking into `لمع`/`لعم`/`لبق`.
+  - Added `_strip_inline_markdown()` across `fpdf2`, `matplotlib` `PdfPages`, and minimal PDF backends so literal backticks (`` `both` ``, `` `قول` ``) never appear in `report.pdf`, rendered `matplotlib` tables column-by-column per cell (preventing RTL full-row reversal against LTR headers), and reset `fpdf2` HarfBuzz direction to LTR after each cell.
+- **Paket 3 — `lab_nahwu_syntax_profiler` (`recipes/lab_nahwu_syntax_profiler.py`):**
+  - Hardened `ism_syart`: rejected `ما` preceded by prepositions/particles (`فيما`, `مما`, `بما`, `عما`, `فلما`, `إلا ما`) and `ما لا <verb>` *maushulah*, while enabling `مَن` syarthiyyah detection (`من عرف أنس`, `من كفي ... دخل`, including passive verbs and unvocalized `من` tagged `ADP` by Stanza, without false-triggering on MWT `مما`).
+  - Hardened `taqdim` (`obl_before_verb`) to reject fronted phrases whose leading token has POS `VERB`, and added 4-hop UD ancestor-chain inspection in `hal` to filter out delayed `isim` and `khabar` of `أنّ`/`إنّ`/`لأنّ`/`كأنّ` (`لأن عليه عائدًا`, `لأنه ... يصلح`).
+- **Paket 4 — `lab_diachronic_lexicon` (`recipes/lab_diachronic_lexicon.py`):**
+  - Updated `_render_diachronic_chart()` when `num_senses > 8` to cap UMAP legend entries to the top 8 clusters plus `"Other senses"` and place the legend outside the scatter plot (`bbox_to_anchor=(1.02, 1.0)`, `loc="upper left"`, `wspace=0.50`).
+  - Added `[MASK]` target masking (`mask_target_surface=True` by default when `normalize_target_surface=True`) in `_EXTRACT_WORKER`, pronominal enclitic stripping in `_normalize_target_surface_token()`, and moderate `cluster_selection_epsilon` / `cos_threshold=0.90` merging to reduce ma'rifah/nakirah `morphological_bias_warning` fragmentation.
+- **Paket 5 — `obsidian_vault_builder` (`runner/obsidian_ingest.py`, `runner/obsidian_render.py`, `runner/obsidian_semantics.py`):**
+  - Enforced Unicode NFC normalization across `load_existing_vault_for_update()`, `book_slug`, folder/file paths, `manifest.json`, `.obsidian/graph.json`, `00_Peta_Visual.canvas`, and `.zip` archive entries.
+  - Stripped empty quote pairs (`«»`) in `sanitize_turats_title()` (cleaning both YAML `section_title` and `# Heading`), and added Arabic function words (`وقال`, `فلما`, `بأنها`, `وإما`) plus numbered heading ordinals (`المسألة الأولى/الثانية/الثالثة`) to `_THEME_STOPWORDS` and `_GENERIC_SECTION_TITLE_RE`.
+- **Tests:** Added `tests/python/test_patch_v3_2_fixes.py` and updated `tests/python/test_paket3_precision_sampling.py`; verified 110 Python regression tests passing.
+
+---
+
 ## [1.13.13] — 2026-12-14 (Patch V3.1B: Phase 2B Audit Delta Fixes)
 
 ### Fixed & Improved

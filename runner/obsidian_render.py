@@ -183,17 +183,17 @@ def load_existing_vault_for_update(
                 if lines and lines[0].startswith("> Navigasi:"):
                     lines = lines[1:]
                 body = "\n".join(lines).strip()
-                book_slug = meta.get("book_slug") or book_dir.name
-                book_title = meta.get("book_title") or book_slug
-                author = meta.get("author") or ""
-                source_type = meta.get("source_type") or "markdown"
+                book_slug = _nfc(meta.get("book_slug") or book_dir.name)
+                book_title = _nfc(meta.get("book_title") or book_slug)
+                author = _nfc(meta.get("author") or "")
+                source_type = _nfc(meta.get("source_type") or "markdown")
                 try:
                     sec_idx = int(meta.get("section_index") or "1")
                 except ValueError:
                     sec_idx = 1
-                sec_title = meta.get("section_title") or md_file.stem
+                sec_title = _nfc(meta.get("section_title") or md_file.stem)
                 sha = meta.get("source_hash") or hashlib.sha256(body.encode("utf-8")).hexdigest()
-                uid = f"{book_slug}::{sec_idx:04d}"
+                uid = _nfc(f"{book_slug}::{sec_idx:04d}")
 
                 doc = books_by_slug.setdefault(
                     book_slug,
@@ -283,12 +283,13 @@ def _build_canvas_json(
     book_node_ids: Dict[str, str] = {}
     for bi, book in enumerate(shown_books):
         nid = f"book_{bi}"
-        book_node_ids[book.book_slug] = nid
+        bslug_nfc = _nfc(book.book_slug)
+        book_node_ids[bslug_nfc] = nid
         nodes.append(
             {
                 "id": nid,
                 "type": "file",
-                "file": f"01_Buku/{book.book_slug}/_Peta_{book.book_slug}.md",
+                "file": _nfc(f"01_Buku/{bslug_nfc}/_Peta_{bslug_nfc}.md"),
                 "x": 0,
                 "y": bi * 180,
                 "width": 320,
@@ -307,7 +308,7 @@ def _build_canvas_json(
             {
                 "id": tid,
                 "type": "file",
-                "file": f"02_Peta_Tema/{theme.slug}.md",
+                "file": _nfc(f"02_Peta_Tema/{_nfc(theme.slug)}.md"),
                 "x": 460,
                 "y": ti * 180,
                 "width": 340,
@@ -316,7 +317,7 @@ def _build_canvas_json(
             }
         )
         # Connect each participating book to this theme
-        linked_books = sorted({sections_by_uid[uid].book_slug for uid in theme.member_uids if uid in sections_by_uid})
+        linked_books = sorted({_nfc(sections_by_uid[uid].book_slug) for uid in theme.member_uids if uid in sections_by_uid})
         for bslug in linked_books:
             if bslug in book_node_ids:
                 edge_idx += 1
@@ -344,7 +345,7 @@ def _build_canvas_json(
                     {
                         "id": sid,
                         "type": "file",
-                        "file": f"01_Buku/{sec.book_slug}/{note_stems[rep_uid]}.md",
+                        "file": _nfc(f"01_Buku/{_nfc(sec.book_slug)}/{_nfc(note_stems[rep_uid])}.md"),
                         "x": 940,
                         "y": sec_y,
                         "width": 320,
@@ -487,28 +488,28 @@ def render_vault(
         bmap_lines = [
             "---",
             'generated_by: "colab-hub"',
-            f'book_slug: "{_yaml_escape(book.book_slug)}"',
-            f'book_title: "{_yaml_escape(book.book_title)}"',
-            f'author: "{_yaml_escape(book.author)}"',
+            f'book_slug: "{_yaml_escape(book_slug)}"',
+            f'book_title: "{_yaml_escape(_nfc(book.book_title))}"',
+            f'author: "{_yaml_escape(_nfc(book.author))}"',
             *rtl_line,
             "tags: [peta-buku]",
             "---",
             "",
-            f"# Peta Buku: {book.book_title}",
+            f"# Peta Buku: {_nfc(book.book_title)}",
             "",
             f"- **Kembali ke:** [[{Path(home_map_name).stem}|Peta Utama]]",
-            f"- **Penulis:** {book.author or '-'}",
+            f"- **Penulis:** {_nfc(book.author) or '-'}",
             f"- **Jumlah Bagian:** {len(book.sections)}",
             "",
         ]
         if book_themes_seen:
             bmap_lines.append("## Tema Utama di Buku Ini")
             for tc in book_themes_seen:
-                bmap_lines.append(f"- [[{tc.slug}|{_sanitize_alias(tc.label)}]]")
+                bmap_lines.append(f"- [[{_nfc(tc.slug)}|{_sanitize_alias(tc.label)}]]")
             bmap_lines.append("")
         bmap_lines.append("## Daftar Bagian")
         for sec in book.sections:
-            bmap_lines.append(f"{sec.section_index}. [[{note_stems[sec.section_uid]}|{_sanitize_alias(sec.section_title)}]]")
+            bmap_lines.append(f"{sec.section_index}. [[{_nfc(note_stems[sec.section_uid])}|{_sanitize_alias(sec.section_title)}]]")
         (book_dir / f"{book_map_stem}.md").write_text("\n".join(bmap_lines) + "\n", encoding="utf-8")
 
     # 2. Write 02_Peta_Tema/ hubs
@@ -534,12 +535,12 @@ def render_vault(
         for uid in t.member_uids:
             if uid in sections_by_uid:
                 sec = sections_by_uid[uid]
-                by_book.setdefault(sec.book_slug, []).append(sec)
+                by_book.setdefault(_nfc(sec.book_slug), []).append(sec)
         for bslug, bsecs in by_book.items():
-            btitle = bsecs[0].book_title
+            btitle = _nfc(bsecs[0].book_title)
             t_lines.append(f"## [[_Peta_{bslug}|{_sanitize_alias(btitle)}]]")
             for sec in bsecs:
-                t_lines.append(f"- [[{note_stems[sec.section_uid]}|{_sanitize_alias(sec.section_title)}]]")
+                t_lines.append(f"- [[{_nfc(note_stems[sec.section_uid])}|{_sanitize_alias(sec.section_title)}]]")
             t_lines.append("")
         (tema_dir / f"{_nfc(t.slug)}.md").write_text("\n".join(t_lines), encoding="utf-8")
 
@@ -576,12 +577,12 @@ def render_vault(
     ]
     for book in books:
         home_lines.append(
-            f"- [[_Peta_{book.book_slug}|{_sanitize_alias(book.book_title)}]] ({len(book.sections)} bagian · {book.source_type})"
+            f"- [[_Peta_{_nfc(book.book_slug)}|{_sanitize_alias(book.book_title)}]] ({len(book.sections)} bagian · {_nfc(book.source_type)})"
         )
     home_lines.append("")
     home_lines.append("## Peta Tema Lintas Buku")
     for t in themes:
-        home_lines.append(f"- [[{t.slug}|{_sanitize_alias(t.label)}]] ({len(t.member_uids)} bagian)")
+        home_lines.append(f"- [[{_nfc(t.slug)}|{_sanitize_alias(t.label)}]] ({len(t.member_uids)} bagian)")
     (vault_dir / home_map_name).write_text("\n".join(home_lines) + "\n", encoding="utf-8")
 
     # 5. Write Obsidian Canvas v1.0
@@ -624,7 +625,7 @@ def render_vault(
     for idx, book in enumerate(books[:24]):
         color_groups.append(
             {
-                "query": f"path:01_Buku/{book.book_slug}",
+                "query": _nfc(f"path:01_Buku/{_nfc(book.book_slug)}"),
                 "color": _GRAPH_PALETTE[idx % len(_GRAPH_PALETTE)],
             }
         )
@@ -655,15 +656,15 @@ def render_vault(
     meta_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
         "schema_version": 1,
-        "vault_name": vault_name,
-        "home_map_name": home_map_name,
-        "canvas_name": canvas_name,
+        "vault_name": _nfc(vault_name),
+        "home_map_name": _nfc(home_map_name),
+        "canvas_name": _nfc(canvas_name),
         "books": [
             {
-                "book_slug": b.book_slug,
-                "book_title": b.book_title,
-                "author": b.author,
-                "source_type": b.source_type,
+                "book_slug": _nfc(b.book_slug),
+                "book_title": _nfc(b.book_title),
+                "author": _nfc(b.author),
+                "source_type": _nfc(b.source_type),
                 "section_count": len(b.sections),
             }
             for b in books
@@ -696,10 +697,10 @@ def render_vault(
     zip_out: Optional[str] = None
     if export_zip_path is not None:
         export_zip_path.parent.mkdir(parents=True, exist_ok=True)
-        safe_root = sanitize_obsidian_slug(vault_name, fallback="ObsidianVault")
+        safe_root = _nfc(sanitize_obsidian_slug(vault_name, fallback="ObsidianVault"))
         with zipfile.ZipFile(export_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for f in sorted(p for p in vault_dir.rglob("*") if p.is_file()):
-                arcname = f"{safe_root}/{f.relative_to(vault_dir).as_posix()}"
+                arcname = _nfc(f"{safe_root}/{f.relative_to(vault_dir).as_posix()}")
                 zf.write(f, arcname=arcname)
         zip_out = str(export_zip_path)
 

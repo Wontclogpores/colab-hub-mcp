@@ -1340,8 +1340,8 @@ _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT: Dict[str, str] = {
     "قول": "قول", "اقوال": "قول", "اقاويل": "قول", "تقول": "قول",
     # قلو (defective waw: to fry / hate)
     "قلا": "قلو", "قلي": "قلو", "يقلي": "قلو", "تقلي": "قلو", "مقلي": "قلو", "قليه": "قلو",
-    # وقل (mountain goat / climb)
-    "وقل": "وقل", "اوقل": "وقل", "موقل": "وقل", "وقول": "وقل",
+    # وقل (mountain goat / climb) — do NOT include "وقول" here (it is almost always و + قول)
+    "وقل": "وقل", "اوقل": "وقل", "موقل": "وقل",
     # ودد / دود
     "ود": "ودد", "وده": "ودد", "ودا": "ودد", "يود": "ودد", "يوده": "ودد",
     "موده": "ودد", "تودد": "ودد", "وداد": "ودد", "وديد": "ودد",
@@ -1431,16 +1431,31 @@ def _strip_affixes_and_match_wazn(
     norm_tok: str,
     valid_roots: frozenset[str],
 ) -> Optional[str]:
-    """Extract a 3-letter Arabic root from a normalized token via classical awzan + dictionary validation."""
+    """Extract a 3-letter Arabic root from a normalized token via layered proclitic stripping + classical awzan."""
     if norm_tok in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
         return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[norm_tok]
 
-    proclitics = (
-        ("وبال", 2), ("فبال", 2), ("وكال", 2), ("فكال", 2),
-        ("وال", 2), ("فال", 2), ("بال", 2), ("كال", 2), ("ولل", 2), ("فلل", 2),
-        ("ال", 1), ("لل", 2),
-        ("وس", 3), ("فس", 3), ("ول", 3), ("فل", 3), ("وب", 3), ("فب", 3), ("وك", 3), ("فك", 3),
-        ("و", 3), ("ف", 3), ("ب", 3), ("ك", 3), ("ل", 3), ("س", 3),
+    # Mandatory layered definite-article proclitics: once stripped (when remaining >= 3),
+    # never match the unstripped 'ال...' form so 'ل' of 'ال' can never leak into a root (لمع/لعم/لبق).
+    definite_proclitics = (
+        "وبال", "فبال", "وكال", "فكال",
+        "وال", "فال", "بال", "كال", "ولل", "فلل",
+        "لل", "ال",
+    )
+    core_tok = norm_tok
+    stripped_definite = False
+    for dpre in definite_proclitics:
+        if core_tok.startswith(dpre) and len(core_tok) - len(dpre) >= 3:
+            core_tok = core_tok[len(dpre):]
+            stripped_definite = True
+            break
+
+    if core_tok in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
+        return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[core_tok]
+
+    single_proclitics = (
+        ("وس", 2), ("فس", 2), ("ول", 2), ("فل", 2), ("وب", 2), ("فب", 2), ("وك", 2), ("فك", 2),
+        ("و", 1), ("ف", 1), ("ب", 1), ("ل", 1), ("ك", 2), ("س", 2),
     )
     enclitics = (
         "تها", "تهم", "تهن", "تكم", "تكن", "تنا", "ته", "تك",
@@ -1460,31 +1475,30 @@ def _strip_affixes_and_match_wazn(
             best_score = score
             best_root = cand
 
-    stem_cands: List[Tuple[str, int]] = [(norm_tok, 0)]
-    for pre, p_pen in proclitics:
-        if norm_tok.startswith(pre) and len(norm_tok) - len(pre) >= 2:
-            s_pre = norm_tok[len(pre):]
-            stem_cands.append((s_pre, p_pen))
-            for suf in enclitics:
-                if s_pre.endswith(suf) and len(s_pre) - len(suf) >= 2:
-                    stem_cands.append((s_pre[: -len(suf)], p_pen + 1))
+    stem_cands: List[Tuple[str, int]] = [(core_tok, 0)]
+    if not stripped_definite:
+        for pre, p_pen in single_proclitics:
+            if core_tok.startswith(pre) and len(core_tok) - len(pre) >= 3:
+                s_pre = core_tok[len(pre):]
+                stem_cands.append((s_pre, p_pen))
+                for suf in enclitics:
+                    if s_pre.endswith(suf) and len(s_pre) - len(suf) >= 2:
+                        stem_cands.append((s_pre[: -len(suf)], p_pen + 1))
     for suf in enclitics:
-        if norm_tok.endswith(suf) and len(norm_tok) - len(suf) >= 2:
-            stem_cands.append((norm_tok[: -len(suf)], 1))
+        if core_tok.endswith(suf) and len(core_tok) - len(suf) >= 2:
+            stem_cands.append((core_tok[: -len(suf)], 1))
 
     for stem, penalty in stem_cands:
-        # 1) Exact hollow/irregular stem match (e.g. 'قيل' from 'وقيل', 'قال' from 'قالوا')
+        # 1) Exact hollow/irregular stem match (e.g. 'قيل' from 'وقيل', 'قال' from 'وقال', 'قول' from 'بقوله')
         if stem in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
             irreg_root = _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[stem]
-            base_sc = 95 if penalty <= 3 else 80
-            _consider(irreg_root, base_sc - penalty)
+            _consider(irreg_root, 95 - penalty)
             continue
 
         n = len(stem)
         if n == 3:
             if stem in valid_roots:
-                # Direct 3-letter root match (unstripped or 'ال'-stripped beats proclitic 'و'/'ب'/'ل' strip)
-                _consider(stem, (92 if penalty <= 1 else 65) - penalty)
+                _consider(stem, (92 if penalty <= 2 else 84) - penalty)
             if stem[1] == "ا":
                 for mid in ("و", "ي"):
                     h = stem[0] + mid + stem[2]
@@ -1516,7 +1530,7 @@ def _strip_affixes_and_match_wazn(
                 cands_4.append((stem[1:], 5))
             # فعال / فعول / فعيل
             if stem[2] in ("ا", "و", "ي"):
-                cands_4.append((stem[0] + stem[1] + stem[3], 4))
+                cands_4.append((stem[0] + stem[1] + stem[3], 8 if stem[0] not in ("و", "ف", "ب", "ل") else 4))
             for r_cand, w_bonus in cands_4:
                 if r_cand in valid_roots:
                     _consider(r_cand, 76 + w_bonus - penalty)

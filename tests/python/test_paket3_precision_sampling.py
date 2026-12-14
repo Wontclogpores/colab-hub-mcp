@@ -569,7 +569,7 @@ class TestMejaFBalaghahPrecision(unittest.TestCase):
                 "phrase": "كشف لك قناع المعنى",
                 "tenor_mushabbah": "المعنى",
                 "vehicle_mushabbah_bih": "وجه مقنّع",
-                "explanation": "استعارة مكنية",
+                "explanation": "استعارة مكنية شبه فيها المعنى بذي قناع",
                 "confidence": 0.94,
             },
             {
@@ -578,7 +578,7 @@ class TestMejaFBalaghahPrecision(unittest.TestCase):
                 "phrase": "كشف لك قناع المعنى",
                 "tenor_mushabbah": "",
                 "vehicle_mushabbah_bih": "الوضوح",
-                "explanation": "كناية عن الوضوح",
+                "explanation": "كناية عن صفة الوضوح والجلاء",
                 "confidence": 0.72,
             },
         ]

@@ -371,7 +371,7 @@ def _classify_token_definiteness(raw_tok: str) -> str:
 
 
 def _normalize_target_surface_token(raw_tok: str) -> str:
-    """Strip harakat/tatwil, definite proclitics (ال/و/ف/ب/ك/ل), and trailing tanwin-alif."""
+    """Strip harakat/tatwil, definite proclitics (ال/و/ف/ب/ك/ل), pronominal enclitics, and trailing tanwin-alif."""
     w = normalize_arabic(raw_tok)
     for pref in ("وال", "فال", "بال", "كال", "لل", "ال"):
         if w.startswith(pref) and len(w) - len(pref) >= 2:
@@ -381,6 +381,10 @@ def _normalize_target_surface_token(raw_tok: str) -> str:
         if len(w) >= 4 and w[0] in ("و", "ف", "ب", "ل", "ك"):
             cand = w[1:]
             w = cand[2:] if (cand.startswith("ال") and len(cand) >= 4) else cand
+    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "ها", "نا", "ه", "ك"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            w = w[: -len(suf)]
+            break
     if len(w) >= 4 and w.endswith("ا") and w[-2] not in ("ء", "ا", "و", "ي"):
         w = w[:-1]
     return w
@@ -994,13 +998,13 @@ def reduce_and_cluster_senses(
 
         if hdb_cls is not None:
             init_method = "leaf" if n < 50 else "eom"
-            init_eps = 0.05 if n < 50 else 0.15
+            init_eps = 0.15 if n < 50 else (0.25 if (explicit_min_cluster_size and eff_min <= 5) else 0.18)
             raw_labels, f_reason, cluster_selection_used = _run_hdbscan_impl(hdb_cls, hdb_backend, eff_min, init_method, init_eps)
             n_clusters = len({int(x) for x in raw_labels if int(x) >= 0}) if raw_labels is not None else 0
             # Prevent collapse to <= 1 cluster for n >= 20 by falling back to leaf selection (and user_min if not explicit)
             if f_reason is None and n >= 20 and n_clusters <= 1:
                 leaf_mcs = user_min if not explicit_min_cluster_size else eff_min
-                leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, leaf_mcs, "leaf", 0.05)
+                leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, leaf_mcs, "leaf", 0.12)
                 leaf_clusters = len({int(x) for x in leaf_labels if int(x) >= 0}) if leaf_labels is not None else 0
                 if leaf_reason is None and leaf_clusters >= 2:
                     raw_labels = leaf_labels
@@ -1045,7 +1049,7 @@ def reduce_and_cluster_senses(
                 clusterer_used = "single_cluster_fallback"
                 fallback_reason = fallback_reason or "low_silhouette_single_sense"
 
-    labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.95)
+    labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.90)
 
     return coords, labels, {
         "reducer": reducer_used,
@@ -1453,10 +1457,23 @@ model.eval()
 if device == "cuda":
     model.half()
 
+mask_target_surface = bool(cfg.get("mask_target_surface", True))
+mask_tok = getattr(tokenizer, "mask_token", None) or "[MASK]"
+
 all_vecs = []
 for start in range(0, len(occurrences), batch_size):
     batch = occurrences[start : start + batch_size]
-    texts = [o["context_window"] for o in batch]
+    texts = []
+    eff_spans = []
+    for o in batch:
+        cw = str(o["context_window"])
+        cs = int(o["char_start_in_window"])
+        ce = int(o["char_end_in_window"])
+        if mask_target_surface and mask_tok and 0 <= cs < ce <= len(cw):
+            cw = cw[:cs] + mask_tok + cw[ce:]
+            ce = cs + len(mask_tok)
+        texts.append(cw)
+        eff_spans.append((cs, ce))
     enc = tokenizer(
         texts,
         padding=True,
@@ -1473,9 +1490,7 @@ for start in range(0, len(occurrences), batch_size):
         last4 = torch.stack(out.hidden_states[-4:], dim=0).mean(dim=0)  # (B, T, H)
         last4 = last4.float().cpu().numpy()
 
-    for b_idx, occ in enumerate(batch):
-        c_start = int(occ["char_start_in_window"])
-        c_end = int(occ["char_end_in_window"])
+    for b_idx, (c_start, c_end) in enumerate(eff_spans):
         offsets = offsets_batch[b_idx]
         span_indices = [
             ti for ti, (s, e) in enumerate(offsets)
@@ -1484,8 +1499,8 @@ for start in range(0, len(occurrences), batch_size):
         if span_indices:
             vec = last4[b_idx, span_indices, :].mean(axis=0)
         else:
-            # Fallback to [CLS] or mean of non-special tokens
-            vec = last4[b_idx, 0, :]
+            non_spec = [ti for ti, (s, e) in enumerate(offsets) if e > s]
+            vec = last4[b_idx, non_spec, :].mean(axis=0) if non_spec else last4[b_idx, 0, :]
         norm = float(np.linalg.norm(vec))
         if norm > 1e-12:
             vec = vec / norm
@@ -1500,6 +1515,8 @@ def _extract_contextual_embeddings_gpu(
     occurrences: List[Dict[str, Any]],
     model_name: str,
     hf_cache_dir: Path,
+    *,
+    mask_target_surface: bool = True,
 ) -> np.ndarray:
     if not occurrences:
         return np.zeros((0, 768), dtype=np.float32)
@@ -1539,6 +1556,7 @@ def _extract_contextual_embeddings_gpu(
                     "occ_path": str(occ_path),
                     "out_npy": str(out_npy),
                     "batch_size": 32,
+                    "mask_target_surface": bool(mask_target_surface),
                 },
                 ensure_ascii=False,
             ),
@@ -1606,47 +1624,79 @@ def _render_diachronic_chart(
 
     try:
         configure_arabic_matplotlib(cache_dir=cache_dir)
-        fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.6), dpi=200)
+        primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
+        p_rows_pre = [r for r in all_cluster_rows if primary and r["term"] == primary["term"]] if primary else []
+        non_noise_pre = sorted({int(r["sense_id"]) for r in p_rows_pre if int(r["sense_id"]) >= 0})
+        many_senses = len(non_noise_pre) > 8
+        fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.8) if many_senses else (13.0, 5.6), dpi=200)
 
         # Left: UMAP scatter of the primary (most frequent) term's induced senses (discrete legend + gray noise -1)
-        primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
         if primary and primary["total_occurrences"] > 0:
             p_term = primary["term"]
-            p_rows = [r for r in all_cluster_rows if r["term"] == p_term]
+            p_rows = p_rows_pre
             cmap = plt.get_cmap("tab10")
             unique_sids = sorted({int(r["sense_id"]) for r in p_rows})
             non_noise_sids = [sid for sid in unique_sids if sid >= 0]
-            sid_color_idx = {sid: idx for idx, sid in enumerate(non_noise_sids)}
+            sid_counts = {sid: sum(1 for r in p_rows if int(r["sense_id"]) == sid) for sid in non_noise_sids}
+            if many_senses:
+                top_sids = sorted(non_noise_sids, key=lambda s: (-sid_counts[s], s))[:8]
+                top_sids_set = set(top_sids)
+                other_sids = [s for s in non_noise_sids if s not in top_sids_set]
+            else:
+                top_sids = non_noise_sids
+                other_sids = []
+            sid_color_idx = {sid: idx for idx, sid in enumerate(top_sids)}
 
-            for sid in unique_sids:
+            if any(int(r["sense_id"]) < 0 for r in p_rows):
+                sub_noise = [r for r in p_rows if int(r["sense_id"]) < 0]
+                axes[0].scatter(
+                    [r["umap_x"] for r in sub_noise],
+                    [r["umap_y"] for r in sub_noise],
+                    color="#9ca3af",
+                    marker="x",
+                    alpha=0.65,
+                    s=28,
+                    label=ar(f"Noise (-1, n={len(sub_noise)})"),
+                )
+            for sid in top_sids:
                 sub = [r for r in p_rows if int(r["sense_id"]) == sid]
-                s_xs = [r["umap_x"] for r in sub]
-                s_ys = [r["umap_y"] for r in sub]
-                if sid < 0:
-                    axes[0].scatter(
-                        s_xs,
-                        s_ys,
-                        color="#9ca3af",
-                        marker="x",
-                        alpha=0.65,
-                        s=28,
-                        label=ar(f"Noise (-1, n={len(sub)})"),
-                    )
-                else:
-                    c_idx = sid_color_idx[sid] % 10
-                    axes[0].scatter(
-                        s_xs,
-                        s_ys,
-                        color=cmap(c_idx),
-                        alpha=0.85,
-                        s=30,
-                        edgecolors="none",
-                        label=ar(f"Sense {sid} (n={len(sub)})"),
-                    )
+                c_idx = sid_color_idx[sid] % 10
+                axes[0].scatter(
+                    [r["umap_x"] for r in sub],
+                    [r["umap_y"] for r in sub],
+                    color=cmap(c_idx),
+                    alpha=0.85,
+                    s=30,
+                    edgecolors="none",
+                    label=ar(f"Sense {sid} (n={len(sub)})"),
+                )
+            if other_sids:
+                other_set = set(other_sids)
+                sub_other = [r for r in p_rows if int(r["sense_id"]) in other_set]
+                axes[0].scatter(
+                    [r["umap_x"] for r in sub_other],
+                    [r["umap_y"] for r in sub_other],
+                    color="#64748b",
+                    alpha=0.65,
+                    s=26,
+                    edgecolors="none",
+                    label=ar(f"Other senses ({len(other_sids)}, n={len(sub_other)})"),
+                )
             axes[0].set_title(ar(f"UMAP Sense Clusters: {p_term}"), fontsize=11, fontweight="bold")
             axes[0].set_xlabel(ar("Dim 1"), fontsize=10)
             axes[0].set_ylabel(ar("Dim 2"), fontsize=10)
-            axes[0].legend(loc="best", fontsize=10, frameon=True, title=ar("Sense ID"), title_fontsize=10)
+            if many_senses:
+                axes[0].legend(
+                    bbox_to_anchor=(1.02, 1.0),
+                    loc="upper left",
+                    borderaxespad=0.0,
+                    fontsize=8.5,
+                    frameon=True,
+                    title=ar("Sense ID"),
+                    title_fontsize=9,
+                )
+            else:
+                axes[0].legend(loc="best", fontsize=10, frameon=True, title=ar("Sense ID"), title_fontsize=10)
         else:
             axes[0].text(0.5, 0.5, ar("No occurrences matched"), ha="center", va="center", fontsize=10)
             axes[0].set_title(ar("UMAP Sense Clusters"), fontsize=11, fontweight="bold")
@@ -1700,7 +1750,11 @@ def _render_diachronic_chart(
                 fontsize=10,
             )
 
-        fig.tight_layout()
+        if many_senses:
+            fig.tight_layout()
+            fig.subplots_adjust(wspace=0.50)
+        else:
+            fig.tight_layout()
         return save_figure_safely(
             fig,
             output_dir,
@@ -1797,8 +1851,20 @@ def run(
         term_slices[term] = (start, len(flat_occ))
 
     ctx.report_progress(45, f"Ekstraksi contextual hidden states (4 layer terakhir) {model_name} untuk {len(flat_occ)} kemunculan...")
-    extractor = extract_fn or _extract_contextual_embeddings_gpu
-    all_embeddings = extractor(flat_occ, model_name, hf_cache_dir) if flat_occ else np.zeros((0, 768), dtype=np.float32)
+    if flat_occ:
+        if extract_fn is not None:
+            all_embeddings = extract_fn(flat_occ, model_name, hf_cache_dir)
+        else:
+            raw_mask_surf = ctx.params.get("mask_target_surface")
+            mask_target_surface = normalize_target_surface if raw_mask_surf is None else bool(raw_mask_surf)
+            all_embeddings = _extract_contextual_embeddings_gpu(
+                flat_occ,
+                model_name,
+                hf_cache_dir,
+                mask_target_surface=mask_target_surface,
+            )
+    else:
+        all_embeddings = np.zeros((0, 768), dtype=np.float32)
 
     ctx.report_progress(70, "Menjalankan UMAP + HDBSCAN word sense induction & kalkulasi JSD/Cosine Drift...")
     all_cluster_rows: List[Dict[str, Any]] = []
