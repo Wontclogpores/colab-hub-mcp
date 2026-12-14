@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.17] — 2026-12-14 (Patch V3.3B: Phase 3B Audit Fixes — Meja F, Meja G, Meja H & Obsidian Vault)
+
+### Fixed & Improved
+- **Meja F — `lab_balaghah_rhetoric` & `vllm_batch_worker` (`recipes/lab_balaghah_rhetoric.py`, `runner/workers/vllm_batch_worker.py`):**
+  - Tightened Unicode & Persian leak filters (`_CYRILLIC_LEAK_RE`, `_PERSIAN_WORD_MARKERS_RE`) across both `postprocess_majaz_items()` and `vllm_batch_worker.has_language_leak_in_parsed()` to reject single Cyrillic characters (`[\u0400-\u04FF]`, e.g. `الغрубة`), CJK, and Persian word markers (`آب`, `است`, `سرد`, `نبيذ`).
+  - Narrowed `MAJAZ_JSON_SCHEMA` to the 3 primary classes (`istiarah`, `tasybih`, `kinayah`), updated `MAJAZ_SYSTEM_PROMPT` to explicitly distinguish `استعارة مكنية`, `استعارة تصريحية`, and `استعارة تمثيلية`, dropped contradictory `tasybih`/`استعارة مكنية` and `kinayah`/simile-pattern items, reclassified `تشبيه مرسل` with `"دون أداة"` / `"دون الحاجة لأداة"` / `"تشبيه بليغ"` explanations to `تشبيه بليغ`, and added non-majaz filters rejecting generic nahwu examples (`زيد قائم`/`زيد منطلق`/`أفضل من عمرو`), modern bibliography/footnotes (`الأزهر`, `عدد ربيع الأول`, `هـ`, `المرجع المذكور`), and theoretical metalanguage definitions.
+  - Hardened deterministic Badi' detectors: blocked identical lemma/root `jinas_tamm` repetitions (`العين/عين`, `داره/دار`, `ضَرْبَ/ضُرِبَ`), added articulatory *makhraj* proximity and final-hamza-seat equivalence guards in `jinas_naqis` (`ضرب/العرب`, `اهل/الابل`, `اقل/العقل`, `تلالا/التلالؤ`), stripped proclitics/suffixes via `_strip_qalb_affixes()` before `jinas_qalb` (`ادراكك/كادراك`, `ادعاه/وباعدها`), blocked `تأوّل` matching `أوّل` and split `جمع`/`خروج` out of `near_far` in `tibaq_ijab`, enforced pairwise-disjoint token sets in `muqabalah`, and raised right-panel legend clearance in `render_balaghah_preview_chart()`.
+- **Meja G — `lab_nahwu_syntax_profiler` (`recipes/lab_nahwu_syntax_profiler.py`):**
+  - Hardened `hal` guards to reject Stanza MWT proper-name splits (`سيبويه` → `يبوي`), main verbs after interrogative `كيف` (`فكيف يستقيم`), *jawab* `أما` (`وأما ... فقد أوضحنا`), *jumlah tafsiriyyah* after `أي` (`أي تكلم`), discourse enumerators (`أولا`, `ثانيا`, `ثالثا`), and distant *khabar* `كان`/`أصبح`/`صار` within the same clause (`ما كان وضع في الأصل مختلفا` → `مختلفا`).
+  - Excluded prepositional negation `بغير` (glued and MWT-split `ب + غير`, e.g. `بغير حشو`) from `istithna` triggers while preserving `syart` and `taqdim` recall.
+- **Meja H — `lab_comparative_semitic` & PDF IPA rendering (`recipes/lab_comparative_semitic.py`, `runner/reporting.py`):**
+  - Added philologically curated `attested_lexicon` entries for `كرم` (Hebrew *mem sofit* `כרם`, `gez`/`akk` marked `unattested`) and `نطق` (non-Arabic languages marked `unattested`), and isolated `ps_projection` entries in `run_cognate_alignment()` so synthetic projections never contaminate `detected_sound_laws`, `language_distance_matrix`, or attested `mean_similarity`.
+  - Closed 4 remaining proclitic/geminate leaks in `_strip_affixes_and_match_wazn()` (`وقلّة` → `قلل`, `وألقى` → `لقي`, `لباقى` → `بقي`, `العم` → `عمم`).
+  - Added `sanitize_pdf_ipa_text()` and `DejaVuSans.ttf` IPA-capable font routing in `runner/reporting.py` so `ˤ` (`U+02E4`) and `↔` (`U+2194`) render cleanly or fall back safely (`ʕ`/`'`, `<->`) without blank gaps in `report.pdf`.
+- **Obsidian Vault — `obsidian_vault_builder` (`runner/obsidian_semantics.py`):**
+  - Added `إلا` and `أنا` to `_THEME_STOPWORDS` and stripped leading conjunction `و` (`ومصطلح` → `مصطلح`, `والتمام` → `التمام`, preserving root-initial `و` lexemes like `وجود`) in `_extract_clean_tokens()` before c-TF-IDF `02_Peta_Tema` label selection.
+- **Tests:** Added `tests/python/test_v33b_phase3b_audit_patches.py`; verified 80/80 Python tests passing across all Meja F, G, H, and Obsidian Vault suites.
+
+---
+
 ## [1.13.16] — 2026-12-14 (Micro-Patch V3.3: `lab_diachronic_lexicon` (Meja E) & `lab_text_alignment`)
 
 ### Fixed & Improved

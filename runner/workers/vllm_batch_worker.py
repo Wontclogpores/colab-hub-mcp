@@ -336,14 +336,21 @@ def _fallback_validate_schema(instance: Any, schema: Dict[str, Any], path: str =
     return None
 
 
+_CYRILLIC_LEAK_RE = re.compile(r"[\u0400-\u04FF]")
 _CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
 _PERSIAN_CHARS_RE = re.compile(r"[پچژگ]")
+_PERSIAN_WORD_MARKERS_RE = re.compile(
+    r"(?<![\u0621-\u064A\u0671\u067E\u0686\u0698\u06AF])"
+    r"(?:آب|است|سرد|نبيذ)"
+    r"(?![\u0621-\u064A\u0671\u067E\u0686\u0698\u06AF])"
+)
+_HARAKAT_STRIP_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _ENGLISH_LEAK_RE = re.compile(r"[A-Za-z]{4,}")
 _ALLOWED_LATIN_ENUMS = frozenset({"istiarah", "tasybih", "kinayah", "majaz_mursal", "qiyas", "takhfif", "sama", "istihsan"})
 
 
 def has_language_leak_in_parsed(parsed: Any) -> bool:
-    """Detect CJK/Mandarin, Persian-specific letters, or English monologue leakage inside ANY string field of parsed items."""
+    """Detect CJK/Mandarin, Cyrillic, Persian-specific letters/words, or English monologue leakage inside ANY string field of parsed items."""
     if not isinstance(parsed, dict):
         return False
     items = parsed.get("items")
@@ -357,7 +364,13 @@ def has_language_leak_in_parsed(parsed: Any) -> bool:
                 continue
             if not isinstance(val, str) or not val:
                 continue
-            if _CJK_LEAK_RE.search(val) or _PERSIAN_CHARS_RE.search(val):
+            val_no_h = _HARAKAT_STRIP_RE.sub("", val)
+            if (
+                _CJK_LEAK_RE.search(val)
+                or _CYRILLIC_LEAK_RE.search(val)
+                or _PERSIAN_CHARS_RE.search(val)
+                or _PERSIAN_WORD_MARKERS_RE.search(val_no_h)
+            ):
                 return True
             if key == "subtype":
                 continue

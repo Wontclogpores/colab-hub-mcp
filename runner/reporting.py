@@ -334,7 +334,15 @@ def save_preview_chart(
 
 
 def _pdf_escape_ascii(text: str) -> str:
-    safe = text.encode("ascii", errors="replace").decode("ascii")
+    pre = (
+        (text or "")
+        .replace("\u2194", "<->")
+        .replace("\u02e4", "'")
+        .replace("\u0295", "'")
+        .replace("\u0294", "'")
+        .replace("\u2205", "0")
+    )
+    safe = pre.encode("ascii", errors="replace").decode("ascii")
     return safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
@@ -525,14 +533,73 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Fa
     return None
 
 
+_FONT_CMAP_CACHE: Dict[str, frozenset[int]] = {}
+
+
+def _get_font_cmap(font_path: Optional[Path]) -> frozenset[int]:
+    """Return the set of supported Unicode codepoints for a TTF/OTF font file (cached)."""
+    if font_path is None:
+        return frozenset()
+    key = str(font_path)
+    if key in _FONT_CMAP_CACHE:
+        return _FONT_CMAP_CACHE[key]
+    cps: set[int] = set()
+    try:
+        from fontTools.ttLib import TTFont  # type: ignore
+
+        with TTFont(key, lazy=True) as tt:
+            cmap = tt.getBestCmap() or {}
+            cps.update(int(k) for k in cmap.keys())
+    except Exception:
+        try:
+            from matplotlib.ft2font import FT2Font  # type: ignore
+
+            ft = FT2Font(key)
+            cps.update(int(k) for k in ft.get_charmap().keys())
+        except Exception:
+            pass
+    result = frozenset(cps)
+    _FONT_CMAP_CACHE[key] = result
+    return result
+
+
+def sanitize_pdf_ipa_text(text: str, active_font: Optional[Path]) -> str:
+    """Replace IPA/arrow glyphs (ˤ U+02E4, ↔ U+2194, ∅ U+2205) with safe fallbacks if missing from active_font."""
+    if not text:
+        return text
+    if not any(ch in text for ch in ("\u02e4", "\u2194", "\u2205", "\u0295", "\u0294")):
+        return text
+    cmap = _get_font_cmap(active_font)
+    out = text
+    if "\u02e4" in out and 0x02E4 not in cmap:
+        out = out.replace("\u02e4", "\u0295" if 0x0295 in cmap else "'")
+    if "\u0295" in out and 0x0295 not in cmap:
+        out = out.replace("\u0295", "'")
+    if "\u0294" in out and 0x0294 not in cmap:
+        out = out.replace("\u0294", "'")
+    if "\u2194" in out and 0x2194 not in cmap:
+        out = out.replace("\u2194", "<->")
+    if "\u2205" in out and 0x2205 not in cmap:
+        out = out.replace("\u2205", "0")
+    return out
+
+
 def _find_latin_fallback_font(exclude: Optional[Path] = None) -> Optional[Path]:
-    candidates = (
+    candidates: List[Path] = [
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    ]
+    try:
+        import matplotlib  # type: ignore
+
+        candidates.append(Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf")
+    except Exception:
+        pass
+    candidates.extend([
         Path("C:/Windows/Fonts/arial.ttf"),
         Path("C:/Windows/Fonts/tahoma.ttf"),
         Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-    )
+    ])
     ex_resolved = exclude.resolve() if exclude is not None else None
     for cand in candidates:
         if _is_valid_font_file(cand):
@@ -562,12 +629,23 @@ def _render_pdf_fpdf2(
     pdf.set_font("ArabicFont", size=11)
 
     fallback_font = _find_latin_fallback_font(exclude=font_path)
+    has_latin_fallback = False
     if fallback_font is not None and hasattr(pdf, "set_fallback_fonts"):
         try:
             pdf.add_font("LatinFallback", fname=str(fallback_font))
             pdf.set_fallback_fonts(["LatinFallback"])
+            has_latin_fallback = True
         except Exception:
             pass
+    elif fallback_font is not None:
+        try:
+            pdf.add_font("LatinFallback", fname=str(fallback_font))
+            has_latin_fallback = True
+        except Exception:
+            pass
+
+    fallback_cmap = _get_font_cmap(fallback_font) if has_latin_fallback else frozenset()
+    fallback_has_ipa = (0x02E4 in fallback_cmap and 0x2194 in fallback_cmap)
 
     has_harfbuzz = (
         importlib.util.find_spec("uharfbuzz") is not None
@@ -581,26 +659,35 @@ def _render_pdf_fpdf2(
         lat_cnt = len(_LATIN_CHAR_RE.findall(text))
         return ar_cnt >= lat_cnt
 
-    def _prepare_pdf_text(text: str) -> str:
-        if rtl and _HAS_ARABIC_RE.search(text):
+    def _select_font_and_prepare(text: str, font_size: float) -> str:
+        has_ar = bool(_HAS_ARABIC_RE.search(text))
+        if not has_ar and has_latin_fallback and fallback_has_ipa and any(
+            ch in text for ch in ("\u02e4", "\u2194", "\u2205", "\u0295", "\u0294")
+        ):
+            pdf.set_font("LatinFallback", size=font_size)
             if has_harfbuzz:
-                if _is_mostly_arabic(text):
+                pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+            return sanitize_pdf_ipa_text(text, fallback_font)
+        pdf.set_font("ArabicFont", size=font_size)
+        safe_txt = sanitize_pdf_ipa_text(text, font_path)
+        if rtl and has_ar:
+            if has_harfbuzz:
+                if _is_mostly_arabic(safe_txt):
                     pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
                 else:
                     pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
-                return text
-            return shape_arabic_text(text)
+                return safe_txt
+            return shape_arabic_text(safe_txt)
         if has_harfbuzz:
             pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
-        return text
+        return safe_txt
 
     def _write_line(line: str, line_h: float, font_size: float) -> None:
-        pdf.set_font("ArabicFont", size=font_size)
         clean_line = _strip_inline_markdown(line)
         if not clean_line.strip():
             pdf.ln(line_h * 0.6)
             return
-        rendered = _prepare_pdf_text(clean_line)
+        rendered = _select_font_and_prepare(clean_line, font_size)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
         if has_harfbuzz:
@@ -621,11 +708,10 @@ def _render_pdf_fpdf2(
         pad_y = 1.2
 
         def _draw_row(cells: List[str], *, is_header: bool) -> None:
-            pdf.set_font("ArabicFont", size=8.0)
             shaped_cells: List[str] = []
             max_lines = 1
             for c_idx, raw_c in enumerate(cells):
-                sc = _prepare_pdf_text(raw_c)
+                sc = _select_font_and_prepare(raw_c, 8.0)
                 shaped_cells.append(sc)
                 if not sc:
                     continue
@@ -652,7 +738,7 @@ def _render_pdf_fpdf2(
                     cw = col_widths[c_idx]
                     pdf.rect(x0, y0, cw, row_h, style="DF" if is_header else "D")
                     if sc:
-                        _prepare_pdf_text(cells[c_idx])
+                        _select_font_and_prepare(cells[c_idx], 8.0)
                         pdf.set_xy(x0 + 1.0, y0 + pad_y)
                         al = "C" if is_header else aligns[c_idx]
                         pdf.multi_cell(max(2.0, cw - 2.0), line_h, sc, align=al)

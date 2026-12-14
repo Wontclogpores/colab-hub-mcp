@@ -57,6 +57,8 @@ _THEME_STOPWORDS = frozenset(
         "فائدة", "تتمة", "تمهيد", "مبحث", "ملحق",
         # V3.2 function words & numbered heading ordinals
         "وقال", "فلما", "بأنها", "بانها", "وإما", "واما",
+        "إلا", "الا", "وإلا", "والا", "أنا", "انا", "وأنا", "وانا",
+        "نحن", "أنت", "انت", "أنتم", "انتم", "هو", "هي", "هم", "هن",
         "الأولى", "الاولى", "الاولي", "الثانية", "الثانيه", "الثالثة", "الثالثه", "الرابعة", "الرابعه", "الخامسة", "الخامسه",
         # HTML/MathML & generic boilerplate
         "math", "msup", "mrow", "mfrac", "msub", "mspace", "mtext", "html", "span", "href",
@@ -313,6 +315,27 @@ def _book_mean_center(sections: List[SectionRecord], embeddings: np.ndarray) -> 
     return _l2_normalize(centered)
 
 
+_WAW_INITIAL_LEXEMES = frozenset({
+    "وجود", "وصف", "وضع", "وصل", "وصول", "وضوح", "وفاة", "وحدة", "وعد", "وعيد",
+    "وقت", "وزن", "وطن", "وجه", "وجوه", "وجوب", "ولادة", "وسيلة", "وصية", "وهم",
+    "ولي", "ولاية", "ورق", "وزير", "وفاء", "وقوع", "وقوف", "وسع", "وحي", "وصال",
+    "وداد", "وحشة", "وقاية", "وساطة", "وسط", "وطد", "وفاق", "وقار", "ولاء",
+})
+
+
+def _strip_leading_waw_conjunction(tok: str) -> str:
+    """Strip leading Arabic conjunction prefix 'و' (e.g. ومصطلح -> مصطلح, والتمام -> التمام) while keeping root-initial و words."""
+    if len(tok) < 4 or not tok.startswith("و"):
+        return tok
+    if tok.startswith("وال") and len(tok) >= 5:
+        return tok[1:]
+    norm = tok.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي")
+    if norm in _WAW_INITIAL_LEXEMES or norm.startswith("وا"):
+        return tok
+    cand = tok[1:]
+    return cand if len(cand) >= 3 else tok
+
+
 def _is_stopword_token(tok: str) -> bool:
     low = tok.lower()
     if low in _THEME_STOPWORDS:
@@ -324,7 +347,14 @@ def _is_stopword_token(tok: str) -> bool:
 def _extract_clean_tokens(raw_text: str, *, prefer_arabic_only: bool = True) -> List[str]:
     cleaned = strip_html_and_mathml(normalize_nfc(raw_text))
     cleaned = _DIACRITICS_RE.sub("", cleaned)
-    ar_tokens = [t for t in _ARABIC_KEYPHRASE_TOKEN_RE.findall(cleaned) if not _is_stopword_token(t)]
+    ar_tokens: List[str] = []
+    for raw_tok in _ARABIC_KEYPHRASE_TOKEN_RE.findall(cleaned):
+        if _is_stopword_token(raw_tok):
+            continue
+        tok = _strip_leading_waw_conjunction(raw_tok)
+        if _is_stopword_token(tok):
+            continue
+        ar_tokens.append(tok)
     if ar_tokens or prefer_arabic_only:
         return ar_tokens
     return [t for t in _LATIN_KEYPHRASE_TOKEN_RE.findall(cleaned) if not _is_stopword_token(t)]

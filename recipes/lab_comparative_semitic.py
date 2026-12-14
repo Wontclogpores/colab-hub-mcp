@@ -379,6 +379,18 @@ CURATED_SEMITIC_LEXICON: Dict[str, Dict[str, Any]] = {
         "ar": "قلب", "he": None, "syc": None, "gez": None, "akk": None, "uga": None,
         "cognate_status": {"ar": "inherited", "he": "unattested", "syc": "unattested", "gez": "unattested", "akk": "unattested", "uga": "unattested"},
     },
+    "كرم": {
+        "proto": "*karm",
+        "gloss": "vineyard; noble, generous (Arabic semantic extension)",
+        "ar": "كرم", "he": "כרם", "syc": "ܟܪܡܐ", "gez": None, "akk": None, "uga": "krm",
+        "cognate_status": {"ar": "inherited", "he": "inherited", "syc": "inherited", "gez": "unattested", "akk": "unattested", "uga": "inherited"},
+    },
+    "نطق": {
+        "proto": "*nṭq",
+        "gloss": "to speak, articulate (Arabic semantic innovation)",
+        "ar": "نطق", "he": None, "syc": None, "gez": None, "akk": None, "uga": None,
+        "cognate_status": {"ar": "inherited", "he": "unattested", "syc": "unattested", "gez": "unattested", "akk": "unattested", "uga": "unattested"},
+    },
     "لبب": {
         "proto": "*libb",
         "gloss": "heart, core",
@@ -1192,6 +1204,7 @@ def run_cognate_alignment(
     for entry in cognate_entries:
         forms = entry.get("forms") or {}
         entry_status = entry.get("cognate_status") or {}
+        is_projected = str(entry.get("source") or "").strip().lower() == "ps_projection"
         anchor_ar = str(forms.get("ar") or entry.get("arabic_root") or "").strip() or None
         avail_langs = [
             l for l in languages
@@ -1203,11 +1216,12 @@ def run_cognate_alignment(
                 la, lb = avail_langs[i], avail_langs[j]
                 fa, fb = str(forms[la]), str(forms[lb])
                 aln = align_semitic_cognates(fa, fb, la, lb, anchor_ar=anchor_ar)
-                for rule in aln["sound_laws"]:
-                    sound_law_counter[rule] += 1
+                if not is_projected:
+                    for rule in aln["sound_laws"]:
+                        sound_law_counter[rule] += 1
                 st_a = str(entry_status.get(la) or "inherited")
                 st_b = str(entry_status.get(lb) or "inherited")
-                if st_a != "loanword" and st_b != "loanword":
+                if not is_projected and st_a != "loanword" and st_b != "loanword":
                     pair_dists[(la, lb)].append(aln["distance"])
                     pair_dists[(lb, la)].append(aln["distance"])
                 row = {
@@ -1226,7 +1240,7 @@ def run_cognate_alignment(
                     "ipa_b": aln["ipa_b"],
                     "phonological_similarity": aln["similarity"],
                     "phonological_distance": aln["distance"],
-                    "sound_laws_detected": "; ".join(aln["sound_laws"]),
+                    "sound_laws_detected": "" if is_projected else "; ".join(aln["sound_laws"]),
                 }
                 matrix_rows.append(row)
                 entry_pairs.append(
@@ -1234,7 +1248,7 @@ def run_cognate_alignment(
                         "pair": f"{la}-{lb}",
                         "similarity": aln["similarity"],
                         "distance": aln["distance"],
-                        "sound_laws": aln["sound_laws"],
+                        "sound_laws": [] if is_projected else aln["sound_laws"],
                     }
                 )
         entry_summaries.append(
@@ -1249,11 +1263,11 @@ def run_cognate_alignment(
                     l: str(entry_status.get(l) or ("inherited" if forms.get(l) else "unattested"))
                     for l in languages
                 },
-                "mean_similarity": round(
-                    float(np.mean([p["similarity"] for p in entry_pairs])), 6
-                )
-                if entry_pairs
-                else None,
+                "mean_similarity": (
+                    round(float(np.mean([p["similarity"] for p in entry_pairs])), 6)
+                    if (entry_pairs and not is_projected)
+                    else None
+                ),
                 "pairs": entry_pairs,
             }
         )
@@ -1268,11 +1282,20 @@ def run_cognate_alignment(
                 vals = pair_dists.get((la, lb))
                 lang_dist_matrix[la][lb] = round(float(np.mean(vals)), 4) if vals else None
 
-    sims = [r["phonological_similarity"] for r in matrix_rows]
+    attested_sims = [
+        r["phonological_similarity"]
+        for r in matrix_rows
+        if str(r.get("source") or "").strip().lower() != "ps_projection"
+    ]
+    projected_count = sum(
+        1 for e in cognate_entries if str(e.get("source") or "").strip().lower() == "ps_projection"
+    )
     summary = {
         "entries_count": len(cognate_entries),
+        "attested_entries_count": len(cognate_entries) - projected_count,
+        "projected_entries_count": projected_count,
         "pairs_count": len(matrix_rows),
-        "mean_similarity": round(float(np.mean(sims)), 6) if sims else None,
+        "mean_similarity": round(float(np.mean(attested_sims)), 6) if attested_sims else None,
         "language_distance_matrix": lang_dist_matrix,
         "detected_sound_laws": [
             {"rule": rule, "count": cnt} for rule, cnt in sound_law_counter.most_common(40)
@@ -1340,8 +1363,11 @@ _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT: Dict[str, str] = {
     "قول": "قول", "اقوال": "قول", "اقاويل": "قول", "تقول": "قول",
     # قلو (defective waw: to fry / hate)
     "قلا": "قلو", "قلي": "قلو", "يقلي": "قلو", "تقلي": "قلو", "مقلي": "قلو", "قليه": "قلو",
-    # وقل (mountain goat / climb) — do NOT include "وقول" here (it is almost always و + قول)
+    # وقل (mountain goat / climb) — do NOT include "وقول" or "وقلة" (و + قلة from قلل)
     "وقل": "وقل", "اوقل": "وقل", "موقل": "وقل",
+    # قلل / عمم (geminate nouns that otherwise collide with proclitic + permutation)
+    "قلة": "قلل", "وقلة": "قلل", "فقلة": "قلل", "بقلة": "قلل", "لقلة": "قلل", "القلة": "قلل",
+    "عم": "عمم", "العم": "عمم", "وعم": "عمم", "فعم": "عمم",
     # ودد / دود
     "ود": "ودد", "وده": "ودد", "ودا": "ودد", "يود": "ودد", "يوده": "ودد",
     "موده": "ودد", "تودد": "ودد", "وداد": "ودد", "وديد": "ودد",
@@ -1381,6 +1407,8 @@ _BASE_TRILITERAL_ROOTS: Tuple[str, ...] = (
     "جري", "وقف", "قعد", "جلس", "رجع", "عاد", "ذهب", "اتي", "جاء", "اخذ",
     "ترك", "وهب", "منع", "اعط", "عطي", "سال", "جوب", "امر", "نهي", "طوع",
     "عصي", "صلح", "فسد", "حسن", "قبح", "كبر", "صغر", "كثر", "قلل", "طول",
+    "لقي", "بقي", "عمم", "تمم", "خصص", "حقق", "شدد", "مدد", "ردد", "دلل",
+    "حلل", "ظنن", "عدد", "حدد", "جدد", "سبب", "ضدد", "سرر", "برر", "ضرر",
     "قصر", "عرض", "عمق", "قرب", "بعد", "سبق", "لحق", "بلغ", "نقص", "زيد",
     "نفع", "ضرر", "شفي", "مرض", "حيي", "ولد", "زوج", "اهل", "بني", "عمر",
     "خرب", "سكن", "وطن", "بلد", "مصر", "دار", "باب", "نار", "ترب", "هوي",
@@ -1430,25 +1458,36 @@ def _normalize_camel_root_str(raw_root: str) -> str:
 def _strip_affixes_and_match_wazn(
     norm_tok: str,
     valid_roots: frozenset[str],
+    *,
+    raw_tok: str = "",
 ) -> Optional[str]:
     """Extract a 3-letter Arabic root from a normalized token via layered proclitic stripping + classical awzan."""
     if norm_tok in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
         return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[norm_tok]
 
-    # Mandatory layered definite-article proclitics: once stripped (when remaining >= 3),
+    # Mandatory proclitic strip when raw token has proclitic + hamza-alif (e.g. وألقى -> ألقى -> القي -> لقي)
+    raw_no_h = strip_tashkil(raw_tok, strip_tatwil=True).strip() if raw_tok else ""
+    core_tok = norm_tok
+    if len(raw_no_h) >= 4 and raw_no_h[0] in ("و", "ف", "ب", "ل", "ك") and raw_no_h[1] in ("أ", "إ", "آ"):
+        core_tok = norm_tok[1:]
+
+    # Mandatory layered definite-article proclitics: once stripped (when remaining >= 3, or == 2 geminate root like العم -> عم -> عمم),
     # never match the unstripped 'ال...' form so 'ل' of 'ال' can never leak into a root (لمع/لعم/لبق).
     definite_proclitics = (
         "وبال", "فبال", "وكال", "فكال",
         "وال", "فال", "بال", "كال", "ولل", "فلل",
         "لل", "ال",
     )
-    core_tok = norm_tok
     stripped_definite = False
     for dpre in definite_proclitics:
-        if core_tok.startswith(dpre) and len(core_tok) - len(dpre) >= 3:
-            core_tok = core_tok[len(dpre):]
-            stripped_definite = True
-            break
+        if core_tok.startswith(dpre):
+            rem = core_tok[len(dpre):]
+            if len(rem) >= 3 or (
+                len(rem) == 2 and ((rem[0] + rem[1] + rem[1]) in valid_roots or rem in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT)
+            ):
+                core_tok = rem
+                stripped_definite = True
+                break
 
     if core_tok in _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT:
         return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[core_tok]
@@ -1496,7 +1535,11 @@ def _strip_affixes_and_match_wazn(
             continue
 
         n = len(stem)
-        if n == 3:
+        if n == 2:
+            gem = stem[0] + stem[1] + stem[1]
+            if gem in valid_roots:
+                _consider(gem, 94 - penalty)
+        elif n == 3:
             if stem in valid_roots:
                 _consider(stem, (92 if penalty <= 2 else 84) - penalty)
             if stem[1] == "ا":
@@ -1515,22 +1558,22 @@ def _strip_affixes_and_match_wazn(
         elif n == 4:
             # Pattern checks -> candidate roots
             cands_4: List[Tuple[str, int]] = []
-            # فاعل (hollow فائ/ي ع -> ف و/ي ع, or sound فاعل)
+            # فاعل (hollow فائ/ي ع -> ف و/ي ع, or sound/defective فاعل like باقي -> بقي)
             if stem[1] == "ا":
                 if stem[2] in ("ئ", "ي", "و"):
                     cands_4.append((stem[0] + "و" + stem[3], 6))
                     cands_4.append((stem[0] + "ي" + stem[3], 6))
-                cands_4.append((stem[0] + stem[2] + stem[3], 5))
+                cands_4.append((stem[0] + stem[2] + stem[3], 9 if stem[0] not in ("و", "ف", "ب", "ل") else 4))
             # م + C1 + ا + C3 (مقال -> قول)
             if stem[0] == "م" and stem[2] == "ا":
                 cands_4.append((stem[1] + "و" + stem[3], 6))
                 cands_4.append((stem[1] + "ي" + stem[3], 6))
             # يفعل / تفعل / نفعل / أفعل / مفعل / تفعل
             if stem[0] in ("ي", "ت", "ن", "ا", "م"):
-                cands_4.append((stem[1:], 5))
+                cands_4.append((stem[1:], 7))
             # فعال / فعول / فعيل
             if stem[2] in ("ا", "و", "ي"):
-                cands_4.append((stem[0] + stem[1] + stem[3], 8 if stem[0] not in ("و", "ف", "ب", "ل") else 4))
+                cands_4.append((stem[0] + stem[1] + stem[3], 8 if stem[0] not in ("و", "ف", "ب", "ل") else 2))
             for r_cand, w_bonus in cands_4:
                 if r_cand in valid_roots:
                     _consider(r_cand, 76 + w_bonus - penalty)
@@ -1626,7 +1669,7 @@ def extract_arabic_root(
                 pass
 
     valid_roots = CLASSICAL_TRILITERAL_ROOTS | frozenset(extra_valid_roots or ())
-    return _strip_affixes_and_match_wazn(norm_tok, valid_roots)
+    return _strip_affixes_and_match_wazn(norm_tok, valid_roots, raw_tok=str(token))
 
 
 def _extract_contexts_from_corpus(

@@ -176,6 +176,25 @@ _OBL_MANSUB_ZARF_WORDS = frozenset({
 _OBL_SYART_PRECEDING = frozenset({"من", "اذا", "لو", "متي"})
 _HAL_EULOGY_VERBS = frozenset({"تعالي", "عز", "جل", "تبارك", "تقدس"})
 _HAL_TALIL_MARKS = frozenset({"ل", "لان", "لانه", "لانها", "لانهم", "لكي", "كي", "لئلا", "حتي"})
+_HAL_DISCOURSE_ENUMERATORS = frozenset({
+    "اولا", "ثانيا", "ثالثا", "رابعا", "خامسا", "سادسا", "سابعا", "ثامنا", "تاسعا", "عاشرا", "اخيرا",
+})
+_HAL_INTERROGATIVE_KAYFA = frozenset({"كيف", "فكيف", "وكيف"})
+_HAL_AMMA_MARKERS = frozenset({"اما", "واما", "فاما"})
+_HAL_PROPER_NAME_FRAGMENTS = frozenset({
+    "يبوي", "سيبويه", "نفطويه", "عمرويه", "خالويه", "راهويه", "مسكويه",
+})
+_HAL_DISTANT_NAQIS_VERBS = frozenset({
+    "كان", "يكون", "تكون", "اكون", "نكون", "كن", "كنت", "كانت", "كانوا", "يكن", "تكن",
+    "اصبح", "يصبح", "تصبح", "اصبحت", "اصبحوا",
+    "صار", "يصير", "تصير", "صارت", "صاروا",
+    "ظل", "يظل", "تظل", "ظلت", "ظلوا",
+    "بات", "يبيت", "تبيت", "باتت",
+    "امسي", "يمسي", "تمسي", "امست",
+    "اضحي", "يضحي", "تضحي", "اضحت",
+    "ليس", "ليست", "ليسوا", "لست", "لسنا",
+    "زال", "يزال", "تزال", "مازال", "لازال",
+})
 _TAQDIM_TRANSITION_STOPLIST = frozenset({
     "بهذا", "وبهذا", "فبهذا", "لهذا", "ولهذا", "فلهذا", "علي هذا", "وعلي هذا", "فعلي هذا",
     "بعد", "وبعد", "فبعد", "من ثم", "ومن ثم", "فمن ثم", "لذلك", "ولذلك", "فلذلك",
@@ -919,10 +938,75 @@ def detect_constructions(
             head_norm = normalize_arabic_token(str(head.get("lemma") or head.get("text") or ""))
             feats = str(w.get("feats") or "")
             w_text_clean = _HARAKAT_TATWIL_RE.sub("", str(w.get("text") or "")).strip()
+            w_tok_norm = normalize_arabic_token(w_text_clean)
             w_lemma_norm = normalize_arabic_token(str(w.get("lemma") or ""))
             w_norm = normalize_arabic_token(str(w.get("lemma") or w_text_clean))
 
-            # Exclude af'al naqishah / muqarabah / syuru' (including mashdar كون/صيرورة/اصباح & xcomp parent) and eulogy formulas
+            # Guard 1: Reject discourse enumerators (أولا، ثانيا، ثالثا...) and proper-name tokenization splits (سيبويه -> يبوي)
+            if w_tok_norm in _HAL_DISCOURSE_ENUMERATORS or w_tok_norm in _HAL_PROPER_NAME_FRAGMENTS or w_norm in _HAL_PROPER_NAME_FRAGMENTS:
+                continue
+            prev_w_tok = words[idx_w - 1] if idx_w > 0 else None
+            next_w_tok = words[idx_w + 1] if idx_w + 1 < len(words) else None
+            prev_raw_clean = _HARAKAT_TATWIL_RE.sub("", str(prev_w_tok.get("text") or "")).strip() if prev_w_tok else ""
+            next_raw_clean = _HARAKAT_TATWIL_RE.sub("", str(next_w_tok.get("text") or "")).strip() if next_w_tok else ""
+            # Reconstruct MWT surface word when Stanza splits classical -wayh proper names (e.g. سـ + يبوي + ـه)
+            mwt_parts = [w_text_clean]
+            if prev_w_tok is not None:
+                pw_sc, pw_ec = prev_w_tok.get("start_char"), prev_w_tok.get("end_char")
+                w_sc = w.get("start_char")
+                if (isinstance(pw_sc, int) and isinstance(w_sc, int) and (pw_sc == w_sc or pw_ec == w_sc)) or prev_raw_clean == "س":
+                    mwt_parts.insert(0, prev_raw_clean)
+            if next_w_tok is not None:
+                nw_sc = next_w_tok.get("start_char")
+                w_sc, w_ec = w.get("start_char"), w.get("end_char")
+                if (isinstance(nw_sc, int) and isinstance(w_sc, int) and (nw_sc == w_sc or nw_sc == w_ec)) or next_raw_clean in ("ه", "يه"):
+                    mwt_parts.append(next_raw_clean)
+            reconstructed_surface = normalize_arabic_token("".join(mwt_parts))
+            if reconstructed_surface in _HAL_PROPER_NAME_FRAGMENTS or reconstructed_surface.endswith("ويه"):
+                continue
+
+            # Guard 2: Reject non-hal constructions:
+            # (a) main verb after interrogative كيف (فكيف يستقيم...),
+            # (b) jumlah tafsiriyyah after أي (أي تكلم),
+            # (c) jawab أما (وأما ... فقد أوضحنا).
+            prev_norm = normalize_arabic_token(prev_raw_clean) if prev_w_tok else ""
+            next_norm = normalize_arabic_token(next_raw_clean) if next_w_tok else ""
+            prev2_norm = normalize_arabic_token(str(words[idx_w - 2].get("text") or "")) if idx_w > 1 else ""
+            w_children = children_of.get(wid, [])
+            w_child_norms = {normalize_arabic_token(str(c.get("text") or "")) for c in w_children}
+            if (
+                prev_norm in _HAL_INTERROGATIVE_KAYFA
+                or prev2_norm in _HAL_INTERROGATIVE_KAYFA
+                or head_norm in _HAL_INTERROGATIVE_KAYFA
+                or bool(w_child_norms & _HAL_INTERROGATIVE_KAYFA)
+            ):
+                continue
+            if (
+                prev_norm == "اي"
+                or (prev_raw_clean in ("،", ":", "-") and prev2_norm == "اي")
+                or any(
+                    _base_deprel(str(c.get("deprel") or "")) in ("mark", "cc", "advmod")
+                    and normalize_arabic_token(str(c.get("text") or "")) == "اي"
+                    for c in w_children
+                )
+            ):
+                continue
+            # Reject jawab أما (فقد + verb or فـ + clause preceded by أما/وأما/فأما in same sentence)
+            is_faqad_preceded = (
+                prev_norm == "فقد"
+                or (prev_norm == "قد" and prev2_norm == "ف")
+                or "فقد" in w_child_norms
+                or ({"ف", "قد"}.issubset(w_child_norms))
+            )
+            has_prior_amma = any(
+                normalize_arabic_token(str(words[j_a].get("text") or "")) in _HAL_AMMA_MARKERS
+                for j_a in range(0, idx_w)
+            )
+            if is_faqad_preceded or (has_prior_amma and (prev_norm == "ف" or "ف" in w_child_norms or w_text_clean.startswith("ف"))):
+                continue
+
+            # Exclude af'al naqishah / muqarabah / syuru' (including mashdar كون/صيرورة/اصباح, xcomp parent,
+            # and distant khabar كان/أصبح/صار within the same clause) and eulogy formulas
             head_parent = by_id.get(int(head.get("head") or 0))
             has_near_naqis_mashdar = False
             for j_back in range(idx_w - 1, max(-1, idx_w - 5), -1):
@@ -942,21 +1026,46 @@ def detect_constructions(
                 if b_norm in _HAL_NAQISAH_MASHDAR_BASES:
                     has_near_naqis_mashdar = True
                     break
+            has_distant_kana_khabar = False
+            if not _has_clause_initial_waw(wid, int(head.get("id") or 0), by_id, children_of):
+                # Check ancestor chain up to 4 hops for fi'il naqish
+                anc_k = head
+                for _ in range(4):
+                    if not anc_k:
+                        break
+                    if _is_naqisah_token(anc_k, idx_map, words, children_of):
+                        has_distant_kana_khabar = True
+                        break
+                    anc_k = by_id.get(int(anc_k.get("head") or 0))
+                # Also scan backwards up to 12 tokens in the same clause for كان/أصبح/صار (e.g. ما كان وضع في الأصل مختلفا)
+                if not has_distant_kana_khabar:
+                    for j_back in range(idx_w - 1, max(-1, idx_w - 13), -1):
+                        bw = words[j_back]
+                        b_txt = str(bw.get("text") or "")
+                        if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in b_txt):
+                            break
+                        b_norm = normalize_arabic_token(b_txt)
+                        b_lem = normalize_arabic_token(str(bw.get("lemma") or ""))
+                        if (
+                            b_norm in _HAL_DISTANT_NAQIS_VERBS
+                            or b_lem in _HAL_DISTANT_NAQIS_VERBS
+                            or _is_naqisah_token(bw, idx_map, words, children_of)
+                        ):
+                            has_distant_kana_khabar = True
+                            break
             if (
                 _is_naqisah_token(w, idx_map, words, children_of)
                 or _is_naqisah_token(head, idx_map, words, children_of)
                 or (_base_deprel(str(head.get("deprel") or "")) == "xcomp" and _is_naqisah_token(head_parent, idx_map, words, children_of))
                 or has_near_naqis_mashdar
+                or has_distant_kana_khabar
                 or w_norm in _HAL_EULOGY_VERBS
             ):
                 continue
-            prev_norm = normalize_arabic_token(str(words[idx_w - 1].get("text") or "")) if idx_w > 0 else ""
-            next_norm = normalize_arabic_token(str(words[idx_w + 1].get("text") or "")) if idx_w + 1 < len(words) else ""
             if (w_norm == "عز" and next_norm in ("جل", "وجل")) or (w_norm in ("جل", "وجل") and prev_norm == "عز"):
                 continue
 
             # Reject isim/khabar of إنّ/أنّ/لأنّ/كأنّ & sisters (direct head, ancestor chain up to 4 hops, or clause-local particle)
-            w_children = children_of.get(wid, [])
             head_unclitic = head_norm[1:] if len(head_norm) >= 3 and head_norm[0] in ("و", "ف") else head_norm
             has_inna_child = any(
                 _base_deprel(str(c.get("deprel") or "")) in ("mark", "case", "cop")
@@ -1172,7 +1281,15 @@ def detect_constructions(
                     continue
                 if dep in ("amod", "nmod", "advmod", "obl"):
                     continue
-                # Exclude prepositional/negation phrases like بغير / من غير
+                # Exclude prepositional/negation phrases like بغير / من غير (both glued بغير and MWT-split ب + غير)
+                if raw_no_harakat.startswith(("بغير", "وبغير", "فبغير")) or norm in ("بغير", "وبغير", "فبغير"):
+                    continue
+                prev_w_ist = words[idx_w - 1] if idx_w > 0 else None
+                if prev_w_ist is not None:
+                    pw_ist_norm = normalize_arabic_token(str(prev_w_ist.get("text") or ""))
+                    pw_ist_upos = str(prev_w_ist.get("upos") or "").upper()
+                    if pw_ist_norm in ("ب", "من", "في", "عن", "علي", "الي", "ل") or pw_ist_upos == "ADP":
+                        continue
                 c_deps = {_base_deprel(str(c.get("deprel") or "")) for c in children_of.get(wid, [])}
                 if "case" in c_deps:
                     continue
