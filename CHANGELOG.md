@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.16] — 2026-12-14 (Micro-Patch V3.3: `lab_diachronic_lexicon` (Meja E) & `lab_text_alignment`)
+
+### Fixed & Improved
+- **Meja E — `lab_diachronic_lexicon` (`recipes/lab_diachronic_lexicon.py`, `src/recipes/registry.ts`):**
+  - Added optional `cluster_selection_method` parameter (`"auto"` | `"eom"` | `"leaf"`, default `"auto"`): in `"auto"` mode, HDBSCAN runs `"eom"` first and automatically falls back to `"leaf"` (`eps=0.0`) whenever `num_senses < 2` for terms with `>= 40` occurrences, preventing single-cluster collapse (`JSD = 0.0000`) and recording `"hdbscan_method_used": "leaf_fallback"` in `drift_metrics.json`.
+  - Fixed `_classify_token_definiteness()` (and `_normalize_target_surface_token()`) for radical-ha masdars/forms such as `تشبيه`, `تشبيهاً`, `تشبيهٌ`, and unvocalized `تشبيها` so tokens without definite `ال`/`وال`/`فال`/`بال`/`كال`/`لل` proclitics and without true pronominal enclitics are accurately classified as `nakirah` while `التشبيه`, `بالتشبيه`, and `تشبيهه` remain `marifah`.
+  - Improved `_render_diachronic_chart()` (`preview_chart.png`): replaced static `(0.0, 1.0)` Semantic Drift X-axis limits with adaptive `xlim(0.0, min(1.0, max(0.25, max_metric * 1.25)))` and updated UMAP subplot term selection to prioritize terms with `num_senses >= 2` (sorted by `num_senses` desc, `max_jsd` desc, `total_occurrences` desc).
+- **Intertextuality — `lab_text_alignment` (`recipes/lab_text_alignment.py`, `src/recipes/registry.ts`):**
+  - Added `deduplicate_overlapping_pairs()` post-processing (default `deduplicate_overlapping_pairs=True`): groups overlapping sliding-window / adjacent-page pairs (`source_page` gap `<= 1` and `target_page` gap `<= 1` on the same book pair) into connected components, keeping the highest `combined_score` representative and recording `merged_window_count`.
+  - Added optional `strip_editorial_notes` pre-windowing filter (default `True`): strips Shamela footnote blocks below `_____`/`________` dividers and modern muhaqqiq reference lines (`المرجع المذكور`, `المصدر السابق`, numbered `(N)` modern commentary), logging `editorial_notes_blocks_removed` and `editorial_notes_chars_removed` in `alignments.json` and `SUMMARY_FOR_GEMINI.md`.
+  - Calibrated `DEFAULT_MIN_SEMANTIC_SIM` from `0.72` to `0.75` (overridable via job parameters) to trim loose semantic matches in the `0.720–0.741` band.
+- **Tests:** Added `tests/python/test_patch_v3_3_fixes.py` and updated `tests/python/test_paket2_recipe_fixes.py`; verified 74 Python tests passing across all Meja E & alignment regression suites.
+
+---
+
 ## [1.13.15] — 2026-12-14 (Micro-Patch V3.2.1: Meja G & Meja F Final Closure)
 
 ### Fixed & Improved

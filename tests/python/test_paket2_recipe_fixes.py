@@ -243,7 +243,7 @@ class TestLabTahqiqStemmaPaket2(unittest.TestCase):
 
 class TestLabTextAlignmentPaket2(unittest.TestCase):
     def test_sliding_windows_default_threshold_and_stage1_semantic_sim(self):
-        self.assertEqual(lab_text_alignment.DEFAULT_MIN_SEMANTIC_SIM, 0.72)
+        self.assertEqual(lab_text_alignment.DEFAULT_MIN_SEMANTIC_SIM, 0.75)
 
         # 220 words -> splits into 3 sliding windows of 120 words with 30-word overlap (stride 90)
         long_text = " ".join(f"كلمة{i}" for i in range(220))
@@ -279,7 +279,7 @@ class TestLabTextAlignmentPaket2(unittest.TestCase):
 
             lab_text_alignment.run(ctx, embed_fn=fake_embed)
             data = json.loads((ctx.output_dir / "alignments.json").read_text(encoding="utf-8"))
-            self.assertEqual(data["min_semantic_sim"], 0.72)
+            self.assertEqual(data["min_semantic_sim"], 0.75)
             self.assertEqual(data["total_alignments"], 1)
             self.assertAlmostEqual(data["alignments"][0]["semantic_sim"], 0.6, places=4)
 

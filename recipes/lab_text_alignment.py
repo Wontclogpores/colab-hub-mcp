@@ -44,7 +44,7 @@ RECIPE_META = {
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
 DEFAULT_MIN_NGRAM_CONTAINMENT = 0.45
-DEFAULT_MIN_SEMANTIC_SIM = 0.72
+DEFAULT_MIN_SEMANTIC_SIM = 0.75
 DEFAULT_MATCH_MODE = "or"
 DEFAULT_MAX_PAIRS_PER_PASSAGE = 5
 DEFAULT_WINDOW_WORDS = 60
@@ -55,6 +55,8 @@ DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 DEFAULT_SKIP_TOC = True
+DEFAULT_STRIP_EDITORIAL_NOTES = True
+DEFAULT_DEDUPLICATE_OVERLAPPING_PAIRS = True
 
 _VALID_MATCH_MODES = ("or", "and")
 _MAQAMAH_HEADING_RE = re.compile(
@@ -64,6 +66,192 @@ _MAQAMAH_HEADING_RE = re.compile(
 _HARAKAT_TATWIL_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _NON_WORD_RE = re.compile(r"[^\u0621-\u064A0-9A-Za-z\s]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+
+# Shamela editorial footnote / ta'liq muhaqqiq patterns
+_SHAMELA_FOOTNOTE_DIVIDER_RE = re.compile(r"(?m)^[ \t]*[_ـ─━=-]{4,}[ \t]*$")
+_MODERN_REF_PHRASE_RE = re.compile(
+    r"(?:المرجع\s+المذكور|المصدر\s+السابق|المرجع\s+السابق|المصدر\s+نفسه|نفس\s+المصدر|انظر\s+الهامش|انظر\s+الحاشية)"
+)
+_FOOTNOTE_LINE_PREFIX_RE = re.compile(r"^\s*[\(（]\s*[\d٠-٩]+\s*[\)）]\s*")
+_MODERN_EDITORIAL_CUE_RE = re.compile(
+    r"(?:المرجع|المصدر|انظر|راجع|ينظر|الطبعة|مطبعة|تحقيق|المحقق|هامش|خفاجي|"
+    r"القاهرة|بيروت|دمشق|دار\s+[\u0621-\u064A]+|في\s+الأصل|في\s+نسخة|في\s+ط\b|مخطوط|"
+    r"\bص\s*[\d٠-٩]+|\bج\s*[\d٠-٩]+)"
+)
+_CITATION_PAGE_RE = re.compile(r"(?:ص\s*|#)(\d+)")
+_SUBWINDOW_SUFFIX_RE = re.compile(r"^(.*)#s(\d+)$")
+
+
+def strip_editorial_notes(text: str) -> Tuple[str, int, int]:
+    """Strip Shamela footnote blocks below `_____` dividers and modern muhaqqiq reference lines.
+
+    Returns `(cleaned_text, removed_chars, removed_blocks)`.
+    """
+    orig = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not orig.strip():
+        return orig.strip(), 0, 0
+
+    removed_blocks = 0
+    working = orig
+
+    # 1. Strip everything below Shamela horizontal footnote divider (e.g. ________ / _____)
+    m_div = _SHAMELA_FOOTNOTE_DIVIDER_RE.search(working)
+    if m_div is not None:
+        above = working[: m_div.start()].rstrip()
+        below = working[m_div.start() :].strip()
+        if above and below:
+            working = above
+            removed_blocks += 1
+
+    # 2. Filter standalone modern editorial / muhaqqiq reference lines
+    kept_lines: List[str] = []
+    for line in working.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            kept_lines.append("")
+            continue
+        is_modern_ref = bool(_MODERN_REF_PHRASE_RE.search(stripped))
+        is_numbered_taaliq = bool(
+            _FOOTNOTE_LINE_PREFIX_RE.match(stripped) and _MODERN_EDITORIAL_CUE_RE.search(stripped)
+        )
+        if is_modern_ref or is_numbered_taaliq:
+            removed_blocks += 1
+            continue
+        kept_lines.append(line)
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+    removed_chars = max(0, len(orig.strip()) - len(cleaned))
+    return cleaned, removed_chars, removed_blocks
+
+
+def _parse_page_and_window(
+    page_val: Any,
+    page_id: Any,
+    citation: Any,
+) -> Tuple[Optional[int], str, int]:
+    """Extract `(page_num, base_page_id, subwindow_idx)` for overlap deduplication."""
+    pid_str = str(page_id or "").strip()
+    base_id = pid_str
+    win_idx = 0
+    m_sub = _SUBWINDOW_SUFFIX_RE.match(pid_str)
+    if m_sub:
+        base_id = m_sub.group(1)
+        win_idx = int(m_sub.group(2))
+
+    page_num: Optional[int] = None
+    if page_val is not None and str(page_val).strip() != "":
+        try:
+            page_num = int(page_val)
+        except (TypeError, ValueError):
+            page_num = None
+    if page_num is None and citation:
+        m_cit = _CITATION_PAGE_RE.search(str(citation))
+        if m_cit:
+            page_num = int(m_cit.group(1))
+    if page_num is None and base_id:
+        m_pid = re.search(r"(\d+)$", base_id)
+        if m_pid:
+            page_num = int(m_pid.group(1))
+    return page_num, base_id, win_idx
+
+
+def deduplicate_overlapping_pairs(
+    alignments: List[Dict[str, Any]],
+    *,
+    page_gap: int = 1,
+) -> List[Dict[str, Any]]:
+    """Merge sliding-window / adjacent-page alignment pairs belonging to the same passage span.
+
+    Pairs on the same book combination whose source pages are within `<= page_gap` AND target
+    pages are within `<= page_gap` (or that share overlapping window offsets on the same page)
+    are grouped into connected components. Each component keeps the representative with the
+    highest `combined_score` and records `merged_window_count`.
+    """
+    n = len(alignments)
+    if n == 0:
+        return []
+
+    # Extract canonical orientation keys so (bookA, p1)<->(bookB, p2) aligns with (bookB, p2)<->(bookA, p1)
+    records: List[Tuple[Tuple[str, str], Optional[int], str, int, Optional[int], str, int]] = []
+    for al in alignments:
+        sb = str(al.get("source_book_id") or al.get("source_book") or "")
+        tb = str(al.get("target_book_id") or al.get("target_book") or "")
+        sp, sbase, swin = _parse_page_and_window(
+            al.get("source_page"), al.get("source_page_id"), al.get("source_citation")
+        )
+        tp, tbase, twin = _parse_page_and_window(
+            al.get("target_page"), al.get("target_page_id"), al.get("target_citation")
+        )
+        if sb > tb:
+            records.append(((tb, sb), tp, tbase, twin, sp, sbase, swin))
+        else:
+            records.append(((sb, tb), sp, sbase, swin, tp, tbase, twin))
+
+    # Group indices by canonical book pair first to keep pairwise checks fast
+    by_book_pair: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        by_book_pair[rec[0]].append(idx)
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    def _side_close(p1: Optional[int], b1: str, w1: int, p2: Optional[int], b2: str, w2: int) -> bool:
+        if p1 is not None and p2 is not None:
+            return abs(p1 - p2) <= page_gap
+        if b1 and b1 == b2:
+            return abs(w1 - w2) <= max(1, page_gap)
+        return False
+
+    for idxs in by_book_pair.values():
+        m = len(idxs)
+        if m <= 1:
+            continue
+        for a_pos in range(m):
+            i = idxs[a_pos]
+            _, sp1, sb1, sw1, tp1, tb1, tw1 = records[i]
+            for b_pos in range(a_pos + 1, m):
+                j = idxs[b_pos]
+                _, sp2, sb2, sw2, tp2, tb2, tw2 = records[j]
+                if _side_close(sp1, sb1, sw1, sp2, sb2, sw2) and _side_close(tp1, tb1, tw1, tp2, tb2, tw2):
+                    _union(i, j)
+
+    components: Dict[int, List[int]] = defaultdict(list)
+    for idx in range(n):
+        components[_find(idx)].append(idx)
+
+    deduped: List[Dict[str, Any]] = []
+    for comp_idxs in components.values():
+        best_idx = max(
+            comp_idxs,
+            key=lambda k: (
+                float(alignments[k].get("combined_score") or 0.0),
+                float(alignments[k].get("ngram_jaccard") or 0.0),
+                float(alignments[k].get("semantic_sim") or 0.0),
+            ),
+        )
+        rep = dict(alignments[best_idx])
+        rep["merged_window_count"] = len(comp_idxs)
+        deduped.append(rep)
+
+    deduped.sort(
+        key=lambda r: (
+            float(r.get("combined_score") or 0.0),
+            float(r.get("ngram_jaccard") or 0.0),
+            float(r.get("semantic_sim") or 0.0),
+        ),
+        reverse=True,
+    )
+    return deduped
 
 # Deterministic MinHash parameters (64 hashes = 16 bands x 4 rows)
 _MINHASH_NUM_PERM = 64
@@ -361,9 +549,13 @@ def split_into_paragraph_windows(
     *,
     window_words: int = DEFAULT_PASSAGE_WINDOW_WORDS,
     overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
+    strip_editorial: bool = False,
 ) -> List[str]:
     """Split a page/document into sliding-window paragraph chunks (100-150 words, ~30-word overlap)."""
-    cleaned = clean_shamela_text(strip_html_and_mathml(text or ""))
+    raw_txt = text or ""
+    if strip_editorial:
+        raw_txt, _, _ = strip_editorial_notes(raw_txt)
+    cleaned = clean_shamela_text(strip_html_and_mathml(raw_txt))
     if not cleaned:
         return []
 
@@ -410,15 +602,26 @@ def load_multibook_corpus(
     window_words: int = DEFAULT_PASSAGE_WINDOW_WORDS,
     overlap_words: int = DEFAULT_PASSAGE_OVERLAP_WORDS,
     skip_toc: bool = DEFAULT_SKIP_TOC,
+    strip_editorial_notes_flag: bool = DEFAULT_STRIP_EDITORIAL_NOTES,
+    stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     """Load multi-book passages via shared runner/corpus_loader.py with sliding-window paragraph chunking."""
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     if skip_toc:
         records = [r for r in records if not is_toc_page(r)]
+    total_removed_chars = 0
+    total_removed_blocks = 0
     passages: List[Dict[str, Any]] = []
     for idx, rec in enumerate(records, start=1):
+        rec_text = str(rec["text"])
+        if strip_editorial_notes_flag:
+            rec_text, r_chars, r_blocks = strip_editorial_notes(rec_text)
+            total_removed_chars += r_chars
+            total_removed_blocks += r_blocks
+            if not rec_text.strip():
+                continue
         sub_chunks = split_into_paragraph_windows(
-            str(rec["text"]),
+            rec_text,
             window_words=window_words,
             overlap_words=overlap_words,
         )
@@ -436,7 +639,13 @@ def load_multibook_corpus(
                 }
             )
             if len(passages) >= max_passages:
+                if stats_out is not None:
+                    stats_out["editorial_notes_chars_removed"] = total_removed_chars
+                    stats_out["editorial_notes_blocks_removed"] = total_removed_blocks
                 return passages
+    if stats_out is not None:
+        stats_out["editorial_notes_chars_removed"] = total_removed_chars
+        stats_out["editorial_notes_blocks_removed"] = total_removed_blocks
     return passages
 
 
@@ -755,17 +964,29 @@ def run(
         else DEFAULT_PASSAGE_OVERLAP_WORDS
     )
     skip_toc = bool(ctx.params.get("skip_toc", DEFAULT_SKIP_TOC))
+    strip_editorial_notes_flag = bool(
+        ctx.params.get("strip_editorial_notes", DEFAULT_STRIP_EDITORIAL_NOTES)
+    )
+    deduplicate_overlapping = bool(
+        ctx.params.get("deduplicate_overlapping_pairs", DEFAULT_DEDUPLICATE_OVERLAPPING_PAIRS)
+    )
 
     if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
     ctx.report_progress(10, "Memuat korpus multi-kitab untuk deteksi intertekstualitas...")
+    corpus_stats: Dict[str, int] = {
+        "editorial_notes_chars_removed": 0,
+        "editorial_notes_blocks_removed": 0,
+    }
     passages = load_multibook_corpus(
         ctx.input_dir,
         max_passages=max_passages,
         window_words=window_words,
         overlap_words=overlap_words,
         skip_toc=skip_toc,
+        strip_editorial_notes_flag=strip_editorial_notes_flag,
+        stats_out=corpus_stats,
     )
     if len(passages) < 2:
         raise FileNotFoundError("Korpus minimal memerlukan 2 paragraf/halaman untuk analisis text alignment.")
@@ -837,6 +1058,8 @@ def run(
             {
                 "source_page_id": p1["page_id"],
                 "target_page_id": p2["page_id"],
+                "source_page": p1.get("page"),
+                "target_page": p2.get("page"),
                 "source_book": p1["book_title"],
                 "target_book": p2["book_title"],
                 "source_book_id": p1["book_id"],
@@ -854,6 +1077,9 @@ def run(
         )
 
     alignments.sort(key=lambda r: (r["combined_score"], r["ngram_jaccard"], r["semantic_sim"]), reverse=True)
+    raw_alignments_before_dedup = len(alignments)
+    if deduplicate_overlapping and alignments:
+        alignments = deduplicate_overlapping_pairs(alignments, page_gap=1)
     # Hubness mitigation: cap how many pairs any single passage can appear in
     if max_pairs_per_passage > 0:
         passage_deg: Dict[str, int] = defaultdict(int)
@@ -892,6 +1118,11 @@ def run(
         "max_pairs_per_passage": max_pairs_per_passage,
         "cross_book_only": cross_book_only,
         "skip_toc": skip_toc,
+        "strip_editorial_notes": strip_editorial_notes_flag,
+        "editorial_notes_blocks_removed": corpus_stats["editorial_notes_blocks_removed"],
+        "editorial_notes_chars_removed": corpus_stats["editorial_notes_chars_removed"],
+        "deduplicate_overlapping_pairs": deduplicate_overlapping,
+        "raw_alignments_before_dedup": raw_alignments_before_dedup,
         "total_alignments": len(alignments),
         "counts_by_type": counts_by_type,
         "alignments": alignments,
@@ -949,11 +1180,17 @@ def run(
             "max_pairs_per_passage": max_pairs_per_passage,
             "cross_book_only": cross_book_only,
             "skip_toc": skip_toc,
+            "strip_editorial_notes": strip_editorial_notes_flag,
+            "editorial_notes_blocks_removed": corpus_stats["editorial_notes_blocks_removed"],
+            "editorial_notes_chars_removed": corpus_stats["editorial_notes_chars_removed"],
+            "deduplicate_overlapping_pairs": deduplicate_overlapping,
+            "raw_alignments_before_dedup": raw_alignments_before_dedup,
             "total_alignments": len(alignments),
             "embedding_model": embedding_model,
         },
         highlights=[
-            f"Detected {len(alignments)} aligned pairs across {len(unique_books)} books.",
+            f"Detected {len(alignments)} aligned pairs across {len(unique_books)} books (raw before overlap dedup: {raw_alignments_before_dedup}).",
+            f"Editorial notes filter (strip_editorial_notes={strip_editorial_notes_flag}): removed {corpus_stats['editorial_notes_blocks_removed']} blocks ({corpus_stats['editorial_notes_chars_removed']} chars).",
             f"Breakdown: {counts_by_type['both']} verbatim+semantic, {counts_by_type['verbatim_lexical']} lexical-only, {counts_by_type['semantic_paraphrase']} semantic paraphrase.",
             *(top_quote_lines[:5]),
         ],

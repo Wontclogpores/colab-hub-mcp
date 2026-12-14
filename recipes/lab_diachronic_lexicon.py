@@ -42,6 +42,9 @@ RECIPE_META = {
 
 VALID_GROUP_BY = ("century", "book", "region")
 DEFAULT_GROUP_BY = "book"
+VALID_CLUSTER_SELECTION_METHODS = ("auto", "eom", "leaf")
+DEFAULT_CLUSTER_SELECTION_METHOD = "auto"
+AUTO_LEAF_FALLBACK_MIN_OCCURRENCES = 40
 DEFAULT_MODEL_NAME = "CAMeL-Lab/bert-base-arabic-camelbert-ca"
 DEFAULT_MIN_CLUSTER_SIZE = 5
 DEFAULT_MAX_OCCURRENCES_PER_TERM = 1500
@@ -358,14 +361,63 @@ def _is_nisbah_adjective_form(
     return False
 
 
-def _classify_token_definiteness(raw_tok: str) -> str:
-    """Classify an Arabic surface token as ma'rifah (definite) or nakirah (indefinite)."""
-    w_norm = normalize_arabic(raw_tok)
-    if re.match(r"^(?:[وفبكل]?ال|لل)[\u0621-\u064A]{2,}", w_norm):
+_TANWIN_RE = re.compile(r"[\u064B\u064C\u064D]")
+_RADICAL_HA_FORM_RE = re.compile(
+    r"^(?:[وفبكل])?(?:ت[\u0621-\u064A]{2}يها?|[\u0621-\u064A]{2}يها?)$"
+)
+_PRONOMINAL_ENCLITICS = ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ه", "ك")
+_PRONOMINAL_ENCLITICS_WITH_YA = ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ه", "ك", "ي")
+
+
+def _classify_token_definiteness(raw_tok: str, base_term: Optional[str] = None) -> str:
+    """Classify an Arabic surface token as ma'rifah (definite) or nakirah (indefinite).
+
+    Handles:
+    - Definite proclitics (ال, وال, فال, بال, كال, لل, وبال, ...) -> marifah
+    - Explicit tanwin (ً/ٌ/ٍ) without ال -> nakirah
+    - Radical-ha stems (e.g., تشبيه / تشبيها / تشبيهاً / تشبيهٌ) -> nakirah,
+      while true enclitics (تشبيهه / تشبيهها / تشبيههم / بلاغته) -> marifah
+    """
+    raw = str(raw_tok or "").strip()
+    w_norm = normalize_arabic(raw)
+    if not w_norm:
+        return "nakirah"
+
+    # Definite article with optional proclitics (ال, وال, فال, بال, كال, لل, وبال, فبال, ...)
+    if re.match(r"^(?:[وف]?(?:[بكل]?ال|لل))[\u0621-\u064A]{2,}", w_norm):
         return "marifah"
-    # Construct pronominal enclitics on a stem >= 3 chars (e.g., بلاغته / بلاغتها)
-    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ه", "ك"):
+
+    # Explicit tanwin (fathatan/dammatan/kasratan) on a non-AL noun is grammatically nakirah
+    if _TANWIN_RE.search(raw):
+        return "nakirah"
+
+    # If base_term is known, compare against base lemma/construct stem to avoid false radical-ha matches
+    if base_term:
+        b_norm = normalize_arabic(base_term)
+        if b_norm.startswith("ال") and len(b_norm) >= 4:
+            b_norm = b_norm[2:]
+        if b_norm:
+            cand = w_norm
+            if not cand.startswith(b_norm) and len(cand) >= len(b_norm) + 1 and cand[0] in ("و", "ف", "ب", "ك", "ل"):
+                cand = cand[1:]
+            # Bare indefinite lemma or unvocalized accusative tanwin-alif (e.g. تشبيه, تشبيها)
+            if cand == b_norm or cand == f"{b_norm}ا":
+                return "nakirah"
+            b_stem = (b_norm[:-1] + "ت") if b_norm.endswith("ة") else b_norm
+            if cand.startswith(b_stem):
+                rem = cand[len(b_stem):]
+                if rem in _PRONOMINAL_ENCLITICS_WITH_YA:
+                    return "marifah"
+                if rem in ("", "ا"):
+                    return "nakirah"
+
+    # Standalone heuristic when base_term is not provided:
+    # Avoid misclassifying radical-ha masdars/adjectives (e.g. تشبيه / تشبيها / توجيه / فقيه) as enclitic ه/ها
+    is_radical_ha_form = bool(_RADICAL_HA_FORM_RE.match(w_norm))
+    for suf in _PRONOMINAL_ENCLITICS:
         if w_norm.endswith(suf) and len(w_norm) - len(suf) >= 3:
+            if suf in ("ه", "ها") and is_radical_ha_form:
+                continue
             return "marifah"
     return "nakirah"
 
@@ -381,8 +433,11 @@ def _normalize_target_surface_token(raw_tok: str) -> str:
         if len(w) >= 4 and w[0] in ("و", "ف", "ب", "ل", "ك"):
             cand = w[1:]
             w = cand[2:] if (cand.startswith("ال") and len(cand) >= 4) else cand
-    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "ها", "نا", "ه", "ك"):
+    is_radical_ha = bool(_RADICAL_HA_FORM_RE.match(w))
+    for suf in _PRONOMINAL_ENCLITICS:
         if w.endswith(suf) and len(w) - len(suf) >= 3:
+            if suf in ("ه", "ها") and is_radical_ha:
+                continue
             w = w[: -len(suf)]
             break
     if len(w) >= 4 and w.endswith("ا") and w[-2] not in ("ء", "ا", "و", "ي"):
@@ -705,7 +760,7 @@ def find_term_occurrences(
                     if surf_norm:
                         window_text = window_text[:char_start_win] + surf_norm + window_text[char_end_win:]
                         char_end_win = char_start_win + len(surf_norm)
-                definiteness = _classify_token_definiteness(raw_tok)
+                definiteness = _classify_token_definiteness(raw_tok, base_term=term)
                 kwic_start = max(0, m.start() - 100)
                 kwic_end = min(len(text), m.end() + 100)
                 if kwic_start > 0:
@@ -896,6 +951,7 @@ def reduce_and_cluster_senses(
     use_umap: bool = True,
     use_hdbscan: bool = True,
     explicit_min_cluster_size: bool = False,
+    cluster_selection_method: str = DEFAULT_CLUSTER_SELECTION_METHOD,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Reduce contextual token vectors to 2D (UMAP -> PCA fallback) and induce senses (HDBSCAN -> fallback).
 
@@ -903,13 +959,24 @@ def reduce_and_cluster_senses(
     - If N == 0: returns empty arrays.
     - If N < max(4, min_cluster_size): skips UMAP/HDBSCAN, uses PCA 2D and assigns single cluster 0
       with `fallback_reason="small_sample"`.
+    - `cluster_selection_method`: `"auto"` (default: try `"eom"` first; if `num_senses < 2` and `n >= 40`,
+      automatically fallback to `"leaf"` and record `"hdbscan_method_used": "leaf_fallback"`), `"eom"`, or `"leaf"`.
     """
+    req_method = str(cluster_selection_method or DEFAULT_CLUSTER_SELECTION_METHOD).lower().strip()
+    if req_method not in VALID_CLUSTER_SELECTION_METHODS:
+        raise ValueError(
+            f"cluster_selection_method tidak valid: '{req_method}'. "
+            f"Pilihan: {', '.join(VALID_CLUSTER_SELECTION_METHODS)}."
+        )
+
     embs = np.asarray(embeddings, dtype=np.float32)
     n = embs.shape[0]
     if n == 0:
         return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.int32), {
             "reducer": "none",
             "clusterer": "none",
+            "cluster_selection_method": req_method,
+            "hdbscan_method_used": "none",
             "fallback_reason": "empty",
         }
 
@@ -929,6 +996,8 @@ def reduce_and_cluster_senses(
         return coords, labels, {
             "reducer": "pca_fallback",
             "clusterer": "single_cluster_fallback",
+            "cluster_selection_method": req_method,
+            "hdbscan_method_used": "none",
             "fallback_reason": "small_sample",
             "n_samples": n,
             "min_cluster_size": eff_min,
@@ -956,7 +1025,8 @@ def reduce_and_cluster_senses(
         coords = _pca_2d(embs)
 
     clusterer_used = "kmeans_fallback"
-    cluster_selection_used = "leaf" if n < 50 else "eom"
+    cluster_selection_used = req_method if req_method in ("eom", "leaf") else "eom"
+    hdbscan_method_used = "none"
     fallback_reason: Optional[str] = None
     labels: Optional[np.ndarray] = None
 
@@ -980,6 +1050,12 @@ def reduce_and_cluster_senses(
             except Exception:
                 return None, "hdbscan_unavailable", method
 
+        def _count_senses_after_merge(raw_arr: Optional[np.ndarray]) -> int:
+            if raw_arr is None:
+                return 0
+            merged = _merge_similar_sense_clusters(embs, raw_arr, cos_threshold=0.90)
+            return len({int(x) for x in merged if int(x) >= 0})
+
         hdb_cls: Any = None
         hdb_backend = ""
         try:
@@ -997,24 +1073,39 @@ def reduce_and_cluster_senses(
                 fallback_reason = "hdbscan_unavailable"
 
         if hdb_cls is not None:
-            init_method = "leaf" if n < 50 else "eom"
-            init_eps = 0.15 if n < 50 else (0.25 if (explicit_min_cluster_size and eff_min <= 5) else 0.18)
-            raw_labels, f_reason, cluster_selection_used = _run_hdbscan_impl(hdb_cls, hdb_backend, eff_min, init_method, init_eps)
-            n_clusters = len({int(x) for x in raw_labels if int(x) >= 0}) if raw_labels is not None else 0
-            # Prevent collapse to <= 1 cluster for n >= 20 by falling back to leaf selection (and user_min if not explicit)
-            if f_reason is None and n >= 20 and n_clusters <= 1:
-                leaf_mcs = user_min if not explicit_min_cluster_size else eff_min
-                leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, leaf_mcs, "leaf", 0.12)
-                leaf_clusters = len({int(x) for x in leaf_labels if int(x) >= 0}) if leaf_labels is not None else 0
-                if leaf_reason is None and leaf_clusters >= 2:
-                    raw_labels = leaf_labels
-                    eff_min = leaf_mcs
-                    cluster_selection_used = "leaf_fallback"
+            init_method = "leaf" if req_method == "leaf" else "eom"
+            if init_method == "leaf":
+                init_eps = 0.0
+            else:
+                init_eps = 0.15 if n < 50 else (0.25 if (explicit_min_cluster_size and eff_min <= 5) else 0.18)
+            raw_labels, f_reason, cluster_selection_used = _run_hdbscan_impl(
+                hdb_cls, hdb_backend, eff_min, init_method, init_eps
+            )
+            hdbscan_method_used = init_method
+            n_clusters = _count_senses_after_merge(raw_labels) if f_reason is None else 0
+
+            # In "auto" mode, fallback from "eom" -> "leaf" when num_senses < 2 and n >= 40
+            if req_method == "auto" and n >= AUTO_LEAF_FALLBACK_MIN_OCCURRENCES and n_clusters < 2:
+                leaf_candidates = [eff_min]
+                if not explicit_min_cluster_size and user_min < eff_min:
+                    leaf_candidates.append(user_min)
+                for cand_mcs in leaf_candidates:
+                    leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, cand_mcs, "leaf", 0.0)
+                    leaf_clusters = _count_senses_after_merge(leaf_labels) if leaf_reason is None else 0
+                    if leaf_reason is None and leaf_clusters >= 2:
+                        raw_labels = leaf_labels
+                        f_reason = None
+                        eff_min = cand_mcs
+                        cluster_selection_used = "leaf_fallback"
+                        hdbscan_method_used = "leaf_fallback"
+                        break
+
             if f_reason is None and raw_labels is not None:
                 labels = raw_labels
                 clusterer_used = hdb_backend
             else:
                 fallback_reason = f_reason
+                hdbscan_method_used = "none"
 
     if labels is None:
         if n < eff_min * 2:
@@ -1055,6 +1146,7 @@ def reduce_and_cluster_senses(
         "reducer": reducer_used,
         "clusterer": clusterer_used,
         "cluster_selection_method": cluster_selection_used,
+        "hdbscan_method_used": hdbscan_method_used,
         "fallback_reason": fallback_reason,
         "n_samples": n,
         "min_cluster_size": eff_min,
@@ -1113,7 +1205,7 @@ def compute_term_drift_and_awwal_istimal(
         by_sense[sid].append(i)
         occ_dah, occ_ch = _resolve_chronological_metadata(occ, extra_book_meta=extra_book_meta)
         resolved_dates.append((occ_dah, occ_ch))
-        definiteness = str(occ.get("definiteness") or _classify_token_definiteness(str(occ.get("matched_token") or "")))
+        definiteness = str(occ.get("definiteness") or _classify_token_definiteness(str(occ.get("matched_token") or ""), base_term=term))
         cluster_rows.append(
             {
                 "term": term,
@@ -1244,7 +1336,7 @@ def compute_term_drift_and_awwal_istimal(
         marifah_n = sum(
             1
             for i in idxs
-            if (occurrences[i].get("definiteness") or _classify_token_definiteness(str(occurrences[i].get("matched_token") or ""))) == "marifah"
+            if (occurrences[i].get("definiteness") or _classify_token_definiteness(str(occurrences[i].get("matched_token") or ""), base_term=term)) == "marifah"
         )
         nakirah_n = len(idxs) - marifah_n
         marifah_ratio = round(marifah_n / max(1, len(idxs)), 4)
@@ -1624,7 +1716,18 @@ def _render_diachronic_chart(
 
     try:
         configure_arabic_matplotlib(cache_dir=cache_dir)
-        primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
+
+        def _umap_primary_key(m: Dict[str, Any]) -> Tuple[int, int, float, int]:
+            ns = int(m.get("num_senses") or 0)
+            if ns == 0:
+                t_name = m.get("term")
+                ns = len({int(r["sense_id"]) for r in all_cluster_rows if r.get("term") == t_name and int(r.get("sense_id", -1)) >= 0})
+            has_multi = 1 if ns >= 2 else 0
+            max_jsd_v = float(m["max_jsd"]) if m.get("max_jsd") is not None else -1.0
+            total_occ_v = int(m.get("total_occurrences") or 0)
+            return (has_multi, ns, max_jsd_v, total_occ_v)
+
+        primary = max(term_metrics, key=_umap_primary_key, default=None)
         p_rows_pre = [r for r in all_cluster_rows if primary and r["term"] == primary["term"]] if primary else []
         non_noise_pre = sorted({int(r["sense_id"]) for r in p_rows_pre if int(r["sense_id"]) >= 0})
         many_senses = len(non_noise_pre) > 8
@@ -1728,18 +1831,20 @@ def _render_diachronic_chart(
                 axes[1].set_yticks(y)
                 axes[1].set_yticklabels(labels[::-1])
                 axes[1].legend(loc="lower right", fontsize=9.5, frameon=True)
-            max_metric = max(max(jsd_vals, default=0.0), max(drift_vals, default=0.0), 0.25)
-            axes[1].set_xlim(0.0, max(1.0, max_metric * 1.22))
+            max_metric = max(max(jsd_vals, default=0.0), max(drift_vals, default=0.0))
+            x_upper = min(1.0, max(0.25, max_metric * 1.25))
+            axes[1].set_xlim(0.0, x_upper)
             axes[1].set_xlabel(ar("Semantic Drift Magnitude (JSD / Cosine Drift)"), fontsize=10)
             axes[1].set_title(ar("Semantic Drift (JSD & Cosine) per Term"), fontsize=11, fontweight="bold")
             if hasattr(axes[1], "tick_params"):
                 axes[1].tick_params(axis="both", labelsize=10)
+            txt_pad = max(0.005, x_upper * 0.018)
             for bar, raw_v, val in zip(bars_jsd, raw_jsds[::-1], jsd_vals):
                 txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A")
-                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
+                axes[1].text(val + txt_pad, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
             for bar, raw_v, val in zip(bars_drift, raw_drifts[::-1], drift_vals):
                 txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A")
-                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
+                axes[1].text(val + txt_pad, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8.5)
         else:
             axes[1].set_title(ar("Semantic Drift (JSD & Cosine)"), fontsize=11, fontweight="bold")
 
@@ -1787,6 +1892,14 @@ def run(
     raw_min_cs = ctx.params.get("min_cluster_size")
     explicit_mcs = raw_min_cs is not None
     min_cluster_size = max(2, min(200, int(raw_min_cs if raw_min_cs is not None else DEFAULT_MIN_CLUSTER_SIZE)))
+    cluster_selection_method = str(
+        ctx.params.get("cluster_selection_method") or DEFAULT_CLUSTER_SELECTION_METHOD
+    ).lower().strip()
+    if cluster_selection_method not in VALID_CLUSTER_SELECTION_METHODS:
+        raise ValueError(
+            f"cluster_selection_method tidak valid: '{cluster_selection_method}'. "
+            f"Pilihan: {', '.join(VALID_CLUSTER_SELECTION_METHODS)}."
+        )
     max_occ = max(1, min(10_000, int(ctx.params.get("max_occurrences_per_term") or DEFAULT_MAX_OCCURRENCES_PER_TERM)))
     raw_skip_fm = ctx.params.get("skip_frontmatter")
     skip_frontmatter = True if raw_skip_fm is None else bool(raw_skip_fm)
@@ -1878,6 +1991,7 @@ def run(
             t_embs,
             min_cluster_size=min_cluster_size,
             explicit_min_cluster_size=explicit_mcs,
+            cluster_selection_method=cluster_selection_method,
         )
         rows, metrics = compute_term_drift_and_awwal_istimal(
             term=term,
@@ -1889,6 +2003,7 @@ def run(
             extra_book_meta=extra_book_meta,
         )
         metrics["clustering_meta"] = cluster_meta
+        metrics["hdbscan_method_used"] = cluster_meta.get("hdbscan_method_used")
         all_cluster_rows.extend(rows)
         term_metrics.append(metrics)
 
@@ -1923,6 +2038,7 @@ def run(
         "skip_frontmatter": skip_frontmatter,
         "normalize_target_surface": normalize_target_surface,
         "min_cluster_size": min_cluster_size,
+        "cluster_selection_method": cluster_selection_method,
         "max_occurrences_per_term": max_occ,
         "passages_loaded": len(passages),
         "total_occurrences": len(flat_occ),
