@@ -79,7 +79,7 @@ def _build_embed_fn(model_name: str) -> Optional[Callable[[List[str]], np.ndarra
     constraints = Path("/tmp/colab_hub/recipes/constraints/obsidian_vault_builder.txt")
     py_bin = ensure_recipe_venv(
         "obsidian_vault_builder",
-        packages=["sentence-transformers", "scikit-learn", "numpy", "matplotlib", "PyYAML"],
+        packages=["sentence-transformers", "scikit-learn", "numpy", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "PyYAML"],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
     )
@@ -151,14 +151,15 @@ def _generate_preview_chart(
 
         configure_arabic_matplotlib(cache_dir=cache_dir)
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.6), dpi=120)
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.4), dpi=200)
         fig.suptitle(
             ar(f"Obsidian Vault: {vault_name} ({len(books)} books, {link_count} links)"),
-            fontsize=11,
+            fontsize=12,
+            fontweight="bold",
         )
 
         shown_books = books[:10]
-        book_labels = [ar(b.book_title or b.book_slug, max_len=24) for b in shown_books]
+        book_labels = [ar(b.book_title or b.book_slug, max_len=28) for b in shown_books]
         if related_links and len(shown_books) >= 2 and link_count > 0:
             slug_to_idx = {b.book_slug: i for i, b in enumerate(shown_books)}
             uid_to_slug = {s.section_uid: b.book_slug for b in shown_books for s in b.sections}
@@ -175,30 +176,36 @@ def _generate_preview_chart(
             im = ax1.imshow(mat, cmap="Blues", aspect="auto")
             ax1.set_xticks(range(len(shown_books)))
             ax1.set_yticks(range(len(shown_books)))
-            ax1.set_xticklabels(book_labels, rotation=25, ha="right", fontsize=8)
-            ax1.set_yticklabels(book_labels, fontsize=8)
-            ax1.set_title(ar("Cross-Book Link Matrix"))
-            fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
+            ax1.set_xticklabels(book_labels, rotation=28, ha="right", fontsize=10)
+            ax1.set_yticklabels(book_labels, fontsize=10)
+            ax1.set_title(ar("Cross-Book Link Matrix"), fontsize=11, fontweight="bold")
+            fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04, label=ar("Links"))
         else:
             book_counts = [len(b.sections) for b in shown_books]
             ax1.barh(book_labels[::-1], book_counts[::-1], color="#3b82f6")
-            ax1.set_title(ar("Sections per Book"))
-            ax1.set_xlabel("Sections")
+            ax1.set_title(ar("Sections per Book"), fontsize=11, fontweight="bold")
+            ax1.set_xlabel(ar("Sections"), fontsize=10)
+            if hasattr(ax1, "tick_params"):
+                ax1.tick_params(axis="both", labelsize=10)
 
         theme_labels = [
-            ar(f"T{t.theme_id}: {t.label}", max_len=24)
+            ar(f"T{t.theme_id}: {t.label}", max_len=28)
             for t in themes[:10]
         ]
         theme_counts = [len(t.member_uids) for t in themes[:10]]
         ax2.barh(theme_labels[::-1], theme_counts[::-1], color="#8b5cf6")
-        ax2.set_title(ar("Sections per Theme"))
-        ax2.set_xlabel("Sections")
+        ax2.set_title(ar("Sections per Theme"), fontsize=11, fontweight="bold")
+        ax2.set_xlabel(ar("Sections"), fontsize=10)
+        if hasattr(ax2, "tick_params"):
+            ax2.tick_params(axis="both", labelsize=10)
 
         fig.tight_layout()
         saved = save_figure_safely(
             fig,
             out_path.parent,
             filename=out_path.name,
+            dpi=200,
+            pad_inches=0.25,
             stage="obsidian_vault_builder._generate_preview_chart",
         )
         if saved is None:

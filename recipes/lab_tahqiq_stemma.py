@@ -2375,7 +2375,7 @@ def _render_stemma_chart(
 
         configure_arabic_matplotlib(cache_dir=cache_dir)
 
-        fig, (ax_tree, ax_bar) = plt.subplots(1, 2, figsize=(11.5, 4.8), dpi=115)
+        fig, (ax_tree, ax_bar) = plt.subplots(1, 2, figsize=(13.0, 5.5), dpi=200)
         fig.patch.set_facecolor("#FAF8F5")
 
         # Left panel: Stemma Codicum phylogram layout (top-down rooted tree)
@@ -2423,8 +2423,8 @@ def _render_stemma_chart(
             ax_tree.text(
                 x2 + 0.04,
                 (y1 + y2) / 2.0,
-                f"{w:.2f}",
-                fontsize=7.5,
+                ar(f"{w:.2f}"),
+                fontsize=9.5,
                 color="#718096",
                 ha="left",
                 va="center",
@@ -2435,8 +2435,8 @@ def _render_stemma_chart(
             x, y = pos_x.get(nid, 0.0), pos_y.get(nid, 0.0)
             if nd["is_internal"]:
                 ax_tree.scatter([x], [y], s=55, color="#CBD5E0", edgecolors="#2D3748", zorder=4)
-                lbl = ar("الأصل") if nid == "archetype" else nid.replace("hyparchetype_", "H")
-                ax_tree.text(x, y + max_d * 0.04, lbl, fontsize=8.5, ha="center", va="bottom", color="#2D3748")
+                lbl = ar("الأصل" if nid == "archetype" else nid.replace("hyparchetype_", "H"))
+                ax_tree.text(x, y + max_d * 0.04, lbl, fontsize=10, ha="center", va="bottom", color="#2D3748")
             else:
                 is_base = nd["siglum"] == base_siglum
                 color = "#2B6CB0" if is_base else "#2F855A"
@@ -2446,7 +2446,7 @@ def _render_stemma_chart(
                     x,
                     y - max_d * 0.07,
                     sig_lbl,
-                    fontsize=10.5,
+                    fontsize=11,
                     fontweight="bold",
                     ha="center",
                     va="top",
@@ -2484,14 +2484,22 @@ def _render_stemma_chart(
             bottom += vals
 
         ax_bar.set_xticks(x_idx)
-        ax_bar.set_xticklabels([ar(f"({s})") for s in witness_sigs], fontsize=10)
-        ax_bar.set_ylabel("Variant Count", fontsize=9)
+        ax_bar.set_xticklabels([ar(f"({s})") for s in witness_sigs], fontsize=10.5)
+        ax_bar.set_ylabel(ar("Variant Count"), fontsize=10)
         ax_bar.set_title(ar("توزيع الفروق الفيلولوجية"), fontsize=11, fontweight="bold")
-        ax_bar.legend(fontsize=7.5, loc="upper right", frameon=True)
+        ax_bar.legend(fontsize=9.5, loc="upper right", frameon=True)
         ax_bar.grid(axis="y", linestyle="--", alpha=0.35)
 
         plt.tight_layout()
-        saved = save_figure_safely(fig, output_dir, filename="preview_chart.png", max_bytes=200_000, stage="lab_tahqiq_stemma._render_stemma_chart")
+        saved = save_figure_safely(
+            fig,
+            output_dir,
+            filename="preview_chart.png",
+            max_bytes=200_000,
+            dpi=200,
+            pad_inches=0.25,
+            stage="lab_tahqiq_stemma._render_stemma_chart",
+        )
         plt.close(fig)
         return saved
     except Exception as exc:
@@ -2543,7 +2551,7 @@ def run(ctx: Any) -> None:
         constraints_path = resolve_constraints_path("lab_tahqiq_stemma.txt")
         ensure_recipe_venv(
             "lab_tahqiq_stemma",
-            packages=["scipy", "networkx", "rapidfuzz", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "fpdf2"],
+            packages=["scipy", "networkx", "rapidfuzz", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "fpdf2"],
             constraints_path=constraints_path,
         )
 

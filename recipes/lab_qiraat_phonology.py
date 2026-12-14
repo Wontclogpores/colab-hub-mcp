@@ -20,6 +20,24 @@ import numpy as np
 
 from arabic_text import normalize_arabic_orthography, strip_tashkil
 from corpus_loader import load_corpus_records, sanitize_turats_text
+try:
+    from plot_utils import (
+        adjust_map_labels,
+        apply_text_halo,
+        ar,
+        configure_arabic_matplotlib,
+        log_plot_failure,
+        save_figure_safely,
+    )
+except ImportError:
+    from runner.plot_utils import (
+        adjust_map_labels,
+        apply_text_halo,
+        ar,
+        configure_arabic_matplotlib,
+        log_plot_failure,
+        save_figure_safely,
+    )
 from reporting import (
     configure_matplotlib_arabic_font,
     format_arabic_label,
@@ -1853,17 +1871,18 @@ def _plot_vowel_space_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
         if f1 <= 0 or f2 <= 0:
             continue
         color = palette[idx % len(palette)]
-        lbl = format_arabic_label(f"{item['riwayah']} ({item['imalah_class']})")
+        lbl = ar(f"{item['riwayah']} ({item['imalah_class']})")
         ax.scatter([f2], [f1], s=130, color=color, edgecolors="#1A202C", zorder=5, label=lbl)
-        ax.annotate(
-            format_arabic_label(item["riwayah"]),
+        ann = ax.annotate(
+            ar(item["riwayah"]),
             (f2, f1),
             xytext=(6, -6),
             textcoords="offset points",
-            fontsize=8.5,
+            fontsize=10,
             fontweight="bold",
             color="#1A202C",
         )
+        apply_text_halo(ann, linewidth=2.5, foreground="white")
         if ref_f1 > 0 and ref_f2 > 0 and (abs(f1 - ref_f1) > 25 or abs(f2 - ref_f2) > 40):
             ax.annotate(
                 "",
@@ -1874,30 +1893,30 @@ def _plot_vowel_space_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
 
     ax.invert_xaxis()
     ax.invert_yaxis()
-    ax.set_xlabel("F2 (Hz — IPA inverted)")
-    ax.set_ylabel("F1 (Hz — IPA inverted)")
-    ax.set_title(format_arabic_label("فضاء الصوائت F1/F2 — الإمالة والتقليل والفتح"), fontsize=10, fontweight="bold")
+    ax.set_xlabel(ar("F2 (Hz — IPA inverted)"), fontsize=10)
+    ax.set_ylabel(ar("F1 (Hz — IPA inverted)"), fontsize=10)
+    ax.set_title(ar("فضاء الصوائت F1/F2 — الإمالة والتقليل والفتح"), fontsize=11, fontweight="bold")
     ax.grid(True, linestyle="--", alpha=0.35)
     if summaries:
-        ax.legend(fontsize=7.5, loc="lower left", frameon=True)
+        ax.legend(fontsize=9.5, loc="lower left", frameon=True)
 
 
 def _plot_madd_ratios_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
     """Plot normalized madd duration ratios (harakat) with canonical 2/4/5/6 lines."""
     ax.set_facecolor("#FAF8F5")
     summaries = audio_res.get("file_summaries") or []
-    labels = [format_arabic_label(s["riwayah"]) for s in summaries]
+    labels = [ar(s["riwayah"]) for s in summaries]
     max_ratios = [float(s.get("max_harakat_ratio") or 0.0) for s in summaries]
     x = np.arange(len(labels))
     ax.bar(x, max_ratios, color="#0D9488", width=0.55, edgecolor="#134E4A")
     for target_h, col in ((2, "#64748B"), (4, "#D97706"), (5, "#EA580C"), (6, "#DC2626")):
-        ax.axhline(target_h, color=col, linestyle="--", linewidth=1.0, alpha=0.75, label=f"{target_h}h")
+        ax.axhline(target_h, color=col, linestyle="--", linewidth=1.0, alpha=0.75, label=ar(f"{target_h}h"))
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=9)
-    ax.set_ylabel("Normalized Harakat (dur / ref)")
-    ax.set_title(format_arabic_label("نسب المد المعيارية بالحركات (2/4/5/6)"), fontsize=10, fontweight="bold")
+    ax.set_xticklabels(labels, fontsize=10)
+    ax.set_ylabel(ar("Normalized Harakat (dur / ref)"), fontsize=10)
+    ax.set_title(ar("نسب المد المعيارية بالحركات (2/4/5/6)"), fontsize=11, fontweight="bold")
     ax.set_ylim(0, max(7.0, (max(max_ratios) if max_ratios else 6.0) + 0.8))
-    ax.legend(fontsize=7.5, loc="upper right", ncol=2, frameon=True)
+    ax.legend(fontsize=9.5, loc="upper right", ncol=2, frameon=True)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
 
 
@@ -1909,7 +1928,7 @@ def _get_synced_lahajat_rows(text_res: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
-    """Plot schematic classical Arabian Peninsula dialect map using matplotlib only."""
+    """Plot schematic classical Arabian Peninsula dialect map using matplotlib + adjustText."""
     from matplotlib.lines import Line2D  # type: ignore
 
     ax.set_facecolor("#EBF5FB")
@@ -1939,6 +1958,9 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
     rows = _get_synced_lahajat_rows(text_res)
     max_m = max((int(r.get("total_mentions") or 0) for r in rows), default=1)
     seen_doms: List[str] = []
+    label_texts: List[Any] = []
+    xs: List[float] = []
+    ys: List[float] = []
     for r in rows:
         lon = float(r.get("lon") or 43.0)
         lat = float(r.get("lat") or 23.0)
@@ -1947,11 +1969,37 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
         if dom not in seen_doms and cnt > 0:
             seen_doms.append(dom)
         col = phenom_colors.get(dom, "#64748B")
-        size = 45.0 + (260.0 * (cnt / max(1, max_m))) if cnt > 0 else 28.0
-        alpha = 0.85 if cnt > 0 else 0.35
-        ax.scatter([lon], [lat], s=size, color=col, alpha=alpha, edgecolors="#1A202C", linewidth=0.8, zorder=4)
-        lbl = format_arabic_label(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
-        ax.text(lon, lat + 0.55, lbl, fontsize=8, ha="center", va="bottom", fontweight="bold" if cnt > 0 else "normal", zorder=5)
+        size = 55.0 + (260.0 * (cnt / max(1, max_m))) if cnt > 0 else 32.0
+        alpha = 0.88 if cnt > 0 else 0.4
+        ax.scatter([lon], [lat], s=size, color=col, alpha=alpha, edgecolors="#1A202C", linewidth=0.9, zorder=4)
+        xs.append(lon)
+        ys.append(lat)
+        lbl = ar(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
+        txt = ax.text(
+            lon,
+            lat + 0.45,
+            lbl,
+            fontsize=10,
+            ha="center",
+            va="bottom",
+            fontweight="bold" if cnt > 0 else "normal",
+            color="#0F172A",
+            zorder=6,
+        )
+        apply_text_halo(txt, linewidth=3.0, foreground="white")
+        label_texts.append(txt)
+
+    ax.set_xlim(33.5, 61.0)
+    ax.set_ylim(11.5, 33.5)
+
+    # Repel overlapping tribe labels (especially the 7 tribes in the Hijaz-Najd corridor)
+    adjust_map_labels(
+        ax,
+        label_texts,
+        x=xs,
+        y=ys,
+        arrowprops={"arrowstyle": "-", "color": "#555", "lw": 0.7},
+    )
 
     # Color legend for dominant phenomena
     if seen_doms:
@@ -1960,21 +2008,21 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
                 [0], [0],
                 marker="o",
                 color="w",
-                label=format_arabic_label(phenom_ar_labels.get(d, d)),
+                label=ar(phenom_ar_labels.get(d, d)),
                 markerfacecolor=phenom_colors.get(d, "#64748B"),
                 markeredgecolor="#1A202C",
-                markersize=7,
+                markersize=7.5,
             )
             for d in seen_doms[:6]
         ]
         color_leg = ax.legend(
             handles=color_handles,
-            title=format_arabic_label("الظاهرة الغالبة"),
-            fontsize=6.8,
-            title_fontsize=7.2,
+            title=ar("الظاهرة الغالبة"),
+            fontsize=9.5,
+            title_fontsize=10,
             loc="lower left",
             frameon=True,
-            framealpha=0.9,
+            framealpha=0.92,
         )
         ax.add_artist(color_leg)
 
@@ -1985,52 +2033,75 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
             [0], [0],
             marker="o",
             color="w",
-            label=f"{t}",
+            label=ar(f"{t}"),
             markerfacecolor="#94A3B8",
             markeredgecolor="#1A202C",
-            markersize=math.sqrt(45.0 + (260.0 * (t / max(1, max_m)))) * 0.65,
+            markersize=math.sqrt(55.0 + (260.0 * (t / max(1, max_m)))) * 0.62,
         )
         for t in size_ticks
     ]
     ax.legend(
         handles=size_handles,
-        title="Mentions",
-        fontsize=6.8,
-        title_fontsize=7.2,
+        title=ar("Mentions"),
+        fontsize=9.5,
+        title_fontsize=10,
         loc="lower right",
         frameon=True,
-        framealpha=0.9,
+        framealpha=0.92,
     )
 
-    ax.set_xlim(33.5, 61.0)
-    ax.set_ylim(11.5, 33.0)
-    ax.set_xlabel("Longitude (°E)")
-    ax.set_ylabel("Latitude (°N)")
-    ax.set_title(format_arabic_label("خريطة اللهجات العربية الكلاسيكية (الجزيرة العربية)"), fontsize=10, fontweight="bold")
+    ax.set_xlabel(ar("Longitude (°E)"), fontsize=10)
+    ax.set_ylabel(ar("Latitude (°N)"), fontsize=10)
+    ax.set_title(ar("خريطة اللهجات العربية الكلاسيكية (الجزيرة العربية)"), fontsize=11, fontweight="bold")
     ax.grid(True, linestyle=":", alpha=0.4)
 
 
 def _plot_lahajat_heatmap_ax(ax: Any, text_res: Dict[str, Any]) -> None:
-    """Plot tribe x phonological phenomenon frequency heatmap synchronized with map rows."""
+    """Plot tribe x phonological phenomenon frequency heatmap, hiding all-zero phenomenon columns."""
     rows = _get_synced_lahajat_rows(text_res)
-    pkeys = list(LAHAJAT_PHENOMENA_SPECS.keys()) + ["general_lughah"]
-    xlabels = [format_arabic_label(LAHAJAT_PHENOMENA_SPECS[pk]["arabic"]) for pk in LAHAJAT_PHENOMENA_SPECS] + [
-        format_arabic_label("لغة عامة")
-    ]
-    mat = np.array([[int(r.get(pk) or 0) for pk in pkeys] for r in rows], dtype=float) if rows else np.zeros((1, len(pkeys)))
+    all_pkeys = list(LAHAJAT_PHENOMENA_SPECS.keys()) + ["general_lughah"]
+    raw_ar_map = {pk: str(LAHAJAT_PHENOMENA_SPECS[pk]["arabic"]) for pk in LAHAJAT_PHENOMENA_SPECS}
+    raw_ar_map["general_lughah"] = "لغة عامة"
+
+    full_mat = (
+        np.array([[int(r.get(pk) or 0) for pk in all_pkeys] for r in rows], dtype=float)
+        if rows
+        else np.zeros((1, len(all_pkeys)))
+    )
+    col_sums = full_mat.sum(axis=0) if full_mat.size else np.zeros(len(all_pkeys))
+    nonzero_idx = [j for j, s in enumerate(col_sums) if s > 0]
+    zero_idx = [j for j, s in enumerate(col_sums) if s <= 0]
+
+    if nonzero_idx:
+        shown_pkeys = [all_pkeys[j] for j in nonzero_idx]
+        mat = full_mat[:, nonzero_idx]
+    else:
+        shown_pkeys = all_pkeys
+        mat = full_mat
+        zero_idx = []
+
+    xlabels = [ar(raw_ar_map[pk]) for pk in shown_pkeys]
     vmax = float(np.max(mat)) if mat.size else 0.0
     ax.imshow(mat, aspect="auto", cmap="YlOrRd", vmin=0.0, vmax=max(1.0, vmax))
     ax.set_yticks(np.arange(len(rows)))
-    ax.set_yticklabels([format_arabic_label(str(r["tribe"])) for r in rows], fontsize=8.5)
-    ax.set_xticks(np.arange(len(pkeys)))
-    ax.set_xticklabels(xlabels, rotation=35, ha="right", fontsize=7.5)
+    ax.set_yticklabels([ar(str(r["tribe"])) for r in rows], fontsize=10)
+    ax.set_xticks(np.arange(len(shown_pkeys)))
+    ax.set_xticklabels(xlabels, rotation=28, ha="right", fontsize=10)
     for i in range(mat.shape[0]):
         for j in range(mat.shape[1]):
             v = int(mat[i, j])
             if v > 0:
                 txt_col = "#FFFFFF" if (vmax > 0 and v > 0.5 * vmax) else "#1A202C"
-                ax.text(j, i, str(v), ha="center", va="center", fontsize=7.5, color=txt_col)
-    ax.set_title(format_arabic_label("مصفوفة القبائل × الظواهر الصوتية"), fontsize=10, fontweight="bold")
+                ax.text(j, i, ar(str(v)), ha="center", va="center", fontsize=10, fontweight="bold", color=txt_col)
+    if zero_idx:
+        zero_names = "، ".join(raw_ar_map[all_pkeys[j]] for j in zero_idx)
+        ax.set_xlabel(
+            ar(f"ظواهر غير مرصودة (0): {zero_names}", max_len=90),
+            fontsize=9.5,
+            color="#475569",
+            labelpad=8,
+        )
+    ax.set_title(ar("مصفوفة القبائل × الظواهر الصوتية"), fontsize=11, fontweight="bold")
 
 
 def render_phonology_chart(
@@ -2048,30 +2119,39 @@ def render_phonology_chart(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore
 
-        configure_matplotlib_arabic_font(cache_dir=cache_dir)
+        configure_arabic_matplotlib(cache_dir=cache_dir)
 
         if mode == "both" and audio_res and text_res:
-            fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.6), dpi=135)
+            fig, axes = plt.subplots(2, 2, figsize=(14.0, 10.0), dpi=200)
             _plot_vowel_space_ax(axes[0, 0], audio_res)
             _plot_madd_ratios_ax(axes[0, 1], audio_res)
             _plot_arabia_lahajat_map_ax(axes[1, 0], text_res)
             _plot_lahajat_heatmap_ax(axes[1, 1], text_res)
         elif mode == "text_lahajat" and text_res:
-            fig, axes = plt.subplots(1, 2, figsize=(12.0, 5.2), dpi=140)
+            fig, axes = plt.subplots(1, 2, figsize=(14.0, 6.2), dpi=200)
             _plot_arabia_lahajat_map_ax(axes[0], text_res)
             _plot_lahajat_heatmap_ax(axes[1], text_res)
         elif audio_res:
-            fig, axes = plt.subplots(1, 2, figsize=(11.5, 5.0), dpi=140)
+            fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.6), dpi=200)
             _plot_vowel_space_ax(axes[0], audio_res)
             _plot_madd_ratios_ax(axes[1], audio_res)
         else:
             return _write_minimal_png(chart_path)
 
         fig.tight_layout()
-        saved = save_preview_chart(fig, output_dir, filename="preview_chart.png", max_bytes=250_000)
+        saved = save_figure_safely(
+            fig,
+            output_dir,
+            filename="preview_chart.png",
+            max_bytes=250_000,
+            dpi=200,
+            pad_inches=0.25,
+            stage="lab_qiraat_phonology.render_phonology_chart",
+        )
         plt.close(fig)
-        return saved
-    except Exception:
+        return saved or _write_minimal_png(chart_path)
+    except Exception as exc:
+        log_plot_failure("lab_qiraat_phonology.render_phonology_chart", exc)
         return _write_minimal_png(chart_path)
 
 
@@ -2174,6 +2254,7 @@ def run(ctx: Any) -> None:
                         "transformers",
                         "arabic-reshaper",
                         "python-bidi",
+                        "adjustText",
                     ],
                     constraints_path=constraints,
                     system_site_packages=True,

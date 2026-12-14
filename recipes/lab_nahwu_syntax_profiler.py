@@ -1487,6 +1487,7 @@ def _parse_sentences_stanza_gpu(
             "matplotlib",
             "arabic-reshaper",
             "python-bidi",
+            "adjustText",
         ],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
@@ -1575,7 +1576,7 @@ def _render_syntax_chart(
     try:
         configure_arabic_matplotlib(cache_dir=cache_dir)
         top_rows = profile_rows[:12]
-        fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.6))
+        fig, axes = plt.subplots(1, 2, figsize=(13.5, 6.0), dpi=200)
 
         if top_rows:
             labels = [ar(str(r["group_key"]), max_len=28) for r in top_rows]
@@ -1583,42 +1584,42 @@ def _render_syntax_chart(
             fi_vals = [float(r["filiyyah_ratio"]) * 100.0 for r in top_rows]
             is_vals = [float(r["ismiyyah_ratio"]) * 100.0 for r in top_rows]
 
-            axes[0].barh(y_pos, fi_vals, color="#2563eb", label="Jumlah Fi'liyyah (%)")
-            axes[0].barh(y_pos, is_vals, left=fi_vals, color="#f59e0b", label="Jumlah Ismiyyah (%)")
+            axes[0].barh(y_pos, fi_vals, color="#2563eb", label=ar("Jumlah Fi'liyyah (%)"))
+            axes[0].barh(y_pos, is_vals, left=fi_vals, color="#f59e0b", label=ar("Jumlah Ismiyyah (%)"))
             axes[0].set_yticks(y_pos)
-            axes[0].set_yticklabels(labels)
+            axes[0].set_yticklabels(labels, fontsize=10)
             axes[0].invert_yaxis()
             axes[0].set_xlim(0, 100)
-            axes[0].set_xlabel("Percentage (%)")
-            axes[0].set_title(ar("Jumlah Fi'liyyah vs Ismiyyah"))
+            axes[0].set_xlabel(ar("Percentage (%)"), fontsize=10)
+            axes[0].set_title(ar("Jumlah Fi'liyyah vs Ismiyyah"), fontsize=11, fontweight="bold")
             axes[0].legend(
                 loc="upper center",
                 bbox_to_anchor=(0.5, -0.16),
                 ncol=2,
-                fontsize=8,
+                fontsize=10,
                 frameon=True,
             )
 
             mdd_vals = [float(r["mean_mdd"]) for r in top_rows]
             depth_vals = [float(r["mean_tree_depth"]) for r in top_rows]
             width = 0.36
-            axes[1].barh(y_pos - width / 2, mdd_vals, height=width, color="#0d9488", label="Mean Dependency Distance (MDD)")
-            axes[1].barh(y_pos + width / 2, depth_vals, height=width, color="#7c3aed", label="Mean Tree Depth")
+            axes[1].barh(y_pos - width / 2, mdd_vals, height=width, color="#0d9488", label=ar("Mean Dependency Distance (MDD)"))
+            axes[1].barh(y_pos + width / 2, depth_vals, height=width, color="#7c3aed", label=ar("Mean Tree Depth"))
             axes[1].set_yticks(y_pos)
-            axes[1].set_yticklabels(labels)
+            axes[1].set_yticklabels(labels, fontsize=10)
             axes[1].invert_yaxis()
-            axes[1].set_xlabel("Syntactic Complexity Score")
-            axes[1].set_title(ar("MDD & Tree Depth Comparison"))
+            axes[1].set_xlabel(ar("Syntactic Complexity Score"), fontsize=10)
+            axes[1].set_title(ar("MDD & Tree Depth Comparison"), fontsize=11, fontweight="bold")
             axes[1].legend(
                 loc="upper center",
                 bbox_to_anchor=(0.5, -0.16),
                 ncol=2,
-                fontsize=8,
+                fontsize=10,
                 frameon=True,
             )
         else:
-            axes[0].text(0.5, 0.5, "No sentences parsed", ha="center", va="center")
-            axes[1].text(0.5, 0.5, "No sentences parsed", ha="center", va="center")
+            axes[0].text(0.5, 0.5, ar("No sentences parsed"), ha="center", va="center", fontsize=10)
+            axes[1].text(0.5, 0.5, ar("No sentences parsed"), ha="center", va="center", fontsize=10)
 
         try:
             fig.tight_layout(rect=[0.0, 0.08, 1.0, 1.0])
@@ -1628,6 +1629,8 @@ def _render_syntax_chart(
             fig,
             output_dir,
             filename="preview_chart.png",
+            dpi=200,
+            pad_inches=0.25,
             stage="lab_nahwu_syntax_profiler.savefig",
             report_progress=report_progress,
         )

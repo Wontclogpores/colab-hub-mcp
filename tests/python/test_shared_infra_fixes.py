@@ -340,7 +340,7 @@ class TestPlotUtilsAndBottlenecks(unittest.TestCase):
             out = plot_utils.ar("مقامات بديع الزمان الهمذاني", max_len=10)
 
         self.assertEqual(calls[0][0], "reshape")
-        self.assertTrue(calls[0][1].endswith("..."))
+        self.assertTrue(calls[0][1].endswith("…"))
         self.assertLessEqual(len(calls[0][1]), 10)
         self.assertEqual(calls[1][0], "bidi")
         self.assertEqual(out, f"B(R({calls[0][1]}))")
@@ -362,6 +362,53 @@ class TestPlotUtilsAndBottlenecks(unittest.TestCase):
 
         self.assertEqual(family, "Amiri")
         self.assertEqual(fake_mpl.rcParams["font.sans-serif"], ["Amiri", "DejaVu Sans"])
+        self.assertGreaterEqual(fake_mpl.rcParams["font.size"], 10)
+
+    def test_ar_cleans_underscores_html_and_word_boundary_truncates(self):
+        # Pure ASCII / Latin with underscore and HTML tags
+        self.assertEqual(
+            plot_utils.ar("<b>Kitab_al_Bayan</b> <math><mi>x</mi></math>"),
+            "Kitab al Bayan x",
+        )
+        # Word-boundary truncation with Unicode ellipsis (never mid-Arabic word)
+        calls = []
+        fake_reshaper = types.ModuleType("arabic_reshaper")
+        fake_reshaper.reshape = lambda s: (calls.append(("reshape", s)), f"R({s})")[1]
+        fake_bidi = types.ModuleType("bidi")
+        fake_bidi_alg = types.ModuleType("bidi.algorithm")
+        fake_bidi_alg.get_display = lambda s, base_dir=None: (calls.append(("bidi", s, base_dir)), f"B({s})")[1]
+        fake_bidi.algorithm = fake_bidi_alg
+
+        with patch.dict(
+            sys.modules,
+            {"arabic_reshaper": fake_reshaper, "bidi": fake_bidi, "bidi.algorithm": fake_bidi_alg},
+        ):
+            out = plot_utils.ar("كتاب_البيان_والتبيين للجاحظ", max_len=14)
+        self.assertTrue(calls[0][1].endswith("…"))
+        self.assertEqual(calls[0][1], "كتاب البيان…")
+        self.assertNotIn("_", calls[0][1])
+        self.assertEqual(calls[1][2], "R")
+        self.assertTrue(out.startswith("B(R("))
+
+    def test_ar_mixed_ltr_leading_isolates_arabic_runs(self):
+        fake_reshaper = types.ModuleType("arabic_reshaper")
+        fake_reshaper.reshape = lambda s: f"R({s})"
+        fake_bidi = types.ModuleType("bidi")
+        fake_bidi_alg = types.ModuleType("bidi.algorithm")
+        fake_bidi_alg.get_display = lambda s, base_dir=None: f"B({s})"
+        fake_bidi.algorithm = fake_bidi_alg
+
+        with patch.dict(
+            sys.modules,
+            {"arabic_reshaper": fake_reshaper, "bidi": fake_bidi, "bidi.algorithm": fake_bidi_alg},
+        ):
+            out = plot_utils.ar("Obsidian Vault: الفقه_الإسلامي (3 books)")
+        self.assertEqual(out, "Obsidian Vault: B(R(الفقه الإسلامي)) (3 books)")
+
+    def test_ar_skips_double_shaping_when_matplotlib_has_native_bidi(self):
+        with patch.object(plot_utils, "_matplotlib_has_native_bidi", return_value=True):
+            out = plot_utils.ar("قريش_العرب (14)")
+        self.assertEqual(out, "قريش العرب (14)")
 
     def test_no_1x1_png_placeholder_on_plot_failure(self):
         with tempfile.TemporaryDirectory() as td:

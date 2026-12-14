@@ -1491,6 +1491,7 @@ def _extract_contextual_embeddings_gpu(
             "matplotlib",
             "arabic-reshaper",
             "python-bidi",
+            "adjustText",
         ],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
@@ -1579,7 +1580,7 @@ def _render_diachronic_chart(
 
     try:
         configure_arabic_matplotlib(cache_dir=cache_dir)
-        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+        fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.6), dpi=200)
 
         # Left: UMAP scatter of the primary (most frequent) term's induced senses (discrete legend + gray noise -1)
         primary = max(term_metrics, key=lambda m: m["total_occurrences"], default=None)
@@ -1602,8 +1603,8 @@ def _render_diachronic_chart(
                         color="#9ca3af",
                         marker="x",
                         alpha=0.65,
-                        s=26,
-                        label=f"Noise (-1, n={len(sub)})",
+                        s=28,
+                        label=ar(f"Noise (-1, n={len(sub)})"),
                     )
                 else:
                     c_idx = sid_color_idx[sid] % 10
@@ -1612,17 +1613,17 @@ def _render_diachronic_chart(
                         s_ys,
                         color=cmap(c_idx),
                         alpha=0.85,
-                        s=28,
+                        s=30,
                         edgecolors="none",
-                        label=f"Sense {sid} (n={len(sub)})",
+                        label=ar(f"Sense {sid} (n={len(sub)})"),
                     )
-            axes[0].set_title(ar(f"UMAP Sense Clusters: {p_term}"))
-            axes[0].set_xlabel("Dim 1")
-            axes[0].set_ylabel("Dim 2")
-            axes[0].legend(loc="best", fontsize=8, frameon=True, title="Sense ID")
+            axes[0].set_title(ar(f"UMAP Sense Clusters: {p_term}"), fontsize=11, fontweight="bold")
+            axes[0].set_xlabel(ar("Dim 1"), fontsize=10)
+            axes[0].set_ylabel(ar("Dim 2"), fontsize=10)
+            axes[0].legend(loc="best", fontsize=10, frameon=True, title=ar("Sense ID"), title_fontsize=10)
         else:
-            axes[0].text(0.5, 0.5, "No occurrences matched", ha="center", va="center")
-            axes[0].set_title(ar("UMAP Sense Clusters"))
+            axes[0].text(0.5, 0.5, ar("No occurrences matched"), ha="center", va="center", fontsize=10)
+            axes[0].set_title(ar("UMAP Sense Clusters"), fontsize=11, fontweight="bold")
 
         # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
         if term_metrics:
@@ -1632,19 +1633,21 @@ def _render_diachronic_chart(
             bar_colors = ["#2563eb" if v is not None else "#cbd5e1" for v in raw_jsds]
             bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color=bar_colors[::-1])
             axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
-            axes[1].set_xlabel("Max Jensen-Shannon Divergence (JSD)")
-            axes[1].set_title(ar("Semantic Drift (JSD) per Target Term"))
+            axes[1].set_xlabel(ar("Max Jensen-Shannon Divergence (JSD)"), fontsize=10)
+            axes[1].set_title(ar("Semantic Drift (JSD) per Target Term"), fontsize=11, fontweight="bold")
+            if hasattr(axes[1], "tick_params"):
+                axes[1].tick_params(axis="both", labelsize=10)
             for bar, raw_v, val in zip(bars, raw_jsds[::-1], jsd_vals[::-1]):
-                txt_lbl = f"{val:.3f}" if raw_v is not None else "N/A (low n)"
-                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8)
+                txt_lbl = ar(f"{val:.3f}" if raw_v is not None else "N/A (low n)")
+                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=10)
         else:
-            axes[1].set_title("Semantic Drift (JSD)")
+            axes[1].set_title(ar("Semantic Drift (JSD)"), fontsize=11, fontweight="bold")
 
         if any(not m.get("chronological_order_verified", True) for m in term_metrics):
             fig.suptitle(
-                "WARNING: Unordered comparison — missing death_ah/century_h on one or more books",
+                ar("WARNING: Unordered comparison — missing death ah / century h on one or more books"),
                 color="#b91c1c",
-                fontsize=9,
+                fontsize=10,
             )
 
         fig.tight_layout()
@@ -1652,6 +1655,8 @@ def _render_diachronic_chart(
             fig,
             output_dir,
             filename="preview_chart.png",
+            dpi=200,
+            pad_inches=0.25,
             stage="lab_diachronic_lexicon.savefig",
             report_progress=report_progress,
         )

@@ -28,6 +28,10 @@ _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\
 ARABIC_FONT_URLS: Tuple[Tuple[str, str], ...] = (
     ("Amiri-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf"),
     (
+        "NotoSansArabic-Regular.ttf",
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansarabic/NotoSansArabic%5Bwght%5D.ttf",
+    ),
+    (
         "NotoNaskhArabic-Regular.ttf",
         "https://raw.githubusercontent.com/google/fonts/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
     ),
@@ -62,25 +66,34 @@ def truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "") -> str:
 
 
 def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
-    """Ensure arabic-reshaper and python-bidi are importable, optionally installing them at runtime."""
+    """Ensure arabic-reshaper, python-bidi, and adjustText are importable, optionally installing them at runtime."""
     has_reshaper = importlib.util.find_spec("arabic_reshaper") is not None
     has_bidi = importlib.util.find_spec("bidi") is not None
-    if has_reshaper and has_bidi:
+    has_adjust = importlib.util.find_spec("adjustText") is not None
+    if has_reshaper and has_bidi and has_adjust:
         return True
     if not auto_install:
-        return False
+        return has_reshaper and has_bidi
     try:
         import subprocess
         import sys
 
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "arabic-reshaper>=3.0.0,<4.0.0", "python-bidi>=0.6.0,<1.0.0"],
-            check=False,
-            timeout=90,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        importlib.invalidate_caches()
+        missing: List[str] = []
+        if not has_reshaper:
+            missing.append("arabic-reshaper>=3.0.0,<4.0.0")
+        if not has_bidi:
+            missing.append("python-bidi>=0.6.0,<1.0.0")
+        if not has_adjust:
+            missing.append("adjustText>=1.2.0,<2.0.0")
+        if missing:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", *missing],
+                check=False,
+                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            importlib.invalidate_caches()
         return (
             importlib.util.find_spec("arabic_reshaper") is not None
             and importlib.util.find_spec("bidi") is not None
@@ -272,14 +285,21 @@ def save_preview_chart(
     output_dir: Path,
     filename: str = "preview_chart.png",
     max_bytes: int = MAX_PREVIEW_CHART_BYTES,
+    *,
+    dpi: int = 200,
+    pad_inches: float = 0.25,
 ) -> Path:
     """Save a Matplotlib figure or Pillow image while guaranteeing size <= max_bytes."""
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / filename
 
     if hasattr(fig_or_img, "savefig"):
-        for dpi in (120, 96, 80, 68, 56, 42):
-            fig_or_img.savefig(out_path, dpi=dpi, bbox_inches="tight")
+        dpi_ladder = [dpi] + [d for d in (200, 160, 130, 100, 80, 64, 48) if d < dpi]
+        for cur_dpi in dpi_ladder:
+            try:
+                fig_or_img.savefig(out_path, dpi=cur_dpi, bbox_inches="tight", pad_inches=pad_inches)
+            except TypeError:
+                fig_or_img.savefig(out_path, dpi=cur_dpi, bbox_inches="tight")
             if out_path.exists() and out_path.stat().st_size > TARGET_COMPACT_CHART_BYTES:
                 _optimize_png_with_pillow(out_path, min(max_bytes, TARGET_COMPACT_CHART_BYTES))
             if out_path.exists() and out_path.stat().st_size <= max_bytes:
@@ -415,32 +435,29 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Fa
                 _CACHED_ARABIC_FONT = cand
                 return cand
 
-    system_candidates: List[Path] = [
-        # Linux / Colab
+    dedicated_system_candidates: List[Path] = [
+        # Linux / Colab dedicated Arabic fonts
         Path("/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf"),
         Path("/usr/share/fonts/truetype/hosny-amiri/Amiri-Regular.ttf"),
-        Path("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"),
         Path("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"),
         Path("/usr/share/fonts/truetype/scheherazade/ScheherazadeNew-Regular.ttf"),
-        # Windows
+        # Windows dedicated Arabic fonts
         Path("C:/Windows/Fonts/Amiri-Regular.ttf"),
+        Path("C:/Windows/Fonts/NotoSansArabic-Regular.ttf"),
         Path("C:/Windows/Fonts/NotoNaskhArabic-Regular.ttf"),
-        Path("C:/Windows/Fonts/arial.ttf"),
-        Path("C:/Windows/Fonts/tahoma.ttf"),
-        Path("C:/Windows/Fonts/trado.ttf"),
-        # macOS
-        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-        Path("/Library/Fonts/Arial.ttf"),
     ]
-    for cand in system_candidates:
+    for cand in dedicated_system_candidates:
         if _is_valid_font_file(cand):
+            _CACHED_ARABIC_FONT = cand
             return cand
 
     linux_fonts_root = Path("/usr/share/fonts")
     if linux_fonts_root.exists():
-        for pattern in ("*amiri*regular*.ttf", "*notonaskharabic*.ttf", "*notosansarabic*.ttf"):
+        for pattern in ("*amiri*regular*.ttf", "*notosansarabic*.ttf", "*notonaskharabic*.ttf"):
             for cand in sorted(linux_fonts_root.rglob(pattern)):
                 if _is_valid_font_file(cand):
+                    _CACHED_ARABIC_FONT = cand
                     return cand
 
     if allow_download:
@@ -466,11 +483,25 @@ def find_arabic_font(cache_dir: Optional[Path] = None, allow_download: bool = Fa
                         tmp_path = Path(tmp_name)
                         tmp_path.write_bytes(data)
                         tmp_path.replace(dst)
+                        _CACHED_ARABIC_FONT = dst
                         return dst
                 except Exception:
                     continue
         except Exception:
             pass
+
+    generic_system_candidates: List[Path] = [
+        # Windows generic fallbacks
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("C:/Windows/Fonts/tahoma.ttf"),
+        Path("C:/Windows/Fonts/trado.ttf"),
+        # macOS generic fallbacks
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+        Path("/Library/Fonts/Arial.ttf"),
+    ]
+    for cand in generic_system_candidates:
+        if _is_valid_font_file(cand):
+            return cand
 
     dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
     if _is_valid_font_file(dejavu):

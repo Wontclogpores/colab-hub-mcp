@@ -1965,6 +1965,7 @@ def _embed_target_and_bg(
             "matplotlib",
             "arabic-reshaper",
             "python-bidi",
+            "adjustText",
             "fpdf2",
             "uharfbuzz",
         ],
@@ -2229,7 +2230,7 @@ def _render_semitic_chart(
     arabic_fp = FontProperties(fname=str(arabic_font_path)) if arabic_font_path is not None else None
     ar_kw: Dict[str, Any] = {"fontproperties": arabic_fp} if arabic_fp is not None else {}
 
-    fig, (ax_heat, ax_perm) = plt.subplots(1, 2, figsize=(13.0, 4.8))
+    fig, (ax_heat, ax_perm) = plt.subplots(1, 2, figsize=(13.5, 5.4), dpi=200)
 
     # Left: Language-to-Language Phonological Distance Heatmap
     langs = list(languages) or ["ar", "he"]
@@ -2246,17 +2247,17 @@ def _render_semitic_chart(
     im = ax_heat.imshow(np.ma.masked_invalid(mat), cmap=cmap, vmin=0.0, vmax=1.0, aspect="auto")
     ax_heat.set_xticks(range(len(langs)))
     ax_heat.set_yticks(range(len(langs)))
-    ax_heat.set_xticklabels([l.upper() for l in langs], fontsize=9)
-    ax_heat.set_yticklabels([l.upper() for l in langs], fontsize=9)
+    ax_heat.set_xticklabels([_arabic_plot_utils.ar(l.upper()) for l in langs], fontsize=10)
+    ax_heat.set_yticklabels([_arabic_plot_utils.ar(l.upper()) for l in langs], fontsize=10)
     for i in range(len(langs)):
         for j in range(len(langs)):
             if np.isnan(mat[i, j]):
-                ax_heat.text(j, i, "N/A", ha="center", va="center", fontsize=7.5, color="#475569")
+                ax_heat.text(j, i, _arabic_plot_utils.ar("N/A"), ha="center", va="center", fontsize=10, color="#475569")
             else:
                 txt_col = "#FFFFFF" if mat[i, j] > 0.55 else "#111827"
-                ax_heat.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=8, color=txt_col)
-    ax_heat.set_title(_arabic_plot_utils.ar("Semitic Phonological Distance Matrix"), fontsize=10, **ar_kw)
-    fig.colorbar(im, ax=ax_heat, label="Mean Feature Distance", fraction=0.046, pad=0.04)
+                ax_heat.text(j, i, _arabic_plot_utils.ar(f"{mat[i, j]:.2f}"), ha="center", va="center", fontsize=10, color=txt_col)
+    ax_heat.set_title(_arabic_plot_utils.ar("Semitic Phonological Distance Matrix"), fontsize=11, fontweight="bold", **ar_kw)
+    fig.colorbar(im, ax=ax_heat, label=_arabic_plot_utils.ar("Mean Feature Distance"), fraction=0.046, pad=0.04)
 
     # Right: Ishtiqaaq Akbar Cohesion vs Monte Carlo Null Distribution
     valid_roots = [
@@ -2269,17 +2270,17 @@ def _render_semitic_chart(
     scored_roots = [r for r in ishtiqaaq_roots if r.get("cohesion_score") is not None]
     if valid_roots:
         null_vals = valid_roots[0]["null_samples"]
-        ax_perm.hist(null_vals, bins=min(20, max(6, len(null_vals) // 10)), color="#94a3b8", alpha=0.75, edgecolor="white", label="Null Random Roots")
+        ax_perm.hist(null_vals, bins=min(20, max(6, len(null_vals) // 10)), color="#94a3b8", alpha=0.75, edgecolor="white", label=_arabic_plot_utils.ar("Null Random Roots"))
         colors = ["#dc2626", "#2563eb", "#059669", "#d97706", "#7c3aed"]
         for idx, r in enumerate(valid_roots[:6]):
             col = colors[idx % len(colors)]
-            lbl = f"{_arabic_plot_utils.ar(r['root'])} (p={r['p_value']:.3f})"
+            lbl = _arabic_plot_utils.ar(f"{r['root']} (p={r['p_value']:.3f})")
             ax_perm.axvline(float(r["cohesion_score"]), color=col, linewidth=2.0, linestyle="--", label=lbl)
-        ax_perm.set_xlabel("Mean Pairwise Cosine Cohesion")
-        ax_perm.set_ylabel("Monte Carlo Count")
-        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Cohesion vs Null"), fontsize=10, **ar_kw)
+        ax_perm.set_xlabel(_arabic_plot_utils.ar("Mean Pairwise Cosine Cohesion"), fontsize=10)
+        ax_perm.set_ylabel(_arabic_plot_utils.ar("Monte Carlo Count"), fontsize=10)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Cohesion vs Null"), fontsize=11, fontweight="bold", **ar_kw)
         ax_perm.legend(
-            fontsize=7.5,
+            fontsize=9.5,
             loc="upper left",
             bbox_to_anchor=(1.02, 1),
             borderaxespad=0.0,
@@ -2290,29 +2291,29 @@ def _render_semitic_chart(
         roots_lbl = [_arabic_plot_utils.ar(r["root"]) for r in scored_roots[:10]]
         cohesions = [float(r["cohesion_score"]) for r in scored_roots[:10]]
         ax_perm.barh(roots_lbl[::-1], cohesions[::-1], color="#2563eb")
-        ax_perm.set_yticklabels(roots_lbl[::-1], **ar_kw)
-        ax_perm.set_xlabel("Cohesion Score")
-        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Root Cohesion"), fontsize=10, **ar_kw)
+        ax_perm.set_yticklabels(roots_lbl[::-1], fontsize=10, **ar_kw)
+        ax_perm.set_xlabel(_arabic_plot_utils.ar("Cohesion Score"), fontsize=10)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Root Cohesion"), fontsize=11, fontweight="bold", **ar_kw)
     elif ishtiqaaq_roots:
-        root_names = " | ".join(_arabic_plot_utils.ar(r["root"]) for r in ishtiqaaq_roots[:6])
+        root_names = _arabic_plot_utils.ar(" | ".join(str(r["root"]) for r in ishtiqaaq_roots[:6]))
         ax_perm.text(
             0.5,
             0.55,
-            "Insufficient active permutations\n(< 2 active permutations per root)",
+            _arabic_plot_utils.ar("Insufficient active permutations\n(< 2 active permutations per root)"),
             ha="center",
             va="center",
             fontsize=10,
             color="#475569",
         )
-        ax_perm.text(0.5, 0.32, root_names, ha="center", va="center", fontsize=9.5, color="#1e293b", **ar_kw)
+        ax_perm.text(0.5, 0.32, root_names, ha="center", va="center", fontsize=10.5, color="#1e293b", **ar_kw)
         ax_perm.set_xticks([])
         ax_perm.set_yticks([])
-        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Test"), fontsize=10, **ar_kw)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Test"), fontsize=11, fontweight="bold", **ar_kw)
     else:
-        ax_perm.text(0.5, 0.5, "Cognate Alignment Mode\n(Ishtiqaaq Akbar skipped)", ha="center", va="center")
+        ax_perm.text(0.5, 0.5, _arabic_plot_utils.ar("Cognate Alignment Mode\n(Ishtiqaaq Akbar skipped)"), ha="center", va="center", fontsize=10)
         ax_perm.set_xticks([])
         ax_perm.set_yticks([])
-        ax_perm.set_title("Ishtiqaaq Akbar Test", fontsize=10)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Test"), fontsize=11, fontweight="bold")
 
     fig.tight_layout()
     return _arabic_plot_utils.save_figure_safely(
@@ -2320,6 +2321,8 @@ def _render_semitic_chart(
         output_dir,
         filename="preview_chart.png",
         max_bytes=200_000,
+        dpi=200,
+        pad_inches=0.25,
         stage="lab_comparative_semitic.savefig",
     )
 

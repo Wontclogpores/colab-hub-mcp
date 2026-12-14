@@ -488,7 +488,7 @@ np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
 def _embed_passages(texts: List[str], model_name: str, hf_cache_dir: Path) -> np.ndarray:
     py_bin = ensure_recipe_venv(
         "lab_text_alignment",
-        packages=["sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi"],
+        packages=["sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText"],
         system_site_packages=True,
     )
     with tempfile.TemporaryDirectory() as td:
@@ -595,7 +595,7 @@ def _render_alignment_matrix_chart(
         fp_kw: Dict[str, Any] = {"fontproperties": arabic_fp} if arabic_fp is not None else {}
 
         if 1 <= len(alignments) <= 5:
-            fig, ax = plt.subplots(figsize=(10.5, max(3.6, 1.4 + 0.85 * len(alignments))))
+            fig, ax = plt.subplots(figsize=(11.5, max(4.2, 1.6 + 0.9 * len(alignments))), dpi=200)
             y_pos = np.arange(len(alignments))
             bar_h = 0.34
             jac_vals = [float(a.get("ngram_jaccard") or 0.0) for a in alignments]
@@ -608,32 +608,34 @@ def _render_alignment_matrix_chart(
                 for a in alignments
             ]
 
-            ax.barh(y_pos + bar_h / 2, jac_vals[::-1], height=bar_h, color="#3b82f6", label="Jaccard (Lexical)")
-            ax.barh(y_pos - bar_h / 2, sem_vals[::-1], height=bar_h, color="#10b981", label="Semantic Sim")
+            ax.barh(y_pos + bar_h / 2, jac_vals[::-1], height=bar_h, color="#3b82f6", label=ar("Jaccard (Lexical)"))
+            ax.barh(y_pos - bar_h / 2, sem_vals[::-1], height=bar_h, color="#10b981", label=ar("Semantic Sim"))
             ax.axvline(
                 max(0.0, float(min_semantic_sim)),
                 color="#dc2626",
                 linestyle="--",
                 linewidth=1.3,
-                label=f"min_semantic_sim={min_semantic_sim:.2f}",
+                label=ar(f"min semantic sim={min_semantic_sim:.2f}"),
             )
             ax.set_yticks(y_pos)
-            ax.set_yticklabels(pair_labels[::-1], fontsize=8.5, **fp_kw)
+            ax.set_yticklabels(pair_labels[::-1], fontsize=10, **fp_kw)
             ax.set_xlim(0.0, 1.08)
-            ax.set_xlabel("Similarity Score")
-            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, **fp_kw)
-            ax.legend(fontsize=8, loc="lower right")
+            ax.set_xlabel(ar("Similarity Score"), fontsize=10)
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, fontweight="bold", **fp_kw)
+            ax.legend(fontsize=10, loc="lower right")
             ax.grid(axis="x", linestyle="--", alpha=0.35)
             fig.tight_layout()
             return save_figure_safely(
                 fig,
                 output_dir,
                 filename="preview_chart.png",
+                dpi=200,
+                pad_inches=0.25,
                 stage="lab_text_alignment._render_alignment_matrix_chart",
             )
 
         if not alignments:
-            fig, ax = plt.subplots(figsize=(8.0, 3.8))
+            fig, ax = plt.subplots(figsize=(8.5, 4.0), dpi=200)
             ax.text(
                 0.5,
                 0.5,
@@ -644,13 +646,15 @@ def _render_alignment_matrix_chart(
                 transform=ax.transAxes,
                 **fp_kw,
             )
-            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, **fp_kw)
+            ax.set_title(ar("مقارنة أزواج التناص (Jaccard vs Semantic)"), fontsize=11, fontweight="bold", **fp_kw)
             ax.axis("off")
             fig.tight_layout()
             return save_figure_safely(
                 fig,
                 output_dir,
                 filename="preview_chart.png",
+                dpi=200,
+                pad_inches=0.25,
                 stage="lab_text_alignment._render_alignment_matrix_chart",
             )
 
@@ -667,15 +671,15 @@ def _render_alignment_matrix_chart(
                 if i != j:
                     mat[j, i] += 1.0
 
-        fig, (ax_mat, ax_hist) = plt.subplots(1, 2, figsize=(11.5, 5.2))
+        fig, (ax_mat, ax_hist) = plt.subplots(1, 2, figsize=(13.0, 5.8), dpi=200)
         im = ax_mat.imshow(mat, cmap="YlOrRd", aspect="auto")
         labels = [ar(b, max_len=28) for b in top_books]
         ax_mat.set_xticks(range(size))
         ax_mat.set_yticks(range(size))
-        ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=8, **fp_kw)
-        ax_mat.set_yticklabels(labels, fontsize=8, **fp_kw)
-        ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=10, **fp_kw)
-        fig.colorbar(im, ax=ax_mat, label="Aligned Pairs", fraction=0.046, pad=0.04)
+        ax_mat.set_xticklabels(labels, rotation=30, ha="right", fontsize=10, **fp_kw)
+        ax_mat.set_yticklabels(labels, fontsize=10, **fp_kw)
+        ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=11, fontweight="bold", **fp_kw)
+        fig.colorbar(im, ax=ax_mat, label=ar("Aligned Pairs"), fraction=0.046, pad=0.04)
 
         scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
         ax_hist.hist(scores, bins=min(20, max(5, len(scores))), color="#2563eb", alpha=0.85, edgecolor="white")
@@ -684,20 +688,22 @@ def _render_alignment_matrix_chart(
             color="#dc2626",
             linestyle="--",
             linewidth=1.4,
-            label=f"min_semantic_sim={min_semantic_sim:.2f}",
+            label=ar(f"min semantic sim={min_semantic_sim:.2f}"),
         )
         max_x = max([1.0, max(scores) + 0.05] if scores else [1.0])
         ax_hist.set_xlim(left=0.0, right=max_x)
-        ax_hist.set_xlabel("Combined Alignment Score (>= 0.0)")
-        ax_hist.set_ylabel("Pairs")
-        ax_hist.set_title("Alignment Score Distribution", fontsize=10)
-        ax_hist.legend(fontsize=8, loc="upper left")
+        ax_hist.set_xlabel(ar("Combined Alignment Score (>= 0.0)"), fontsize=10)
+        ax_hist.set_ylabel(ar("Pairs"), fontsize=10)
+        ax_hist.set_title(ar("Alignment Score Distribution"), fontsize=11, fontweight="bold")
+        ax_hist.legend(fontsize=10, loc="upper left")
 
         fig.tight_layout()
         return save_figure_safely(
             fig,
             output_dir,
             filename="preview_chart.png",
+            dpi=200,
+            pad_inches=0.25,
             stage="lab_text_alignment._render_alignment_matrix_chart",
         )
     except Exception as exc:

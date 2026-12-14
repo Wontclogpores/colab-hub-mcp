@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.12] — 2026-12-14 (Centralized Arabic RTL Plotting, Matplotlib 3.11 Native BiDi Guard & Meja J Chart UX)
+
+### Fixed & Improved
+- **Centralized Arabic Plotting Helper (`runner/plot_utils.py`, `runner/reporting.py`, `recipes/constraints/*.txt`):**
+  - Upgraded `plot_utils.ar(text, max_len=None)` with `clean_label_text()` (NFC normalization, HTML/MathML tag stripping, `_` → space), word-boundary truncation with Unicode ellipsis (`…`), and mixed LTR/RTL BiDi isolation so parentheses in strings like `بكر (1)`, `T1: البلاغة`, and `Obsidian Vault: خزانة التراث (3 books, 2 links)` never flip.
+  - Added `_matplotlib_has_native_bidi()` (`hasattr(matplotlib.ft2font, "LayoutItem")`) to prevent double-reversal on Matplotlib 3.11+ (which ships native HarfBuzz/FriBidi shaping), while preserving `arabic_reshaper` + `python-bidi` shaping on Matplotlib ≤ 3.10.
+  - Prioritized dedicated Arabic fonts (`Amiri`, `Noto Sans Arabic`, `Noto Naskh Arabic`, `Scheherazade New`) over generic OS fallbacks (`arial.ttf`) in `reporting.find_arabic_font()`, set legible `rcParams` defaults (minimum `10–11pt`), added `apply_text_halo()` (`withStroke(linewidth=3, foreground="white")`) & `adjust_map_labels()` (`adjustText.adjust_text` with leader lines), and upgraded `save_preview_chart()` / `save_figure_safely()` to start at `dpi=200` with `bbox_inches="tight", pad_inches=0.25`.
+  - Added `adjustText>=1.2.0,<2.0.0` (plus `arabic-reshaper` & `python-bidi` where missing) across lab `recipes/constraints/*.txt`, `reporting.ensure_arabic_shaping_libs()`, and recipe `ensure_recipe_venv()` calls.
+- **All 8 `preview_chart.png` Recipes (`lab_qiraat_phonology`, `obsidian_vault_builder`, `lab_text_alignment`, `lab_diachronic_lexicon`, `lab_balaghah_rhetoric`, `lab_nahwu_syntax_profiler`, `lab_tahqiq_stemma`, `lab_comparative_semitic`):**
+  - Migrated `lab_qiraat_phonology` to `plot_utils`, applied `adjustText` anti-overlap + 3px white text halos on the Arabian Peninsula dialect map (preventing Hijaz–Najd corridor label collisions), and hid all-zero phonological phenomenon columns on the heatmap with a concise bottom footnote.
+  - Wrapped all Matplotlib text elements (`set_title`, `suptitle`, `set_xlabel`, `set_ylabel`, `set_xticklabels`, `set_yticklabels`, `legend`, `annotate`, `text`, `colorbar` labels) with `ar(...)`, raised minimum chart font sizes to `10–11pt`, and normalized book titles (no `_`, NFC) on `obsidian_vault_builder` and `lab_text_alignment`.
+- **Tests:** Updated and expanded `tests/python/test_shared_infra_fixes.py` (word-boundary `…`, underscore/HTML stripping, mixed LTR/RTL isolation, and Matplotlib 3.11+ native BiDi guard); verified `python -m unittest` and visual PNG renders on Meja J & Obsidian Vault.
+
+---
+
 ## [1.13.11] — 2026-12-14 (Patch V3.1: Phase 2A Blockers & Meja I/J Polish)
 
 ### Fixed

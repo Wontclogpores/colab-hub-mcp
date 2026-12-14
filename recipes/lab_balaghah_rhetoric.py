@@ -1764,60 +1764,71 @@ def render_balaghah_preview_chart(
         for j, k in enumerate(metrics_cols):
             matrix[i, j] = float(r.get(k) or 0.0)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, max(4.5, 0.45 * max(4, len(top_rows)) + 1.8)))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, max(5.0, 0.5 * max(4, len(top_rows)) + 2.0)), dpi=200)
+    col_titles_ar = [ar(t) for t in col_titles]
     if len(top_rows) == 1:
         # Single group -> absolute bar chart instead of normalized heatmap (avoids all-1.0 saturated red cells)
         vals = [float(matrix[0, j]) for j in range(len(metrics_cols))]
-        bars = ax1.bar(range(len(col_titles)), vals, color=bar_colors, alpha=0.88)
-        ax1.set_xticks(range(len(col_titles)))
-        ax1.set_xticklabels(col_titles, fontsize=9)
+        bars = ax1.bar(range(len(col_titles_ar)), vals, color=bar_colors, alpha=0.88)
+        ax1.set_xticks(range(len(col_titles_ar)))
+        ax1.set_xticklabels(col_titles_ar, fontsize=10)
         ax1.set_ylim(0.0, max(1.0, max(vals, default=0.5) * 1.2))
-        ax1.set_ylabel("Absolute Metric Value")
+        ax1.set_ylabel(ar("Absolute Metric Value"), fontsize=10)
         ax1.set_title(ar(f"{panel1_title}: {top_rows[0]['group_key']}", max_len=44), fontsize=11, fontweight="bold")
         for bar, val in zip(bars, vals):
             ax1.text(
                 bar.get_x() + bar.get_width() / 2.0,
                 val + max(0.02, max(vals, default=1.0) * 0.02),
-                f"{val:.2f}",
+                ar(f"{val:.2f}"),
                 ha="center",
                 va="bottom",
-                fontsize=8.5,
+                fontsize=10,
             )
     elif len(top_rows) >= 2:
         # Normalize each column to [0, 1] for heatmap visibility while annotating raw values
         col_max = np.maximum(matrix.max(axis=0, keepdims=True), 1e-6)
         norm_matrix = matrix / col_max
         im = ax1.imshow(norm_matrix, aspect="auto", cmap="YlOrRd", vmin=0.0, vmax=1.0)
-        ax1.set_xticks(range(len(col_titles)))
-        ax1.set_xticklabels(col_titles, fontsize=9)
+        ax1.set_xticks(range(len(col_titles_ar)))
+        ax1.set_xticklabels(col_titles_ar, fontsize=10)
         ax1.set_yticks(range(len(labels)))
-        ax1.set_yticklabels(labels, fontsize=9, **ytick_kw)
+        ax1.set_yticklabels(labels, fontsize=10, **ytick_kw)
         ax1.set_title(ar(f"{panel1_title} Heatmap"), fontsize=11, fontweight="bold")
         for i in range(len(top_rows)):
             for j in range(len(metrics_cols)):
                 val = matrix[i, j]
-                txt = f"{val:.2f}"
-                ax1.text(j, i, txt, ha="center", va="center", fontsize=7.5, color="#111111" if norm_matrix[i, j] < 0.65 else "#ffffff")
-        fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04, label="Relative Intensity")
+                txt = ar(f"{val:.2f}")
+                ax1.text(j, i, txt, ha="center", va="center", fontsize=10, color="#111111" if norm_matrix[i, j] < 0.65 else "#ffffff")
+        fig.colorbar(im, ax=ax1, fraction=0.046, pad=0.04, label=ar("Relative Intensity"))
     else:
-        ax1.text(0.5, 0.5, "No groups", ha="center", va="center")
+        ax1.text(0.5, 0.5, ar("No groups"), ha="center", va="center", fontsize=10)
         ax1.set_title(ar("Badi' & Majaz Density"), fontsize=11, fontweight="bold")
 
     y_pos = np.arange(len(top_rows))
     matbu_vals = [float(r.get("matbu_score") or 0.0) for r in top_rows]
     masnu_vals = [float(r.get("masnu_score") or 0.0) for r in top_rows]
-    ax2.barh(y_pos, matbu_vals, color="#2E7D32", alpha=0.85, label="Matbu' (Natural)")
-    ax2.barh(y_pos, masnu_vals, left=matbu_vals, color="#C62828", alpha=0.85, label="Masnu' (Ornate)")
+    ax2.barh(y_pos, matbu_vals, color="#2E7D32", alpha=0.85, label=ar("Matbu' (Natural)"))
+    ax2.barh(y_pos, masnu_vals, left=matbu_vals, color="#C62828", alpha=0.85, label=ar("Masnu' (Ornate)"))
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels(labels, fontsize=9, **ytick_kw)
+    ax2.set_yticklabels(labels, fontsize=10, **ytick_kw)
     ax2.invert_yaxis()
     ax2.set_xlim(0.0, 1.0)
-    ax2.set_xlabel("Stylistic Proportion (0.0 - 1.0)")
+    ax2.set_xlabel(ar("Stylistic Proportion (0.0 - 1.0)"), fontsize=10)
     ax2.set_title(ar("Matbu' vs Masnu' Stylistic Index"), fontsize=11, fontweight="bold")
-    ax2.legend(loc="lower right", fontsize=8)
+    ax2.legend(loc="lower right", fontsize=10)
 
     fig.tight_layout()
-    return save_figure_safely(fig, output_dir, filename="preview_chart.png", stage="lab_balaghah_rhetoric.savefig") or save_preview_chart(fig, output_dir, filename="preview_chart.png")
+    return (
+        save_figure_safely(
+            fig,
+            output_dir,
+            filename="preview_chart.png",
+            dpi=200,
+            pad_inches=0.25,
+            stage="lab_balaghah_rhetoric.savefig",
+        )
+        or save_preview_chart(fig, output_dir, filename="preview_chart.png", dpi=200, pad_inches=0.25)
+    )
 
 
 def _format_device_tag(device: str, subtype: str) -> str:
