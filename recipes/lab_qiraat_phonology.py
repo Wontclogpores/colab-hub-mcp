@@ -1422,6 +1422,16 @@ _NEGATIVE_SPAN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(rf"{_AR_BOUND_L}(?:سيف|سيوف|برد|برود|ثياب|ثوب)\s+(?:ال)?يماني[ةه]?{_AR_BOUND_R}"),
     # Phonological/morphological example clauses (e.g. نحو: شيبان وقيس عيلان, مثل: بكر وقيس)
     re.compile(rf"{_AR_BOUND_L}(?:نحو|مثل|كمثل)\s*:?\s*(?!لغ[ةه]\b|لهج[ةه]\b)[^،؛.\n؟!()«»]{{1,100}}"),
+    # Negated attribution clauses (e.g. لا نعلم أنها رويت عن تميم / لم يرو عن أهل الحجاز)
+    re.compile(
+        rf"{_AR_BOUND_L}(?:[وف])?لا\s+نعلم\b[^،؛.\n]*?(?:رويت|روي|تروي|يروي|ترو|يرو|نقلت|نقل|ثبتت|ثبت|قرا|قرئت|حكيت|حكي)\s+عن\b(?:(?!\s+(?:بل|لكن|وانما)\b)[^،؛.\n])*"
+    ),
+    re.compile(
+        rf"{_AR_BOUND_L}(?:[وف])?(?:لم|لا|ما)\s+(?:يرو|ترو|يروي|تروي|روي|رويت|يثبت|تثبت|يصح|تصح|يحك|تحك|ينقل|تنقل)\s+(?:عن|في\s+لغ[ةه])\b(?:(?!\s+(?:بل|لكن|وانما)\b)[^،؛.\n])*"
+    ),
+    re.compile(
+        rf"{_AR_BOUND_L}(?:[وف])?(?:ليس|ليست)\s+(?:من|في)\s+لغ[ةه]\b(?:(?!\s+(?:بل|لكن|وانما)\b)[^،؛.\n])*"
+    ),
 )
 
 
@@ -1481,7 +1491,8 @@ def _compile_qurra_matchers() -> List[Tuple[str, re.Pattern[str], set[str]]]:
         ambig_set = {_norm_ar_match(a) for a in spec.get("ambiguous_aliases", [])}
         if ambiguous_all:
             ambig_set.update(aliases)
-        pat = rf"{_AR_BOUND_L}(?:[وفبل])?(?P<qari>{'|'.join(re.escape(a) for a in aliases)}){_AR_BOUND_R}"
+        neg_lb = r"(?<!ابن\s)(?<!بن\s)" if canon == "مجاهد" else ""
+        pat = rf"{_AR_BOUND_L}(?:[وفبل])?{neg_lb}(?P<qari>{'|'.join(re.escape(a) for a in aliases)}){_AR_BOUND_R}"
         out.append((canon, re.compile(pat), ambig_set))
     return out
 

@@ -564,14 +564,15 @@ CLASSICAL_BOOKS_BY_SHAMELA_ID: Dict[str, Dict[str, Any]] = {
     "10518": {"author": "ابن حزم", "death_ah": 456},
     "1589": {"author": "أبو العلاء المعري", "death_ah": 449},
     "6743": {"author": "السراج القارئ", "death_ah": 500},
-    "9986": {"author": "الثعالبي", "death_ah": 429},
+    "9986": {"author": "أبو الفتح عثمان بن جني", "death_ah": 392},
+    "14246": {"author": "جلال الدين السيوطي", "death_ah": 911},
     "28113": {"author": "الحريري", "death_ah": 516},
     "26585": {"author": "بديع الزمان الهمذاني", "death_ah": 398},
 }
 
 _RAW_CLASSICAL_BOOKS: Tuple[Tuple[str, str, int], ...] = (
     ("الكتاب", "سيبويه", 180),
-    ("الخصائص", "ابن جني", 392),
+    ("الخصائص", "أبو الفتح عثمان بن جني", 392),
     ("سر صناعة الإعراب", "ابن جني", 392),
     ("المنصف", "ابن جني", 392),
     ("التصريف الملوكي", "ابن جني", 392),
@@ -595,6 +596,8 @@ _RAW_CLASSICAL_BOOKS: Tuple[Tuple[str, str, int], ...] = (
     ("شذور الذهب", "ابن هشام الأنصاري", 761),
     ("شرح ابن عقيل", "ابن عقيل", 769),
     ("همع الهوامع", "السيوطي", 911),
+    ("الاقتراح في أصول النحو", "جلال الدين السيوطي", 911),
+    ("الاقتراح", "جلال الدين السيوطي", 911),
     ("المزهر في علوم اللغة", "السيوطي", 911),
     ("المزهر", "السيوطي", 911),
     ("الأشباه والنظائر في النحو", "السيوطي", 911),
@@ -698,21 +701,22 @@ def lookup_classical_book_metadata(
     out: Dict[str, Any] = {}
     bid = clean_book_id(book_id, fallback="")
     bid = re.sub(r"^book[_\s\-]+", "", bid, flags=re.IGNORECASE).strip()
-    if bid and bid in CLASSICAL_BOOKS_BY_SHAMELA_ID:
+    norm_title = _norm_lookup_key(title)
+    norm_bid = _norm_lookup_key(bid) if bid else ""
+    if norm_title and norm_title != norm_bid and norm_title in CLASSICAL_BOOKS_BY_TITLE:
+        out.update(CLASSICAL_BOOKS_BY_TITLE[norm_title])
+
+    if not out and bid and bid in CLASSICAL_BOOKS_BY_SHAMELA_ID:
         out.update(CLASSICAL_BOOKS_BY_SHAMELA_ID[bid])
 
-    norm_title = _norm_lookup_key(title)
     if not out and norm_title:
-        if norm_title in CLASSICAL_BOOKS_BY_TITLE:
-            out.update(CLASSICAL_BOOKS_BY_TITLE[norm_title])
-        else:
-            best_key = ""
-            for k in CLASSICAL_BOOKS_BY_TITLE:
-                if len(k) >= 6 and (k == norm_title or f" {k} " in f" {norm_title} " or norm_title.startswith(f"{k} ")):
-                    if len(k) > len(best_key):
-                        best_key = k
-            if best_key:
-                out.update(CLASSICAL_BOOKS_BY_TITLE[best_key])
+        best_key = ""
+        for k in CLASSICAL_BOOKS_BY_TITLE:
+            if len(k) >= 6 and (k == norm_title or f" {k} " in f" {norm_title} " or norm_title.startswith(f"{k} ")):
+                if len(k) > len(best_key):
+                    best_key = k
+        if best_key:
+            out.update(CLASSICAL_BOOKS_BY_TITLE[best_key])
 
     if not out and bid and not bid.isdigit():
         norm_bid = _norm_lookup_key(bid)
@@ -783,6 +787,8 @@ def normalize_corpus_record(
     raw_title = rec.get("book_title") or rec.get("book_name") or rec.get("title") or rec.get("book") or bid
     title = normalize_nfc(raw_title).strip() or bid
     author = normalize_nfc(rec.get("author") or rec.get("author_name") or "").strip()
+    if author.lower() in ("unknown", "unknown_author", "مجهول"):
+        author = ""
 
     dah = _coerce_int(rec.get("death_ah"))
     ch = _coerce_int(rec.get("century_h"))

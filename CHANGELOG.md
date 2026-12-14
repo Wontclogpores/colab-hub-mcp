@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.11] — 2026-12-14 (Patch V3.1: Phase 2A Blockers & Meja I/J Polish)
+
+### Fixed
+- **Meja H (`recipes/lab_comparative_semitic.py`, `runner/reporting.py`):**
+  - Expanded classical *awzan*/affix morphological root extractor (`_strip_affixes_and_match_wazn()`) for Form V/VI/VII/III, `فعلاء`, `تفاعيل/مفاعيل`, and compound proclitics/enclitics (`العلم/يعلم/عالم/معلوم/العلماء`, `عمل/يعمل/مستعمل`, `قلب/ينقلب/يتقلب/تقاليب`, `قبل/مقابل/استقبال`, `كتب/كتاب/مكتوب`), and switched `_extract_contexts_from_corpus()` to **per-root** `passage_id` deduplication so high-frequency roots like `قول` no longer starve co-occurring roots (`قلب`, `علم`, `عمل`).
+  - Marked roots with `active_permutations < 2` (or `n_bg < k`) as `status: "insufficient_data"` with `null` (`None`) statistical metrics (`cohesion_score`, `null_mean`, `null_std`, `z_score`, `cohens_d`, `p_value`); on Jalur A, returned `mean_similarity: null` on empty pairs and excluded `cognate_status == "loanword"` entries (`ዓለም`, `ከተበ`) from `language_distance_matrix`.
+  - Updated `_render_semitic_chart()` to use `runner/plot_utils.py` (`ar`, `configure_arabic_matplotlib`, `save_figure_safely`) and render `"Insufficient active permutations"` when all scores are `null`; added Markdown pipe-table parsing (`_parse_markdown_body_blocks()`) and native `fpdf2` bordered RTL table rendering in `runner/reporting.py`.
+  - Recorded `t_model_load_s` separately in `timings` and checkpoint payloads, and fixed the progress log typo `تقاليد الاشتقاق الأكبر` -> `تقاليب الاشتقاق الأكبر`.
+- **Meja G (`recipes/lab_nahwu_syntax_profiler.py`, `runner/corpus_utils.py`, `runner/corpus_loader.py`):**
+  - Fixed Shamela metadata in `CLASSICAL_BOOKS_BY_SHAMELA_ID` and `_RAW_CLASSICAL_BOOKS`: `9986` (`الخصائص`) -> `أبو الفتح عثمان بن جني` (`death_ah: 392`, `century_h: 4`), `14246` (`الاقتراح في أصول النحو`) -> `جلال الدين السيوطي` (`death_ah: 911`, `century_h: 10`), treating `unknown_author` placeholders as missing without overwriting valid authors.
+  - Expanded `hal` exclusion filters to block khabar of *af'al naqishah* mashdars (`كون`, `صيرورة`, `اصباح`), isim/khabar of `إنّ`/`أنّ`/`لأنّ`, verbs immediately after `حيث`/`إذ`, and quoted lexical citations (`_is_inside_lexical_quote()`).
+  - Added linear-clause `ism_syart` fallback (`من عرف أنس`, `من كفي... دخل`) with MWT `إنما` guard, blocked pre-verbal `syart` clauses in `taqdim` even when run standalone, and moved `preview_chart.png` legends outside the bar area (`bbox_to_anchor=(0.5, -0.16)`).
+- **Meja F (`recipes/lab_balaghah_rhetoric.py`):**
+  - Added `_extract_jinas_morph_stem()` same-root *isytiqaq* filter across `jinas_tamm`, `jinas_naqis`, and `jinas_qalb` (`يشبه/الشبه`, `يعلم/العلم`, `الخبر/المخبر`, `يتحرك/متحرك`, `جمع/تجمع`, `يشدد/الشديد`, `يجمع/جميع`), tightened `_has_letter_aligned_vowel_conflict()` against voice/partial-harakat typos (`لَقِيَ/لَقَي`, `فيَتَصَوَّر/يُتَصَوَّر`), and stripped proclitic `لـ` in `_strip_saj_wordform()` (`ينطلق/لينطلق`).
+  - Removed `شفاء` from `CLASSICAL_ANTONYM_AXES` (`health_illness`), tightened `_strip_editorial_footnotes()` for inline `راجع \d+` citations before `muqabalah`, and hid the `Majaz/100w` column in `render_balaghah_preview_chart()` when `enable_majaz_llm=False`.
+- **Meja I & Meja J (`recipes/lab_tahqiq_stemma.py`, `recipes/lab_qiraat_phonology.py`):**
+  - Stripped attached footnote digit markers (`(٢`, `[٣]`) in `_clean_apparatus_lemma()`.
+  - Added `(?<!ابن\s)(?<!بن\s)` negative lookbehind for `مجاهد` in `_compile_qurra_matchers()` and masked negated attribution spans (`لا نعلم...رويت عن`, `لم يرو عن`) in `_NEGATIVE_SPAN_PATTERNS`.
+- **Tests:** Added `tests/python/test_patch_v3_1_fixes.py`; verified `npm run check` (`tsc --noEmit`, 20 Vitest files / 152 tests, `wrangler deploy --dry-run`) and `python -m unittest discover -s tests/python -p "test_*.py"` (329 tests OK).
+
+---
+
 ## [1.13.10] — 2026-12-14 (Meja E, Meja F & Meja J Critical Methodology Hardening)
 
 ### Fixed

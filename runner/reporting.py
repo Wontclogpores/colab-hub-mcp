@@ -23,6 +23,8 @@ MAX_SUMMARY_BYTES = 65_536
 _CACHED_ARABIC_FONT: Optional[Path] = None
 
 _HAS_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 ARABIC_FONT_URLS: Tuple[Tuple[str, str], ...] = (
     ("Amiri-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf"),
     (
@@ -91,13 +93,83 @@ def shape_arabic_text(text: str) -> str:
     """Reshape and apply BiDi display ordering to Arabic text when optional libs exist."""
     if not text:
         return ""
+    s = unicodedata.normalize("NFC", str(text))
     try:
         import arabic_reshaper  # type: ignore
-        from bidi.algorithm import get_display  # type: ignore
+        try:
+            from bidi.algorithm import get_display  # type: ignore
+        except ImportError:
+            from bidi import get_display  # type: ignore
 
-        return str(get_display(arabic_reshaper.reshape(text)))
+        return str(get_display(arabic_reshaper.reshape(s)))
     except Exception:
-        return text
+        return s
+
+
+def _clean_md_cell(cell: str) -> str:
+    s = cell.strip()
+    if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+        s = s[1:-1].strip()
+    if len(s) >= 4 and s.startswith("**") and s.endswith("**"):
+        s = s[2:-2].strip()
+    return s
+
+
+def _split_md_table_row(line: str) -> List[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [_clean_md_cell(c) for c in s.split("|")]
+
+
+def _parse_md_alignments(sep_line: str, ncols: int) -> List[str]:
+    raw_cells = _split_md_table_row(sep_line)
+    aligns: List[str] = []
+    for idx in range(ncols):
+        tok = raw_cells[idx].strip() if idx < len(raw_cells) else ""
+        if tok.startswith(":") and tok.endswith(":"):
+            aligns.append("C")
+        elif tok.endswith(":"):
+            aligns.append("R")
+        else:
+            aligns.append("L")
+    return aligns
+
+
+def _parse_markdown_body_blocks(body: str) -> List[Tuple[str, Any]]:
+    """Parse section body into ('text', line) and ('table', {headers, rows, alignments}) blocks."""
+    lines = body.splitlines()
+    blocks: List[Tuple[str, Any]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        if i + 1 < n and "|" in ln and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_md_table_row(ln)
+            ncols = len(headers)
+            if ncols >= 2:
+                aligns = _parse_md_alignments(lines[i + 1], ncols)
+                rows: List[List[str]] = []
+                j = i + 2
+                while j < n and "|" in lines[j] and lines[j].strip():
+                    if _MD_TABLE_SEP_RE.match(lines[j]):
+                        j += 1
+                        continue
+                    row_cells = _split_md_table_row(lines[j])
+                    if len(row_cells) < ncols:
+                        row_cells.extend([""] * (ncols - len(row_cells)))
+                    elif len(row_cells) > ncols:
+                        row_cells = row_cells[:ncols]
+                    rows.append(row_cells)
+                    j += 1
+                blocks.append(("table", {"headers": headers, "rows": rows, "alignments": aligns}))
+                i = j
+                continue
+        blocks.append(("text", ln))
+        i += 1
+    return blocks
 
 
 def format_arabic_label(
@@ -244,9 +316,16 @@ def _write_minimal_pdf(out_path: Path, title: str, sections: List[Tuple[str, str
     for heading, body in sections:
         lines.append(heading)
         lines.append("-" * min(60, max(8, len(heading))))
-        for raw_line in body.splitlines():
-            wrapped = textwrap.wrap(raw_line, width=82) or [""]
-            lines.extend(wrapped)
+        for kind, payload in _parse_markdown_body_blocks(body):
+            if kind == "table":
+                hdr = " | ".join(payload["headers"])
+                lines.extend(textwrap.wrap(hdr, width=82) or [""])
+                for r in payload["rows"]:
+                    row_s = " | ".join(r)
+                    lines.extend(textwrap.wrap(row_s, width=82) or [""])
+            else:
+                wrapped = textwrap.wrap(str(payload), width=82) or [""]
+                lines.extend(wrapped)
         lines.append("")
 
     # Cap to 48 lines per single-page fallback
@@ -456,29 +535,106 @@ def _render_pdf_fpdf2(
         and hasattr(pdf, "set_text_shaping")
     )
 
+    def _is_mostly_arabic(text: str) -> bool:
+        ar_cnt = len(_HAS_ARABIC_RE.findall(text))
+        if ar_cnt == 0:
+            return False
+        lat_cnt = len(_LATIN_CHAR_RE.findall(text))
+        return ar_cnt >= lat_cnt
+
+    def _prepare_pdf_text(text: str) -> str:
+        if rtl and _HAS_ARABIC_RE.search(text):
+            if has_harfbuzz:
+                if _is_mostly_arabic(text):
+                    pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
+                else:
+                    pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+                return text
+            return shape_arabic_text(text)
+        if has_harfbuzz:
+            pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+        return text
+
     def _write_line(line: str, line_h: float, font_size: float) -> None:
         pdf.set_font("ArabicFont", size=font_size)
         if not line.strip():
             pdf.ln(line_h * 0.6)
             return
-        if rtl and has_harfbuzz:
-            if _HAS_ARABIC_RE.search(line):
-                pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
-            else:
-                pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
-            rendered = line
-        else:
-            rendered = shape_arabic_text(line) if (rtl and _HAS_ARABIC_RE.search(line)) else line
+        rendered = _prepare_pdf_text(line)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
+
+    def _render_table(tbl: Dict[str, Any]) -> None:
+        headers: List[str] = tbl["headers"]
+        rows: List[List[str]] = tbl["rows"]
+        aligns: List[str] = tbl["alignments"]
+        ncols = len(headers)
+        if ncols == 0:
+            return
+        max_lens = [max([len(headers[c])] + [len(r[c]) for r in rows]) for c in range(ncols)]
+        weights = [max(4.0, min(32.0, float(ml))) for ml in max_lens]
+        total_w = sum(weights) or float(ncols)
+        col_widths = [float(pdf.epw) * (w / total_w) for w in weights]
+        line_h = 4.5
+        pad_y = 1.2
+
+        def _draw_row(cells: List[str], *, is_header: bool) -> None:
+            pdf.set_font("ArabicFont", size=8.0)
+            shaped_cells: List[str] = []
+            max_lines = 1
+            for c_idx, raw_c in enumerate(cells):
+                sc = _prepare_pdf_text(raw_c)
+                shaped_cells.append(sc)
+                if not sc:
+                    continue
+                cw_in = max(4.0, col_widths[c_idx] - 2.0)
+                try:
+                    wrapped_lines = pdf.multi_cell(cw_in, line_h, sc, dry_run=True, output="LINES")
+                except TypeError:
+                    wrapped_lines = pdf.multi_cell(cw_in, line_h, sc, split_only=True)
+                max_lines = max(max_lines, len(wrapped_lines) if wrapped_lines else 1)
+            row_h = max_lines * line_h + 2.0 * pad_y
+            if pdf.get_y() + row_h > pdf.page_break_trigger:
+                pdf.add_page()
+                if not is_header:
+                    _draw_row(headers, is_header=True)
+            y0 = pdf.get_y()
+            x0 = pdf.l_margin
+            pdf.set_draw_color(203, 213, 225)
+            pdf.set_fill_color(241, 245, 249) if is_header else pdf.set_fill_color(255, 255, 255)
+            prev_auto = getattr(pdf, "auto_page_break", True)
+            prev_b_margin = getattr(pdf, "b_margin", 15.0)
+            pdf.set_auto_page_break(False)
+            try:
+                for c_idx, sc in enumerate(shaped_cells):
+                    cw = col_widths[c_idx]
+                    pdf.rect(x0, y0, cw, row_h, style="DF" if is_header else "D")
+                    if sc:
+                        _prepare_pdf_text(cells[c_idx])
+                        pdf.set_xy(x0 + 1.0, y0 + pad_y)
+                        al = "C" if is_header else aligns[c_idx]
+                        pdf.multi_cell(max(2.0, cw - 2.0), line_h, sc, align=al)
+                    x0 += cw
+            finally:
+                pdf.set_auto_page_break(prev_auto, margin=prev_b_margin)
+            pdf.set_y(y0 + row_h)
+
+        pdf.ln(1.5)
+        _draw_row(headers, is_header=True)
+        for row in rows:
+            _draw_row(row, is_header=False)
+        pdf.ln(2.0)
 
     _write_line(title, 8.5, 15)
     pdf.ln(3)
     for heading, body in sections:
         _write_line(heading, 7.5, 12)
         pdf.ln(1)
-        for raw_line in body.splitlines():
-            _write_line(raw_line, 5.5, 9.5)
+        for kind, payload in _parse_markdown_body_blocks(body):
+            if kind == "table":
+                _render_table(payload)
+            else:
+                _write_line(str(payload), 5.5, 9.5)
         pdf.ln(3)
 
     for img_p in image_paths or []:
@@ -531,6 +687,9 @@ def render_report_pdf(
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / filename
     t0 = time.monotonic()
+    is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
+    if rtl:
+        ensure_arabic_shaping_libs(auto_install=is_colab)
     font_path = find_arabic_font(cache_dir=cache_dir, allow_download=allow_font_download)
     _log(
         f"[pdf_render] start filename={filename} timeout={timeout_sec:.1f}s "
@@ -580,15 +739,21 @@ def render_report_pdf(
                         y = 0.94
                     fig.text(0.08, y, fmt(heading), fontsize=12, fontweight="bold", va="top", **fp_kw)
                     y -= 0.03
-                    for raw_line in body.splitlines():
-                        for chunk in textwrap.wrap(raw_line, width=90) or [""]:
-                            if y < 0.08:
-                                pdf.savefig(fig)
-                                plt.close(fig)
-                                fig = plt.figure(figsize=(8.27, 11.69))
-                                y = 0.94
-                            fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
-                            y -= 0.022
+                    for kind, payload in _parse_markdown_body_blocks(body):
+                        raw_lines = (
+                            ["  ".join(payload["headers"])] + ["  ".join(r) for r in payload["rows"]]
+                            if kind == "table"
+                            else [str(payload)]
+                        )
+                        for raw_line in raw_lines:
+                            for chunk in textwrap.wrap(raw_line, width=90) or [""]:
+                                if y < 0.08:
+                                    pdf.savefig(fig)
+                                    plt.close(fig)
+                                    fig = plt.figure(figsize=(8.27, 11.69))
+                                    y = 0.94
+                                fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
+                                y -= 0.022
                     y -= 0.018
                 pdf.savefig(fig)
                 plt.close(fig)

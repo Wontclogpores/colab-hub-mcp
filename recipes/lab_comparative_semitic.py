@@ -30,14 +30,15 @@ except ImportError:
     from runner.drive_io import hf_model_bundle_name
 from reporting import (
     MAX_SUMMARY_BYTES,
-    configure_matplotlib_arabic_font,
-    format_arabic_label,
+    find_arabic_font,
     render_report_pdf,
-    save_preview_chart,
-    shape_arabic_text,
     truncate_utf8_bytes,
     write_summary_markdown,
 )
+try:
+    import plot_utils as _arabic_plot_utils  # type: ignore
+except ImportError:
+    from runner import plot_utils as _arabic_plot_utils  # type: ignore
 from uv_env import ensure_recipe_venv, resolve_constraints_path
 
 RECIPE_META = {
@@ -1204,10 +1205,11 @@ def run_cognate_alignment(
                 aln = align_semitic_cognates(fa, fb, la, lb, anchor_ar=anchor_ar)
                 for rule in aln["sound_laws"]:
                     sound_law_counter[rule] += 1
-                pair_dists[(la, lb)].append(aln["distance"])
-                pair_dists[(lb, la)].append(aln["distance"])
                 st_a = str(entry_status.get(la) or "inherited")
                 st_b = str(entry_status.get(lb) or "inherited")
+                if st_a != "loanword" and st_b != "loanword":
+                    pair_dists[(la, lb)].append(aln["distance"])
+                    pair_dists[(lb, la)].append(aln["distance"])
                 row = {
                     "root_id": entry["root_id"],
                     "arabic_root": entry["arabic_root"],
@@ -1251,12 +1253,12 @@ def run_cognate_alignment(
                     float(np.mean([p["similarity"] for p in entry_pairs])), 6
                 )
                 if entry_pairs
-                else 0.0,
+                else None,
                 "pairs": entry_pairs,
             }
         )
 
-    lang_dist_matrix: Dict[str, Dict[str, float]] = {}
+    lang_dist_matrix: Dict[str, Dict[str, Optional[float]]] = {}
     for la in languages:
         lang_dist_matrix[la] = {}
         for lb in languages:
@@ -1264,13 +1266,13 @@ def run_cognate_alignment(
                 lang_dist_matrix[la][lb] = 0.0
             else:
                 vals = pair_dists.get((la, lb))
-                lang_dist_matrix[la][lb] = round(float(np.mean(vals)), 4) if vals else 0.5
+                lang_dist_matrix[la][lb] = round(float(np.mean(vals)), 4) if vals else None
 
     sims = [r["phonological_similarity"] for r in matrix_rows]
     summary = {
         "entries_count": len(cognate_entries),
         "pairs_count": len(matrix_rows),
-        "mean_similarity": round(float(np.mean(sims)), 6) if sims else 0.0,
+        "mean_similarity": round(float(np.mean(sims)), 6) if sims else None,
         "language_distance_matrix": lang_dist_matrix,
         "detected_sound_laws": [
             {"rule": rule, "count": cnt} for rule, cnt in sound_law_counter.most_common(40)
@@ -1434,12 +1436,15 @@ def _strip_affixes_and_match_wazn(
         return _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT[norm_tok]
 
     proclitics = (
+        ("وبال", 2), ("فبال", 2), ("وكال", 2), ("فكال", 2),
         ("وال", 2), ("فال", 2), ("بال", 2), ("كال", 2), ("ولل", 2), ("فلل", 2),
         ("ال", 1), ("لل", 2),
-        ("وس", 3), ("فس", 3),
+        ("وس", 3), ("فس", 3), ("ول", 3), ("فل", 3), ("وب", 3), ("فب", 3), ("وك", 3), ("فك", 3),
         ("و", 3), ("ف", 3), ("ب", 3), ("ك", 3), ("ل", 3), ("س", 3),
     )
     enclitics = (
+        "تها", "تهم", "تهن", "تكم", "تكن", "تنا", "ته", "تك",
+        "اتها", "اتهم", "اته", "اتك", "وها", "وهم", "وه", "وني", "يني",
         "تما", "هما", "تم", "تن", "هم", "هن", "كم", "كن", "ها", "نا", "ني",
         "ون", "ين", "ان", "ات", "وا", "تا", "ت", "ة", "ه", "ك", "ي", "ا",
     )
@@ -1524,24 +1529,26 @@ def _strip_affixes_and_match_wazn(
                 cands_5.append((stem[1] + stem[2] + stem[4], 7))
             if stem[0] == "ت" and stem[3] == "ي":  # تفعيل
                 cands_5.append((stem[1] + stem[2] + stem[4], 7))
-            if stem.startswith("ان"):  # انفعل
+            if stem[:2] in ("ان", "ين", "تن", "نن", "من"):  # انفعل / ينفعل / منفعل
+                cands_5.append((stem[2:], 7))
+            if stem[:2] in ("يت", "تت", "نت", "ات", "مت"):  # يتفعل / متفعل
                 cands_5.append((stem[2:], 6))
             if stem[0] in ("ا", "ي", "ت", "ن", "م") and stem[2] == "ت":  # افتعل / يفتعل / مفتعل
                 cands_5.append((stem[1] + stem[3] + stem[4], 7))
             if stem[0] == "ا" and stem[3] == "ا":  # إفعال / أفعال
                 cands_5.append((stem[1] + stem[2] + stem[4], 6))
-            if stem[0] == "ت" and stem[2] == "ا":  # تفاعل
+            if stem[0] in ("ت", "ي", "ن", "م", "ا") and stem[2] == "ا":  # تفاعل / مفاعل / يفاعل
                 cands_5.append((stem[1] + stem[3] + stem[4], 6))
-            if stem[:2] in ("مت", "من"):  # متفعل / منفعل
-                cands_5.append((stem[2:], 6))
-            if stem[0] == "م" and stem[2] == "ا":  # مفاعل
-                cands_5.append((stem[1] + stem[3] + stem[4], 6))
+            if stem[0] in ("ا", "م") and stem[3] in ("و", "ي"):  # أفعول / مفعيل
+                cands_5.append((stem[1] + stem[2] + stem[4], 6))
             if stem[0] == "م" and stem[3] == "ا":  # مفعال
                 cands_5.append((stem[1] + stem[2] + stem[4], 6))
             if stem[1] == "و" and stem[2] == "ا":  # فواعل
                 cands_5.append((stem[0] + stem[3] + stem[4], 5))
             if stem[2] == "ا" and stem[3] in ("ئ", "ي"):  # فعائل
                 cands_5.append((stem[0] + stem[1] + stem[4], 5))
+            if stem[3:] in ("اء", "ان"):  # فعلاء / فعلان (علماء / غضبان)
+                cands_5.append((stem[:3], 6))
             for r_cand, w_bonus in cands_5:
                 if r_cand in valid_roots:
                     _consider(r_cand, 74 + w_bonus - penalty)
@@ -1560,8 +1567,10 @@ def _strip_affixes_and_match_wazn(
                 cands_6.append((stem[2] + stem[3] + stem[5], 6))
             if stem[0] == "ا" and stem[2] == "ت" and stem[4] == "ا":  # افتعال
                 cands_6.append((stem[1] + stem[3] + stem[5], 6))
-            if stem.startswith("مت") and stem[3] == "ا":  # متفاعل
+            if stem[:2] in ("مت", "يت", "تت", "نت", "ات") and stem[3] == "ا":  # متفاعل / يتفاعل
                 cands_6.append((stem[2] + stem[4] + stem[5], 6))
+            if stem[0] in ("ت", "م") and stem[2] == "ا" and stem[4] == "ي":  # تفاعيل / مفاعيل (تقاليب / مكاتيب)
+                cands_6.append((stem[1] + stem[3] + stem[5], 7))
             for r_cand, w_bonus in cands_6:
                 if r_cand in valid_roots:
                     _consider(r_cand, 72 + w_bonus - penalty)
@@ -1612,20 +1621,25 @@ def _extract_contexts_from_corpus(
     max_contexts_per_perm: int = 35,
     max_background_contexts: int = 600,
 ) -> Tuple[Dict[str, Dict[str, List[Dict[str, str]]]], Dict[str, int], Dict[str, List[str]]]:
-    """Scan corpus records once using morphological root extraction and cross-permutation passage_id deduplication."""
+    """Scan corpus records once using morphological root extraction and per-root cross-permutation passage_id deduplication."""
     root_perms: Dict[str, List[str]] = {}
+    perm_to_roots: Dict[str, List[str]] = defaultdict(list)
     all_target_perms: set[str] = set()
     for root in target_roots:
         perms = generate_root_permutations(root)
         if perms:
             root_perms[root] = perms
             all_target_perms.update(perms)
+            for p in perms:
+                perm_to_roots[p].append(root)
 
-    perm_contexts: Dict[str, List[Dict[str, str]]] = {p: [] for p in all_target_perms}
+    grouped_by_root: Dict[str, Dict[str, List[Dict[str, str]]]] = {
+        root: {p: [] for p in perms} for root, perms in root_perms.items()
+    }
     perm_total_counts: Dict[str, int] = {p: 0 for p in all_target_perms}
-    perm_seen_passages: Dict[str, set[str]] = {p: set() for p in all_target_perms}
-    assigned_passage_ids: set[str] = set()
+    assigned_passage_ids_by_root: Dict[str, set[str]] = {root: set() for root in root_perms}
     background_groups: Dict[str, List[str]] = defaultdict(list)
+    secondary_bg_groups: Dict[str, List[str]] = defaultdict(list)
     bg_seen_passages: set[str] = set()
     bg_total = 0
 
@@ -1670,26 +1684,42 @@ def _extract_contexts_from_corpus(
                     bg_first_snip[extracted_root] = snippet
 
         if perm_hits:
-            # Strict cross-permutation passage_id deduplication: a passage enters AT MOST ONE permutation
-            if passage_id in assigned_passage_ids:
-                continue
-            chosen_perm = max(
-                perm_hits.keys(),
-                key=lambda p: (perm_hits[p], -perm_first_info[p][0]),
-            )
-            assigned_passage_ids.add(passage_id)
-            perm_seen_passages[chosen_perm].add(passage_id)
-            perm_total_counts[chosen_perm] += int(perm_hits[chosen_perm])
-            if len(perm_contexts[chosen_perm]) < max_contexts_per_perm:
-                _, rep_tok, rep_snip = perm_first_info[chosen_perm]
-                perm_contexts[chosen_perm].append(
-                    {
-                        "passage_id": passage_id,
-                        "matched_token": rep_tok,
-                        "citation": citation,
-                        "snippet": rep_snip,
-                    }
+            for p_hit, cnt in perm_hits.items():
+                perm_total_counts[p_hit] += int(cnt)
+            # Per-root strict cross-permutation passage_id deduplication:
+            # a passage enters AT MOST ONE permutation per target root, so frequent roots (e.g. قول)
+            # never starve co-occurring roots (e.g. قلب/علم).
+            for root, perms in root_perms.items():
+                if passage_id in assigned_passage_ids_by_root[root]:
+                    continue
+                root_perm_hits = {p: perm_hits[p] for p in perms if p in perm_hits}
+                if not root_perm_hits:
+                    continue
+                chosen_perm = min(
+                    root_perm_hits.keys(),
+                    key=lambda p: (
+                        len(grouped_by_root[root][p]) >= max_contexts_per_perm,
+                        len(grouped_by_root[root][p]) >= DEFAULT_MIN_CONTEXTS_PER_PERM,
+                        len(grouped_by_root[root][p]),
+                        -root_perm_hits[p],
+                        perm_first_info[p][0],
+                    ),
                 )
+                assigned_passage_ids_by_root[root].add(passage_id)
+                if len(grouped_by_root[root][chosen_perm]) < max_contexts_per_perm:
+                    _, rep_tok, rep_snip = perm_first_info[chosen_perm]
+                    grouped_by_root[root][chosen_perm].append(
+                        {
+                            "passage_id": passage_id,
+                            "matched_token": rep_tok,
+                            "citation": citation,
+                            "snippet": rep_snip,
+                        }
+                    )
+            if bg_root_hits and passage_id not in bg_seen_passages:
+                chosen_bg = max(bg_root_hits.keys(), key=lambda r: bg_root_hits[r])
+                if len(secondary_bg_groups[chosen_bg]) < 8:
+                    secondary_bg_groups[chosen_bg].append(bg_first_snip[chosen_bg])
         elif bg_root_hits and bg_total < max_background_contexts and passage_id not in bg_seen_passages:
             chosen_bg = max(bg_root_hits.keys(), key=lambda r: bg_root_hits[r])
             if len(background_groups[chosen_bg]) < 8:
@@ -1697,9 +1727,17 @@ def _extract_contexts_from_corpus(
                 background_groups[chosen_bg].append(bg_first_snip[chosen_bg])
                 bg_total += 1
 
-    grouped_by_root: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
-    for root, perms in root_perms.items():
-        grouped_by_root[root] = {p: perm_contexts[p] for p in perms}
+    if bg_total < 10 and secondary_bg_groups:
+        for bg_r, snips in secondary_bg_groups.items():
+            for snip in snips:
+                if bg_total >= max_background_contexts:
+                    break
+                if len(background_groups[bg_r]) < 8:
+                    background_groups[bg_r].append(snip)
+                    bg_total += 1
+            if bg_total >= max_background_contexts:
+                break
+
     return grouped_by_root, perm_total_counts, background_groups
 
 
@@ -1755,6 +1793,7 @@ cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 os.environ["HF_HOME"] = cfg["hf_cache_dir"]
 os.environ["SENTENCE_TRANSFORMERS_HOME"] = cfg["hf_cache_dir"]
 
+t_load0 = time.perf_counter()
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = SentenceTransformer(cfg["model_name"], device=device)
 if device == "cuda":
@@ -1762,6 +1801,7 @@ if device == "cuda":
         model.half()
     except Exception:
         pass
+t_model_load_s = time.perf_counter() - t_load0
 
 
 def _encode_batch(texts):
@@ -1803,6 +1843,7 @@ np.save(cfg["bg_npy"], e_bg)
 Path(cfg["meta_json"]).write_text(
     json.dumps(
         {
+            "t_model_load_s": round(float(t_model_load_s), 4),
             "t_embed_target_s": round(float(t_embed_target_s), 4),
             "t_embed_bg_s": round(float(t_embed_bg_s), 4),
             "embedding_device": device,
@@ -1883,13 +1924,13 @@ def _embed_target_and_bg(
     model_name: str,
     hf_cache_dir: Path,
     embed_fn: Optional[Callable[[List[str], str, Path], np.ndarray]] = None,
-) -> Tuple[np.ndarray, np.ndarray, str, str, float, float]:
-    """Single-pass batch encode for E_target and E_bg, returning (E_target, E_bg, backend, device, t_target, t_bg)."""
+) -> Tuple[np.ndarray, np.ndarray, str, str, float, float, float]:
+    """Single-pass batch encode for E_target and E_bg, returning (E_target, E_bg, backend, device, t_model_load, t_target, t_bg)."""
     n_target = len(target_texts)
     n_bg = len(bg_texts)
     if n_target == 0 and n_bg == 0:
         empty = np.zeros((0, 16), dtype=np.float32)
-        return empty, empty, "empty", "none", 0.0, 0.0
+        return empty, empty, "empty", "none", 0.0, 0.0, 0.0
 
     if embed_fn is not None:
         t0 = time.perf_counter()
@@ -1899,7 +1940,7 @@ def _embed_target_and_bg(
         e_target = combined[:n_target] if n_target > 0 else np.zeros((0, dim), dtype=np.float32)
         e_bg = combined[n_target:] if n_bg > 0 else np.zeros((0, dim), dtype=np.float32)
         frac_t = (n_target / max(1, n_target + n_bg)) * total_t
-        return e_target, e_bg, "custom_embed_fn", "custom", round(frac_t, 4), round(total_t - frac_t, 4)
+        return e_target, e_bg, "custom_embed_fn", "custom", 0.0, round(frac_t, 4), round(total_t - frac_t, 4)
 
     if not _has_cuda_device():
         t0 = time.perf_counter()
@@ -1909,7 +1950,7 @@ def _embed_target_and_bg(
         e_target = combined[:n_target] if n_target > 0 else np.zeros((0, dim), dtype=np.float32)
         e_bg = combined[n_target:] if n_bg > 0 else np.zeros((0, dim), dtype=np.float32)
         frac_t = (n_target / max(1, n_target + n_bg)) * total_t
-        return e_target, e_bg, "tfidf_cpu_fallback", "cpu", round(frac_t, 4), round(total_t - frac_t, 4)
+        return e_target, e_bg, "tfidf_cpu_fallback", "cpu", 0.0, round(frac_t, 4), round(total_t - frac_t, 4)
 
     constraints = resolve_constraints_path("lab_comparative_semitic.txt")
     py_bin = ensure_recipe_venv(
@@ -1971,6 +2012,7 @@ def _embed_target_and_bg(
             e_bg,
             f"bge_m3_gpu:{model_name}",
             str(meta.get("embedding_device") or "cuda"),
+            float(meta.get("t_model_load_s") or 0.0),
             float(meta.get("t_embed_target_s") or 0.0),
             float(meta.get("t_embed_bg_s") or 0.0),
         )
@@ -2018,13 +2060,14 @@ def run_monte_carlo_cohesion_test(
     k = int(cluster_centroids.shape[0])
     if k < 2:
         return {
+            "status": "insufficient_data",
             "active_permutations": k,
-            "cohesion_score": 0.0,
-            "null_mean": 0.0,
-            "null_std": 0.0,
-            "z_score": 0.0,
-            "cohens_d": 0.0,
-            "p_value": 1.0,
+            "cohesion_score": None,
+            "null_mean": None,
+            "null_std": None,
+            "z_score": None,
+            "cohens_d": None,
+            "p_value": None,
             "significant_05": False,
             "significant_01": False,
             "null_samples": [],
@@ -2041,16 +2084,17 @@ def run_monte_carlo_cohesion_test(
     n_bg = bg.shape[0]
     if n_bg < k:
         return {
+            "status": "insufficient_data",
             "active_permutations": k,
             "cohesion_score": round(obs_cohesion, 6),
-            "null_mean": round(obs_cohesion, 6),
-            "null_std": 0.0,
-            "z_score": 0.0,
-            "cohens_d": 0.0,
-            "p_value": 1.0,
+            "null_mean": None,
+            "null_std": None,
+            "z_score": None,
+            "cohens_d": None,
+            "p_value": None,
             "significant_05": False,
             "significant_01": False,
-            "null_samples": [obs_cohesion],
+            "null_samples": [],
             "elapsed_ms": round((time.perf_counter() - t_mc0) * 1000.0, 3),
         }
 
@@ -2121,6 +2165,7 @@ def run_monte_carlo_cohesion_test(
     p_value = (1.0 + ge_count) / (1.0 + float(n_permutations))
 
     return {
+        "status": "evaluated",
         "active_permutations": k,
         "cohesion_score": round(obs_cohesion, 6),
         "null_mean": round(null_mean, 6),
@@ -2168,6 +2213,7 @@ def _render_semitic_chart(
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+        from matplotlib.font_manager import FontProperties  # type: ignore[import-not-found]
     except Exception:
         out_path = output_dir / "preview_chart.png"
         out_path.write_bytes(
@@ -2177,62 +2223,105 @@ def _render_semitic_chart(
         )
         return out_path
 
-    configure_matplotlib_arabic_font(cache_dir=cache_dir)
+    _arabic_plot_utils.configure_arabic_matplotlib(cache_dir=cache_dir)
+    is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
+    arabic_font_path = find_arabic_font(cache_dir=cache_dir, allow_download=is_colab)
+    arabic_fp = FontProperties(fname=str(arabic_font_path)) if arabic_font_path is not None else None
+    ar_kw: Dict[str, Any] = {"fontproperties": arabic_fp} if arabic_fp is not None else {}
+
     fig, (ax_heat, ax_perm) = plt.subplots(1, 2, figsize=(13.0, 4.8))
 
     # Left: Language-to-Language Phonological Distance Heatmap
     langs = list(languages) or ["ar", "he"]
     dist_map = cognate_summary.get("language_distance_matrix") or {}
-    mat = np.zeros((len(langs), len(langs)), dtype=np.float32)
+    mat = np.full((len(langs), len(langs)), np.nan, dtype=np.float32)
     for i, la in enumerate(langs):
         for j, lb in enumerate(langs):
-            mat[i, j] = float((dist_map.get(la) or {}).get(lb, 0.0 if i == j else 0.5))
+            raw_val = (dist_map.get(la) or {}).get(lb, 0.0 if i == j else None)
+            if raw_val is not None:
+                mat[i, j] = float(raw_val)
 
-    im = ax_heat.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=1.0, aspect="auto")
+    cmap = plt.get_cmap("YlGnBu").copy()
+    cmap.set_bad(color="#e2e8f0")
+    im = ax_heat.imshow(np.ma.masked_invalid(mat), cmap=cmap, vmin=0.0, vmax=1.0, aspect="auto")
     ax_heat.set_xticks(range(len(langs)))
     ax_heat.set_yticks(range(len(langs)))
     ax_heat.set_xticklabels([l.upper() for l in langs], fontsize=9)
     ax_heat.set_yticklabels([l.upper() for l in langs], fontsize=9)
     for i in range(len(langs)):
         for j in range(len(langs)):
-            txt_col = "#FFFFFF" if mat[i, j] > 0.55 else "#111827"
-            ax_heat.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=8, color=txt_col)
-    ax_heat.set_title(format_arabic_label("Semitic Phonological Distance Matrix"), fontsize=10)
+            if np.isnan(mat[i, j]):
+                ax_heat.text(j, i, "N/A", ha="center", va="center", fontsize=7.5, color="#475569")
+            else:
+                txt_col = "#FFFFFF" if mat[i, j] > 0.55 else "#111827"
+                ax_heat.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=8, color=txt_col)
+    ax_heat.set_title(_arabic_plot_utils.ar("Semitic Phonological Distance Matrix"), fontsize=10, **ar_kw)
     fig.colorbar(im, ax=ax_heat, label="Mean Feature Distance", fraction=0.046, pad=0.04)
 
     # Right: Ishtiqaaq Akbar Cohesion vs Monte Carlo Null Distribution
-    valid_roots = [r for r in ishtiqaaq_roots if r.get("active_permutations", 0) >= 2 and r.get("null_samples")]
+    valid_roots = [
+        r for r in ishtiqaaq_roots
+        if r.get("active_permutations", 0) >= 2
+        and r.get("cohesion_score") is not None
+        and r.get("p_value") is not None
+        and r.get("null_samples")
+    ]
+    scored_roots = [r for r in ishtiqaaq_roots if r.get("cohesion_score") is not None]
     if valid_roots:
-        # Aggregate representative null distribution from first valid root + plot all observed roots
         null_vals = valid_roots[0]["null_samples"]
         ax_perm.hist(null_vals, bins=min(20, max(6, len(null_vals) // 10)), color="#94a3b8", alpha=0.75, edgecolor="white", label="Null Random Roots")
         colors = ["#dc2626", "#2563eb", "#059669", "#d97706", "#7c3aed"]
         for idx, r in enumerate(valid_roots[:6]):
             col = colors[idx % len(colors)]
-            lbl = f"{format_arabic_label(r['root'])} (p={r['p_value']:.3f})"
+            lbl = f"{_arabic_plot_utils.ar(r['root'])} (p={r['p_value']:.3f})"
             ax_perm.axvline(float(r["cohesion_score"]), color=col, linewidth=2.0, linestyle="--", label=lbl)
         ax_perm.set_xlabel("Mean Pairwise Cosine Cohesion")
         ax_perm.set_ylabel("Monte Carlo Count")
-        ax_perm.set_title(format_arabic_label("Ishtiqaaq Akbar Cohesion vs Null"), fontsize=10)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Cohesion vs Null"), fontsize=10, **ar_kw)
         ax_perm.legend(
             fontsize=7.5,
             loc="upper left",
             bbox_to_anchor=(1.02, 1),
             borderaxespad=0.0,
             frameon=True,
+            prop=arabic_fp,
         )
-    elif ishtiqaaq_roots:
-        roots_lbl = [format_arabic_label(r["root"]) for r in ishtiqaaq_roots[:10]]
-        cohesions = [float(r.get("cohesion_score") or 0.0) for r in ishtiqaaq_roots[:10]]
+    elif scored_roots:
+        roots_lbl = [_arabic_plot_utils.ar(r["root"]) for r in scored_roots[:10]]
+        cohesions = [float(r["cohesion_score"]) for r in scored_roots[:10]]
         ax_perm.barh(roots_lbl[::-1], cohesions[::-1], color="#2563eb")
+        ax_perm.set_yticklabels(roots_lbl[::-1], **ar_kw)
         ax_perm.set_xlabel("Cohesion Score")
-        ax_perm.set_title(format_arabic_label("Ishtiqaaq Akbar Root Cohesion"), fontsize=10)
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Root Cohesion"), fontsize=10, **ar_kw)
+    elif ishtiqaaq_roots:
+        root_names = " | ".join(_arabic_plot_utils.ar(r["root"]) for r in ishtiqaaq_roots[:6])
+        ax_perm.text(
+            0.5,
+            0.55,
+            "Insufficient active permutations\n(< 2 active permutations per root)",
+            ha="center",
+            va="center",
+            fontsize=10,
+            color="#475569",
+        )
+        ax_perm.text(0.5, 0.32, root_names, ha="center", va="center", fontsize=9.5, color="#1e293b", **ar_kw)
+        ax_perm.set_xticks([])
+        ax_perm.set_yticks([])
+        ax_perm.set_title(_arabic_plot_utils.ar("Ishtiqaaq Akbar Test"), fontsize=10, **ar_kw)
     else:
         ax_perm.text(0.5, 0.5, "Cognate Alignment Mode\n(Ishtiqaaq Akbar skipped)", ha="center", va="center")
+        ax_perm.set_xticks([])
+        ax_perm.set_yticks([])
         ax_perm.set_title("Ishtiqaaq Akbar Test", fontsize=10)
 
     fig.tight_layout()
-    return save_preview_chart(fig, output_dir, filename="preview_chart.png", max_bytes=200_000)
+    return _arabic_plot_utils.save_figure_safely(
+        fig,
+        output_dir,
+        filename="preview_chart.png",
+        max_bytes=200_000,
+        stage="lab_comparative_semitic.savefig",
+    )
 
 
 def run(
@@ -2301,6 +2390,7 @@ def run(
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
 
     t_cache_sync_s = 0.0
+    t_model_load_s = 0.0
     t_embed_target_s = 0.0
     t_embed_bg_s = 0.0
     t_monte_carlo_s = 0.0
@@ -2334,7 +2424,7 @@ def run(
         cognate_summary = dict(ckpt.get("cognate_summary") or {
             "entries_count": 0,
             "pairs_count": 0,
-            "mean_similarity": 0.0,
+            "mean_similarity": None,
             "language_distance_matrix": {},
             "detected_sound_laws": [],
             "entries": [],
@@ -2355,7 +2445,7 @@ def run(
         cognate_summary = {
             "entries_count": 0,
             "pairs_count": 0,
-            "mean_similarity": 0.0,
+            "mean_similarity": None,
             "language_distance_matrix": {},
             "detected_sound_laws": [],
             "entries": [],
@@ -2400,6 +2490,7 @@ def run(
             }
             embedding_device = str(ckpt.get("embedding_device") or "unknown")
             t_cache_sync_s = float(ckpt.get("t_cache_sync_s") or 0.0)
+            t_model_load_s = float(ckpt.get("t_model_load_s") or 0.0)
             t_embed_target_s = float(ckpt.get("t_embed_target_s") or 0.0)
             t_embed_bg_s = float(ckpt.get("t_embed_bg_s") or 0.0)
         else:
@@ -2427,7 +2518,7 @@ def run(
                         hf_synced = bool(ctx.drive_io.sync_cache_bundle(hf_bundle, hf_cache_dir))
                     t_cache_sync_s = round(time.perf_counter() - t_cs0, 4)
 
-                ctx.report_progress(58, "Mengekstrak konteks permutasi akar (تقاليد الاشتقاق الأكبر)...")
+                ctx.report_progress(58, "Mengekstrak konteks permutasi akar (تقاليب الاشتقاق الأكبر)...")
                 grouped_contexts, perm_counts, bg_groups = _extract_contexts_from_corpus(
                     corpus_records, target_roots=target_roots
                 )
@@ -2454,7 +2545,7 @@ def run(
                     70,
                     f"Menghitung GPU batch embedding ({len(target_texts)} segmen akar + {len(bg_texts)} segmen background)...",
                 )
-                e_target, e_bg, embedding_backend, embedding_device, t_embed_target_s, t_embed_bg_s = (
+                e_target, e_bg, embedding_backend, embedding_device, t_model_load_s, t_embed_target_s, t_embed_bg_s = (
                     _embed_target_and_bg(
                         target_texts=target_texts,
                         bg_texts=bg_texts,
@@ -2496,6 +2587,7 @@ def run(
                     "root_extractor": root_extractor_name,
                     "corpus_records_loaded": corpus_records_loaded,
                     "t_cache_sync_s": t_cache_sync_s,
+                    "t_model_load_s": t_model_load_s,
                     "t_embed_target_s": t_embed_target_s,
                     "t_embed_bg_s": t_embed_bg_s,
                     "cognate_matrix_rows": cognate_matrix_rows,
@@ -2570,10 +2662,12 @@ def run(
                             "status": "skipped_non_triliteral",
                             "permutations_generated": 0,
                             "active_permutations": 0,
-                            "cohesion_score": 0.0,
-                            "z_score": 0.0,
-                            "cohens_d": 0.0,
-                            "p_value": 1.0,
+                            "cohesion_score": None,
+                            "null_mean": None,
+                            "null_std": None,
+                            "z_score": None,
+                            "cohens_d": None,
+                            "p_value": None,
                             "significant_05": False,
                             "elapsed_ms": 0.0,
                             "permutations": [],
@@ -2589,6 +2683,10 @@ def run(
                     seed=20261213 + r_idx,
                     timeout_sec=root_timeout_sec,
                     root_label=root,
+                )
+                root_status = str(
+                    mc.get("status")
+                    or ("insufficient_data" if mc["active_permutations"] < 2 else "evaluated")
                 )
 
                 for pd_item in perm_details:
@@ -2613,7 +2711,7 @@ def run(
                 ishtiqaaq_roots_summary.append(
                     {
                         "root": root,
-                        "status": "evaluated",
+                        "status": root_status,
                         "permutations_generated": len(perms),
                         "active_permutations": mc["active_permutations"],
                         "cohesion_score": mc["cohesion_score"],
@@ -2630,9 +2728,10 @@ def run(
                         "permutations": perm_details,
                     }
                 )
+                p_str = f"p={mc['p_value']:.4f}" if mc["p_value"] is not None else "status=insufficient_data"
                 ctx.report_progress(
                     pct,
-                    f"Monte Carlo akar {r_idx + 1}/{n_roots} '{root}' selesai ({mc['elapsed_ms']:.1f} ms, p={mc['p_value']:.4f}).",
+                    f"Monte Carlo akar {r_idx + 1}/{n_roots} '{root}' selesai ({mc['elapsed_ms']:.1f} ms, {p_str}).",
                 )
             t_monte_carlo_s = round(time.perf_counter() - t_mc_all0, 4)
 
@@ -2686,11 +2785,13 @@ def run(
         "embedding_backend": embedding_backend,
         "embedding_device": embedding_device,
         "t_cache_sync_s": t_cache_sync_s,
+        "t_model_load_s": t_model_load_s,
         "t_embed_target_s": t_embed_target_s,
         "t_embed_bg_s": t_embed_bg_s,
         "t_monte_carlo_s": t_monte_carlo_s,
         "timings": {
             "t_cache_sync_s": t_cache_sync_s,
+            "t_model_load_s": t_model_load_s,
             "t_embed_target_s": t_embed_target_s,
             "t_embed_bg_s": t_embed_bg_s,
             "t_monte_carlo_s": t_monte_carlo_s,
@@ -2737,14 +2838,19 @@ def run(
         pval_table_lines.append("| Root | Active Perms | Cohesion | Z-score | Cohen's d | p-value | Sig (p<0.05) | Citation |")
         pval_table_lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
         for r in json_roots:
-            sig = "YES" if r.get("significant_05") else "no"
+            sig = "YES" if r.get("significant_05") else ("N/A" if r.get("status") != "evaluated" else "no")
             cit = r.get("representative_citation") or "-"
+            coh_s = f"{r['cohesion_score']:.4f}" if r.get("cohesion_score") is not None else "N/A"
+            z_s = f"{r['z_score']:.3f}" if r.get("z_score") is not None else "N/A"
+            d_s = f"{r['cohens_d']:.3f}" if r.get("cohens_d") is not None else "N/A"
+            p_s = f"{r['p_value']:.4f}" if r.get("p_value") is not None else "N/A"
             pval_table_lines.append(
-                f"| `{r['root']}` | {r['active_permutations']} | {r['cohesion_score']:.4f} | "
-                f"{r['z_score']:.3f} | {r['cohens_d']:.3f} | {r['p_value']:.4f} | {sig} | {cit} |"
+                f"| `{r['root']}` | {r['active_permutations']} | {coh_s} | "
+                f"{z_s} | {d_s} | {p_s} | {sig} | {cit} |"
             )
             highlights.append(
-                f"Ishtiqāq Akbar `{r['root']}`: active_perms={r['active_permutations']}, cohesion={r['cohesion_score']:.4f}, z={r['z_score']:.3f}, p={r['p_value']:.4f} ({sig})."
+                f"Ishtiqāq Akbar `{r['root']}`: status={r.get('status')}, active_perms={r['active_permutations']}, "
+                f"cohesion={coh_s}, z={z_s}, p={p_s} ({sig})."
             )
 
     pdf_sections: List[Tuple[str, str]] = [

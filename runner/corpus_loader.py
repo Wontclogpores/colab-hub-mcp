@@ -668,6 +668,8 @@ def load_corpus_records(
             or bid
         ).strip()
         author = normalize_nfc(best_author_by_book.get(bid) or rec.get("author") or "").strip()
+        if author.lower() in ("unknown", "unknown_author", "مجهول"):
+            author = ""
         death_ah = _extract_death_ah(rec, path.name)
         if death_ah is None:
             death_ah = best_death_by_book.get(bid)

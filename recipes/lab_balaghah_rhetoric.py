@@ -183,6 +183,14 @@ _EDITORIAL_SEPARATOR_RE = re.compile(r"^[\s_=ـ\-]{5,}$")
 _EDITORIAL_NUMBERED_REF_RE = re.compile(
     r"^\s*[\(\[]?\s*[\d\u0660-\u0669]{1,3}\s*[\)\]\-\.]\s*.*[\d\u0660-\u0669]+\s*/\s*[\d\u0660-\u0669]+"
 )
+_INLINE_EDITORIAL_PAREN_RE = re.compile(
+    r"[\(\[]\s*(?:[\d\u0660-\u0669]{1,3}\s*[\)\]\-\.]\s*)?"
+    r"(?:راجع|انظر|ينظر|قارن|الهامش|الحاشية|تخريج)\s+[^\)\]]{1,120}[\)\]]"
+)
+_INLINE_EDITORIAL_REF_RE = re.compile(
+    r"(?:^|(?<=[\s.،؛:]))(?:[\(\[]\s*[\d\u0660-\u0669]{1,3}\s*[\)\]]\s*)?"
+    r"(?:راجع|انظر|ينظر|قارن)\s+[^\n.؛!؟]{0,40}[\d\u0660-\u0669]+(?:\s*/\s*[\d\u0660-\u0669]+)?[^\n.؛!؟]{0,60}"
+)
 _ISNAD_OPENERS = frozenset({"حدثنا", "حدثني", "اخبرنا", "اخبرني", "انبانا", "روي", "سمعت", "عن"})
 _MUDHARAAH_PREFIXES = frozenset({"ي", "ت", "ن", "ا"})
 
@@ -214,7 +222,7 @@ CLASSICAL_ANTONYM_AXES: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...]
     ("gentleness_violence", ("رفق", "لين", "لطف"), ("عنف", "قسوة", "غلظة")),
     ("ease_hardship", ("يسر", "سهل", "سهولة", "رخاء", "سعة", "فرج"), ("عسر", "صعب", "صعوبة", "شدة", "ضيق", "كرب")),
     ("strength_weakness", ("قوة", "قوي", "اقوياء"), ("ضعف", "ضعيف", "ضعفاء")),
-    ("health_illness", ("صحة", "صحيح", "عافية", "شفاء"), ("مرض", "مريض", "سقم", "سقيم", "داء")),
+    ("health_illness", ("صحة", "صحيح", "عافية"), ("مرض", "مريض", "سقم", "سقيم", "داء")),
     ("youth_oldage", ("شباب", "شاب", "فتوة"), ("شيب", "شيخوخة", "هرم")),
     ("reward_punish", ("جنة", "ثواب", "اجر"), ("نار", "عقاب", "وزر")),
     ("praise_blame", ("مدح", "حمد", "ثناء"), ("ذم", "هجاء")),
@@ -324,7 +332,10 @@ def _strip_editorial_footnotes(text: str) -> str:
         ):
             continue
         out_lines.append(ln)
-    return "\n".join(out_lines)
+    cleaned = "\n".join(out_lines)
+    cleaned = _INLINE_EDITORIAL_PAREN_RE.sub(" ", cleaned)
+    cleaned = _INLINE_EDITORIAL_REF_RE.sub(" ", cleaned)
+    return cleaned
 
 
 def _extract_centered_context(text: str, span_start: int, span_end: int, radius: int = 120) -> str:
@@ -451,6 +462,8 @@ def _is_isnad_or_name_chain_clause(clause: str) -> bool:
 
 def _strip_saj_wordform(word: str) -> str:
     w = normalize_arabic(word)
+    if len(w) >= 4 and w[0] == "ل" and not w.startswith("لا"):
+        w = w[1:]
     if len(w) >= 4 and w.endswith("ا") and w[-2] not in ("ء", "ا", "و", "ي"):
         w = w[:-1]
     return w
@@ -651,9 +664,18 @@ def _has_letter_aligned_vowel_conflict(raw_w1: str, raw_w2: str) -> bool:
     if [b for b, _ in lv1] != [b for b, _ in lv2]:
         return False
     # Ignore the final base letter (i'rab position); require BOTH words to carry conflicting vowels on the same letter
-    for (_, v1), (_, v2) in zip(lv1[:-1], lv2[:-1]):
-        if v1 and v2 and v1 != v2:
-            return True
+    # Reject mudhara'ah prefix voice contrast (يتصور/يتصور) and non-first-radical partial-harakat typos (لقي/لقي)
+    if len(lv1) >= 4 and lv1[0][0] in ("ي", "ت", "ن", "ا") and lv1[0][1] != lv2[0][1]:
+        if lv1[0][1] and lv2[0][1]:
+            return False
+    v0_1, v0_2 = lv1[0][1], lv2[0][1]
+    if v0_1 and v0_2 and v0_1 != v0_2:
+        # Reject Form I active/passive voice (فَعَل / فُعِل) when middle vowel also flips to kasrah
+        if v0_1 == {"\u064e"} and v0_2 == {"\u064f"} and len(lv1) >= 3 and lv1[1][1] == {"\u064e"} and lv2[1][1] == {"\u0650"}:
+            return False
+        if v0_2 == {"\u064e"} and v0_1 == {"\u064f"} and len(lv1) >= 3 and lv2[1][1] == {"\u064e"} and lv1[1][1] == {"\u0650"}:
+            return False
+        return True
     return False
 
 
@@ -745,11 +767,52 @@ def _consonant_skeleton(stem: str) -> str:
     return "".join(chars)
 
 
+def _extract_jinas_morph_stem(word: str) -> str:
+    """Extract morphological/consonantal stem for Jinas isytiqaq filtering."""
+    s = _strip_jinas_proclitics(normalize_arabic(word))
+    if len(s) >= 4 and s[0] == "ل" and not s.startswith("لا"):
+        s = s[1:]
+    for suf in (
+        "تما", "هما", "كما", "تهم", "تهن", "تها", "تكم", "تكن", "تنا", "ته", "تك",
+        "تم", "تن", "هم", "هن", "كم", "كن", "ها", "نا", "ني", "ون", "ين", "ان", "ات", "وا", "تا",
+    ):
+        if s.endswith(suf) and len(s) - len(suf) >= 3:
+            s = s[: -len(suf)]
+            break
+    for pre in ("است", "يست", "تست", "نست", "مست"):
+        if s.startswith(pre) and len(s) - len(pre) >= 3:
+            s = s[len(pre) :]
+            break
+    else:
+        for pre in ("يت", "تت", "نت", "مت", "ات", "ين", "تن", "نن", "من", "ان"):
+            if s.startswith(pre) and len(s) - len(pre) >= 3:
+                s = s[len(pre) :]
+                break
+        else:
+            if len(s) == 5 and s[0] in ("ا", "ي", "ت", "ن", "م") and s[2] == "ت":
+                s = s[1] + s[3] + s[4]
+            elif len(s) >= 4 and s[0] in ("ي", "ت", "ا", "ن", "م"):
+                s = s[1:]
+    for suf1 in ("ة", "ه", "ك", "ي", "ت", "ا"):
+        if s.endswith(suf1) and len(s) - 1 >= 3:
+            s = s[:-1]
+            break
+    if len(s) >= 4:
+        sk = s[0] + "".join(ch for ch in s[1:] if ch not in ("ا", "و", "ي", "ئ", "ى", "ة"))
+        if len(sk) >= 3:
+            s = sk
+    return s
+
+
 def _is_same_root_inflection_or_plural(s1: str, s2: str) -> bool:
     """Return True if s1 and s2 are morphological inflections/plurals/derivations of the same 3-letter root."""
     if not s1 or not s2:
         return False
     if s1 == s2:
+        return True
+    ms1 = _extract_jinas_morph_stem(s1)
+    ms2 = _extract_jinas_morph_stem(s2)
+    if len(ms1) >= 3 and ms1 == ms2:
         return True
     # Mudhara'ah prefix alternation (e.g. تجد / يجد, تقول / يقول)
     if (
@@ -887,7 +950,13 @@ def detect_jinas(
                     if rt1 and rt2 and rt1 == rt2:
                         continue
                 if _is_same_root_inflection_or_plural(p1, p2) or _is_same_root_inflection_or_plural(s1, s2):
-                    continue
+                    if not (verified_semantic_diff and verified_semantic_diff(raw_w1, raw_w2, ctx_window)):
+                        continue
+                ms1 = _extract_jinas_morph_stem(raw_w1)
+                ms2 = _extract_jinas_morph_stem(raw_w2)
+                if len(ms1) >= 3 and ms1 == ms2:
+                    if not (verified_semantic_diff and verified_semantic_diff(raw_w1, raw_w2, ctx_window)):
+                        continue
 
                 # Require >= 3 consonantal letters on both light stems before Qalb / Naqis Levenshtein
                 if _consonant_count_with_hamza(raw_w1) < 3 or _consonant_count_with_hamza(raw_w2) < 3:
@@ -1651,6 +1720,7 @@ def render_balaghah_preview_chart(
     profile_rows: List[Dict[str, Any]],
     output_dir: Path,
     cache_dir: Optional[Path] = None,
+    enable_majaz_llm: bool = True,
 ) -> Path:
     """Render 2-panel chart: Badi' density heatmap per chapter/group + Matbu' vs Masnu' score bars."""
     try:
@@ -1678,8 +1748,16 @@ def render_balaghah_preview_chart(
 
     top_rows = profile_rows[:18]
     labels = [ar(str(r["group_key"]), max_len=32) for r in top_rows]
-    metrics_cols = ["saj_density", "jinas_per_100w", "tibaq_per_100w", "majaz_per_100w"]
-    col_titles = ["Saj'\nDensity", "Jinas\n/100w", "Tibaq\n/100w", "Majaz\n/100w"]
+    if enable_majaz_llm:
+        metrics_cols = ["saj_density", "jinas_per_100w", "tibaq_per_100w", "majaz_per_100w"]
+        col_titles = ["Saj'\nDensity", "Jinas\n/100w", "Tibaq\n/100w", "Majaz\n/100w"]
+        bar_colors = ["#2563eb", "#0d9488", "#d97706", "#dc2626"]
+        panel1_title = "Badi' & Majaz Density"
+    else:
+        metrics_cols = ["saj_density", "jinas_per_100w", "tibaq_per_100w"]
+        col_titles = ["Saj'\nDensity", "Jinas\n/100w", "Tibaq\n/100w"]
+        bar_colors = ["#2563eb", "#0d9488", "#d97706"]
+        panel1_title = "Badi' Density"
 
     matrix = np.zeros((max(1, len(top_rows)), len(metrics_cols)), dtype=np.float32)
     for i, r in enumerate(top_rows):
@@ -1690,13 +1768,12 @@ def render_balaghah_preview_chart(
     if len(top_rows) == 1:
         # Single group -> absolute bar chart instead of normalized heatmap (avoids all-1.0 saturated red cells)
         vals = [float(matrix[0, j]) for j in range(len(metrics_cols))]
-        bar_colors = ["#2563eb", "#0d9488", "#d97706", "#dc2626"]
         bars = ax1.bar(range(len(col_titles)), vals, color=bar_colors, alpha=0.88)
         ax1.set_xticks(range(len(col_titles)))
         ax1.set_xticklabels(col_titles, fontsize=9)
         ax1.set_ylim(0.0, max(1.0, max(vals, default=0.5) * 1.2))
         ax1.set_ylabel("Absolute Metric Value")
-        ax1.set_title(ar(f"Badi' & Majaz Density: {top_rows[0]['group_key']}", max_len=44), fontsize=11, fontweight="bold")
+        ax1.set_title(ar(f"{panel1_title}: {top_rows[0]['group_key']}", max_len=44), fontsize=11, fontweight="bold")
         for bar, val in zip(bars, vals):
             ax1.text(
                 bar.get_x() + bar.get_width() / 2.0,
@@ -1715,7 +1792,7 @@ def render_balaghah_preview_chart(
         ax1.set_xticklabels(col_titles, fontsize=9)
         ax1.set_yticks(range(len(labels)))
         ax1.set_yticklabels(labels, fontsize=9, **ytick_kw)
-        ax1.set_title(ar("Badi' & Majaz Density Heatmap"), fontsize=11, fontweight="bold")
+        ax1.set_title(ar(f"{panel1_title} Heatmap"), fontsize=11, fontweight="bold")
         for i in range(len(top_rows)):
             for j in range(len(metrics_cols)):
                 val = matrix[i, j]
@@ -2055,7 +2132,12 @@ def run(ctx: Any) -> None:
         for ex in examples:
             fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
 
-    render_balaghah_preview_chart(profile_rows, ctx.output_dir, cache_dir=ctx.cache_dir)
+    render_balaghah_preview_chart(
+        profile_rows,
+        ctx.output_dir,
+        cache_dir=ctx.cache_dir,
+        enable_majaz_llm=enable_majaz_llm,
+    )
 
     avg_saj = round(float(np.mean([r["saj_density"] for r in profile_rows])) if profile_rows else 0.0, 4)
     avg_masnu = round(float(np.mean([r["masnu_score"] for r in profile_rows])) if profile_rows else 0.0, 4)

@@ -170,6 +170,7 @@ _APPARATUS_LEMMA_PUNCT_EDGE_RE = re.compile(
     r"^[\s،.؛:؟!\"'«»()\[\]{}…\u201c\u201d\u2018\u2019\u060C\u061B\u061F\u06D4\-–—]+|"
     r"[\s،.؛:؟!\"'«»()\[\]{}…\u201c\u201d\u2018\u2019\u060C\u061B\u061F\u06D4\-–—]+$"
 )
+_APPARATUS_TRAILING_FOOTNOTE_RE = re.compile(r"[\(\[]\s*[\u0660-\u06690-9]+\s*[\)\]]?")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SECTION_SPLIT_RE = re.compile(r"(?:\n\s*\n+|\n(?=#{1,6}\s)|\n---+\s*\n)")
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
@@ -1613,7 +1614,8 @@ def _clean_apparatus_lemma(text: str) -> str:
     no_markup = _strip_inline_markup_for_alignment(text)
     cleaned_tokens: List[str] = []
     for raw_tok in _WHITESPACE_RE.split(no_markup.strip()):
-        tok = _APPARATUS_LEMMA_PUNCT_EDGE_RE.sub("", raw_tok)
+        tok = _APPARATUS_TRAILING_FOOTNOTE_RE.sub("", raw_tok)
+        tok = _APPARATUS_LEMMA_PUNCT_EDGE_RE.sub("", tok)
         if tok:
             cleaned_tokens.append(tok)
     return " ".join(cleaned_tokens)
