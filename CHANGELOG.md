@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.10] — 2026-12-14 (Meja E, Meja F & Meja J Critical Methodology Hardening)
+
+### Fixed
+- **Bagian A — Meja E (`recipes/lab_diachronic_lexicon.py`, `runner/corpus_utils.py`, `src/recipes/registry.ts`, `src/recipes/validator.ts`):**
+  - Integrated Shamela `book_id` / classical title chronological fallback (`CLASSICAL_BOOKS_BY_SHAMELA_ID`, `_RAW_CLASSICAL_BOOKS`, `_resolve_chronological_metadata()`, plus optional `book_metadata`/`shamela_metadata` param) so undated corpora sort by `death_ah` (`255H -> 471H -> 739H`) instead of Arabic alphabetical order.
+  - Marked undated pairs in `pairwise_drift` with `comparison_type: "unordered_comparison"`, `unordered_comparison: true`, `direction: "<->"`, and rendered visible chronological warnings on `preview_chart.png` and `report.pdf`.
+  - Returned `null` (`None`) for `max_jsd`, `mean_jsd`, and `max_cosine_drift` when `valid_pairs == 0` (`low_sample_size`) instead of misleading `0.0`, with safe `"N/A (low_sample_size)"` formatting in chart/PDF/summary.
+  - Hardened POS/lemma & CPU fallback filtering (`_is_nisbah_adjective_form()`, split `_NOUN_POS`/`_ADJ_POS`, tightened `_strict_surface_lemma_match()`) so nisbah adjectives (`البلاغي`) do not leak into masdar targets (`بلاغة`).
+  - Added optional `normalize_target_surface` (strips `الـ`/tanwin on target token in `context_window`) and per-cluster ma'rifah/nakirah `cluster_morphology` metrics (`marifah_count`, `nakirah_count`, `marifah_ratio`, `morphological_bias_warning`).
+- **Bagian B — Meja F (`recipes/lab_balaghah_rhetoric.py`):**
+  - Hardened `jinas_tamm` with proclitic normalization (`_strip_jinas_proclitics()`) and letter-aligned vowel conflict detection (`_has_letter_aligned_vowel_conflict()`), rejecting identical/partial-harakat/proclitic *tikrar* (`المستعَار/والمُستعارِ`, `يُمْنَع/يُمنَع`, `وَجَعَلْنَا/وَجَعَلْنا`, `الدار/والدار`).
+  - Hardened `jinas_naqis`/`jinas_qalb`: expanded `_ARABIC_STOPWORDS` (`لكن/ولكن/يكن/اما/الا/مما/فيما/...`), computed Levenshtein on proclitic-only stems requiring ≥3 consonantal letters (`_consonant_count_with_hamza()`), and rejected same-root *isytiqaq* derivations (`تجد/يجد`, `تسمع/سمعت`, `الأصول/الأصل`).
+  - Hardened `saj'`: rejected identical normalized endings (`الماء/والماء`), pure pronominal/ta-marbutah suffix rhymes (`_is_pure_pronominal_or_ta_rhyme()`: `امرهما/فيهما`, `صاحبتها/اختها`, `مدرسته/رسالته`), and commas immediately after quote-intro verbs (`تقول،`, `يقال،`).
+  - Hardened `tibaq`/`muqabalah`: split composite antonym axes (`CLASSICAL_ANTONYM_AXES`), added `_ANTONYM_BLOCKLIST`/`_WAW_INITIAL_ROOT_WORDS` + `strip_light_affixes()` nisbah/waw guards (eliminating `القوة<->الشدة`, `السلمي<->ابغض`, `تعالي<->الارض`, `وجود<->يمنع`), and stripped editorial footnotes (`_strip_editorial_footnotes()`).
+  - Replaced leading-180-char context truncation with centered ±120-char windows (`_extract_centered_context()`) across `jinas`, `tibaq`, `muqabalah`, and `saj'`.
+- **Bagian C — Meja J (`recipes/lab_qiraat_phonology.py`):**
+  - Enforced strict Arabic word-boundary `(?<![\u0621-\u064A])...(?![\u0621-\u064A])` on tribe patterns (no `ف/ب/ل` proclitics on bare tribe names), removed `يمانية`/`اليمانية` from `يمن` aliases, added `_EXPLICIT_EXCLUDED_TRIBE_TOKENS` (`فيمن`, `يمانية`, `ببكر`), and fixed `_NEGATIVE_SPAN_PATTERNS` (`هذا بكر`, `مررت ببكر`).
+  - Expanded phonological phenomena classification (`itba_harakat`, `iskan_takhfif`, plus upgraded `hamz_tahqiq_tashil` and `idgham` patterns) to cut `general_lughah` fallback on *Al-Muhtasab*-style texts.
+  - Added `CLASSICAL_QURRA_SPECS` & `extract_qurra_from_sentence()` populating `qurra` in `lahajat_extractions.jsonl` and `qurra_totals`/`qurra_detected`/`qurra_phenomena` in `phonology_summary.json`, and separated `unique_extractions` vs `total_tribe_mentions`.
+- **Tests:** Added `tests/python/test_methodology_fixes_efj.py` and updated `tests/python/test_paket3_precision_sampling.py` & `tests/python/test_turats_meja_j_qiraat.py`; verified `npm run check` (`tsc --noEmit` + 20 Vitest files / 152 tests + `wrangler deploy --dry-run`) and `python -m unittest discover -s tests/python -p "test_*.py"` (316 tests OK).
+
+---
+
 ## [1.13.9] — 2026-12-14 (Meja I Stemma Distance/Apparatus & Meja G Nahwu Precision Hardening)
 
 ### Fixed

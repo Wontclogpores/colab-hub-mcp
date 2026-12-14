@@ -561,6 +561,12 @@ def _norm_lookup_key(text: str) -> str:
 
 CLASSICAL_BOOKS_BY_SHAMELA_ID: Dict[str, Dict[str, Any]] = {
     "23018": {"author": "سيبويه", "death_ah": 180},
+    "10518": {"author": "ابن حزم", "death_ah": 456},
+    "1589": {"author": "أبو العلاء المعري", "death_ah": 449},
+    "6743": {"author": "السراج القارئ", "death_ah": 500},
+    "9986": {"author": "الثعالبي", "death_ah": 429},
+    "28113": {"author": "الحريري", "death_ah": 516},
+    "26585": {"author": "بديع الزمان الهمذاني", "death_ah": 398},
 }
 
 _RAW_CLASSICAL_BOOKS: Tuple[Tuple[str, str, int], ...] = (
@@ -595,9 +601,13 @@ _RAW_CLASSICAL_BOOKS: Tuple[Tuple[str, str, int], ...] = (
     ("الإتقان في علوم القرآن", "السيوطي", 911),
     ("دلائل الإعجاز", "عبد القاهر الجرجاني", 471),
     ("أسرار البلاغة", "عبد القاهر الجرجاني", 471),
+    ("أسرار البلاغة في علم البيان", "عبد القاهر الجرجاني", 471),
     ("مفتاح العلوم", "السكاكي", 626),
     ("الإيضاح في علوم البلاغة", "الخطيب القزويني", 739),
     ("تلخيص المفتاح", "الخطيب القزويني", 739),
+    ("المحتسب", "ابن جني", 392),
+    ("المحتسب في تبيين وجوه شواذ القراءات", "ابن جني", 392),
+    ("مصارع العشاق", "السراج القارئ", 500),
     ("البيان والتبيين", "الجاحظ", 255),
     ("الحيوان", "الجاحظ", 255),
     ("البخلاء", "الجاحظ", 255),
@@ -687,6 +697,7 @@ def lookup_classical_book_metadata(
     """Lookup fallback (author, death_ah, century_h) for major classical Arabic books."""
     out: Dict[str, Any] = {}
     bid = clean_book_id(book_id, fallback="")
+    bid = re.sub(r"^book[_\s\-]+", "", bid, flags=re.IGNORECASE).strip()
     if bid and bid in CLASSICAL_BOOKS_BY_SHAMELA_ID:
         out.update(CLASSICAL_BOOKS_BY_SHAMELA_ID[bid])
 
@@ -717,6 +728,13 @@ def lookup_classical_book_metadata(
                     out["author"] = canon_auth
                     out["death_ah"] = dah
                     break
+
+    if not out and norm_title:
+        for ak, (canon_auth, dah) in CLASSICAL_AUTHORS_DEATH_AH.items():
+            if len(ak) >= 5 and (f" {ak} " in f" {norm_title} " or norm_title.endswith(f" {ak}")):
+                out["author"] = canon_auth
+                out["death_ah"] = dah
+                break
 
     norm_author = _norm_lookup_key(author)
     if norm_author and ("death_ah" not in out or not out.get("author")):

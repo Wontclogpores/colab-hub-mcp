@@ -84,29 +84,46 @@ _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 # Common Arabic function words excluded from Jinas detection to avoid noise
 _ARABIC_STOPWORDS = frozenset(
     {
-        "في", "من", "الي", "علي", "عن", "مع", "ان", "انما", "او", "ام", "بل", "ثم",
-        "قد", "لقد", "كان", "كانت", "كانوا", "كنت", "كنا", "كنتم", "يكون", "تكون",
-        "اكون", "نكون", "يكونوا", "فكان", "وكان",
+        "في", "من", "الي", "علي", "عن", "مع", "ان", "انما", "وانما", "فانما", "كانما", "لكنما",
+        "او", "واو", "ام", "وام", "بل", "وبل", "ثم", "وثم", "فثم",
+        "قد", "لقد", "ولقد", "فلقد", "كان", "كانت", "كانوا", "كنت", "كنا", "كنتم",
+        "يكون", "تكون", "اكون", "نكون", "يكونوا", "فكان", "وكان",
+        "يكن", "تكن", "اكن", "نكن", "ليكن", "فليكن", "ولم", "فلم", "فلن", "ولن", "الم",
+        "لكن", "ولكن", "فلكن", "لكنه", "لكنها", "لكنهم", "لكني", "لكنك",
+        "الا", "والا", "فالا", "لئلا", "كيلا", "اما", "واما", "فاما",
+        "مما", "فيما", "عما", "بما", "عمن", "ممن", "فيمن", "فمن", "ومن", "لمن", "بمن",
+        "كلما", "مهما", "حيثما", "اينما", "كيفما", "ايا", "ايها", "ايتها",
         "قال", "قالت", "قالوا", "قلت", "قلنا", "يقول", "تقول", "اقول", "نقول",
-        "فقال", "وقال", "فقالت", "وقالت", "فقلت", "وقلت",
-        "هذا", "هذه", "وهذا", "فهذا", "وهذه", "فهذه",
+        "فقال", "وقال", "فقالت", "وقالت", "فقلت", "وقلت", "يقال", "ويقال", "فيقال", "قيل", "وقيل", "فقيل",
+        "روي", "وروي", "ذكر", "وذكر", "راجع",
+        "هذا", "هذه", "وهذا", "فهذا", "وهذه", "فهذه", "هذان", "هذين", "هاتان", "هاتين",
+        "هؤلاء", "وهؤلاء", "فهؤلاء", "اولئك", "واولئك", "فاولئك", "ذاك", "ذلكم", "تلكم",
         "ذلك", "تلك", "وذلك", "فذلك", "وتلك", "فتلك",
         "الذي", "التي", "الذين", "والذي", "والتي", "فالذي", "فالتي",
-        "هو", "هي", "هم", "هن", "انا", "انت", "انتم", "نحن",
+        "اللاتي", "اللواتي", "اللذان", "اللذين", "اللتان", "اللتين",
+        "هو", "هي", "هم", "هن", "هما", "وهما", "فهما", "وهن", "فهن",
+        "انا", "انت", "انتم", "انتما", "انتن", "وانت", "فانت", "وانا", "فانا", "نحن", "ونحن", "فنحن",
         "وهو", "وهي", "وهم", "فهو", "فهي", "فهم",
+        "اياك", "اياه", "اياها", "اياهم", "ايانا",
         "فان", "وان", "انه", "انها", "انهم", "انك", "اني", "انني", "فاني", "واني",
-        "فانه", "وانه", "لانه", "لانها", "لانهم",
-        "وما", "فما", "ولا", "فلا", "كما", "لما", "اذا", "اذ", "حيث", "بين", "عند",
-        "عندي", "عندك", "عنده", "عندها", "عندهم",
-        "بعد", "قبل", "غير", "كل", "لكل", "بكل", "فلكل", "ولكل", "كلها", "كلهم",
-        "بعض", "بعضها", "بعضهم", "اي", "واي", "فاي", "وفي", "ففي",
-        "ليس", "ليست", "وليس", "فليس", "حتي", "نحو", "مثل", "فقد", "وقد",
-        "عليك", "عليه", "عليها", "عليهم", "اليه", "اليها", "اليهم", "اليك",
-        "منه", "منها", "منهم", "منك", "مني", "عنه", "عنها", "عنهم", "عنك", "عني",
-        "فيه", "فيها", "فيهم", "فيك", "له", "لها", "لهم", "لك", "لي",
-        "به", "بها", "بهم", "بك", "بي", "لدي", "لديه", "لديها",
+        "فانه", "وانه", "لانه", "لانها", "لانهم", "بانه", "بانها", "بانهم",
+        "كانه", "كانها", "كانهم", "منذ", "مذ", "رب", "ربما", "سوف", "لعل", "ليت",
+        "وما", "فما", "ولا", "فلا", "كما", "وكما", "فكما", "لما", "ولما", "فلما",
+        "اذا", "واذا", "فاذا", "اذ", "واذ", "فاذ", "حيث", "وحيث", "فحيث", "بين", "وبين", "فبين",
+        "عند", "عندي", "عندك", "عنده", "عندها", "عندهم", "عندهما", "لديهما",
+        "بعد", "وبعد", "فبعد", "قبل", "وقبل", "فقبل", "غير", "وغير", "فغير",
+        "كل", "وكل", "فكل", "لكل", "بكل", "فلكل", "ولكل", "كلها", "كلهم",
+        "بعض", "وبعض", "فبعض", "بعضها", "بعضهم", "اي", "واي", "فاي", "وفي", "ففي",
+        "ليس", "ليست", "وليس", "فليس", "حتي", "نحو", "مثل", "مثلا", "فقد", "وقد",
+        "عليك", "عليه", "عليها", "عليهم", "عليهما", "اليه", "اليها", "اليهم", "اليهما", "اليك",
+        "منه", "منها", "منهم", "منهما", "منك", "مني", "عنه", "عنها", "عنهم", "عنهما", "عنك", "عني",
+        "فيه", "فيها", "فيهم", "فيهما", "فيك", "له", "لها", "لهم", "لهما", "لك", "لي",
+        "به", "بها", "بهم", "بهما", "بك", "بي", "لدي", "لديه", "لديها",
+        "معه", "معها", "معهم", "معهما", "كذلك", "وكذلك", "فكذلك", "هكذا", "وهكذا", "فهكذا",
+        "متي", "فمتي", "اين", "واين", "فاين", "كيف", "وكيف", "فكيف", "لماذا", "ماذا", "هل", "وهل", "فهل",
+        "نعم", "كلا", "بلي", "اجل", "حاشا", "خلا", "عدا", "سوي", "دون", "فوق", "تحت", "امام", "وراء", "خلف", "حول", "خلال", "اثناء",
         "الخ", "والخ", "ابو", "ابي", "ابا", "بن", "ابن", "بنت", "ذو", "ذي", "ذا",
-        "اخو", "اخي", "اخا", "ايضا", "فقط", "اه", "انتهي", "انظر",
+        "اخو", "اخي", "اخا", "ايضا", "وايضا", "فقط", "اه", "انتهي", "انظر", "يعني", "اعني",
         "تعالي", "رحمه", "رضي", "صلي", "وسلم",
     }
 )
@@ -115,7 +132,7 @@ _ARABIC_STOPWORDS = frozenset(
 _CLASSICAL_HOMONYM_STEMS = frozenset(
     {
         "ساعة", "ساعه", "دار", "عين", "يحيي", "يحي", "مغرب", "شام", "خال",
-        "صلي", "قضي", "عصر", "طرف", "سائل", "جوار", "عبر", "ارض", "باس",
+        "صلي", "قضي", "عصر", "طرف", "سائل", "جوار", "عبر", "باس",
         "نجم", "رمح", "منايا", "جني", "بر", "جد", "صفح", "غروب",
     }
 )
@@ -132,10 +149,40 @@ _POETRY_LINE_RE = re.compile(r"(?:\.{3,}|\*{3,}|\t{2,}|={3,}|//\s*من\s+)")
 _SAJ_INFLECTIONAL_1CHAR = frozenset({"ا", "ي", "و", "ه", "ت", "ن", "م", "ك"})
 _SAJ_PRONOMINAL_2CHAR = frozenset({"ها", "هم", "هن", "كم", "نا", "تم", "تن", "ون", "ين"})
 _SAJ_FUNCTION_ENDINGS = frozenset({
-    "له", "لها", "لهم", "به", "بها", "بهم", "فيه", "فيها", "فيهم",
-    "منه", "منها", "منهم", "عنه", "عنها", "عنهم", "اليه", "اليها",
-    "عليه", "عليها", "معه", "عنده",
+    "له", "لها", "لهم", "لهما", "لهن", "لنا", "لك", "لكم", "لكن",
+    "به", "بها", "بهم", "بهما", "بهن", "بنا", "بك", "بكم", "بكن",
+    "فيه", "فيها", "فيهم", "فيهما", "فيهن", "فينا", "فيك", "فيكم",
+    "منه", "منها", "منهم", "منهما", "منهن", "منا", "منك", "منكم",
+    "عنه", "عنها", "عنهم", "عنهما", "عنهن", "عنا", "عنك", "عنكم",
+    "اليه", "اليها", "اليهم", "اليهما", "اليهن", "الينا", "اليك", "اليكم",
+    "عليه", "عليها", "عليهم", "عليهما", "عليهن", "علينا", "عليك", "عليكم",
+    "معه", "معها", "معهم", "معهما", "معهن", "معنا",
+    "عنده", "عندها", "عندهم", "عندهما", "لديه", "لديها", "لديهم", "لديهما",
 })
+_SAJ_QUOTE_INTRO_VERBS = frozenset({
+    "قال", "قالت", "قالوا", "قلت", "قلنا",
+    "يقول", "تقول", "اقول", "نقول", "يقولون", "تقولون",
+    "يقال", "قيل", "روي", "حكي", "انشد", "فذكر", "ذكر",
+})
+_SAJ_QUOTE_COMMA_RE = re.compile(
+    r"(?<![\u0621-\u064A])"
+    r"((?:[وف][\u064B-\u065F\u0670]*)?"
+    r"(?:قَالَ|قَالَتْ|قَالُوا|قُلْتُ|قُلْنَا|يَقُولُ|تَقُولُ|أَقُولُ|نَقُولُ|يُقَالُ|قِيلَ|رَوَى|حَكَى|"
+    r"قال|قالت|قالوا|قلت|قلنا|يقول|تقول|اقول|نقول|أقول|يقال|قيل|روى|روي|حكى|حكي))"
+    r"[،:]+"
+)
+_SAJ_PRONOMINAL_TA_SUFFIXES: Tuple[str, ...] = (
+    "تهما", "تكما", "تهم", "تهن", "تكم", "تكن", "تها", "تنا", "ته", "تك",
+    "هما", "كما", "هم", "هن", "كم", "كن", "ها", "نا", "ه", "ك",
+)
+_EDITORIAL_FOOTNOTE_LINE_RE = re.compile(
+    r"^\s*(?:[\(\[]?\s*[\d\u0660-\u0669]{1,3}\s*[\)\]\-\.]\s*)?"
+    r"(?:راجع|انظر|ينظر|قارن|الهامش|الحاشية|تخريج)\b"
+)
+_EDITORIAL_SEPARATOR_RE = re.compile(r"^[\s_=ـ\-]{5,}$")
+_EDITORIAL_NUMBERED_REF_RE = re.compile(
+    r"^\s*[\(\[]?\s*[\d\u0660-\u0669]{1,3}\s*[\)\]\-\.]\s*.*[\d\u0660-\u0669]+\s*/\s*[\d\u0660-\u0669]+"
+)
 _ISNAD_OPENERS = frozenset({"حدثنا", "حدثني", "اخبرنا", "اخبرني", "انبانا", "روي", "سمعت", "عن"})
 _MUDHARAAH_PREFIXES = frozenset({"ي", "ت", "ن", "ا"})
 
@@ -148,16 +195,47 @@ CLASSICAL_ANTONYM_AXES: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...]
     ("truth_falsehood", ("حق", "صدق", "صادق", "صواب", "يقين", "هدي", "هداية", "رشاد", "ايمان", "مؤمن"), ("باطل", "كذب", "كاذب", "خطا", "شك", "ضلال", "ضلالة", "غي", "كفر", "كافر")),
     ("knowledge_ignorance", ("علم", "عالم", "علماء", "يعلم", "معرفة", "فهم", "حكمة", "عقل", "بصيرة"), ("جهل", "جاهل", "جهلاء", "يجهل", "غفلة", "عمي", "سفه", "حمق")),
     ("joy_sorrow", ("فرح", "سرور", "سعادة", "ضحك", "يضحك", "اضحك", "بشر", "نعيم", "راحة"), ("حزن", "غم", "شقاء", "بكاء", "بكي", "يبكي", "يبك", "ابكي", "كابة", "عذاب", "تعب")),
-    ("rich_poor", ("غني", "اغنياء", "ثراء", "يسار", "كثرة", "كثير", "كثيرا", "زيادة", "ربح", "نفع"), ("فقر", "فقير", "فقراء", "فاقة", "قلة", "قليل", "قليلا", "نقص", "خسارة", "ضر")),
-    ("high_low", ("سماء", "علو", "عالي", "اعلي", "رفعة", "صعود", "عز", "عزة", "كبير", "عظيم"), ("ارض", "سفل", "سافل", "اسفل", "ضعة", "هبوط", "ذل", "ذلة", "صغير", "حقير")),
+    ("rich_poor", ("غني", "اغنياء", "ثراء", "يسار"), ("فقر", "فقير", "فقراء", "فاقة")),
+    ("many_few", ("كثرة", "كثير", "كثيرا", "زيادة"), ("قلة", "قليل", "قليلا", "نقص")),
+    ("profit_loss", ("ربح", "نفع", "فائدة"), ("خسارة", "ضر", "ضرر")),
+    ("high_low", ("سماء", "علو", "عالي", "اعلي", "رفعة", "صعود"), ("ارض", "سفل", "سافل", "اسفل", "ضعة", "هبوط")),
+    ("honor_humiliation", ("عز", "عزة", "شرف"), ("ذل", "ذلة", "هوان")),
+    ("big_small", ("كبير", "عظيم", "كبر"), ("صغير", "حقير", "صغر")),
     ("open_hidden", ("ظاهر", "علان", "علانية", "جهر", "بادي", "مكشوف", "شهادة"), ("باطن", "سر", "اسرار", "خفي", "خفاء", "مكتوم", "غيب")),
     ("near_far", ("قريب", "قرب", "دنو", "وصل", "وصال", "اجتماع", "جمع", "اقبال", "دخول"), ("بعيد", "ابعد", "تباعد", "تبتعد", "ناي", "فصل", "هجر", "فراق", "تفريق", "ادبار", "خروج")),
     ("start_end", ("اول", "بداية", "مبدا", "قديم", "تقديم", "سابق"), ("اخر", "نهاية", "ختام", "حديث", "تاخير", "لاحق")),
     ("awake_sleep", ("يقظة", "ايقاظ", "يقظان", "سهر", "قيام", "حركة"), ("نوم", "رقود", "راقد", "نائم", "سبات", "قعود", "سكون")),
-    ("give_withhold", ("اعطي", "عطاء", "كرم", "جود", "انفاق", "سخاء", "احل", "يحل", "حلال"), ("منع", "بخل", "امساك", "شح", "حرم", "يحرم", "حرام")),
-    ("peace_war", ("سلم", "سلام", "امن", "امان", "رجاء", "امل", "رفق", "عدل", "محبة", "حب", "صديق"), ("حرب", "قتال", "خوف", "فزع", "ياس", "قنوط", "عنف", "ظلم", "بغض", "كره", "عدو")),
-    ("ease_hardship", ("يسر", "سهل", "رخاء", "سعة", "فرج", "صحة", "قوة", "شباب"), ("عسر", "صعب", "شدة", "ضيق", "كرب", "مرض", "ضعف", "شيب")),
-    ("reward_punish", ("جنة", "ثواب", "اجر", "مدح", "حمد", "طاعة", "دنيا", "ذكر"), ("نار", "عقاب", "وزر", "ذم", "هجاء", "معصية", "اخرة", "انثي")),
+    ("give_withhold", ("اعطي", "عطاء", "كرم", "جود", "انفاق", "سخاء"), ("منع", "يمنع", "بخل", "امساك", "شح")),
+    ("lawful_unlawful", ("احل", "يحل", "حلال"), ("حرم", "يحرم", "حرام")),
+    ("peace_war", ("سلم", "سلام", "امن", "امان"), ("حرب", "قتال", "خوف", "فزع")),
+    ("love_hate", ("محبة", "حب", "ود", "مودة", "صديق"), ("بغض", "ابغض", "كره", "عداوة", "عدو")),
+    ("hope_despair", ("رجاء", "امل"), ("ياس", "قنوط")),
+    ("justice_injustice", ("عدل", "انصاف", "قسط"), ("ظلم", "جور")),
+    ("gentleness_violence", ("رفق", "لين", "لطف"), ("عنف", "قسوة", "غلظة")),
+    ("ease_hardship", ("يسر", "سهل", "سهولة", "رخاء", "سعة", "فرج"), ("عسر", "صعب", "صعوبة", "شدة", "ضيق", "كرب")),
+    ("strength_weakness", ("قوة", "قوي", "اقوياء"), ("ضعف", "ضعيف", "ضعفاء")),
+    ("health_illness", ("صحة", "صحيح", "عافية", "شفاء"), ("مرض", "مريض", "سقم", "سقيم", "داء")),
+    ("youth_oldage", ("شباب", "شاب", "فتوة"), ("شيب", "شيخوخة", "هرم")),
+    ("reward_punish", ("جنة", "ثواب", "اجر"), ("نار", "عقاب", "وزر")),
+    ("praise_blame", ("مدح", "حمد", "ثناء"), ("ذم", "هجاء")),
+    ("obedience_sin", ("طاعة", "تقوي"), ("معصية", "ذنب")),
+    ("world_hereafter", ("دنيا",), ("اخرة",)),
+    ("male_female", ("ذكر",), ("انثي",)),
+)
+
+_ANTONYM_BLOCKLIST = frozenset(
+    {
+        "سلمي", "السلمي", "تعالي", "وتعالي", "فتعالي",
+        "وجود", "الوجود", "بوجود", "لوجود", "كوجود", "ووجود", "فوجود",
+        "موجود", "الموجود", "موجودات", "ايجاد",
+    }
+)
+_WAW_INITIAL_ROOT_WORDS = frozenset(
+    {
+        "وجود", "وضوح", "وصول", "وقوع", "وقوف", "ولادة", "وفاة", "وصف", "وضع",
+        "وعد", "وعيد", "وفاء", "وقاية", "وهم", "وحشة", "وحدة", "وزن", "وسع",
+        "وسيلة", "وصية", "وطن", "ولي", "ولاية",
+    }
 )
 
 
@@ -223,23 +301,81 @@ def normalize_shamela_poetry_spacing(text: str) -> str:
     return "\n".join(out_lines)
 
 
+def _strip_editorial_footnotes(text: str) -> str:
+    """Strip muhaqqiq editorial footnote lines (e.g. 'راجع ٨٠/ ١ سيبويه') from classical text."""
+    if not text:
+        return ""
+    out_lines: List[str] = []
+    in_footnote_block = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            in_footnote_block = False
+            out_lines.append(ln)
+            continue
+        if _EDITORIAL_SEPARATOR_RE.match(s):
+            in_footnote_block = True
+            continue
+        if _EDITORIAL_FOOTNOTE_LINE_RE.match(s) or _EDITORIAL_NUMBERED_REF_RE.match(s):
+            continue
+        if in_footnote_block and re.match(
+            r"^(?:[\(\[]?\s*[\d\u0660-\u0669]{1,3}\s*[\)\]\-\.]|في نسخة|سقط من|كذا في)",
+            s,
+        ):
+            continue
+        out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
+def _extract_centered_context(text: str, span_start: int, span_end: int, radius: int = 120) -> str:
+    """Extract a +-radius char window centered on [span_start, span_end] so target phrases stay visible."""
+    if not text:
+        return ""
+    n = len(text)
+    s0 = max(0, min(span_start, n))
+    e0 = max(s0, min(span_end, n))
+    lo = max(0, s0 - radius)
+    hi = min(n, e0 + radius)
+    if lo > 0:
+        sp = text.find(" ", lo, min(s0, lo + 25))
+        if sp != -1:
+            lo = sp + 1
+    if hi < n:
+        sp = text.rfind(" ", max(e0, hi - 25), hi)
+        if sp != -1:
+            hi = sp
+    snippet = text[lo:hi].strip()
+    if lo > 0:
+        snippet = "..." + snippet
+    if hi < n:
+        snippet = snippet + "..."
+    return snippet
+
+
 def strip_light_affixes(token: str) -> str:
     """Lightly strip Arabic definite article and single-letter proclitics/enclitics for lexical matching."""
     w = normalize_arabic(token)
-    if len(w) <= 2:
+    if len(w) <= 2 or w in _ANTONYM_BLOCKLIST or w in _WAW_INITIAL_ROOT_WORDS:
         return w
+    stripped_al = False
     # Strip conjunction/preposition proclitics before 'ال' or stem
     for pref in ("وال", "فال", "بال", "كال", "لل", "فل", "ول"):
         if w.startswith(pref) and len(w) - len(pref) >= 3:
             w = w[len(pref) :]
+            stripped_al = True
             break
     else:
         if w.startswith("ال") and len(w) >= 5:
             w = w[2:]
+            stripped_al = True
         elif len(w) >= 4 and w[0] in ("و", "ف", "ب", "ل", "ك") and w not in _ANTONYM_AXIS_MAP:
             cand = w[1:]
             if cand in _ANTONYM_AXIS_MAP or (cand.startswith("ال") and len(cand) >= 5):
-                w = cand[2:] if cand.startswith("ال") and len(cand) >= 5 else cand
+                if cand.startswith("ال") and len(cand) >= 5:
+                    w = cand[2:]
+                    stripped_al = True
+                else:
+                    w = cand
 
     # Strip common possessive/object pronominal suffixes if stem remains >= 3
     if w not in _ANTONYM_AXIS_MAP:
@@ -249,7 +385,8 @@ def strip_light_affixes(token: str) -> str:
                 if cand in _ANTONYM_AXIS_MAP or len(cand) >= 3:
                     w = cand
                     break
-        if w not in _ANTONYM_AXIS_MAP and len(w) >= 4 and w[-1] in ("ه", "ك", "ي", "ا", "ت"):
+        allowed_single_sufs = ("ه", "ك", "ا", "ت") if stripped_al else ("ه", "ك", "ي", "ا", "ت")
+        if w not in _ANTONYM_AXIS_MAP and len(w) >= 4 and w[-1] in allowed_single_sufs:
             cand = w[:-1]
             if cand in _ANTONYM_AXIS_MAP:
                 w = cand
@@ -332,27 +469,57 @@ def _filter_prose_lines_for_saj(text: str) -> str:
     return "\n".join(prose_lines)
 
 
+def _is_pure_pronominal_or_ta_rhyme(w1: str, w2: str) -> bool:
+    """Return True if two words rhyme only on shared pronominal/ta-marbutah suffix without matching preceding consonant."""
+    for suf in _SAJ_PRONOMINAL_TA_SUFFIXES:
+        if w1.endswith(suf) and w2.endswith(suf):
+            b1 = w1[: -len(suf)]
+            b2 = w2[: -len(suf)]
+            if len(b1) >= 2 and len(b2) >= 2:
+                return b1[-1] != b2[-1]
+            return True
+    return False
+
+
 def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
     """Detect Saj' (rhymed prose fawashil) density and extract rhyming clause chains."""
-    prose_text = _filter_prose_lines_for_saj(normalize_shamela_poetry_spacing(text))
-    raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(prose_text) if c.strip()]
-    clauses: List[Tuple[str, str, str]] = []  # (clause_text, last_word_norm, rhyme_key)
-    for cl in raw_clauses:
-        words = tokenize_arabic_words(cl)
+    prose_text = _filter_prose_lines_for_saj(
+        _strip_editorial_footnotes(normalize_shamela_poetry_spacing(text))
+    )
+    prose_text = _SAJ_QUOTE_COMMA_RE.sub(r"\1 ", prose_text)
+
+    clauses: List[Tuple[str, str, str, int, int]] = []  # (clause_text, last_word_norm, rhyme_key, start_off, end_off)
+    pos = 0
+    for sep_m in _CLAUSE_SPLIT_RE.finditer(prose_text):
+        seg = prose_text[pos : sep_m.start()].strip()
+        seg_start = pos
+        seg_end = sep_m.start()
+        pos = sep_m.end()
+        if not seg:
+            continue
+        words = tokenize_arabic_words(seg)
         if len(words) < 2:
             continue
-        if _is_isnad_or_name_chain_clause(cl):
-            # Insert chain barrier so isnad/genealogical clauses never form or bridge Saj' chains
-            clauses.append((cl, words[-1], ""))
+        if _is_isnad_or_name_chain_clause(seg):
+            clauses.append((seg, words[-1], "", seg_start, seg_end))
             continue
         last_w = words[-1]
-        if last_w in _SAJ_FUNCTION_ENDINGS:
-            clauses.append((cl, last_w, ""))
+        if last_w in _SAJ_FUNCTION_ENDINGS or last_w in _SAJ_QUOTE_INTRO_VERBS:
+            clauses.append((seg, last_w, "", seg_start, seg_end))
             continue
         rhyme = extract_fashilah_rhyme(last_w)
-        clauses.append((cl, last_w, rhyme))
+        clauses.append((seg, last_w, rhyme, seg_start, seg_end))
+    if pos < len(prose_text):
+        seg = prose_text[pos:].strip()
+        if seg:
+            words = tokenize_arabic_words(seg)
+            if len(words) >= 2:
+                if _is_isnad_or_name_chain_clause(seg) or words[-1] in _SAJ_FUNCTION_ENDINGS or words[-1] in _SAJ_QUOTE_INTRO_VERBS:
+                    clauses.append((seg, words[-1], "", pos, len(prose_text)))
+                else:
+                    clauses.append((seg, words[-1], extract_fashilah_rhyme(words[-1]), pos, len(prose_text)))
 
-    total_clauses = sum(1 for _, _, r in clauses if r)
+    total_clauses = sum(1 for _, _, r, _, _ in clauses if r)
     if total_clauses < 2:
         return {"total_clauses": total_clauses, "rhymed_clauses": 0, "saj_density": 0.0, "chains": []}
 
@@ -369,14 +536,19 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
             continue
         j = i + 1
         word_i = clauses[i][1]
+        norm_i = _strip_saj_wordform(_strip_jinas_proclitics(word_i))
         while j < n_clauses:
             rhyme_j = clauses[j][2]
             word_j = clauses[j][1]
             word_prev = clauses[j - 1][1]
             if not rhyme_j:
                 break
-            # Reject consecutive identical ending word repetition (e.g. له / له)
-            if _strip_saj_wordform(word_j) == _strip_saj_wordform(word_prev):
+            norm_j = _strip_saj_wordform(_strip_jinas_proclitics(word_j))
+            norm_prev = _strip_saj_wordform(_strip_jinas_proclitics(word_prev))
+            # Reject identical normalized ending word (e.g. الماء / والماء, له / له)
+            if norm_j == norm_prev or norm_j == norm_i:
+                break
+            if _is_pure_pronominal_or_ta_rhyme(word_i, word_j) or _is_pure_pronominal_or_ta_rhyme(word_prev, word_j):
                 break
             # Strict 2-char fashilah match: rawi + preceding mad/consonant must match,
             # excluding pure pronominal 2-char suffix pairs (e.g. عليهم / منهم).
@@ -395,16 +567,27 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
                 break
         run_len = j - i
         if run_len >= req_run:
-            distinct_endings = {_strip_saj_wordform(clauses[k][1]) for k in range(i, j)}
+            distinct_endings = {_strip_saj_wordform(_strip_jinas_proclitics(clauses[k][1])) for k in range(i, j)}
             if len(distinct_endings) >= 2:
                 for k in range(i, j):
                     rhymed_indices.add(k)
+                chain_clauses = [clauses[k][0] for k in range(i, j)]
+                span_lo = clauses[i][3]
+                span_hi = clauses[j - 1][4]
+                if span_hi - span_lo <= 260:
+                    ctx_str = _extract_centered_context(prose_text, span_lo, span_hi, radius=60)
+                else:
+                    ctx_str = " ... ".join(
+                        cl if len(cl) <= 90 else "..." + cl[-85:]
+                        for cl in chain_clauses
+                    )[:260]
                 chains.append(
                     {
                         "rhyme": rhyme_i,
                         "length": run_len,
                         "end_words": [clauses[k][1] for k in range(i, j)],
-                        "clauses": [clauses[k][0][:120] for k in range(i, j)],
+                        "clauses": [c[-120:] if len(c) > 120 else c for c in chain_clauses],
+                        "context": ctx_str,
                     }
                 )
         i = j if run_len >= req_run else i + 1
@@ -418,10 +601,9 @@ def detect_saj(text: str, min_run: int = DEFAULT_MIN_SAJ_RUN) -> Dict[str, Any]:
     }
 
 
-def _strip_article_only(w: str) -> str:
-    """Strip common Arabic proclitics (و، ف، ب، ل، ك، ال) and pronominal/verbal inflectional suffixes for Jinas."""
+def _strip_jinas_proclitics(w: str) -> str:
+    """Strip only leading Arabic proclitics (و، ف، ب، ك، ل، ال) without aggressive suffix over-stemming."""
     s = w
-    # 1. Strip compound proclitics (e.g. وال، فال، بال، كال، فل، ول، لل)
     for pref in ("وال", "فال", "بال", "كال", "لل", "فل", "ول", "وب", "فب"):
         if s.startswith(pref):
             cand = s[len(pref) :]
@@ -440,22 +622,60 @@ def _strip_article_only(w: str) -> str:
         elif len(s) == 3 and s[0] in ("و", "ف", "ب", "ل", "ك") and s[1:] in _ARABIC_STOPWORDS:
             s = s[1:]
 
-    # Second pass if stripping و/ف exposed another proclitic/article (e.g., فلكل -> لكل -> كل)
     if s.startswith("ال") and len(s) >= 5:
         s = s[2:]
     elif len(s) >= 3 and s[0] in ("ب", "ل", "ك") and s[1:] in _ARABIC_STOPWORDS:
         s = s[1:]
+    return s
 
+
+def _has_letter_aligned_vowel_conflict(raw_w1: str, raw_w2: str) -> bool:
+    """Return True only when two identical-skeleton words have an explicit conflicting internal vowel on the same letter."""
+    def _letter_vowels(rw: str) -> List[Tuple[str, frozenset[str]]]:
+        s = re.sub(r"^(?:[وفبلك][\u064B-\u065F\u0670]*)?(?:ال[\u064B-\u065F\u0670]*)?", "", rw)
+        s = s.replace("\u0640", "")
+        slots: List[Tuple[str, set[str]]] = []
+        for ch in s:
+            if "\u064b" <= ch <= "\u065f" or ch == "\u0670":
+                if slots and ch in ("\u064e", "\u064f", "\u0650"):
+                    slots[-1][1].add(ch)
+            else:
+                base = re.sub(r"[إأآٱ]", "ا", ch).replace("ى", "ي")
+                slots.append((base, set()))
+        return [(b, frozenset(v)) for b, v in slots]
+
+    lv1 = _letter_vowels(raw_w1)
+    lv2 = _letter_vowels(raw_w2)
+    if len(lv1) < 2 or len(lv1) != len(lv2):
+        return False
+    if [b for b, _ in lv1] != [b for b, _ in lv2]:
+        return False
+    # Ignore the final base letter (i'rab position); require BOTH words to carry conflicting vowels on the same letter
+    for (_, v1), (_, v2) in zip(lv1[:-1], lv2[:-1]):
+        if v1 and v2 and v1 != v2:
+            return True
+    return False
+
+
+def _consonant_count_with_hamza(raw_word: str) -> int:
+    """Count consonantal letters (excluding long vowels ا/و/ي and ة, keeping hamza and ه)."""
+    s = _HARAKAT_TATWIL_RE.sub("", raw_word or "")
+    s = re.sub(r"^(?:[وفبلك])?(?:ال)?", "", s)
+    return sum(1 for ch in s if ch not in ("ا", "و", "ي", "ى", "ة"))
+
+
+def _strip_article_only(w: str) -> str:
+    """Strip common Arabic proclitics (و، ف، ب، ل، ك، ال) and pronominal/verbal inflectional suffixes for Jinas."""
+    s = _strip_jinas_proclitics(w)
     if s in _ARABIC_STOPWORDS:
         return s
 
-    # 2. Strip pronominal & verbal inflectional suffixes (e.g. ثملنا/ثملوا -> ثمل, سراويلا/سراويلها -> سراويل)
-    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "وا", "تم", "تن", "ون", "ين", "ان", "ني"):
+    # Strip pronominal & verbal inflectional suffixes (excluding 'ان' to avoid collapsing noun stems)
+    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "وا", "تم", "تن", "ون", "ين", "ني"):
         if s.endswith(suf) and len(s) - len(suf) >= 3:
             s = s[: -len(suf)]
             break
     if len(s) >= 4 and s[-1] in ("ه", "ك", "ي", "ا", "ت") and s not in _CLASSICAL_HOMONYM_STEMS:
-        # Strip single-letter accusative tanwin-alif or pronominal suffix if stem stays >= 3
         if s[-1] == "ا" and s[-2] not in ("ء", "ا", "و", "ي"):
             s = s[:-1]
         elif s[-1] in ("ه", "ك") and len(s) >= 4:
@@ -514,22 +734,44 @@ def _load_jinas_camel_analyzer() -> Optional[Callable[[Sequence[str]], List[Dict
 
 
 def _consonant_skeleton(stem: str) -> str:
-    """Extract consonantal skeleton by stripping weak/long-vowel/feminine letters (ا، و، ي، ة، ه)."""
-    return "".join(ch for ch in stem if ch not in ("ا", "و", "ي", "ة", "ه"))
+    """Extract consonantal skeleton preserving initial alif/hamza and medial ه while stripping internal ا/و/ي and ة."""
+    if not stem:
+        return ""
+    chars = [stem[0]]
+    for idx in range(1, len(stem)):
+        ch = stem[idx]
+        if ch not in ("ا", "و", "ي", "ة"):
+            chars.append(ch)
+    return "".join(chars)
 
 
 def _is_same_root_inflection_or_plural(s1: str, s2: str) -> bool:
-    """Return True if s1 and s2 are morphological inflections/plurals/enclitics of the same root."""
+    """Return True if s1 and s2 are morphological inflections/plurals/derivations of the same 3-letter root."""
     if not s1 or not s2:
         return False
     if s1 == s2:
         return True
-    # Strip trailing ة/ه/ا/ي/ت/ن/ك variants
+    # Mudhara'ah prefix alternation (e.g. تجد / يجد, تقول / يقول)
+    if (
+        len(s1) == len(s2)
+        and len(s1) >= 3
+        and s1[1:] == s2[1:]
+        and s1[0] in _MUDHARAAH_PREFIXES
+        and s2[0] in _MUDHARAAH_PREFIXES
+    ):
+        return True
+    # Verbal prefix vs suffix conjugation (e.g. تسمع / سمعت)
+    for a, b in ((s1, s2), (s2, s1)):
+        if len(a) >= 4 and a[0] in _MUDHARAAH_PREFIXES:
+            for suf in ("تم", "تن", "نا", "وا", "ت"):
+                if b.endswith(suf) and len(b) - len(suf) >= 3 and a[1:] == b[: -len(suf)]:
+                    return True
+    # Strip trailing ة/ه/ا/ي/ت variants
     b1 = s1[:-1] if len(s1) >= 4 and s1[-1] in ("ة", "ه", "ا", "ي", "ت") else s1
     b2 = s2[:-1] if len(s2) >= 4 and s2[-1] in ("ة", "ه", "ا", "ي", "ت") else s2
     if b1 == b2:
         return True
-    # Same consonantal skeleton when differing only by long vowel / ta-marbutah (e.g. الشاعر/الشعر, كتاب/كتبه, رجالا/رجلا)
+    # Same consonantal skeleton (e.g. الاصول/الاصل -> اصل == اصل, الشاعر/الشعر, كتاب/كتبه)
     sk1 = _consonant_skeleton(b1)
     sk2 = _consonant_skeleton(b2)
     if len(sk1) >= 3 and sk1 == sk2:
@@ -542,9 +784,10 @@ def detect_jinas(
     window_size: int = 12,
     *,
     morph_analyzer: Optional[Callable[[Sequence[str]], List[Dict[str, str]]]] = None,
+    verified_semantic_diff: Optional[Callable[[str, str, str], bool]] = None,
 ) -> Dict[str, Any]:
     """Detect Jinas Tamm, Jinas Naqis, and Jinas Qalb while enforcing distinct lemmas/roots via CAMeL Tools."""
-    clean_text = normalize_shamela_poetry_spacing(text or "")
+    clean_text = _strip_editorial_footnotes(normalize_shamela_poetry_spacing(text or ""))
     sentences = [s.strip() for s in _SENT_SPLIT_RE.split(clean_text) if s.strip()]
     tamm_hits: List[Dict[str, Any]] = []
     naqis_hits: List[Dict[str, Any]] = []
@@ -557,6 +800,7 @@ def detect_jinas(
         matches = list(_RAW_ARABIC_WORD_RE.finditer(sent))
         raw_words: List[str] = []
         words: List[str] = []
+        spans: List[Tuple[int, int]] = []
         for m in matches:
             if _is_fragment_near_ellipsis(sent, m.start(), m.end()):
                 continue
@@ -564,6 +808,7 @@ def detect_jinas(
             nw = normalize_arabic(rw)
             raw_words.append(rw)
             words.append(nw)
+            spans.append((m.start(), m.end()))
         if len(words) < 2:
             continue
 
@@ -577,39 +822,46 @@ def detect_jinas(
                 morph_info = None
 
         for idx, w1 in enumerate(words):
-            if len(w1) < 3 or w1 in _ARABIC_STOPWORDS:
-                continue
+            p1 = _strip_jinas_proclitics(w1)
             s1 = _strip_article_only(w1)
-            if len(s1) < 3 or s1 in _ARABIC_STOPWORDS:
+            if len(w1) < 3 or len(p1) < 3 or len(s1) < 3:
+                continue
+            if w1 in _ARABIC_STOPWORDS or p1 in _ARABIC_STOPWORDS or s1 in _ARABIC_STOPWORDS:
                 continue
             raw_w1 = raw_words[idx]
             m1 = morph_info[idx] if morph_info is not None else None
+            st1, en1 = spans[idx]
 
             end_j = min(len(words), idx + window_size + 1)
             for jdx in range(idx + 1, end_j):
                 w2 = words[jdx]
-                if len(w2) < 3 or w2 in _ARABIC_STOPWORDS:
-                    continue
+                p2 = _strip_jinas_proclitics(w2)
                 s2 = _strip_article_only(w2)
-                if len(s2) < 3 or s2 in _ARABIC_STOPWORDS:
+                if len(w2) < 3 or len(p2) < 3 or len(s2) < 3:
+                    continue
+                if w2 in _ARABIC_STOPWORDS or p2 in _ARABIC_STOPWORDS or s2 in _ARABIC_STOPWORDS:
                     continue
                 raw_w2 = raw_words[jdx]
                 m2 = morph_info[jdx] if morph_info is not None else None
+                st2, en2 = spans[jdx]
 
-                pair_key = (min(s1, s2), max(s1, s2), sent[:40])
+                pair_key = (min(p1, p2), max(p1, p2), sent[:40])
                 if pair_key in seen_pairs:
                     continue
 
-                # 1. Jinas Tamm: identical stem (s1 == s2) is ONLY Jinas Tamm if:
-                #    (a) internal/stem harakat contrast (e.g. البِرّ / البُرّ, NOT final i'rab like القصيدةِ / القصيدةُ), OR
-                #    (b) curated Classical Arabic homonym with contrasting form (e.g. الساعة / ساعة).
-                #    Otherwise treat as lexical repetition (takrar), NOT jinas_tamm.
-                if s1 == s2:
-                    sig1 = _internal_harakat_signature(raw_w1)
-                    sig2 = _internal_harakat_signature(raw_w2)
-                    has_internal_harakat_contrast = bool(sig1 and sig2 and sig1 != sig2)
-                    is_known_homonym = (s1 in _CLASSICAL_HOMONYM_STEMS) and (w1 != w2)
-                    if not has_internal_harakat_contrast and not is_known_homonym:
+                ctx_window = _extract_centered_context(sent, min(st1, st2), max(en1, en2), radius=120)
+
+                # 1. Jinas Tamm: identical normalized proclitic-stripped form (p1 == p2 or s1 == s2) is REJECTED as takrar unless:
+                #    (a) explicit letter-aligned internal harakat conflict (e.g. البِرّ / البُرّ), OR
+                #    (b) verified contextual/LLM semantic difference, OR
+                #    (c) curated Classical Arabic homonym with definite vs indefinite form contrast (الساعة / ساعة).
+                if p1 == p2 or s1 == s2:
+                    has_internal_harakat_contrast = _has_letter_aligned_vowel_conflict(raw_w1, raw_w2)
+                    core1 = re.sub(r"^(?:[وفبكل])+", "", w1)
+                    core2 = re.sub(r"^(?:[وفبكل])+", "", w2)
+                    is_known_homonym = (p1 in _CLASSICAL_HOMONYM_STEMS or s1 in _CLASSICAL_HOMONYM_STEMS) and (core1 != core2)
+                    has_ctx_diff = bool(verified_semantic_diff and verified_semantic_diff(raw_w1, raw_w2, ctx_window))
+                    if not has_internal_harakat_contrast and not is_known_homonym and not has_ctx_diff:
                         lexical_repetition_count += 1
                         continue
                     seen_pairs.add(pair_key)
@@ -619,12 +871,12 @@ def detect_jinas(
                             "word_a": raw_w1 if has_internal_harakat_contrast else w1,
                             "word_b": raw_w2 if has_internal_harakat_contrast else w2,
                             "edit_distance": 0,
-                            "context": sent[:180],
+                            "context": ctx_window,
                         }
                     )
                     continue
 
-                # Enforce distinct lemma & root via CAMeL Tools + deterministic singular/plural/dhamir guard
+                # Enforce distinct lemma & root via CAMeL Tools + deterministic isytiqaq guard
                 if m1 is not None and m2 is not None:
                     lem1 = normalize_arabic(str(m1.get("lemma") or ""))
                     lem2 = normalize_arabic(str(m2.get("lemma") or ""))
@@ -634,53 +886,52 @@ def detect_jinas(
                         continue
                     if rt1 and rt2 and rt1 == rt2:
                         continue
-                if _is_same_root_inflection_or_plural(s1, s2):
+                if _is_same_root_inflection_or_plural(p1, p2) or _is_same_root_inflection_or_plural(s1, s2):
                     continue
 
-                # 2. Jinas Qalb (anagram of >= 4 consonants, e.g. صفائح / صحائف)
-                if len(s1) == len(s2) and len(s1) >= 4 and sorted(s1) == sorted(s2) and s1 != s2:
+                # Require >= 3 consonantal letters on both light stems before Qalb / Naqis Levenshtein
+                if _consonant_count_with_hamza(raw_w1) < 3 or _consonant_count_with_hamza(raw_w2) < 3:
+                    continue
+
+                # 2. Jinas Qalb (anagram of >= 4 letters on light proclitic-stripped stems, e.g. صفائح / صحائف)
+                if len(p1) == len(p2) and len(p1) >= 4 and sorted(p1) == sorted(p2) and p1 != p2:
                     seen_pairs.add(pair_key)
                     naqis_hits.append(
                         {
                             "subtype": "jinas_qalb",
                             "word_a": w1,
                             "word_b": w2,
-                            "edit_distance": _levenshtein_distance(s1, s2),
-                            "context": sent[:180],
+                            "edit_distance": _levenshtein_distance(p1, p2),
+                            "context": ctx_window,
                         }
                     )
                     continue
 
-                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 (clean stem len >= 3),
-                # excluding trivial inflectional prefix/suffix and mudhara'ah conjugations (يقول / تقول)
-                if abs(len(s1) - len(s2)) <= 1:
-                    dist = _levenshtein_distance(s1, s2)
-                    if dist == 1 and min(len(s1), len(s2)) >= 3:
-                        # Exclude same-root mudhara'ah prefix alternation (ي/ت/ن/ا + identical stem)
+                # 3. Jinas Naqis: consonantal Levenshtein distance = 1 on light proclitic-stripped stems (len >= 3)
+                if abs(len(p1) - len(p2)) <= 1:
+                    dist = _levenshtein_distance(p1, p2)
+                    if dist == 1 and min(len(p1), len(p2)) >= 3:
                         if (
-                            len(s1) == len(s2)
-                            and len(s1) >= 4
-                            and s1[1:] == s2[1:]
-                            and s1[0] in _MUDHARAAH_PREFIXES
-                            and s2[0] in _MUDHARAAH_PREFIXES
+                            len(p1) == len(p2)
+                            and len(p1) >= 3
+                            and p1[1:] == p2[1:]
+                            and p1[0] in _MUDHARAAH_PREFIXES
+                            and p2[0] in _MUDHARAAH_PREFIXES
                         ):
                             continue
-                        # Exclude single-letter conjunction/preposition prefix only (e.g., علم / وعلم, قلت / فقلت)
-                        if (s1[1:] == s2 and s1[0] in ("و", "ف", "ب", "ل", "ك")) or (
-                            s2[1:] == s1 and s2[0] in ("و", "ف", "ب", "ل", "ك")
+                        if (p1[1:] == p2 and p1[0] in ("و", "ف", "ب", "ل", "ك")) or (
+                            p2[1:] == p1 and p2[0] in ("و", "ف", "ب", "ل", "ك")
                         ):
                             continue
-                        # Exclude same stem differing only in single-letter proclitic (e.g. فقلت / وقلت)
                         if (
-                            len(s1) == len(s2)
-                            and s1[1:] == s2[1:]
-                            and s1[0] in ("و", "ف", "ب", "ل", "ك")
-                            and s2[0] in ("و", "ف", "ب", "ل", "ك")
+                            len(p1) == len(p2)
+                            and p1[1:] == p2[1:]
+                            and p1[0] in ("و", "ف", "ب", "ل", "ك")
+                            and p2[0] in ("و", "ف", "ب", "ل", "ك")
                         ):
                             continue
-                        # Exclude trivial feminine/pronominal/verbal suffix only (e.g. عالم / عالمة)
-                        if (s1[:-1] == s2 and s1[-1] in ("ة", "ه", "ا", "ي", "ت")) or (
-                            s2[:-1] == s1 and s2[-1] in ("ة", "ه", "ا", "ي", "ت")
+                        if (p1[:-1] == p2 and p1[-1] in ("ة", "ه", "ا", "ي", "ت")) or (
+                            p2[:-1] == p1 and p2[-1] in ("ة", "ه", "ا", "ي", "ت")
                         ):
                             continue
                         seen_pairs.add(pair_key)
@@ -690,7 +941,7 @@ def detect_jinas(
                                 "word_a": w1,
                                 "word_b": w2,
                                 "edit_distance": dist,
-                                "context": sent[:180],
+                                "context": ctx_window,
                             }
                         )
 
@@ -707,19 +958,23 @@ def detect_jinas(
 def _match_antonym_axis(word: str) -> Optional[Tuple[str, int, str]]:
     """Map an Arabic token to (axis_name, pole_sign, matched_stem) via direct + stem lookup."""
     w_norm = normalize_arabic(word)
+    if w_norm in _ANTONYM_BLOCKLIST:
+        return None
     if w_norm in _ANTONYM_AXIS_MAP:
         ax, pole = _ANTONYM_AXIS_MAP[w_norm]
         return ax, pole, w_norm
 
     stem = strip_light_affixes(w_norm)
+    if stem in _ANTONYM_BLOCKLIST:
+        return None
     if stem in _ANTONYM_AXIS_MAP:
         ax, pole = _ANTONYM_AXIS_MAP[stem]
         return ax, pole, stem
 
-    # Check common Arabic verbal/nominal prefixes (ي/ت/ن/ا/م/أ) on 3-letter roots in lexicon
+    # Check common Arabic verbal/nominal prefixes (ي/ت/ن/ا/م) on 3-letter roots in lexicon
     if len(stem) >= 4 and stem[0] in ("ي", "ت", "ن", "ا", "م"):
         cand = stem[1:]
-        if cand in _ANTONYM_AXIS_MAP:
+        if cand in _ANTONYM_AXIS_MAP and cand not in _ANTONYM_BLOCKLIST:
             ax, pole = _ANTONYM_AXIS_MAP[cand]
             return ax, pole, cand
     return None
@@ -727,13 +982,16 @@ def _match_antonym_axis(word: str) -> Optional[Tuple[str, int, str]]:
 
 def detect_tibaq_and_muqabalah(text: str, max_window_words: int = 24) -> Dict[str, Any]:
     """Detect Tibaq Ijab (antonym pairs), Tibaq Salb (negation contrast), and Muqabalah (2+ paired contrasts)."""
-    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(text or "") if s.strip()]
+    clean_text = _strip_editorial_footnotes(text or "")
+    sentences = [s.strip() for s in _SENT_SPLIT_RE.split(clean_text) if s.strip()]
     tibaq_hits: List[Dict[str, Any]] = []
     muqabalah_hits: List[Dict[str, Any]] = []
     axis_activation: Counter[str] = Counter()
 
     for sent in sentences:
-        words = tokenize_arabic_words(sent)
+        raw_matches = list(_RAW_ARABIC_WORD_RE.finditer(sent))
+        words = [normalize_arabic(m.group(0)) for m in raw_matches]
+        spans = [(m.start(), m.end()) for m in raw_matches]
         if len(words) < 2:
             continue
 
@@ -768,12 +1026,14 @@ def detect_tibaq_and_muqabalah(text: str, max_window_words: int = 24) -> Dict[st
                 continue
             _dist, p_item, n_item = best_pair
             axis_activation[ax] += 1
+            s_a, e_a = spans[p_item[0]]
+            s_b, e_b = spans[n_item[0]]
             pair_info = {
                 "subtype": "tibaq_ijab",
                 "axis": ax,
                 "word_a": p_item[1],
                 "word_b": n_item[1],
-                "context": sent[:180],
+                "context": _extract_centered_context(sent, min(s_a, s_b), max(e_a, e_b), radius=120),
             }
             sent_pairs.append((min(p_item[0], n_item[0]), max(p_item[0], n_item[0]), pair_info))
             tibaq_hits.append(pair_info)
@@ -805,12 +1065,14 @@ def detect_tibaq_and_muqabalah(text: str, max_window_words: int = 24) -> Dict[st
             n_idx, n_w = negated[stem]
             if abs(a_idx - n_idx) > max_window_words:
                 continue
+            s_a, e_a = spans[a_idx]
+            s_b, e_b = spans[max(0, n_idx - 1)][0], spans[n_idx][1]
             pair_info = {
                 "subtype": "tibaq_salb",
                 "axis": "polarity_negation",
                 "word_a": a_w,
                 "word_b": n_w,
-                "context": sent[:180],
+                "context": _extract_centered_context(sent, min(s_a, s_b), max(e_a, e_b), radius=120),
             }
             sent_pairs.append((min(a_idx, n_idx), max(a_idx, n_idx), pair_info))
             tibaq_hits.append(pair_info)
@@ -821,12 +1083,14 @@ def detect_tibaq_and_muqabalah(text: str, max_window_words: int = 24) -> Dict[st
             lo_span = sent_pairs[0][0]
             hi_span = max(t[1] for t in sent_pairs)
             if hi_span - lo_span <= max_window_words:
+                muq_start = spans[lo_span][0]
+                muq_end = spans[hi_span][1]
                 muqabalah_hits.append(
                     {
                         "subtype": "muqabalah",
                         "pair_count": len(sent_pairs),
                         "pairs": [(t[2]["word_a"], t[2]["word_b"]) for t in sent_pairs],
-                        "context": sent[:220],
+                        "context": _extract_centered_context(sent, muq_start, muq_end, radius=120),
                     }
                 )
 
@@ -1367,7 +1631,7 @@ def load_balaghah_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> 
         out = dict(rec)
         if not out.get("chapter"):
             out["chapter"] = f"{out.get('book_title') or 'unknown'} #{(idx - 1) // 10 + 1}"
-        out["text"] = normalize_shamela_poetry_spacing(str(out.get("text") or ""))[:2400]
+        out["text"] = _strip_editorial_footnotes(normalize_shamela_poetry_spacing(str(out.get("text") or "")))[:2400]
         pages.append(out)
     return pages
 
@@ -1687,7 +1951,7 @@ def run(ctx: Any) -> None:
                         "group_key": g_key,
                         "citation": p["citation"],
                         "phrase": " / ".join(ch["end_words"]),
-                        "context": " ، ".join(ch["clauses"])[:220],
+                        "context": ch.get("context") or (" ، ".join(ch["clauses"])[:220]),
                         "explanation": f"Rantai {ch['length']} fashilah berima akhir '{ch['rhyme']}'.",
                     }
                 )

@@ -421,8 +421,12 @@ class TestMejaEDiachronicPrecision(unittest.TestCase):
         self.assertFalse(summary["chronological_order_verified"])
         self.assertIn("PERINGATAN KERAS", summary["chronological_warning"])
         self.assertEqual(summary["excluded_low_sample_pairs"], 1)
-        self.assertEqual(summary["max_jsd"], 0.0)
-        self.assertEqual(summary["max_cosine_drift"], 0.0)
+        self.assertEqual(summary["valid_pairs"], 0)
+        self.assertEqual(summary["pairwise_drift"][0]["comparison_type"], "unordered_comparison")
+        self.assertTrue(summary["pairwise_drift"][0]["unordered_comparison"])
+        self.assertIsNone(summary["max_jsd"])
+        self.assertIsNone(summary["mean_jsd"])
+        self.assertIsNone(summary["max_cosine_drift"])
 
     def test_diachronic_chart_uses_discrete_legend_and_gray_noise(self) -> None:
         scatter_calls = []

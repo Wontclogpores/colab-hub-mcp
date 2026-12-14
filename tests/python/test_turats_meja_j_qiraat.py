@@ -480,7 +480,7 @@ class TestMejaJQiraatPhonology(unittest.TestCase):
 
     def test_matrix_rows_include_general_lughah_for_map_heatmap_sync(self):
         passages = [
-            {"page_id": "g1", "book_title": "المحتسب", "page": 55, "text": "قال: وقيس تقول: اشترءوا الضلالة."},
+            {"page_id": "g1", "book_title": "المحتسب", "page": 55, "text": "قال: وقيس تقول: هلموا إلى الدار."},
         ]
         res = lab_qiraat_phonology.extract_lahajat_from_passages(passages)
         qays_row = next(r for r in res["matrix_rows"] if r["tribe"] == "قيس")

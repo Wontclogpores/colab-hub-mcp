@@ -202,7 +202,7 @@ CLASSICAL_TRIBE_GEO: Dict[str, Dict[str, Any]] = {
         "lon": 44.2,
         "lat": 15.4,
         "region": "South Arabia (Yemen / Ḥimyar)",
-        "aliases": ["يمن", "اليمن", "اهل اليمن", "اليمانيون", "اليمانيين", "يمانية", "اليمانية", "حمير", "الحميرية"],
+        "aliases": ["يمن", "اليمن", "اهل اليمن", "اليمانيون", "اليمانيين", "حمير", "الحميرية"],
     },
     "أزد": {
         "lon": 42.5,
@@ -365,16 +365,20 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
     "hamz_tahqiq_tashil": {
         "arabic": "تحقيق/تسهيل الهمز",
         "patterns": [
-            r"الهمز[ةه]?",
-            r"تحقيق الهمز",
-            r"تسهيل الهمز",
-            r"تخفيف الهمز",
-            r"ترك الهمز",
-            r"لا [يت]همز(?:ون)?",
-            r"[يت]همز(?:ون)?",
+            r"(?<![\u0621-\u064A])(?:ال|ب|لل|و|ف)?همز[ةه]?(?![\u0621-\u064A])",
+            r"تحقيق\s+الهمز[ةه]?",
+            r"تسهيل\s+الهمز[ةه]?",
+            r"تخفيف\s+الهمز[ةه]?",
+            r"ترك\s+الهمز[ةه]?",
+            r"سكون\s+الهمز[ةه]?",
+            r"تليين\s+الهمز[ةه]?",
+            r"ابدال\s+الهمز[ةه]?",
+            r"(?:لا\s+)?[يت]همز(?:ون|وا|ها|ه)?",
+            r"همز(?:وا|ها|ه)?",
             r"مهموز[ةه]?",
-            r"تليين الهمز",
-            r"ابدال الهمز",
+            r"اشتر[ءؤ]وا",
+            r"استهز[ءؤ]وا",
+            r"مستهز[ءؤ]ون",
         ],
     },
     "ananah": {
@@ -445,29 +449,130 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
         "arabic": "إدغام",
         "patterns": [
             r"ادغام",
-            r"[يت]دغم(?:ون|وا)?",
-            r"مدغم",
-            r"فك الادغام",
+            r"[يت]دغم(?:ون|وا|ها|ه)?",
+            r"ادغم(?:وا|ت)?",
+            r"مدغم[ةه]?",
+            r"فك\s+(?:ال)?ادغام",
             r"اظهار",
+            r"تشديد",
+            r"[يت]شدد(?:ون|وا|ها|ه)?",
+            r"شدد(?:وا|ت)?",
+            r"مشدد[ةه]?",
+        ],
+    },
+    "itba_harakat": {
+        "arabic": "إتباع الحركات",
+        "patterns": [
+            r"(?<![\u0621-\u064A])اتباع(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]تبع(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب)?كسر[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]كسر(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])مكسور[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب)?ضم[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]ضم(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])مضموم[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب)?فتح[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]فتح(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])مفتوح[ةه]?(?![\u0621-\u064A])",
+        ],
+    },
+    "iskan_takhfif": {
+        "arabic": "إسكان وتخفيف/تثقيل",
+        "patterns": [
+            r"(?<![\u0621-\u064A])(?:اسكان|تسكين)(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:[وبلف])?سكون(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]سكن(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])ساكن[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب|لل)?تخفيف(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])مخفف[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]خفف(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب|لل)?تثقيل(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])مثقل[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])[يت]ثقل(?:ون|وا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال)?تحريك(?![\u0621-\u064A])",
         ],
     },
 }
 
 MAX_CUE_PROXIMITY_WORDS = 8
 
+_AR_BOUND_L = r"(?<![\u0621-\u064A])"
+_AR_BOUND_R = r"(?![\u0621-\u064A])"
+
 ATTRIBUTION_CUE_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("في لغة", r"في لغ[ةه]"),
-    ("لغة", r"\b(?:[وفبل])?لغ[ةه]\b"),
-    ("لغات", r"\b(?:[وفبل])?لغات\b"),
-    ("لهجة", r"\b(?:[وفبل])?لهج[ةه]\b|\b(?:[وفبل])?لهجات\b"),
-    ("عند", r"\b(?:[وف])?عند\b"),
-    ("في كلام", r"في كلام|\bكلامهم\b|\bكلامها\b"),
-    ("تقول/يقولون", r"\b(?:[وف])?(?:تقول|يقولون|يقولوا|يقول|قال|قالت|قالوا)\b"),
-    ("يقرؤون/قراءة", r"\b(?:[وفبل])?(?:قراء[ةه]|يقر[اأؤء]ون|قر[اأ](?:وا)?|تقر[اأ])\b"),
-    ("تميل/يميلون", r"\b(?:[وف])?(?:تميل|يميلون|يميلوا|امال|امالوا)\b"),
-    ("تهمز/يهمزون", r"\b(?:لا يهمزون|(?:[وف])?(?:تهمز|يهمزون|يهمزوا|يحققون|يسهلون|تسهل))\b"),
-    ("تبدل/تقلب", r"\b(?:[وف])?(?:تبدل|يبدلون|يبدلوا|تقلب|يقلبون|يقلبوا|تجعل|يجعلون)\b"),
-    ("تدغم/يدغمون", r"\b(?:[وف])?(?:تدغم|يدغمون|يدغموا|يظهرون|يكسرون|يسكنون|يفتحون|يضمون|يختارون)\b"),
+    ("في لغة", r"في\s+لغ[ةه]"),
+    ("لغة", rf"{_AR_BOUND_L}(?:[وفبل])?لغ[ةه]{_AR_BOUND_R}"),
+    ("لغات", rf"{_AR_BOUND_L}(?:[وفبل])?لغات{_AR_BOUND_R}"),
+    ("لهجة", rf"{_AR_BOUND_L}(?:[وفبل])?لهج(?:[ةه]|ات){_AR_BOUND_R}"),
+    ("أهل/بنو/قبيلة", rf"{_AR_BOUND_L}(?:اهل|بن[يو]|قبيل[ةه]){_AR_BOUND_R}"),
+    ("عند", rf"{_AR_BOUND_L}(?:[وف])?عند{_AR_BOUND_R}"),
+    ("في كلام", rf"في\s+كلام|{_AR_BOUND_L}كلامه[ما]?{_AR_BOUND_R}"),
+    ("تقول/يقولون", rf"{_AR_BOUND_L}(?:[وف])?(?:تقول|يقولون|يقولوا|يقول){_AR_BOUND_R}"),
+    ("يقرؤون/قراءة", rf"{_AR_BOUND_L}(?:[وفبل])?(?:قراء[ةه]|يقر[اأؤء]ون|قر[اأ](?:وا)?|تقر[اأ]){_AR_BOUND_R}"),
+    ("تميل/يميلون", rf"{_AR_BOUND_L}(?:[وف])?(?:تميل|يميلون|يميلوا|امال|امالوا){_AR_BOUND_R}"),
+    ("تهمز/يهمزون", rf"{_AR_BOUND_L}(?:لا\s+يهمزون|(?:[وف])?(?:تهمز|يهمزون|يهمزوا|يهمز|يحققون|يسهلون|تسهل)){_AR_BOUND_R}"),
+    ("تبدل/تقلب", rf"{_AR_BOUND_L}(?:[وف])?(?:تبدل|يبدلون|يبدلوا|يبدل|تقلب|يقلبون|يقلبوا|يقلب|تجعل|يجعلون){_AR_BOUND_R}"),
+    ("تدغم/يدغمون", rf"{_AR_BOUND_L}(?:[وف])?(?:تدغم|يدغمون|يدغموا|يدغم|يظهرون|يكسرون|يكسر|يسكنون|يسكن|يفتحون|يفتح|يضمون|يضم|يشددون|يشدد|يخففون|يخفف|يثقلون|يثقل|يختارون){_AR_BOUND_R}"),
+)
+
+# Canonical Qira'at 7/10/14 Imams, Rawis, and major Al-Muhtasab Qurra'
+CLASSICAL_QURRA_SPECS: Dict[str, Dict[str, Any]] = {
+    "نافع": {"aliases": ["نافع", "نافع المدني"], "ambiguous": False},
+    "ابن كثير": {"aliases": ["ابن كثير", "ابن كثير المكي"], "ambiguous": False},
+    "أبو عمرو": {"aliases": ["ابو عمرو", "ابي عمرو", "ابا عمرو", "ابو عمرو بن العلاء", "ابي عمرو بن العلاء"], "ambiguous": False},
+    "ابن عامر": {"aliases": ["ابن عامر", "ابن عامر الشامي"], "ambiguous": False},
+    "عاصم": {"aliases": ["عاصم", "عاصم بن ابي النجود", "عاصم الكوفي"], "ambiguous": True},
+    "حمزة": {"aliases": ["حمزة", "حمزة الزيات", "حمزة الكوفي"], "ambiguous": False},
+    "الكسائي": {"aliases": ["الكسائي", "علي بن حمزة الكسائي"], "ambiguous": False},
+    "أبو جعفر": {"aliases": ["ابو جعفر", "ابي جعفر", "ابا جعفر", "ابو جعفر المدني"], "ambiguous": False},
+    "يعقوب": {"aliases": ["يعقوب", "يعقوب الحضرمي"], "ambiguous": True},
+    "خلف": {"aliases": ["خلف", "خلف البزار", "خلف العاشر"], "ambiguous": True},
+    "الحسن البصري": {"aliases": ["الحسن البصري", "الحسن"], "ambiguous_aliases": ["الحسن"]},
+    "ابن محيصن": {"aliases": ["ابن محيصن"], "ambiguous": False},
+    "يحيى اليزيدي": {"aliases": ["يحيى اليزيدي", "اليزيدي"], "ambiguous": False},
+    "الأعمش": {"aliases": ["الاعمش"], "ambiguous": False},
+    "قالون": {"aliases": ["قالون"], "ambiguous": False},
+    "ورش": {"aliases": ["ورش"], "ambiguous": False},
+    "البزي": {"aliases": ["البزي"], "ambiguous": False},
+    "قنبل": {"aliases": ["قنبل"], "ambiguous": False},
+    "الدوري": {"aliases": ["الدوري"], "ambiguous": False},
+    "السوسي": {"aliases": ["السوسي"], "ambiguous": False},
+    "هشام": {"aliases": ["هشام", "هشام بن عمار"], "ambiguous_aliases": ["هشام"]},
+    "ابن ذكوان": {"aliases": ["ابن ذكوان"], "ambiguous": False},
+    "شعبة": {"aliases": ["شعبة", "ابو بكر بن عياش"], "ambiguous_aliases": ["شعبة"]},
+    "حفص": {"aliases": ["حفص", "حفص بن سليمان"], "ambiguous_aliases": ["حفص"]},
+    "خلاد": {"aliases": ["خلاد"], "ambiguous": False},
+    "أبو الحارث": {"aliases": ["ابو الحارث", "ابي الحارث"], "ambiguous": False},
+    "ابن وردان": {"aliases": ["ابن وردان"], "ambiguous": False},
+    "ابن جماز": {"aliases": ["ابن جماز"], "ambiguous": False},
+    "رويس": {"aliases": ["رويس"], "ambiguous": False},
+    "روح": {"aliases": ["روح", "روح بن عبد المؤمن"], "ambiguous_aliases": ["روح"]},
+    "إسحاق الوراق": {"aliases": ["اسحاق الوراق"], "ambiguous": False},
+    "إدريس الحداد": {"aliases": ["ادريس الحداد"], "ambiguous": False},
+    "ابن مجاهد": {"aliases": ["ابن مجاهد"], "ambiguous": False},
+    "زيد بن علي": {"aliases": ["زيد بن علي"], "ambiguous": False},
+    "ابن مسعود": {"aliases": ["ابن مسعود", "عبد الله بن مسعود"], "ambiguous": False},
+    "أبي بن كعب": {"aliases": ["ابي بن كعب"], "ambiguous": False},
+    "ابن عباس": {"aliases": ["ابن عباس"], "ambiguous": False},
+    "مجاهد": {"aliases": ["مجاهد"], "ambiguous": True},
+    "قتادة": {"aliases": ["قتادة"], "ambiguous": False},
+    "عكرمة": {"aliases": ["عكرمة"], "ambiguous": False},
+    "أبو السمال": {"aliases": ["ابو السمال", "ابي السمال"], "ambiguous": False},
+    "ابن أبي عبلة": {"aliases": ["ابن ابي عبلة"], "ambiguous": False},
+    "طلحة بن مصرف": {"aliases": ["طلحة بن مصرف", "طلحة"], "ambiguous_aliases": ["طلحة"]},
+    "عيسى بن عمر": {"aliases": ["عيسى بن عمر", "عيسى الثقفي"], "ambiguous": False},
+    "أبو حيوة": {"aliases": ["ابو حيوة", "ابي حيوة"], "ambiguous": False},
+    "الزهري": {"aliases": ["الزهري"], "ambiguous": False},
+    "الأشهب العقيلي": {"aliases": ["الاشهب العقيلي"], "ambiguous": False},
+    "المفضل": {"aliases": ["المفضل", "المفضل الضبي"], "ambiguous_aliases": ["المفضل"]},
+}
+
+_QIRAAT_ATTR_CUE_RE = re.compile(
+    rf"{_AR_BOUND_L}(?:[وفب])?(?:قرا|قراء[ةه]|يقر[اأؤء]|روي|روى|رواي[ةه]|حكي|اختار|مذهب|عن|عند|قال){_AR_BOUND_R}"
+)
+
+_EXPLICIT_EXCLUDED_TRIBE_TOKENS = frozenset(
+    {"فيمن", "وفيمن", "ففيمن", "يمانيه", "اليمانيه", "بيمانيه", "ويمانيه", "فاسد", "فاسده", "ببكر"}
 )
 
 
@@ -1284,31 +1389,39 @@ def _norm_ar_match(text: str) -> str:
 
 _NEGATIVE_SPAN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     # Kunyah & famous poet/scholar personal names
-    re.compile(r"(?:^|[\s،؛:(])(?:اب[ويا]|ابي)\s+بكر\b"),
-    re.compile(r"(?:^|[\s،؛:(])امر[ؤوايئ]\s+القيس\b"),
-    re.compile(r"(?:^|[\s،؛:(])(?:اب[ويا]|ابي)\s+(?:قيس|اسد|تميم|عقيل|سليم|كنان[ةه]|هذيل|ثقيف|غطفان|ربيع[ةه]|كلب)\b"),
+    re.compile(rf"{_AR_BOUND_L}(?:اب[ويا]|ابي)\s+بكر{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}امر[ؤوايئ]\s+القيس{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}(?:اب[ويا]|ابي)\s+(?:قيس|اسد|تميم|عقيل|سليم|كنان[ةه]|هذيل|ثقيف|غطفان|ربيع[ةه]|كلب){_AR_BOUND_R}"),
     # Personal nasab + nisbah (e.g. ابن عمرو الأسدي, منهال بن عمرو الأسدي)
     re.compile(
-        r"(?:^|[\s،؛:(])(?:اب|و|ف|ل|ب)?بن\s+(?:\S+\s+){0,2}"
-        r"(?:الاسدي|البكري|التميمي|الهذلي|القيسي|القرشي|الثقفي|العقيلي|الطائي|الازدي|اليماني|الكناني|السلمي|الكلبي|القضاعي|الهوازني|الغطفاني|الخزاعي|الربعي|الشيباني|الحجازي|المكي|المدني)\b"
+        rf"{_AR_BOUND_L}(?:اب|و|ف|ل|ب)?بن\s+(?:\S+\s+){{0,2}}"
+        r"(?:الاسدي|البكري|التميمي|الهذلي|القيسي|القرشي|الثقفي|العقيلي|الطائي|الازدي|اليماني|الكناني|السلمي|الكلبي|القضاعي|الهوازني|الغطفاني|الخزاعي|الربعي|الشيباني|الحجازي|المكي|المدني)"
+        rf"{_AR_BOUND_R}"
     ),
     # Personal nasab where father is a tribe homonym (e.g. عبيد بن عقيل), excluding بني/بنو/قبيلة/أهل
     re.compile(
-        r"(?:^|[\s،؛:(])(?!بني\b|بنو\b|قبيل[ةه]\b|بطن\b|اهل\b)\S+\s+بن\s+"
-        r"(?:عقيل|قيس|اسد|تميم|بكر|سليم|كلب|هذيل|ثقيف|كنان[ةه]|ربيع[ةه]|شيبان)\b"
+        rf"{_AR_BOUND_L}(?!بني\b|بنو\b|قبيل[ةه]\b|بطن\b|اهل\b)\S+\s+بن\s+"
+        r"(?:عقيل|قيس|اسد|تميم|بكر|سليم|كلب|هذيل|ثقيف|كنان[ةه]|ربيع[ةه]|شيبان)"
+        rf"{_AR_BOUND_R}"
     ),
     # Personal nasab where given name is a tribe homonym followed by بن <father> (preserving بكر بن وائل)
-    re.compile(r"(?:^|[\s،؛:(])(?:ربيع[ةه]|قيس|اسد|سليم|عقيل|كلب|كنان[ةه]|تميم)\s+بن\s+\S+"),
+    re.compile(rf"{_AR_BOUND_L}(?:ربيع[ةه]|قيس|اسد|سليم|عقيل|كلب|كنان[ةه]|تميم)\s+بن\s+\S+"),
     # Singular definite nisbah after transmission/poetry verbs (e.g. قال الهذلي, قرأ الأشهب العقيلي)
     re.compile(
-        r"(?:^|[\s،؛:(])(?:قال|انشد|قرا|روي|حدثنا|اخبرنا|ذكر|عن)\s+(?:\S+\s+){0,2}"
-        r"(?:الهذلي|الاسدي|العقيلي|الثقفي|التميمي|القيسي|القرشي|البكري|الطائي|الازدي)\b"
+        rf"{_AR_BOUND_L}(?:قال|انشد|قرا|روي|حدثنا|اخبرنا|ذكر|عن)\s+(?:\S+\s+){{0,2}}"
+        r"(?:الهذلي|الاسدي|العقيلي|الثقفي|التميمي|القيسي|القرشي|البكري|الطائي|الازدي)"
+        rf"{_AR_BOUND_R}"
     ),
     # Non-tribal adjective & grammatical proper-noun example collocations
-    re.compile(r"(?:^|[\s،؛:(])(?:قلب|لفظ|حرف|صحيح)\s+سليم\b"),
-    re.compile(r"(?:^|[\s،؛:(])(?:هذا|رايت|مررت ب|ضرب|جاء|قام)\s+بكر\b"),
+    re.compile(rf"{_AR_BOUND_L}(?:قلب|لفظ|حرف|صحيح)\s+سليم{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}(?:هذا|هذه|رايت|مررت\s+ب|جاء|قام|ضرب|اكرمت|سلمت\s+علي)\s*(?:ب)?بكر{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}مررت\s+ببكر{_AR_BOUND_R}"),
+    # Explicit lexical false-positive guards (فيمن, يمانية / سيف يماني)
+    re.compile(rf"{_AR_BOUND_L}(?:[وف])?فيمن{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}(?:[وفب])?(?:ال)?يماني[ةه]{_AR_BOUND_R}"),
+    re.compile(rf"{_AR_BOUND_L}(?:سيف|سيوف|برد|برود|ثياب|ثوب)\s+(?:ال)?يماني[ةه]?{_AR_BOUND_R}"),
     # Phonological/morphological example clauses (e.g. نحو: شيبان وقيس عيلان, مثل: بكر وقيس)
-    re.compile(r"(?:^|[\s،؛:(])(?:نحو|مثل|كمثل)\s*:?\s*(?!لغ[ةه]\b|لهج[ةه]\b)[^،؛.\n؟!()«»]{1,100}"),
+    re.compile(rf"{_AR_BOUND_L}(?:نحو|مثل|كمثل)\s*:?\s*(?!لغ[ةه]\b|لهج[ةه]\b)[^،؛.\n؟!()«»]{{1,100}}"),
 )
 
 
@@ -1329,7 +1442,7 @@ def _overlaps_any(start: int, end: int, spans: Sequence[Tuple[int, int]]) -> boo
 
 
 def _compile_tribe_matchers(tribes_filter: Sequence[str]) -> List[Tuple[str, re.Pattern[str]]]:
-    """Compile normalized regex matchers for each classical tribe (plus explicit aliases)."""
+    """Compile strict Arabic word-boundary regex matchers for each classical tribe."""
     matchers: List[Tuple[str, re.Pattern[str]]] = []
     seen = set()
     for raw_tribe in tribes_filter:
@@ -1342,14 +1455,63 @@ def _compile_tribe_matchers(tribes_filter: Sequence[str]) -> List[Tuple[str, re.
         if tribe not in aliases:
             aliases.insert(0, tribe)
         norm_forms = sorted({_norm_ar_match(a) for a in aliases if a.strip()}, key=len, reverse=True)
-        # Allow proclitic conjunctions/prepositions (و/ف/ب/ل) without blindly prepending ال to bare nouns
-        pat = (
-            r"(?:^|[\s،؛:()«»\"'ـ])(?:[وفبل])?(?P<tribe>"
-            + "|".join(re.escape(f) for f in norm_forms)
-            + r")(?=[\s،؛.:()«»\"'؟!]|$)"
-        )
+        # Allow (و/ف/ب/ل) ONLY on multi-word or ال-prefixed aliases; bare single-word tribe names only allow و
+        # (prevents فيمن->يمن, فاسد->اسد, ببكر->بكر).
+        prefixed_forms = [f for f in norm_forms if (" " in f or f.startswith("ال"))]
+        bare_forms = [f for f in norm_forms if not (" " in f or f.startswith("ال"))]
+        alts: List[str] = []
+        if prefixed_forms:
+            alts.append(r"(?:[وفبل])?(?:" + "|".join(re.escape(f) for f in prefixed_forms) + r")")
+        if bare_forms:
+            alts.append(r"(?:و)?(?:" + "|".join(re.escape(f) for f in bare_forms) + r")")
+        pat = rf"{_AR_BOUND_L}(?P<tribe>{'|'.join(alts)}){_AR_BOUND_R}"
         matchers.append((tribe, re.compile(pat)))
     return matchers
+
+
+def _compile_qurra_matchers() -> List[Tuple[str, re.Pattern[str], set[str]]]:
+    """Compile strict Arabic word-boundary regex matchers for classical Qurra' & Rawis."""
+    out: List[Tuple[str, re.Pattern[str], set[str]]] = []
+    for canon, spec in CLASSICAL_QURRA_SPECS.items():
+        aliases = [_norm_ar_match(a) for a in spec.get("aliases", []) if a.strip()]
+        aliases = sorted(set(aliases), key=len, reverse=True)
+        if not aliases:
+            continue
+        ambiguous_all = bool(spec.get("ambiguous", False))
+        ambig_set = {_norm_ar_match(a) for a in spec.get("ambiguous_aliases", [])}
+        if ambiguous_all:
+            ambig_set.update(aliases)
+        pat = rf"{_AR_BOUND_L}(?:[وفبل])?(?P<qari>{'|'.join(re.escape(a) for a in aliases)}){_AR_BOUND_R}"
+        out.append((canon, re.compile(pat), ambig_set))
+    return out
+
+
+_QURRA_MATCHERS = _compile_qurra_matchers()
+
+
+def extract_qurra_from_sentence(norm_sent: str) -> List[str]:
+    """Extract canonical Qurra' names from a normalized Arabic sentence with ambiguity guard."""
+    if not norm_sent:
+        return []
+    word_spans = [(wm.start(), wm.end()) for wm in re.finditer(r"\S+", norm_sent)]
+    if not word_spans:
+        return []
+    cue_ranges = [
+        _char_span_to_word_range(word_spans, cm.start(), cm.end())
+        for cm in _QIRAAT_ATTR_CUE_RE.finditer(norm_sent)
+    ]
+    found: List[str] = []
+    for canon, rx, ambig_set in _QURRA_MATCHERS:
+        for m in rx.finditer(norm_sent):
+            q_txt = _norm_ar_match(m.group("qari"))
+            if q_txt in ambig_set:
+                q_wrange = _char_span_to_word_range(word_spans, m.start("qari"), m.end("qari"))
+                if not any(_word_range_distance(q_wrange, cr) <= 6 for cr in cue_ranges):
+                    continue
+            if canon not in found:
+                found.append(canon)
+            break
+    return found
 
 
 def _compile_verbal_attribution_patterns(tribes_filter: Sequence[str]) -> Tuple[re.Pattern[str], re.Pattern[str]]:
@@ -1445,6 +1607,8 @@ def extract_lahajat_from_passages(
     extractions: List[Dict[str, Any]] = []
     tribe_totals: Counter[str] = Counter()
     phenom_totals: Counter[str] = Counter()
+    qurra_totals: Counter[str] = Counter()
+    qurra_phenomena: Dict[str, Counter[str]] = defaultdict(Counter)
     matrix_counts: Dict[str, Counter[str]] = {t: Counter() for t in tribes}
 
     scanned = 0
@@ -1466,6 +1630,7 @@ def extract_lahajat_from_passages(
             else:
                 citation = f"[{book_title}]"
         passage_id = str(rec.get("page_id") or f"p_{scanned}")
+        prev_qurra: List[str] = []
 
         for sent in _split_arabic_sentences(cleaned):
             norm_sent = _norm_ar_match(sent)
@@ -1474,15 +1639,31 @@ def extract_lahajat_from_passages(
             if not word_spans:
                 continue
 
-            # Collect valid tribe occurrences (excluding negative spans)
+            sent_qurra = extract_qurra_from_sentence(norm_sent)
+            matched_phenoms = [key for key, _ar, rx in phenom_matchers if rx.search(norm_sent)]
+            if sent_qurra:
+                for q in sent_qurra:
+                    qurra_totals[q] += 1
+                    for p in matched_phenoms:
+                        qurra_phenomena[q][p] += 1
+
+            # Collect valid tribe occurrences (excluding negative spans and explicit excluded tokens)
             tribe_hits: List[Tuple[str, Tuple[int, int]]] = []
             for t, rx in tribe_matchers:
                 for tm in rx.finditer(norm_sent):
                     ts, te = tm.start("tribe"), tm.end("tribe")
                     if _overlaps_any(ts, te, neg_spans):
                         continue
-                    tribe_hits.append((t, _char_span_to_word_range(word_spans, ts, te)))
+                    wr = _char_span_to_word_range(word_spans, ts, te)
+                    full_tok = re.sub(r"[^\u0621-\u064A]", "", norm_sent[word_spans[wr[0]][0] : word_spans[wr[1]][1]])
+                    if full_tok in _EXPLICIT_EXCLUDED_TRIBE_TOKENS:
+                        continue
+                    tribe_hits.append((t, wr))
             if not tribe_hits:
+                if sent_qurra and _QIRAAT_ATTR_CUE_RE.search(norm_sent):
+                    prev_qurra = sent_qurra
+                else:
+                    prev_qurra = []
                 continue
 
             # Collect dialectal attribution cue occurrences (lexical cues + classical verbal patterns)
@@ -1496,7 +1677,13 @@ def extract_lahajat_from_passages(
                     if not _overlaps_any(cs, ce, neg_spans):
                         cue_hits.append(("نمط فعلي كلاسيكي", _char_span_to_word_range(word_spans, cs, ce)))
 
+            distinct_tribes_in_sent = {t for t, _ in tribe_hits}
+            if len(distinct_tribes_in_sent) >= 2 and re.search(rf"{_AR_BOUND_L}(?:بخلاف|واما|اما){_AR_BOUND_R}", norm_sent):
+                for t, wr in tribe_hits:
+                    cue_hits.append(("مقابلة لهجية", wr))
+
             if not cue_hits:
+                prev_qurra = sent_qurra if (sent_qurra and _QIRAAT_ATTR_CUE_RE.search(norm_sent)) else []
                 continue
 
             # Enforce proximity window <= max_cue_distance_words between tribe mention and attribution cue
@@ -1517,12 +1704,13 @@ def extract_lahajat_from_passages(
 
             # Hard gate: reject extraction if no tribe within proximity window or attribution_cues is empty
             if not matched_tribes or not matched_cues:
+                prev_qurra = sent_qurra if (sent_qurra and _QIRAAT_ATTR_CUE_RE.search(norm_sent)) else []
                 continue
 
-            matched_phenoms = [key for key, _ar, rx in phenom_matchers if rx.search(norm_sent)]
             if not matched_phenoms:
                 matched_phenoms = ["general_lughah"]
 
+            ext_qurra = sent_qurra if sent_qurra else list(prev_qurra)
             excerpt = sent if len(sent) <= 420 else sent[:417].rstrip() + "..."
             extractions.append(
                 {
@@ -1530,6 +1718,7 @@ def extract_lahajat_from_passages(
                     "book_title": book_title,
                     "citation": citation,
                     "tribes": matched_tribes,
+                    "qurra": ext_qurra,
                     "phenomena": matched_phenoms,
                     "phenomena_arabic": [
                         LAHAJAT_PHENOMENA_SPECS[p]["arabic"] if p in LAHAJAT_PHENOMENA_SPECS else "لغة عامة"
@@ -1544,6 +1733,7 @@ def extract_lahajat_from_passages(
                 for p in matched_phenoms:
                     phenom_totals[p] += 1
                     matrix_counts[t][p] += 1
+            prev_qurra = sent_qurra if (sent_qurra and _QIRAAT_ATTR_CUE_RE.search(norm_sent)) else []
 
     # Build tribe x phenomenon matrix rows
     phenom_keys = list(LAHAJAT_PHENOMENA_SPECS.keys()) + ["general_lughah"]
@@ -1573,8 +1763,13 @@ def extract_lahajat_from_passages(
     return {
         "passages_scanned": scanned,
         "extractions_count": len(extractions),
+        "unique_extractions": len(extractions),
+        "total_tribe_mentions": int(sum(tribe_totals.values())),
         "tribes_detected": sum(1 for t in tribes if tribe_totals.get(t, 0) > 0),
+        "qurra_detected": sum(1 for c in qurra_totals.values() if c > 0),
         "tribe_totals": dict(tribe_totals),
+        "qurra_totals": dict(qurra_totals),
+        "qurra_phenomena": {q: dict(cnts) for q, cnts in qurra_phenomena.items() if cnts},
         "phenomena_totals": dict(phenom_totals),
         "extractions": extractions,
         "matrix_rows": matrix_rows,
@@ -1721,6 +1916,8 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
         "fakhfakhah": "#059669",
         "istibdal": "#EA580C",
         "idgham": "#4F46E5",
+        "itba_harakat": "#0891B2",
+        "iskan_takhfif": "#9333EA",
         "general_lughah": "#64748B",
     }
     phenom_ar_labels = {
@@ -2060,8 +2257,13 @@ def run(ctx: Any) -> None:
             {
                 "passages_scanned": text_res["passages_scanned"],
                 "extractions_count": text_res["extractions_count"],
+                "unique_extractions": text_res["unique_extractions"],
+                "total_tribe_mentions": text_res["total_tribe_mentions"],
                 "tribes_detected": text_res["tribes_detected"],
+                "qurra_detected": text_res["qurra_detected"],
                 "tribe_totals": text_res["tribe_totals"],
+                "qurra_totals": text_res["qurra_totals"],
+                "qurra_phenomena": text_res["qurra_phenomena"],
                 "phenomena_totals": text_res["phenomena_totals"],
                 "matrix_rows": text_res["matrix_rows"],
                 "sample_extractions": text_res["extractions"][:15],
@@ -2103,8 +2305,9 @@ def run(ctx: Any) -> None:
         top_tribes = sorted(text_res["tribe_totals"].items(), key=lambda kv: kv[1], reverse=True)[:5]
         top_tribes_str = ", ".join(f"{t}={c}" for t, c in top_tribes) or "tidak ada"
         highlights.append(
-            f"Lahajāt Klasik: {text_res['extractions_count']} atribusi dialek dari {text_res['passages_scanned']} "
-            f"halaman/pasal ({text_res['tribes_detected']} kabilah aktif; teratas: {top_tribes_str})."
+            f"Lahajāt Klasik: {text_res['unique_extractions']} ekstraksi unik "
+            f"({text_res['total_tribe_mentions']} penyebutan kabilah) dari {text_res['passages_scanned']} "
+            f"halaman/pasal ({text_res['tribes_detected']} kabilah aktif, {text_res['qurra_detected']} qurra'; teratas: {top_tribes_str})."
         )
         cite_lines = [
             f"- {e['citation']} [{', '.join(e['tribes'])} | {', '.join(e['phenomena'])}]: {e['excerpt'][:180]}"
@@ -2133,7 +2336,10 @@ def run(ctx: Any) -> None:
             "target_phenomena": ", ".join(target_phenomena),
             "audio_files": audio_res["files_analyzed"] if audio_res else 0,
             "lahajat_extractions": text_res["extractions_count"] if text_res else 0,
+            "unique_extractions": text_res["unique_extractions"] if text_res else 0,
+            "total_tribe_mentions": text_res["total_tribe_mentions"] if text_res else 0,
             "tribes_detected": text_res["tribes_detected"] if text_res else 0,
+            "qurra_detected": text_res["qurra_detected"] if text_res else 0,
         },
         highlights=highlights or ["Analisis fonologi qirāʾāt & lahajāt selesai."],
     )

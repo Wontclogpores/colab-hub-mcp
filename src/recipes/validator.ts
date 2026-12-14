@@ -1117,6 +1117,26 @@ export function validateAndNormalizeSubmission(
           };
         }
       }
+      if (params.normalize_target_surface !== undefined && params.normalize_target_surface !== null) {
+        if (typeof params.normalize_target_surface !== "boolean") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: normalize_target_surface harus berupa boolean.`,
+          };
+        }
+      }
+      for (const metaKey of ["book_metadata", "shamela_metadata"] as const) {
+        if (params[metaKey] !== undefined && params[metaKey] !== null) {
+          if (typeof params[metaKey] !== "object" || Array.isArray(params[metaKey])) {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: ${metaKey} harus berupa objek JSON {book_id: {death_ah, century_h}}.`,
+            };
+          }
+        }
+      }
     }
 
     if (recipeName === "lab_nahwu_syntax_profiler") {

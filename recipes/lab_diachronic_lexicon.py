@@ -19,9 +19,9 @@ import numpy as np
 
 from corpus_loader import load_corpus_records
 try:
-    from corpus_utils import filter_frontmatter_pages
+    from corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata
 except ImportError:
-    from runner.corpus_utils import filter_frontmatter_pages
+    from runner.corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata
 from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
     render_report_pdf,
@@ -55,7 +55,10 @@ _ARABIC_WORD_RE = re.compile(r"[\u0621-\u064A\u064B-\u065F\u0670\u0640]+")
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
-_NOMINAL_POS = frozenset({"noun", "noun_prop", "adj", "adj_comp", "noun_num", "noun_quant"})
+_NOUN_POS = frozenset({"noun", "noun_num", "noun_quant"})
+_PROPN_POS = frozenset({"noun_prop"})
+_ADJ_POS = frozenset({"adj", "adj_comp"})
+_NOMINAL_POS = _NOUN_POS | _PROPN_POS | _ADJ_POS
 _VERBAL_POS = frozenset({"verb", "verb_pseudo"})
 _FUNCTION_POS = frozenset({
     "prep", "conj", "conj_sub", "part", "part_neg", "part_verb", "part_fut",
@@ -234,29 +237,204 @@ def _pos_group(pos: str) -> str:
     return "other"
 
 
+def _fine_pos_group(pos: str) -> str:
+    p = (pos or "").lower().strip()
+    if p in _NOUN_POS:
+        return "noun"
+    if p in _ADJ_POS:
+        return "adj"
+    if p in _PROPN_POS:
+        return "propn"
+    if p in _VERBAL_POS:
+        return "verb"
+    if p in _FUNCTION_POS:
+        return "function"
+    return "other"
+
+
+def _resolve_chronological_metadata(
+    record: Dict[str, Any],
+    filename: str = "",
+    extra_book_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve (death_ah, century_h) with OpenITI, optional Shamela manifest, and classical fallback."""
+    dah: Optional[int] = None
+    ch: Optional[int] = None
+
+    for key in ("death_ah", "date_ah", "year_h", "author_death_ah"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            dah = int(val)
+            break
+    for key in ("century_h", "author_century_h", "century"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            ch = int(val)
+            break
+
+    if filename and (dah is None or ch is None):
+        m = re.match(r"^(\d{4})[A-Za-z_]", Path(filename).name)
+        if m:
+            year_ah = int(m.group(1))
+            if 1 <= year_ah <= 1500:
+                if dah is None:
+                    dah = year_ah
+                if ch is None:
+                    ch = (year_ah - 1) // 100 + 1
+
+    bid = str(record.get("book_id") or "").strip()
+    bid_clean = re.sub(r"^book[_\s\-]+", "", bid, flags=re.IGNORECASE).strip()
+
+    if extra_book_meta and (dah is None or ch is None):
+        for k in (bid, bid_clean):
+            if k and k in extra_book_meta and isinstance(extra_book_meta[k], dict):
+                em = extra_book_meta[k]
+                if dah is None and isinstance(em.get("death_ah"), (int, float)) and em["death_ah"] > 0:
+                    dah = int(em["death_ah"])
+                if ch is None and isinstance(em.get("century_h"), (int, float)) and em["century_h"] > 0:
+                    ch = int(em["century_h"])
+                break
+
+    if dah is None or ch is None:
+        title = str(record.get("book_title") or record.get("title") or record.get("group_key") or "").strip()
+        author = str(record.get("author") or "").strip()
+        fb = lookup_classical_book_metadata(book_id=bid_clean or bid, title=title, author=author)
+        if dah is None and fb.get("death_ah") is not None:
+            dah = int(fb["death_ah"])
+        if ch is None and fb.get("century_h") is not None:
+            ch = int(fb["century_h"])
+
+    if ch is None and dah is not None and 1 <= dah <= 1600:
+        ch = ((dah - 1) // 100) + 1
+    if dah is None and ch is not None and 1 <= ch <= 20:
+        dah = ch * 100
+    return dah, ch
+
+
+def _is_nisbah_adjective_form(
+    raw_tok: str,
+    tok_lemma: str,
+    target_term: str,
+    tok_pos: str = "",
+    target_fine_pos: Optional[set[str]] = None,
+) -> bool:
+    """Reject nisbah adjectives (e.g. البلاغي / بلاغية) when target is a non-nisbah noun/masdar (بلاغة)."""
+    t_norm = normalize_arabic(target_term)
+    if not t_norm or t_norm.endswith(("ي", "ية")):
+        return False
+
+    pos_low = (tok_pos or "").lower().strip()
+    if pos_low in _ADJ_POS and target_fine_pos and "noun" in target_fine_pos and "adj" not in target_fine_pos:
+        return True
+
+    lem_norm = normalize_arabic(tok_lemma)
+    if lem_norm and lem_norm != t_norm and lem_norm.endswith(("ي", "ية")):
+        return True
+
+    w_norm = normalize_arabic(raw_tok)
+    has_al = False
+    for pref in ("وال", "فال", "بال", "كال", "لل", "ال"):
+        if w_norm.startswith(pref) and len(w_norm) - len(pref) >= 3:
+            w_norm = w_norm[len(pref):]
+            has_al = True
+            break
+    else:
+        for pref in ("و", "ف", "ب", "ل", "ك"):
+            if w_norm.startswith(pref) and len(w_norm) - 1 >= 3:
+                cand = w_norm[1:]
+                if cand.startswith("ال") and len(cand) >= 5:
+                    w_norm = cand[2:]
+                    has_al = True
+                else:
+                    w_norm = cand
+                break
+
+    base_stem = t_norm[:-1] if t_norm.endswith("ة") else t_norm
+    for nis_suf in ("يات", "يون", "يين", "ية", "ي"):
+        if w_norm.endswith(nis_suf) and len(w_norm) - len(nis_suf) >= 3:
+            stem = w_norm[: -len(nis_suf)]
+            if stem == base_stem and (nis_suf != "ي" or has_al or t_norm.endswith("ة")):
+                return True
+    return False
+
+
+def _classify_token_definiteness(raw_tok: str) -> str:
+    """Classify an Arabic surface token as ma'rifah (definite) or nakirah (indefinite)."""
+    w_norm = normalize_arabic(raw_tok)
+    if re.match(r"^(?:[وفبكل]?ال|لل)[\u0621-\u064A]{2,}", w_norm):
+        return "marifah"
+    # Construct pronominal enclitics on a stem >= 3 chars (e.g., بلاغته / بلاغتها)
+    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ه", "ك"):
+        if w_norm.endswith(suf) and len(w_norm) - len(suf) >= 3:
+            return "marifah"
+    return "nakirah"
+
+
+def _normalize_target_surface_token(raw_tok: str) -> str:
+    """Strip harakat/tatwil, definite proclitics (ال/و/ف/ب/ك/ل), and trailing tanwin-alif."""
+    w = normalize_arabic(raw_tok)
+    for pref in ("وال", "فال", "بال", "كال", "لل", "ال"):
+        if w.startswith(pref) and len(w) - len(pref) >= 2:
+            w = w[len(pref):]
+            break
+    else:
+        if len(w) >= 4 and w[0] in ("و", "ف", "ب", "ل", "ك"):
+            cand = w[1:]
+            w = cand[2:] if (cand.startswith("ال") and len(cand) >= 4) else cand
+    if len(w) >= 4 and w.endswith("ا") and w[-2] not in ("ء", "ا", "و", "ي"):
+        w = w[:-1]
+    return w
+
+
 def _strict_surface_lemma_match(raw_tok: str, target_term: str) -> bool:
-    """Strict CPU fallback matcher when CAMeL Tools is unavailable: exact lemma/stem match without loose root regex."""
+    """Strict CPU fallback matcher when CAMeL Tools is unavailable: exact lemma/stem without nisbah leaks."""
     t_norm = normalize_arabic(target_term)
     if not t_norm:
         return False
     w_norm = normalize_arabic(raw_tok)
     if w_norm == t_norm:
         return True
-    # Strip common proclitics (و/ف/ب/ل/ك + optional ال)
-    cands = {w_norm}
-    for pref in ("وال", "فال", "بال", "كال", "لل", "ال", "و", "ف", "ب", "ل", "ك"):
+    if _is_nisbah_adjective_form(raw_tok, "", target_term):
+        return False
+
+    # Strip common proclitics (و/ف/ب/ل/ك + optional ال), tracking whether ال was present
+    cands: List[Tuple[str, bool]] = [(w_norm, False)]
+    for pref in ("وال", "فال", "بال", "كال", "لل", "ال"):
         if w_norm.startswith(pref) and len(w_norm) - len(pref) >= 2:
-            sub = w_norm[len(pref):]
-            cands.add(sub)
-            if sub.startswith("ال") and len(sub) >= 4:
-                cands.add(sub[2:])
-    # Strip common inflectional/pronominal suffixes only if stem >= 3
-    expanded = set(cands)
-    for c in cands:
-        for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ات", "ون", "ين", "ان", "وا", "ه", "ك", "ي", "ا", "ة"):
+            cands.append((w_norm[len(pref):], True))
+            break
+    else:
+        for pref in ("و", "ف", "ب", "ل", "ك"):
+            if w_norm.startswith(pref) and len(w_norm) - 1 >= 2:
+                sub = w_norm[1:]
+                if sub.startswith("ال") and len(sub) >= 4:
+                    cands.append((sub[2:], True))
+                else:
+                    cands.append((sub, False))
+                break
+
+    expanded: set[str] = {c for c, _ in cands}
+    for c, has_al in cands:
+        suffixes = ("هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ات", "ون", "ين", "ان", "وا", "ه", "ك", "ا")
+        if not has_al:
+            suffixes = suffixes + ("ي",)
+        for suf in suffixes:
             if c.endswith(suf) and len(c) - len(suf) >= 3:
                 expanded.add(c[: -len(suf)])
-    return t_norm in expanded or (t_norm.endswith("ة") and t_norm[:-1] in expanded)
+
+    if t_norm in expanded:
+        return True
+    if t_norm.endswith("ة"):
+        t_stem = t_norm[:-1]
+        # Allow feminine construct (بلاغته/بلاغتي/بلاغتها) or sound feminine plural (بلاغات)
+        if f"{t_stem}ات" in expanded:
+            return True
+        for c, has_al in cands:
+            if c.startswith(t_stem + "ت"):
+                rest = c[len(t_stem) + 1 :]
+                if rest in ("", "هما", "كما", "هم", "هن", "كم", "كن", "نا", "ها", "ه", "ك") or (not has_al and rest == "ي"):
+                    return True
+    return False
 
 
 def _load_inprocess_camel_tools() -> Tuple[Any, Any]:
@@ -289,6 +467,7 @@ def resolve_target_morph_specs(
         t_norm = normalize_arabic(t_clean.replace(".", ""))
         lemmas: set[str] = {t_norm} if not is_dotted_root else set()
         pos_groups: set[str] = set()
+        fine_pos: set[str] = set()
         roots: set[str] = {t_norm} if is_dotted_root else set()
 
         if analyzer is not None and not is_dotted_root:
@@ -298,12 +477,16 @@ def resolve_target_morph_specs(
                 chosen = content_analyses or analyses
                 for a in chosen:
                     lex = _normalize_camel_lemma(str(a.get("lex") or ""))
-                    pg = _pos_group(str(a.get("pos") or ""))
+                    raw_pos = str(a.get("pos") or "")
+                    pg = _pos_group(raw_pos)
+                    fpg = _fine_pos_group(raw_pos)
                     rt = _normalize_camel_root(str(a.get("root") or ""))
                     if lex and pg != "function":
                         lemmas.add(lex)
                     if pg in ("nominal", "verbal"):
                         pos_groups.add(pg)
+                    if fpg in ("noun", "adj", "propn", "verb"):
+                        fine_pos.add(fpg)
                     if rt:
                         roots.add(rt)
             except Exception:
@@ -315,12 +498,16 @@ def resolve_target_morph_specs(
                 if d_out and d_out[0].analyses:
                     a = d_out[0].analyses[0].analysis
                     lex = _normalize_camel_lemma(str(a.get("lex") or ""))
-                    pg = _pos_group(str(a.get("pos") or ""))
+                    raw_pos = str(a.get("pos") or "")
+                    pg = _pos_group(raw_pos)
+                    fpg = _fine_pos_group(raw_pos)
                     rt = _normalize_camel_root(str(a.get("root") or ""))
                     if lex and pg != "function":
                         lemmas.add(lex)
                     if pg in ("nominal", "verbal"):
                         pos_groups.add(pg)
+                    if fpg in ("noun", "adj", "propn", "verb"):
+                        fine_pos.add(fpg)
                     if rt:
                         roots.add(rt)
             except Exception:
@@ -332,6 +519,7 @@ def resolve_target_morph_specs(
             "match_mode": "root" if is_dotted_root else "lemma_pos",
             "lemmas": lemmas,
             "pos_groups": pos_groups,
+            "fine_pos": fine_pos,
             "roots": roots,
         }
     return specs
@@ -342,6 +530,7 @@ def load_corpus_passages(
     max_passages: int = 12_000,
     *,
     skip_frontmatter: bool = True,
+    extra_book_meta: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Load Arabic corpus passages via shared runner/corpus_loader.py with strict precedence."""
     records = load_corpus_records(
@@ -352,10 +541,11 @@ def load_corpus_passages(
     )
     passages: List[Dict[str, Any]] = []
     for rec in records:
-        cent = rec["century_h"]
-        dah = rec.get("death_ah")
-        if dah is None and isinstance(cent, int) and cent > 0:
-            dah = cent * 100
+        dah, cent = _resolve_chronological_metadata(
+            rec,
+            filename=str(rec.get("source_file") or ""),
+            extra_book_meta=extra_book_meta,
+        )
         passages.append(
             {
                 "page_id": rec["page_id"],
@@ -395,6 +585,7 @@ def find_term_occurrences(
     morph_disambiguator: Any = None,
     morph_analyzer: Any = None,
     precomputed_morph: Optional[Dict[int, List[Dict[str, str]]]] = None,
+    normalize_target_surface: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Locate target term occurrences across passages using CAMeL Tools lemma+POS disambiguation."""
     cleaned_terms = [t.strip() for t in target_terms if isinstance(t, str) and t.strip()]
@@ -484,7 +675,14 @@ def find_term_occurrences(
                         lemma_ok = bool(tok_lemma and tok_lemma in spec["lemmas"])
                         pos_ok = tok_pg in spec["pos_groups"]
                         root_ok = (not spec["roots"]) or (not tok_root) or (tok_root in spec["roots"])
-                        matched = lemma_ok and pos_ok and root_ok
+                        nisbah_blocked = _is_nisbah_adjective_form(
+                            raw_tok,
+                            tok_lemma,
+                            term,
+                            tok_pos=tok_pos,
+                            target_fine_pos=spec.get("fine_pos"),
+                        )
+                        matched = lemma_ok and pos_ok and root_ok and not nisbah_blocked
                 elif analyzed_root is not None:
                     matched = analyzed_root == t_norm
                 else:
@@ -496,6 +694,14 @@ def find_term_occurrences(
                 win_start = max(0, m.start() - 160)
                 win_end = min(len(text), m.end() + 160)
                 window_text = text[win_start:win_end]
+                char_start_win = m.start() - win_start
+                char_end_win = m.end() - win_start
+                if normalize_target_surface:
+                    surf_norm = _normalize_target_surface_token(raw_tok)
+                    if surf_norm:
+                        window_text = window_text[:char_start_win] + surf_norm + window_text[char_end_win:]
+                        char_end_win = char_start_win + len(surf_norm)
+                definiteness = _classify_token_definiteness(raw_tok)
                 kwic_start = max(0, m.start() - 100)
                 kwic_end = min(len(text), m.end() + 100)
                 if kwic_start > 0:
@@ -515,8 +721,9 @@ def find_term_occurrences(
                     {
                         "term": term,
                         "matched_token": raw_tok,
-                        "char_start_in_window": m.start() - win_start,
-                        "char_end_in_window": m.end() - win_start,
+                        "definiteness": definiteness,
+                        "char_start_in_window": char_start_win,
+                        "char_end_in_window": char_end_win,
                         "context_window": window_text,
                         "kwic_snippet": kwic_snippet,
                         "group_key": group_key,
@@ -841,6 +1048,7 @@ def compute_term_drift_and_awwal_istimal(
     labels: np.ndarray,
     coords_2d: np.ndarray,
     group_by: str = DEFAULT_GROUP_BY,
+    extra_book_meta: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Aggregate sense clusters, compute inter-group JSD & Cosine Drift, and record awwal isti'mal."""
     n = len(occurrences)
@@ -850,11 +1058,13 @@ def compute_term_drift_and_awwal_istimal(
             "term": term,
             "total_occurrences": 0,
             "num_senses": 0,
+            "valid_pairs": 0,
             "groups": [],
             "pairwise_drift": [],
-            "max_jsd": 0.0,
-            "mean_jsd": 0.0,
-            "max_cosine_drift": 0.0,
+            "max_jsd": None,
+            "mean_jsd": None,
+            "max_cosine_drift": None,
+            "cluster_morphology": [],
             "awwal_istimal": [],
         }
 
@@ -866,21 +1076,26 @@ def compute_term_drift_and_awwal_istimal(
     by_group: Dict[str, List[int]] = defaultdict(list)
     by_sense: Dict[int, List[int]] = defaultdict(list)
 
+    resolved_dates: List[Tuple[Optional[int], Optional[int]]] = []
     for i, occ in enumerate(occurrences):
         sid = int(labels[i])
         by_group[occ["group_key"]].append(i)
         by_sense[sid].append(i)
+        occ_dah, occ_ch = _resolve_chronological_metadata(occ, extra_book_meta=extra_book_meta)
+        resolved_dates.append((occ_dah, occ_ch))
+        definiteness = str(occ.get("definiteness") or _classify_token_definiteness(str(occ.get("matched_token") or "")))
         cluster_rows.append(
             {
                 "term": term,
                 "sense_id": sid,
                 "matched_token": occ["matched_token"],
+                "definiteness": definiteness,
                 "group_key": occ["group_key"],
                 "book_id": occ["book_id"],
                 "book_title": occ["book_title"],
                 "citation": occ["citation"],
-                "century_h": occ.get("century_h"),
-                "death_ah": occ.get("death_ah"),
+                "century_h": occ_ch,
+                "death_ah": occ_dah,
                 "region": occ.get("region", "unknown"),
                 "umap_x": round(float(coords_2d[i, 0]), 5),
                 "umap_y": round(float(coords_2d[i, 1]), 5),
@@ -890,8 +1105,8 @@ def compute_term_drift_and_awwal_istimal(
 
     group_min_date: Dict[str, Tuple[int, int]] = {}
     for g, idxs in by_group.items():
-        deaths = [int(occurrences[i]["death_ah"]) for i in idxs if occurrences[i].get("death_ah") is not None]
-        cents = [int(occurrences[i]["century_h"]) for i in idxs if occurrences[i].get("century_h") is not None]
+        deaths = [resolved_dates[i][0] for i in idxs if resolved_dates[i][0] is not None]
+        cents = [resolved_dates[i][1] for i in idxs if resolved_dates[i][1] is not None]
         group_min_date[g] = (min(deaths) if deaths else 999999, min(cents) if cents else 9999)
 
     chronological_verified = all(
@@ -963,18 +1178,25 @@ def compute_term_drift_and_awwal_istimal(
     for g1, g2 in pairs:
         jsd = compute_jsd(group_dists[g1], group_dists[g2])
         cos_d = compute_cosine_drift(group_centroids[g1], group_centroids[g2])
+        g1_has_chrono = group_min_date[g1][0] < 999999 or group_min_date[g1][1] < 9999
+        g2_has_chrono = group_min_date[g2][0] < 999999 or group_min_date[g2][1] < 9999
+        pair_chrono_ok = g1_has_chrono and g2_has_chrono
         pairwise_drift.append(
             {
                 "from_group": g1,
                 "to_group": g2,
+                "comparison_type": "diachronic" if pair_chrono_ok else "unordered_comparison",
+                "unordered_comparison": not pair_chrono_ok,
+                "direction": f"{g1} -> {g2}" if pair_chrono_ok else f"{g1} <-> {g2}",
                 "jsd": round(jsd, 6),
                 "cosine_drift": round(cos_d, 6),
                 "low_sample_size": len(by_group[g1]) < MIN_GROUP_SAMPLE_SIZE or len(by_group[g2]) < MIN_GROUP_SAMPLE_SIZE,
             }
         )
 
-    # Awwal isti'mal (first attested occurrence) per sense cluster
+    # Awwal isti'mal (first attested occurrence) & ma'rifah/nakirah morphology per sense cluster
     awwal_istimal: List[Dict[str, Any]] = []
+    cluster_morphology: List[Dict[str, Any]] = []
     for sid in sorted(by_sense.keys()):
         if sid < 0 and len(by_sense) > 1:
             continue
@@ -982,12 +1204,33 @@ def compute_term_drift_and_awwal_istimal(
         earliest_idx = min(
             idxs,
             key=lambda i: (
-                occurrences[i].get("death_ah") if occurrences[i].get("death_ah") is not None else 999999,
-                occurrences[i].get("century_h") if occurrences[i].get("century_h") is not None else 9999,
+                resolved_dates[i][0] if resolved_dates[i][0] is not None else 999999,
+                resolved_dates[i][1] if resolved_dates[i][1] is not None else 9999,
                 occurrences[i].get("seq_index", i),
             ),
         )
         eo = occurrences[earliest_idx]
+        eo_dah, eo_ch = resolved_dates[earliest_idx]
+        marifah_n = sum(
+            1
+            for i in idxs
+            if (occurrences[i].get("definiteness") or _classify_token_definiteness(str(occurrences[i].get("matched_token") or ""))) == "marifah"
+        )
+        nakirah_n = len(idxs) - marifah_n
+        marifah_ratio = round(marifah_n / max(1, len(idxs)), 4)
+        nakirah_ratio = round(nakirah_n / max(1, len(idxs)), 4)
+        morph_bias = len(idxs) >= MIN_GROUP_SAMPLE_SIZE and max(marifah_ratio, nakirah_ratio) >= 0.85
+        cluster_morphology.append(
+            {
+                "sense_id": sid,
+                "cluster_size": len(idxs),
+                "marifah_count": marifah_n,
+                "nakirah_count": nakirah_n,
+                "marifah_ratio": marifah_ratio,
+                "nakirah_ratio": nakirah_ratio,
+                "morphological_bias_warning": morph_bias,
+            }
+        )
         top_tokens = [tok for tok, _ in Counter(occurrences[i]["matched_token"] for i in idxs).most_common(5)]
         kwic_ctx = eo.get("kwic_snippet")
         if not kwic_ctx:
@@ -1008,10 +1251,15 @@ def compute_term_drift_and_awwal_istimal(
                 "top_surface_forms": top_tokens,
                 "first_group": eo["group_key"],
                 "first_book": eo["book_title"],
-                "first_century_h": eo.get("century_h"),
-                "first_death_ah": eo.get("death_ah"),
+                "first_century_h": eo_ch,
+                "first_death_ah": eo_dah,
                 "first_citation": eo["citation"],
                 "first_context": kwic_ctx[:260],
+                "marifah_count": marifah_n,
+                "nakirah_count": nakirah_n,
+                "marifah_ratio": marifah_ratio,
+                "nakirah_ratio": nakirah_ratio,
+                "morphological_bias_warning": morph_bias,
             }
         )
 
@@ -1031,6 +1279,7 @@ def compute_term_drift_and_awwal_istimal(
         "term": term,
         "total_occurrences": n,
         "num_senses": len([s for s in unique_senses if s >= 0]),
+        "valid_pairs": len(valid_pairs),
         "chronological_order_verified": chronological_verified,
         "chronological_warning": chrono_warn,
         "noise_count": int(np.sum(labels < 0)),
@@ -1038,9 +1287,10 @@ def compute_term_drift_and_awwal_istimal(
         "excluded_low_sample_pairs": len(pairwise_drift) - len(valid_pairs),
         "groups": group_summaries,
         "pairwise_drift": pairwise_drift,
-        "max_jsd": round(max(jsds), 6) if jsds else 0.0,
-        "mean_jsd": round(float(np.mean(jsds)), 6) if jsds else 0.0,
-        "max_cosine_drift": round(max(cos_ds), 6) if cos_ds else 0.0,
+        "cluster_morphology": cluster_morphology,
+        "max_jsd": round(max(jsds), 6) if jsds else None,
+        "mean_jsd": round(float(np.mean(jsds)), 6) if jsds else None,
+        "max_cosine_drift": round(max(cos_ds), 6) if cos_ds else None,
         "awwal_istimal": awwal_istimal,
     }
 
@@ -1377,15 +1627,25 @@ def _render_diachronic_chart(
         # Right: Bar chart of Max JSD per target term (RTL-safe Arabic labels)
         if term_metrics:
             labels = [ar(m["term"], max_len=28) for m in term_metrics]
-            jsd_vals = [float(m["max_jsd"]) for m in term_metrics]
-            bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color="#2563eb")
+            raw_jsds = [m.get("max_jsd") for m in term_metrics]
+            jsd_vals = [float(v) if v is not None else 0.0 for v in raw_jsds]
+            bar_colors = ["#2563eb" if v is not None else "#cbd5e1" for v in raw_jsds]
+            bars = axes[1].barh(labels[::-1], jsd_vals[::-1], color=bar_colors[::-1])
             axes[1].set_xlim(0.0, max(1.0, max(jsd_vals, default=0.5) * 1.15))
             axes[1].set_xlabel("Max Jensen-Shannon Divergence (JSD)")
             axes[1].set_title(ar("Semantic Drift (JSD) per Target Term"))
-            for bar, val in zip(bars, jsd_vals[::-1]):
-                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=8)
+            for bar, raw_v, val in zip(bars, raw_jsds[::-1], jsd_vals[::-1]):
+                txt_lbl = f"{val:.3f}" if raw_v is not None else "N/A (low n)"
+                axes[1].text(val + 0.015, bar.get_y() + bar.get_height() / 2, txt_lbl, va="center", fontsize=8)
         else:
             axes[1].set_title("Semantic Drift (JSD)")
+
+        if any(not m.get("chronological_order_verified", True) for m in term_metrics):
+            fig.suptitle(
+                "WARNING: Unordered comparison — missing death_ah/century_h on one or more books",
+                color="#b91c1c",
+                fontsize=9,
+            )
 
         fig.tight_layout()
         return save_figure_safely(
@@ -1419,12 +1679,20 @@ def run(
     max_occ = max(1, min(10_000, int(ctx.params.get("max_occurrences_per_term") or DEFAULT_MAX_OCCURRENCES_PER_TERM)))
     raw_skip_fm = ctx.params.get("skip_frontmatter")
     skip_frontmatter = True if raw_skip_fm is None else bool(raw_skip_fm)
+    normalize_target_surface = bool(ctx.params.get("normalize_target_surface", False))
+    extra_book_meta = ctx.params.get("book_metadata") or ctx.params.get("shamela_metadata")
+    if not isinstance(extra_book_meta, dict):
+        extra_book_meta = None
 
     if getattr(ctx, "tokens", None) and ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
     ctx.report_progress(10, "Memuat korpus Arab untuk analisis diakronik Meja E...")
-    passages = load_corpus_passages(Path(ctx.input_dir), skip_frontmatter=skip_frontmatter)
+    passages = load_corpus_passages(
+        Path(ctx.input_dir),
+        skip_frontmatter=skip_frontmatter,
+        extra_book_meta=extra_book_meta,
+    )
     if not passages:
         raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.parquet/.mARkdown/.txt/.md) ditemukan pada drive_input.")
 
@@ -1460,6 +1728,7 @@ def run(
         morph_disambiguator=inproc_disambig,
         morph_analyzer=inproc_analyzer,
         precomputed_morph=precomputed_morph,
+        normalize_target_surface=normalize_target_surface,
     )
 
     flat_occ: List[Dict[str, Any]] = []
@@ -1489,6 +1758,7 @@ def run(
             labels=labels,
             coords_2d=coords_2d,
             group_by=group_by,
+            extra_book_meta=extra_book_meta,
         )
         metrics["clustering_meta"] = cluster_meta
         all_cluster_rows.extend(rows)
@@ -1523,6 +1793,7 @@ def run(
         "model_name": model_name,
         "group_by": group_by,
         "skip_frontmatter": skip_frontmatter,
+        "normalize_target_surface": normalize_target_surface,
         "min_cluster_size": min_cluster_size,
         "max_occurrences_per_term": max_occ,
         "passages_loaded": len(passages),
@@ -1554,11 +1825,14 @@ def run(
     ]
     for cw in chronological_warnings:
         highlights.append(f"WARNING: {cw}")
+    def _fmt_metric(v: Any) -> str:
+        return f"{float(v):.4f}" if v is not None else "N/A (low_sample_size)"
+
     awwal_lines: List[str] = []
     for tm in term_metrics:
         highlights.append(
             f"Term `{tm['term']}`: {tm['total_occurrences']} occ, {tm['num_senses']} induced senses, "
-            f"max JSD={tm['max_jsd']:.4f}, max Cosine Drift={tm['max_cosine_drift']:.4f}."
+            f"max JSD={_fmt_metric(tm['max_jsd'])}, max Cosine Drift={_fmt_metric(tm['max_cosine_drift'])}."
         )
         for aw in tm["awwal_istimal"][:3]:
             awwal_lines.append(
@@ -1566,15 +1840,25 @@ def run(
                 f"Awwal Isti'mal: {aw['first_citation']} ({aw['first_group']}) — {aw['first_context'][:140]}"
             )
 
+    pdf_sections: List[Tuple[str, str]] = [
+        ("Drift & Clustering Summary", "\n".join(highlights)),
+        ("Awwal Isti'mal (First Attested Sense Uses)", "\n".join(awwal_lines) or "No matched occurrences."),
+    ]
+    if chronological_warnings:
+        pdf_sections.insert(
+            0,
+            (
+                "Chronological Verification Warning (unordered_comparison)",
+                "\n".join(chronological_warnings),
+            ),
+        )
+
     ctx.report_progress(88, "Merender laporan PDF Meja E (font lokal, timeout 60s)...")
     t_pdf = time.monotonic()
     render_report_pdf(
         out_dir,
         title="Meja E — Diachronic Lexicon & Word Sense Induction",
-        sections=[
-            ("Drift & Clustering Summary", "\n".join(highlights)),
-            ("Awwal Isti'mal (First Attested Sense Uses)", "\n".join(awwal_lines) or "No matched occurrences."),
-        ],
+        sections=pdf_sections,
         image_paths=[chart_path] if chart_path else None,
         rtl=True,
         cache_dir=Path(ctx.cache_dir),
