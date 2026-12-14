@@ -154,7 +154,9 @@ export function enqueueSubmission(
       const needsShamela =
         s.needs_shamela_creds === true ||
         (s.recipe === "shamela_bulk_export" &&
-          (mergedParams.source === undefined || mergedParams.source === "shamela_mcp"))
+          (mergedParams.source === undefined ||
+            mergedParams.source === "shamela_mcp" ||
+            mergedParams.source === "turath_mcp"))
           ? 1
           : 0;
 

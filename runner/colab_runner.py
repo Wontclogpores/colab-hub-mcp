@@ -530,7 +530,7 @@ def _should_skip_drive_input_download(recipe: str, params: Dict[str, Any]) -> bo
     """Return True when a recipe does not consume pipeline drive_input/drive_inputs."""
     if recipe == "shamela_bulk_export":
         source = str((params or {}).get("source") or "shamela_mcp").strip().lower()
-        return source == "shamela_mcp"
+        return source in ("shamela_mcp", "turath_mcp")
     return False
 
 
@@ -767,9 +767,10 @@ def run_job(
 
         if _should_skip_drive_input_download(recipe, params):
             if drive_input or drive_inputs:
+                src_label = str((params or {}).get("source") or "shamela_mcp").strip().lower()
                 report_progress(
                     5,
-                    f"Melewati unduhan drive_input untuk {recipe} (source='shamela_mcp' menarik langsung dari MCP).",
+                    f"Melewati unduhan drive_input untuk {recipe} (source='{src_label}' menarik langsung dari MCP).",
                 )
         else:
             if drive_input:

@@ -81,11 +81,11 @@ class TestReviewFixesPython(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-        # 2. OpenITI files like '0392IbnJinni.Khasais.Shamela0009986-ara1' are extracted cleanly
+        # 2. Removed source='openiti' is rejected and drive_dump accepts standard .txt/.md files
         with tempfile.TemporaryDirectory() as td:
             in_dir = Path(td) / "in"
             in_dir.mkdir()
-            (in_dir / "0392IbnJinni.Khasais.Shamela0009986-ara1").write_text("باب القول على اللغة", encoding="utf-8")
+            (in_dir / "khasais.txt").write_text("باب القول على اللغة العربية", encoding="utf-8")
             recs = shamela_bulk_export._extract_from_drive_dump(in_dir, set())
             self.assertEqual(len(recs), 1)
             self.assertIn("القول", recs[0]["text"])

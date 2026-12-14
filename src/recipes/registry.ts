@@ -266,14 +266,15 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu", "cpu_highram", "t4", "t4_highmem"],
     description:
-      "Polite official Shamela MCP pull (c=1, 1.2s delay, 3s fail-fast probe, 300p default cap) + OpenITI / Drive dump bulk extraction preserving [ج X / ص Y].",
+      "Bulk Arabic Turats exporter via Shamela MCP (c=1, 1.2s delay, 3s fail-fast probe) or Turath.io Portal MCP (turath_mcp: 67k+ Turath/Al-Waqfeya/Masjid Nabawi books, up to 11p/req batch window) + Drive dump extraction preserving [ج X / ص Y].",
     params_schema: {
-      source: "'shamela_mcp' | 'openiti' | 'drive_dump' (default 'shamela_mcp')",
+      source: "'shamela_mcp' | 'turath_mcp' | 'drive_dump' (default 'shamela_mcp')",
       book_ids: "string[] (optional)",
       books_metadata: "Record<string, { author?: string; death_ah?: number; century_h?: number }> (optional per-book metadata overrides)",
       max_pages: "number (default 300)",
       max_pages_per_book: "number (optional, default max_pages / book_ids.length)",
       start_page: "number (default 1)",
+      turath_context_window: "number (0-5, default 5; pages before/after per turath_portal_get_page call, up to 11 pages/request)",
       formats: "('jsonl' | 'parquet' | 'markdown' | 'obsidian' | 'epub')[] (default ['jsonl', 'markdown'])",
       preserve_citations: "boolean (default true)",
       min_arabic_words: "number (default 5; drop empty/dot-only pages with fewer Arabic words)",
@@ -741,10 +742,9 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "cpu",
     recommended_profiles: ["cpu", "t4", "t4_highmem"],
     description:
-      "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree, pre-warms core .tar.zst caches, and optionally fetches OpenITI metadata.",
+      "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree and pre-warms core .tar.zst caches.",
     params_schema: {
       warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
-      fetch_openiti_meta: "boolean (default false)",
     },
     outputs: ["bootstrap_report.json", "SUMMARY_FOR_GEMINI.md"],
   },

@@ -88,6 +88,12 @@ describe("4-Zone recipe registry", () => {
     ]);
     expect(getRecipe("merge_corpora")?.runnable).toBe(true);
     expect(getRecipe("merge_corpora")?.default_gpu_profile).toBe("cpu");
+    const bulk = getRecipe("shamela_bulk_export");
+    expect(bulk?.params_schema.source).toContain("turath_mcp");
+    expect(bulk?.params_schema.source).toContain("shamela_mcp");
+    expect(bulk?.params_schema.source).not.toContain("openiti");
+    const boot = getRecipe("bootstrap_hub");
+    expect(boot?.params_schema.fetch_openiti_meta).toBeUndefined();
     expect(getRecipe("merge_corpora")?.recommended_profiles).toContain("l4");
     expect(getRecipe("obsidian_vault_builder")?.runnable).toBe(true);
     expect(getRecipe("data_crunch")?.runnable).toBe(true);

@@ -241,7 +241,7 @@ function buildQuickCellPythonWrapper(code: string, timeoutSec: number): string {
   const lines = [
     "import base64, json, os, subprocess, sys",
     `_CODE = base64.b64decode("${codeB64}").decode("utf-8", errors="replace")`,
-    "_BLOCKED_EXACT = {'HF_TOKEN','HUGGING_FACE_HUB_TOKEN','SHAMELA_MCP_TOKEN','SHAMELA_MCP_URL','GITHUB_TOKEN','GH_TOKEN','GOOGLE_CLIENT_SECRET','ADMIN_SECRET','TELEGRAM_BOT_TOKEN','MCP_PATH_SECRET','SENTRY_DSN','SENTRY_COLAB_DSN','JOB_SECRET','COLAB_HUB_JOB_SECRET'}",
+    "_BLOCKED_EXACT = {'HF_TOKEN','HUGGING_FACE_HUB_TOKEN','SHAMELA_MCP_TOKEN','SHAMELA_MCP_URL','TURATH_MCP_TOKEN','TURATH_MCP_URL','GITHUB_TOKEN','GH_TOKEN','GOOGLE_CLIENT_SECRET','ADMIN_SECRET','TELEGRAM_BOT_TOKEN','MCP_PATH_SECRET','SENTRY_DSN','SENTRY_COLAB_DSN','JOB_SECRET','COLAB_HUB_JOB_SECRET'}",
     "_CLEAN_ENV = {k: v for k, v in os.environ.items() if k.upper() not in _BLOCKED_EXACT and not any(tok in k.upper() for tok in ('TOKEN','SECRET','PASSWORD','API_KEY','CREDENTIAL'))}",
     "_RES = {'exit_code': 0, 'stdout': '', 'stderr': '', 'timed_out': False}",
     "try:",
@@ -1718,7 +1718,10 @@ export class OrchestratorCore {
 
     const secretsToScrub = [
       this.env.HF_TOKEN,
+      this.env.SHAMELA_MCP_URL,
       this.env.SHAMELA_MCP_TOKEN,
+      this.env.TURATH_MCP_URL,
+      this.env.TURATH_MCP_TOKEN,
       this.env.GITHUB_TOKEN,
       this.env.ADMIN_SECRET,
       this.env.TELEGRAM_BOT_TOKEN,
@@ -1898,10 +1901,18 @@ export class OrchestratorCore {
     if (hfToken && shouldInjectHfTokenForJob(job)) {
       body.hf_token = hfToken;
     }
-    if (job.needs_shamela_creds === 1 && this.env.SHAMELA_MCP_URL) {
-      body.shamela_mcp_url = this.env.SHAMELA_MCP_URL;
-      if (this.env.SHAMELA_MCP_TOKEN) {
-        body.shamela_mcp_token = this.env.SHAMELA_MCP_TOKEN;
+    if (job.needs_shamela_creds === 1) {
+      if (this.env.SHAMELA_MCP_URL) {
+        body.shamela_mcp_url = this.env.SHAMELA_MCP_URL;
+        if (this.env.SHAMELA_MCP_TOKEN) {
+          body.shamela_mcp_token = this.env.SHAMELA_MCP_TOKEN;
+        }
+      }
+      if (this.env.TURATH_MCP_URL) {
+        body.turath_mcp_url = this.env.TURATH_MCP_URL;
+        if (this.env.TURATH_MCP_TOKEN) {
+          body.turath_mcp_token = this.env.TURATH_MCP_TOKEN;
+        }
       }
     }
 
@@ -2059,7 +2070,10 @@ export class OrchestratorCore {
     if (!res.ok || res.output === null) return null;
     return redactSensitiveTokens(res.output, [
       this.env.HF_TOKEN,
+      this.env.SHAMELA_MCP_URL,
       this.env.SHAMELA_MCP_TOKEN,
+      this.env.TURATH_MCP_URL,
+      this.env.TURATH_MCP_TOKEN,
       this.env.GITHUB_TOKEN,
       this.env.ADMIN_SECRET,
       this.env.TELEGRAM_BOT_TOKEN,

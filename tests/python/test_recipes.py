@@ -355,19 +355,27 @@ class TestWave1Recipes(unittest.TestCase):
         finally:
             os.environ.pop("UV_SYSTEM_PYTHON", None)
 
-    def test_e04_shamela_openiti_fails_fast_on_empty_input_and_zero_records(self):
+    def test_e04_shamela_rejects_openiti_and_drive_dump_fails_fast_on_empty_input(self):
         import shamela_bulk_export
 
-        ctx_empty, _, _ = make_ctx(
-            self.tmp_path / "openiti_empty",
+        ctx_openiti, _, _ = make_ctx(
+            self.tmp_path / "openiti_removed",
             params={"source": "openiti", "book_ids": ["0310Tabari.Tarikh"]},
+        )
+        with self.assertRaises(ValueError) as openiti_err:
+            shamela_bulk_export.run(ctx_openiti)
+        self.assertIn("turath_mcp", str(openiti_err.exception))
+
+        ctx_empty, _, _ = make_ctx(
+            self.tmp_path / "drive_dump_empty",
+            params={"source": "drive_dump"},
         )
         with self.assertRaises(FileNotFoundError):
             shamela_bulk_export.run(ctx_empty)
 
         ctx_zero, _, _ = make_ctx(
-            self.tmp_path / "openiti_zero",
-            params={"source": "openiti"},
+            self.tmp_path / "drive_dump_zero",
+            params={"source": "drive_dump"},
         )
         (ctx_zero.input_dir / "random.bin").write_bytes(b"\x00\x01\x02")
         with self.assertRaises(RuntimeError) as err_ctx:

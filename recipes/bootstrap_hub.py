@@ -19,10 +19,6 @@ RECIPE_META = {
     "default_gpu_profile": "cpu",
 }
 
-OPENITI_METADATA_URL = (
-    "https://raw.githubusercontent.com/OpenITI/kitab-metadata-automation/master/output/OpenITI_Github_clone_metadata_light.csv"
-)
-
 # Registry of warmable .tar.zst cache bundles synced to Drive:/Colab-Hub/cache/
 WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
     "whisper": {
@@ -332,32 +328,12 @@ def run(ctx: Any) -> None:
         except Exception as exc:
             folders["video_projects_error"] = str(exc)
     warm_caches: List[str] = list(ctx.params.get("warm_caches") or [])
-    fetch_openiti = bool(ctx.params.get("fetch_openiti_meta", False))
 
     report: Dict[str, Any] = {
         "drive_folder_ids": folders,
         "warmed_caches": [],
         "cache_details": {},
-        "openiti_metadata_saved": False,
     }
-
-    if fetch_openiti:
-        ctx.report_progress(35, "Mengunduh katalog metadata OpenITI (korpus Arab klasik)...")
-        dst = ctx.output_dir / "OpenITI_metadata_light.csv"
-        try:
-            with urllib.request.urlopen(OPENITI_METADATA_URL, timeout=60) as resp:
-                dst.write_bytes(resp.read())
-            # Also upload a copy into Drive:/Colab-Hub/corpora/
-            if folders.get("corpora"):
-                ctx.drive_io.upload_file_resumable(
-                    dst,
-                    parent_id=folders["corpora"],
-                    name="OpenITI_metadata_light.csv",
-                    mime_type="text/csv",
-                )
-            report["openiti_metadata_saved"] = True
-        except Exception as exc:
-            report["openiti_metadata_error"] = str(exc)
 
     if warm_caches:
         total = max(1, len(warm_caches))
@@ -382,8 +358,7 @@ def run(ctx: Any) -> None:
         "# Colab-Hub Bootstrap Report\n\n"
         f"- Verified Drive folders: `{', '.join(sorted(folders.keys()))}`\n"
         f"- Warmed caches: `{', '.join(report['warmed_caches']) or 'none'}`\n"
-        + ("\n".join(cache_lines) + "\n" if cache_lines else "")
-        + f"- OpenITI metadata fetched: `{report['openiti_metadata_saved']}`\n",
+        + ("\n".join(cache_lines) + "\n" if cache_lines else ""),
         encoding="utf-8",
     )
     ctx.report_progress(90, "Bootstrap Colab-Hub selesai.")

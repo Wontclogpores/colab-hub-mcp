@@ -95,6 +95,8 @@ export interface Env {
   HF_TOKEN?: string;
   SHAMELA_MCP_URL?: string;
   SHAMELA_MCP_TOKEN?: string;
+  TURATH_MCP_URL?: string;
+  TURATH_MCP_TOKEN?: string;
   GITHUB_TOKEN?: string;
   SENTRY_DSN?: string;
   SENTRY_COLAB_DSN?: string;

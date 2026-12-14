@@ -1,4 +1,4 @@
-"""Wave 1 Recipe: Polite official Shamela MCP bulk exporter + OpenITI / Drive dump extractor."""
+"""Wave 1 Recipe: Bulk Arabic Turats exporter via Shamela MCP, Turath.io Portal MCP, or Drive dump."""
 
 from __future__ import annotations
 
@@ -45,11 +45,15 @@ RECIPE_META = {
 DEFAULT_CONCURRENCY = 1
 DEFAULT_DELAY_MIN_SEC = 1.0
 DEFAULT_DELAY_MAX_SEC = 1.5
+TURATH_DELAY_MIN_SEC = 0.2
+TURATH_DELAY_MAX_SEC = 0.5
+DEFAULT_TURATH_CONTEXT_WINDOW = 5
 DEFAULT_MAX_PAGES = 300
 DEFAULT_CHECKPOINT_INTERVAL_PAGES = 50
 DEFAULT_SOFT_SLICE_MINUTES = 45.0
 DEFAULT_MIN_ARABIC_WORDS = 5
 PROBE_TIMEOUT_SEC = 3.0
+TURATH_PROBE_TIMEOUT_SEC = 10.0
 
 
 def _mcp_call(
@@ -58,8 +62,12 @@ def _mcp_call(
     arguments: Dict[str, Any],
     token: Optional[str] = None,
     timeout: float = 15.0,
+    provider_label: str = "Shamela MCP",
 ) -> Dict[str, Any]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     payload = json.dumps(
@@ -76,14 +84,14 @@ def _mcp_call(
             raw = resp.read().decode("utf-8", errors="ignore")
             if "<html" in raw.lower() and "cloudflare" in raw.lower():
                 raise RuntimeError(
-                    "Server Shamela MCP mengembalikan challenge Cloudflare/anti-bot. "
-                    "Gunakan source='openiti' atau source='drive_dump' (Drive:/Colab-Hub/corpora/) tanpa bypass."
+                    f"Server {provider_label} mengembalikan challenge Cloudflare/anti-bot. "
+                    "Gunakan source='turath_mcp' atau source='drive_dump' (Drive:/Colab-Hub/corpora/) tanpa bypass."
                 )
             try:
                 parsed = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(
-                    f"Server Shamela MCP mengembalikan respons non-JSON (kemungkinan halaman blokir/HTML): {raw[:160]}"
+                    f"Server {provider_label} mengembalikan respons non-JSON (kemungkinan halaman blokir/HTML): {raw[:160]}"
                 ) from exc
             if isinstance(parsed, dict) and parsed.get("error"):
                 err_msg = (
@@ -91,15 +99,15 @@ def _mcp_call(
                     if isinstance(parsed["error"], dict)
                     else str(parsed["error"])
                 )
-                raise RuntimeError(f"Shamela MCP JSON-RPC error: {err_msg}")
+                raise RuntimeError(f"{provider_label} JSON-RPC error: {err_msg}")
             if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict) and parsed["result"].get("isError"):
-                raise RuntimeError(f"Shamela MCP tool error: {parsed['result']}")
+                raise RuntimeError(f"{provider_label} tool error: {parsed['result']}")
             return parsed
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise RuntimeError(
-                f"Server resmi Shamela MCP menolak akses (HTTP {e.code} — blokir IP/autentikasi). "
-                "Fail-fast: gunakan source='openiti' atau source='drive_dump' di Drive:/Colab-Hub/corpora/."
+                f"Server {provider_label} menolak akses (HTTP {e.code} — blokir IP/autentikasi). "
+                "Fail-fast: gunakan source='turath_mcp' atau source='drive_dump' di Drive:/Colab-Hub/corpora/."
             ) from e
         raise
 
@@ -371,12 +379,12 @@ def _extract_from_drive_dump(input_dir: Path, completed_books: set) -> List[Dict
                         )
             finally:
                 conn.close()
-        elif suffix in (".txt", ".md", ".markdown", ".completed", ".inprogress", "") or "-ara" in path.name.lower():
+        elif suffix in (".txt", ".md", ".markdown"):
             bid = path.stem if suffix else path.name
             if bid in completed_books:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
-            src_type = "markdown_ocr" if suffix in (".md", ".markdown") else ("openiti" if "-ara" in path.name.lower() or suffix in (".completed", ".inprogress", "") else "text")
+            src_type = "markdown_ocr" if suffix in (".md", ".markdown") else "text"
             records.append(
                 normalize_corpus_record(
                     {
@@ -543,7 +551,7 @@ def _extract_from_shamela_mcp(
     if not mcp_url:
         raise RuntimeError(
             "SHAMELA_MCP_URL belum dikonfigurasi di Cloudflare Worker secrets. "
-            "Atau gunakan source='drive_dump' / source='openiti'."
+            "Atau gunakan source='turath_mcp' / source='drive_dump'."
         )
 
     raw_book_ids = list(ctx.params.get("book_ids") or [])
@@ -801,6 +809,450 @@ def _extract_from_shamela_mcp(
     return _load_and_merge_partials(output_dir, preferred_book_order=book_id_strs), None
 
 
+_BIDI_CTRL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_TURATH_PAGE_HEADER_RE = re.compile(
+    r"(?m)^####\s+Halaman\s+(\d+)(?:\s*[—–-]\s*([^\n*]+?))?\s*\*\((konteks|halaman target)\)\*\s*$"
+)
+_TURATH_EMPTY_PAGE_MARKERS = (
+    "_(Halaman kosong atau tidak memiliki teks OCR)_",
+    "(Halaman kosong atau tidak memiliki teks OCR)",
+)
+
+
+def _extract_mcp_text_content(resp: Dict[str, Any]) -> str:
+    res = resp.get("result") or {}
+    content_items = res.get("content") or []
+    return "\n".join(
+        str(c.get("text", "")) for c in content_items if isinstance(c, dict) and c.get("text")
+    ).strip()
+
+
+def _parse_turath_get_book_result(
+    resp: Dict[str, Any],
+    bid: str,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Parse turath_portal_get_book Markdown response into structured metadata."""
+    raw_text = normalize_nfc(_extract_mcp_text_content(resp))
+    title = f"Book {bid}"
+    author = ""
+    collection = "turath"
+    total_pages: Optional[int] = None
+    death_ah: Optional[int] = None
+    century_h: Optional[int] = None
+
+    m_title = re.search(r"(?m)^###\s+\[([^\]]+)\]\(https?://turath\.io/book/", raw_text)
+    if m_title:
+        title = normalize_nfc(m_title.group(1)).strip() or title
+
+    m_col = re.search(r"(?m)^-\s+\*\*Koleksi\*\*:.*?\(`([^`]+)`\)", raw_text)
+    if m_col:
+        collection = m_col.group(1).strip()
+
+    m_auth = re.search(
+        r"(?m)^-\s+\*\*Penulis\*\*:\s*(?:\[([^\]]+)\]\([^)]+\)|([^\n(]+))",
+        raw_text,
+    )
+    if m_auth:
+        author = normalize_nfc((m_auth.group(1) or m_auth.group(2) or "")).strip()
+
+    m_pages = re.search(r"(?m)^-\s+\*\*Jumlah Halaman\*\*:\s*([٠-٩\d]+)", raw_text)
+    if m_pages:
+        p_str = m_pages.group(1).translate(_ARABIC_DIGITS)
+        if p_str.isdigit() and int(p_str) > 0:
+            total_pages = int(p_str)
+
+    # Try extracting author death year (Hijri) from bibliographic info if present
+    m_death = re.search(
+        r"(?:المتوفى|توفي|\bت\s*[:：])\s*([٠-٩\d]{2,4})\s*(?:هـ|ه\b)",
+        raw_text,
+    )
+    if m_death:
+        y_str = m_death.group(1).translate(_ARABIC_DIGITS)
+        if y_str.isdigit():
+            y_val = int(y_str)
+            if 1 <= y_val <= 1600:
+                death_ah = y_val
+
+    if isinstance(overrides, dict):
+        ov = overrides.get(str(bid))
+        if isinstance(ov, dict):
+            if ov.get("author"):
+                author = normalize_nfc(ov["author"]).strip()
+            if ov.get("death_ah") is not None:
+                try:
+                    death_ah = int(ov["death_ah"])
+                except (TypeError, ValueError):
+                    pass
+            if ov.get("century_h") is not None:
+                try:
+                    century_h = int(ov["century_h"])
+                except (TypeError, ValueError):
+                    pass
+
+    if not author or death_ah is None or century_h is None:
+        fb = lookup_classical_book_metadata(book_id=bid, title=title, author=author)
+        if not author and fb.get("author"):
+            author = normalize_nfc(fb["author"]).strip()
+        if death_ah is None and fb.get("death_ah") is not None:
+            death_ah = int(fb["death_ah"])
+        if century_h is None and fb.get("century_h") is not None:
+            century_h = int(fb["century_h"])
+
+    if century_h is None and death_ah is not None and 1 <= death_ah <= 1600:
+        century_h = ((death_ah - 1) // 100) + 1
+
+    return {
+        "title": title,
+        "author": author,
+        "collection": collection,
+        "total_pages": total_pages,
+        "death_ah": death_ah,
+        "century_h": century_h,
+    }
+
+
+def _parse_turath_page_ref(ref_label: str, fallback_page: int) -> Tuple[int, int]:
+    """Parse Turath page citation label (e.g. '٢ ‏/ ٦٥', '٥', 'ص٥') into (juz, page)."""
+    cleaned = _BIDI_CTRL_RE.sub("", normalize_nfc(ref_label or "")).translate(_ARABIC_DIGITS).strip()
+    if not cleaned:
+        return 1, fallback_page
+    if "/" in cleaned:
+        left, right = cleaned.split("/", 1)
+        m_l = re.search(r"\d+", left)
+        m_r = re.search(r"\d+", right)
+        juz = int(m_l.group(0)) if m_l else 1
+        page = int(m_r.group(0)) if m_r else fallback_page
+        return max(1, juz), max(1, page)
+    m_num = re.search(r"\d+", cleaned)
+    if m_num:
+        return 1, max(1, int(m_num.group(0)))
+    return 1, fallback_page
+
+
+def _parse_turath_get_page_result(
+    resp: Dict[str, Any],
+) -> Tuple[List[Tuple[int, int, int, str, str]], Optional[int]]:
+    """Parse turath_portal_get_page response into ([(internal_pid, juz, page_num, text, chapter)], total_pages)."""
+    raw_text = normalize_nfc(_extract_mcp_text_content(resp))
+    if not raw_text:
+        return [], None
+
+    total_pages: Optional[int] = None
+    top_chapter = ""
+    m_hdr = re.search(
+        r"(?m)^-\s+\*\*Halaman\*\*:\s*[٠-٩\d]+\s*/\s*([٠-٩\d]+)(?:\s*\|\s*Bab:\s*(.+?))?\s*$",
+        raw_text,
+    )
+    if m_hdr:
+        tp_str = m_hdr.group(1).translate(_ARABIC_DIGITS)
+        if tp_str.isdigit() and int(tp_str) > 0:
+            total_pages = int(tp_str)
+        if m_hdr.group(2):
+            top_chapter = normalize_nfc(m_hdr.group(2)).strip()
+
+    matches = list(_TURATH_PAGE_HEADER_RE.finditer(raw_text))
+    pages: List[Tuple[int, int, int, str, str]] = []
+    for i, m in enumerate(matches):
+        internal_pid = int(m.group(1))
+        ref_label = (m.group(2) or "").strip()
+        kind = m.group(3)
+        start_idx = m.end()
+        end_idx = matches[i + 1].start() if i + 1 < len(matches) else len(raw_text)
+        body = raw_text[start_idx:end_idx].strip()
+        body = re.sub(r"\n+---\s*$", "", body).strip()
+        if body in _TURATH_EMPTY_PAGE_MARKERS:
+            body = ""
+        juz, page_num = _parse_turath_page_ref(ref_label, internal_pid)
+        chapter = top_chapter if kind == "halaman target" else ""
+        pages.append((internal_pid, juz, page_num, body, chapter))
+
+    return pages, total_pages
+
+
+def _extract_from_turath_mcp(
+    ctx: Any,
+    completed_books: set,
+    resume_book: Optional[str] = None,
+    resume_last_page_id: Optional[int] = None,
+    start_mono: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    mcp_url = ctx.tokens.get("turath_mcp_url")
+    mcp_token = ctx.tokens.get("turath_mcp_token")
+    if not mcp_url:
+        raise RuntimeError(
+            "TURATH_MCP_URL belum dikonfigurasi di Cloudflare Worker secrets. "
+            "Set via `wrangler secret put TURATH_MCP_URL` atau gunakan source='shamela_mcp' / source='drive_dump'."
+        )
+
+    raw_book_ids = list(ctx.params.get("book_ids") or [])
+    max_pages = max(1, int(ctx.params.get("max_pages") or DEFAULT_MAX_PAGES))
+    if not raw_book_ids:
+        raise ValueError("source='turath_mcp' memerlukan daftar book_ids.")
+
+    book_ids: List[int] = []
+    for raw_b in raw_book_ids:
+        try:
+            b_int = int(str(raw_b).strip())
+            if b_int <= 0:
+                raise ValueError("must be positive")
+            book_ids.append(b_int)
+        except ValueError as exc:
+            raise ValueError(f"book_id Turath harus berupa integer positif, diterima: '{raw_b}'") from exc
+
+    start_page = max(1, int(ctx.params.get("start_page") or 1))
+    explicit_per_book = ctx.params.get("max_pages_per_book")
+    per_book_cap = (
+        max(1, int(explicit_per_book))
+        if explicit_per_book is not None
+        else max(1, max_pages // len(book_ids))
+    )
+    raw_ctx_win = ctx.params.get("turath_context_window")
+    try:
+        context_window = (
+            min(5, max(0, int(raw_ctx_win)))
+            if raw_ctx_win is not None
+            else DEFAULT_TURATH_CONTEXT_WINDOW
+        )
+    except (TypeError, ValueError):
+        context_window = DEFAULT_TURATH_CONTEXT_WINDOW
+
+    checkpoint_interval = _resolve_checkpoint_interval(ctx.params)
+    soft_slice_sec = _resolve_soft_slice_sec(ctx.params)
+    raw_min_words = ctx.params.get("min_arabic_words")
+    min_arabic_words = max(0, int(raw_min_words)) if raw_min_words is not None else DEFAULT_MIN_ARABIC_WORDS
+    books_meta_overrides = ctx.params.get("books_metadata") if isinstance(ctx.params.get("books_metadata"), dict) else None
+    slice_start = start_mono if start_mono is not None else time.monotonic()
+
+    book_id_strs = [str(b) for b in book_ids]
+    output_dir = Path(ctx.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_by_book: Dict[str, List[Dict[str, Any]]] = {}
+    for bid in book_id_strs:
+        p = output_dir / f"partial_{bid}.jsonl"
+        if p.exists():
+            existing_by_book[bid] = _read_partial_jsonl(p)
+
+    pages_fetched = sum(len(rows) for rows in existing_by_book.values())
+
+    def _call_turath_with_retry(tool_name: str, arguments: Dict[str, Any], timeout: float = 25.0) -> Optional[Dict[str, Any]]:
+        backoff = 1.5
+        for _attempt in range(4):
+            try:
+                return _mcp_call(
+                    mcp_url,
+                    tool_name,
+                    arguments,
+                    token=mcp_token,
+                    timeout=timeout,
+                    provider_label="Turath MCP",
+                )
+            except urllib.error.HTTPError as e:
+                if e.code == 429 or e.code >= 500:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                raise
+        return None
+
+    for idx, bid_int in enumerate(book_ids):
+        bid = str(bid_int)
+        if bid in completed_books:
+            continue
+        if pages_fetched >= max_pages:
+            break
+
+        # Fetch book metadata + total_pages (doubles as fail-fast probe on first book)
+        book_resp = _call_turath_with_retry(
+            "turath_portal_get_book",
+            {"book_id": bid_int, "toc_limit": 0},
+            timeout=TURATH_PROBE_TIMEOUT_SEC if idx == 0 else 20.0,
+        )
+        if not book_resp:
+            continue
+        book_meta = _parse_turath_get_book_result(book_resp, bid, overrides=books_meta_overrides)
+        book_total_pages: Optional[int] = book_meta.get("total_pages")
+
+        partial_path = output_dir / f"partial_{bid}.jsonl"
+        existing_rows = existing_by_book.get(bid, [])
+        seen_keys = {_record_dedup_key(r) for r in existing_rows}
+        book_pages_fetched = len(seen_keys)
+
+        if resume_book == bid and resume_last_page_id is not None:
+            cur_page = resume_last_page_id + 1
+            last_page_id: Optional[int] = resume_last_page_id
+        else:
+            cur_page = start_page
+            last_page_id = None
+
+        pending_buffer: List[Dict[str, Any]] = []
+        pages_since_cp = 0
+
+        def _flush_checkpoint(cur_book: Optional[str], cur_last_pid: Optional[int]) -> Dict[str, Any]:
+            if pending_buffer:
+                _append_partial_jsonl(partial_path, pending_buffer)
+                pending_buffer.clear()
+            if partial_path.exists():
+                _upload_partial_file(ctx, partial_path)
+            cp_state: Dict[str, Any] = {
+                "completed_books": sorted(completed_books),
+                "current_book": cur_book,
+                "last_page_id": cur_last_pid,
+                "pages_fetched": pages_fetched,
+            }
+            ctx.save_checkpoint(cp_state)
+            return cp_state
+
+        while (
+            book_pages_fetched < per_book_cap
+            and pages_fetched < max_pages
+            and (book_total_pages is None or cur_page <= book_total_pages)
+        ):
+            center_page = cur_page + context_window
+            if book_total_pages is not None:
+                center_page = min(center_page, book_total_pages)
+            center_page = max(cur_page, center_page)
+
+            resp = _call_turath_with_retry(
+                "turath_portal_get_page",
+                {"book_id": bid_int, "page": center_page, "context": context_window},
+                timeout=30.0,
+            )
+            if not resp:
+                break
+
+            parsed_pages, discovered_total = _parse_turath_get_page_result(resp)
+            if discovered_total is not None and (book_total_pages is None or discovered_total > 0):
+                book_total_pages = discovered_total
+
+            forward_pages = sorted(
+                (p for p in parsed_pages if p[0] >= cur_page),
+                key=lambda x: x[0],
+            )
+            if not forward_pages:
+                break
+
+            highest_pid = cur_page - 1
+            for pid, juz, page_num, page_text, chapter in forward_pages:
+                if book_pages_fetched >= per_book_cap or pages_fetched >= max_pages:
+                    break
+                highest_pid = pid
+                if page_text and (min_arabic_words <= 0 or count_arabic_words(page_text) >= min_arabic_words):
+                    rec = normalize_corpus_record(
+                        {
+                            "book_id": bid,
+                            "title": book_meta["title"],
+                            "book_title": book_meta["title"],
+                            "author": book_meta["author"],
+                            "death_ah": book_meta["death_ah"],
+                            "century_h": book_meta["century_h"],
+                            "chapter": chapter,
+                            "juz": juz,
+                            "page": page_num,
+                            "page_id": pid,
+                            "text": page_text,
+                            "source_file": f"turath:{bid}",
+                            "source_type": "turath",
+                            "is_frontmatter": False,
+                        },
+                        default_source_type="turath",
+                        default_source_file=f"turath:{bid}",
+                    )
+                    key = _record_dedup_key(rec)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        pending_buffer.append(rec)
+                        book_pages_fetched += 1
+                        pages_fetched += 1
+                        pages_since_cp += 1
+
+            if highest_pid < cur_page:
+                break
+            last_page_id = highest_pid
+            cur_page = highest_pid + 1
+
+            if pages_since_cp >= checkpoint_interval:
+                _flush_checkpoint(bid, last_page_id)
+                pages_since_cp = 0
+                pct = min(
+                    89,
+                    max(
+                        10,
+                        int(((idx + (book_pages_fetched / max(1, per_book_cap))) / max(1, len(book_ids))) * 85),
+                    ),
+                )
+                ctx.report_progress(
+                    pct,
+                    f"Checkpoint Turath kitab {bid} (last_page_id={last_page_id}, {book_pages_fetched} hal., total {pages_fetched})",
+                )
+
+            has_more_in_book = (
+                (book_total_pages is None or cur_page <= book_total_pages)
+                and book_pages_fetched < per_book_cap
+                and pages_fetched < max_pages
+            )
+            has_more_books = (
+                any(str(b) not in completed_books for b in book_ids[idx + 1 :]) and pages_fetched < max_pages
+            )
+            if soft_slice_sec is not None and (time.monotonic() - slice_start) >= soft_slice_sec:
+                if has_more_in_book or has_more_books:
+                    if not has_more_in_book:
+                        completed_books.add(bid)
+                        cp_state = _flush_checkpoint(None, None)
+                    else:
+                        cp_state = _flush_checkpoint(bid, last_page_id)
+                    pct = min(
+                        89,
+                        max(
+                            10,
+                            int(
+                                (
+                                    (len(completed_books) + (0 if not has_more_in_book else book_pages_fetched / max(1, per_book_cap)))
+                                    / max(1, len(book_ids))
+                                )
+                                * 85
+                            ),
+                        ),
+                    )
+                    yield_msg = (
+                        f"Soft-slice {soft_slice_sec / 60:.1f}m tercapai — checkpoint Turath disimpan "
+                        f"({len(completed_books)}/{len(book_ids)} kitab, current_book={cp_state['current_book'] or '-'}, "
+                        f"last_page_id={cp_state['last_page_id']}). Menjadwalkan lanjutan..."
+                    )
+                    return [], {
+                        "checkpoint_yield": True,
+                        "progress_pct": pct,
+                        "message": yield_msg,
+                        "checkpoint": cp_state,
+                    }
+
+            if TURATH_DELAY_MAX_SEC > 0 and has_more_in_book:
+                time.sleep(random.uniform(TURATH_DELAY_MIN_SEC, TURATH_DELAY_MAX_SEC))
+
+        completed_books.add(bid)
+        cp_state = _flush_checkpoint(None, None)
+        pct = min(90, int(((idx + 1) / max(1, len(book_ids))) * 85))
+        ctx.report_progress(pct, f"Selesai tarik Turath kitab {bid} ({book_pages_fetched} halaman, total {pages_fetched})")
+
+        has_more_books = (
+            any(str(b) not in completed_books for b in book_ids[idx + 1 :]) and pages_fetched < max_pages
+        )
+        if soft_slice_sec is not None and has_more_books and (time.monotonic() - slice_start) >= soft_slice_sec:
+            yield_msg = (
+                f"Soft-slice {soft_slice_sec / 60:.1f}m tercapai setelah Turath kitab {bid} — "
+                f"checkpoint disimpan ({len(completed_books)}/{len(book_ids)} kitab). Menjadwalkan lanjutan..."
+            )
+            return [], {
+                "checkpoint_yield": True,
+                "progress_pct": pct,
+                "message": yield_msg,
+                "checkpoint": cp_state,
+            }
+
+    return _load_and_merge_partials(output_dir, preferred_book_order=book_id_strs), None
+
+
 def _cleanup_transient_checkpoint_artifacts(ctx: Any) -> None:
     """Move local partial_*.jsonl / _checkpoint.json into .tmp/ and remove transient copies on Drive."""
     output_dir = Path(ctx.output_dir)
@@ -873,22 +1325,31 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         if yield_signal is not None:
             ctx.report_progress(yield_signal.get("progress_pct"), str(yield_signal.get("message", "")))
             return yield_signal
-    elif source in ("drive_dump", "openiti"):
+    elif source == "turath_mcp":
+        records, yield_signal = _extract_from_turath_mcp(
+            ctx,
+            completed_books,
+            resume_book=resume_book,
+            resume_last_page_id=resume_last_page_id,
+        )
+        if yield_signal is not None:
+            ctx.report_progress(yield_signal.get("progress_pct"), str(yield_signal.get("message", "")))
+            return yield_signal
+    elif source == "drive_dump":
         has_input_files = any(p.is_file() for p in ctx.input_dir.rglob("*"))
         if not has_input_files:
             raise FileNotFoundError(
                 f"Tidak ada file korpus ditemukan di input_dir untuk source='{source}'. "
-                "Mode 'openiti'/'drive_dump' membaca file lokal dari drive_input (mis. 'corpora/...') "
-                "dan tidak mengunduh otomatis dari GitHub."
+                "Mode 'drive_dump' membaca file lokal dari drive_input (mis. 'corpora/...')."
             )
         new_records = _extract_from_drive_dump(ctx.input_dir, completed_books)
         prior_records = _load_and_merge_partials(Path(ctx.output_dir)) if had_prior_checkpoint else []
         records = _deduplicate_records(prior_records + new_records)
     else:
-        raise ValueError(f"Source tidak didukung: {source}. Gunakan 'shamela_mcp', 'openiti', atau 'drive_dump'.")
+        raise ValueError(f"Source tidak didukung: {source}. Gunakan 'shamela_mcp', 'turath_mcp', atau 'drive_dump'.")
 
     records = _deduplicate_records(records)
-    default_st = "shamela" if source == "shamela_mcp" else ("openiti" if source == "openiti" else "shamela")
+    default_st = "shamela" if source == "shamela_mcp" else ("turath" if source == "turath_mcp" else "shamela")
     records = [
         normalize_corpus_record(r, default_source_type=default_st, default_source_file=str(r.get("source_file") or ""))
         for r in records

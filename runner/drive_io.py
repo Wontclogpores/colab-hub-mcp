@@ -191,7 +191,13 @@ class DriveIO:
                             raise RuntimeError("Token broker response missing drive_access_token")
                         self._access_token = tok
                         self._token_fetched_at = time.monotonic()
-                        for k in ("hf_token", "shamela_mcp_url", "shamela_mcp_token"):
+                        for k in (
+                            "hf_token",
+                            "shamela_mcp_url",
+                            "shamela_mcp_token",
+                            "turath_mcp_url",
+                            "turath_mcp_token",
+                        ):
                             if payload.get(k):
                                 self.extra_tokens[k] = str(payload[k])
                         return tok
