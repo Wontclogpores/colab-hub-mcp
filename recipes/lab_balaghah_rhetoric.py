@@ -859,6 +859,25 @@ def _is_same_root_inflection_or_plural(s1: str, s2: str) -> bool:
     ms2 = _extract_jinas_morph_stem(s2)
     if len(ms1) >= 3 and ms1 == ms2:
         return True
+    # Participial/derived prefix مـ (متفعّل/مفعّل/مفاعل) & mudhara'ah prefix (يتفعّل/تتفعّل/نتفعّل vs تفعّل, e.g. تاثر / متاثر / يتاثر)
+    for a, b in ((s1, s2), (s2, s1)):
+        if len(a) >= 4 and a[0] in ("م", "ي", "ت", "ن", "ا"):
+            a_no_pre = a[1:]
+            if len(a_no_pre) >= 3:
+                if a_no_pre == b:
+                    return True
+                am_stem = _extract_jinas_morph_stem(a_no_pre)
+                b_stem = _extract_jinas_morph_stem(b)
+                if len(am_stem) >= 3 and am_stem == b_stem:
+                    return True
+                am_b = a_no_pre[:-1] if len(a_no_pre) >= 4 and a_no_pre[-1] in ("ة", "ه", "ا", "ي", "ت") else a_no_pre
+                b_b = b[:-1] if len(b) >= 4 and b[-1] in ("ة", "ه", "ا", "ي", "ت") else b
+                if am_b == b_b:
+                    return True
+                am_sk = _consonant_skeleton(am_b)
+                b_sk = _consonant_skeleton(b_b)
+                if len(am_sk) >= 3 and am_sk == b_sk:
+                    return True
     # Mudhara'ah prefix alternation (e.g. تجد / يجد, تقول / يقول)
     if (
         len(s1) == len(s2)
@@ -1444,19 +1463,21 @@ def _both_parties_explicit_in_phrase(phrase: str, tenor: str, vehicle: str) -> b
     return bool(p_toks & t_toks) and bool(p_toks & v_toks)
 
 
-_TASYBIH_ADAT_WORDS = frozenset({"مثل", "شبه", "نظير", "مثيل", "شبيه", "كمثل", "بمثل"})
+_TASYBIH_ADAT_WORDS = frozenset({"مثل", "شبه", "نظير", "مثيل", "شبيه", "كمثل", "بمثل", "كما"})
 _TASYBIH_KAF_NON_ADAT = frozenset({
     "كان", "كانت", "كانوا", "كانه", "كانها", "كانهم", "كتاب", "كتابه", "كتب", "كلام", "كلامه",
     "كثير", "كثيرا", "كثيرة", "كبير", "كبيرا", "كبيرة", "كبر", "كبري", "كبار", "كبد", "كبت", "كبش",
-    "كريم", "كريما", "كريمة", "كشف", "كذلك", "كناية", "كيف", "كما", "كل", "كله", "كلها", "كلهم",
+    "كريم", "كريما", "كريمة", "كشف", "كشفت", "كشفه", "كشفها", "كشفوا", "كشفا",
+    "كذلك", "كناية", "كيف", "كل", "كله", "كلها", "كلهم",
     "كلما", "كف", "كفي", "كانتا", "كون", "كونه", "كلمة", "كلمات", "كلا", "كلاهما", "كاد", "كادت",
     "كفاية", "كمال",
 })
 _KAANNA_RAW_RE = re.compile(r"(?:^|[\s،؛:«\"'(])(?:[وف])?كأن(?:ه|ها|هم|هن|هما|ك|كم|كن|ي|نا|ما)?(?=$|[\s،؛:»\"')\.])")
+_FOREIGN_QUOTE_CONTEXT_MARKERS = ("بالفارسية", "الفارسية", "كلام العجم", "بالعجمية")
 
 
 def _has_explicit_tasybih_adat(phrase: str) -> bool:
-    """Return True if phrase contains an explicit Arabic simile particle (كأن، مثل، شبه، نظير، كـ)."""
+    """Return True if phrase contains an explicit Arabic simile particle (كأن، كما، مثل، شبه، نظير، كـ)."""
     if not phrase:
         return False
     raw_no_h = _HARAKAT_TATWIL_RE.sub("", phrase)
@@ -1469,7 +1490,7 @@ def _has_explicit_tasybih_adat(phrase: str) -> bool:
             return True
         if w.startswith("ك") and len(w) >= 4 and w not in _TASYBIH_KAF_NON_ADAT and w not in _ARABIC_STOPWORDS:
             # Exclude common ك-initial verbs/nouns that are not proclitic كـ + noun
-            if not w.startswith(("كت", "كل", "كث", "كر", "كش", "كن", "كو", "كي")):
+            if not w.startswith(("كت", "كل", "كث", "كر", "كن", "كو", "كي")):
                 return True
     return False
 
@@ -1507,6 +1528,8 @@ def postprocess_majaz_items(
     }
     by_norm_phrase: Dict[str, Dict[str, Any]] = {}
     ordered_keys: List[str] = []
+    page_text_norm = normalize_arabic(page_text) if page_text else ""
+    page_has_foreign_marker = any(m in page_text_norm for m in _FOREIGN_QUOTE_CONTEXT_MARKERS)
 
     for raw in items:
         if not isinstance(raw, dict):
@@ -1516,6 +1539,10 @@ def postprocess_majaz_items(
         explanation = str(item.get("explanation") or "").strip()
         if _item_has_language_leak(item):
             counts["language_leak_filtered_count"] += 1
+            continue
+        item_ctx_norm = normalize_arabic(f"{phrase} {explanation} {item.get('context') or ''}")
+        if page_has_foreign_marker or any(m in item_ctx_norm for m in _FOREIGN_QUOTE_CONTEXT_MARKERS):
+            counts["persian_or_short_filtered_count"] += 1
             continue
         if _EDITORIAL_PHRASE_PREFIX_RE.search(phrase):
             counts["persian_or_short_filtered_count"] += 1
@@ -1580,6 +1607,11 @@ def postprocess_majaz_items(
         elif mtype == "kinayah" and not has_kinayah_kw and (has_istiarah_kw or has_tasybih_kw):
             counts["device_explanation_dropped_count"] += 1
             continue
+        elif has_adat and mtype not in ("tasybih", "istiarah") and not has_kinayah_kw:
+            item["majaz_type"] = "tasybih"
+            mtype = "tasybih"
+            item["subtype"] = "تشبيه مرسل"
+            counts["reclassified_to_tasybih_count"] += 1
 
         # Final device-vs-explanation consistency gate: never emit contradictory items
         if mtype == "tasybih" and has_istiarah_kw and not has_tasybih_kw:
@@ -1608,7 +1640,20 @@ def postprocess_majaz_items(
         by_norm_phrase[norm_key] = item
         ordered_keys.append(norm_key)
 
-    return [by_norm_phrase[k] for k in ordered_keys], counts
+    # Reject same-page substring duplicates (e.g. "كشدق الأعلم" inside "تمكو فريصته كشدق الأعلم")
+    final_keys: List[str] = []
+    for k in ordered_keys:
+        padded_k = f" {k} "
+        is_sub = any(
+            other != k and len(other) > len(k) and padded_k in f" {other} "
+            for other in ordered_keys
+        )
+        if is_sub:
+            counts["deduped_phrase_count"] += 1
+            continue
+        final_keys.append(k)
+
+    return [by_norm_phrase[k] for k in final_keys], counts
 
 
 def _run_majaz_vllm_stage(

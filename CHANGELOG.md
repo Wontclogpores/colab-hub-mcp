@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.15] — 2026-12-14 (Micro-Patch V3.2.1: Meja G & Meja F Final Closure)
+
+### Fixed & Improved
+- **Meja G — `lab_nahwu_syntax_profiler` (`recipes/lab_nahwu_syntax_profiler.py`):**
+  - Tightened `ism_syart` `ما` filtering to reject post-colon definitions (`: ما ...`), post-`إلا`, and post-`أي` *maushulah* clauses while breaking linear `ما` clause scans on `:` / `أي`.
+  - Expanded `مَن` *syarthiyyah* detection (`من`/`ومن`/`فمن` in clause-opening position, excluding `مِن` jar / mudhaf contexts) to capture 2-verb conditional clauses within a `<= 12`-token window even when Stanza PADT mistags `من` as `ADP`/`DET`/`PRON`, passive *fi'il syart* like `كفي` as `NOUN`/`obl`, or *jawab syart* like `أنس` as `PROPN`.
+  - Hardened `taqdim` (`obl_before_verb`) to reject candidates immediately preceded by `من`/`إن`/`إذا`/`لو`/`متى` (`كفي -> دخل`) and require an explicit jar preposition (`بـ`/`لـ`/`في`/`على`/`عن`/`إلى`/`من`/`مع`/`عند`/`بعد`/`قبل`) or accusative tanwin/zharf.
+- **Meja F — `lab_balaghah_rhetoric` (`recipes/lab_balaghah_rhetoric.py`):**
+  - Added participial `مـ` (and mudhara'ah) prefix stem-equivalence checks in `_is_same_root_inflection_or_plural()` to reject same-root *isytiqaq* pairs such as `تاثر / متاثر` (`أ-ث-ر`) and `يتاثر / فتاثر` from `jinas_naqis`.
+  - Added foreign/Persian quote context filtering (`"بالفارسية"`, `"الفارسية"`, `"كلام العجم"`, `"بالعجمية"`) in `postprocess_majaz_items()` without falsely blocking pages mentioning `"أبو علي الفارسي"`.
+  - Fixed `_has_explicit_tasybih_adat()` to recognize `كما` and proclitic `كـ`+noun forms starting with `كش` (such as `كشدق` in `تمكو فريصته كشدق الأعلم`, keeping `كشف*` excluded), routed explicit-adat items to `tasybih` / `subtype: "تشبيه مرسل"`, and added same-page word-boundary substring deduplication (dropping fragments like `كشدق الأعلم`).
+- **Tests:** Added `tests/python/test_patch_v3_2_1_fixes.py`; verified full Python test suite (357 tests passing, 2 skipped).
+
+---
+
 ## [1.13.14] — 2026-12-14 (Patch V3.2: Phase 2B Final Bug Fixes)
 
 ### Fixed & Improved
