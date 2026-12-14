@@ -166,7 +166,8 @@ class TestPaket2MejaH(unittest.TestCase):
         )
 
         # Bare 3-letter roots & genuine و/ك-initial words remain intact
-        self.assertEqual(meja_h.extract_arabic_root("وقل", use_camel=False), "وقل")
+        self.assertEqual(meja_h.extract_arabic_root("الوقل", use_camel=False), "وقل")
+        self.assertEqual(meja_h.extract_arabic_root("وقل", use_camel=False), "قلل")
         self.assertEqual(meja_h.extract_arabic_root("بقل", use_camel=False), "بقل")
         self.assertEqual(meja_h.extract_arabic_root("كتاب", use_camel=False), "كتب")
         self.assertEqual(meja_h.extract_arabic_root("واقف", use_camel=False), "وقف")

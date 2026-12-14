@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.18] — 2026-12-14 (Micro-Patch V3.3C: Meja E, Meja F, Meja H & Obsidian Vault Edge-Case Closure)
+
+### Fixed & Improved
+- **Meja E — `lab_diachronic_lexicon` (`recipes/lab_diachronic_lexicon.py`):**
+  - Audited and fixed the `cluster_selection_method == "auto"` fallback branch in `reduce_and_cluster_senses()`: whenever HDBSCAN `"eom"` produces `< 2` valid clusters (`label != -1`) or `< 2` post-merge senses on terms with `n >= 40` embeddings, HDBSCAN is re-run with `cluster_selection_method="leaf"` (`eps=0.0`), recording `"hdbscan_method_used": "leaf_fallback"` and `"fallback_reason": "eom_single_cluster_collapse"` in both `clustering_meta` and top-level term entries of `drift_metrics.json`.
+- **Meja F — `lab_balaghah_rhetoric` (`recipes/lab_balaghah_rhetoric.py`):**
+  - Enforced full-normalization equality rejection (`strip_diacritics` + `أ/إ/آ → ا` + `ى → ي`) before accepting deterministic `jinas_tamm` pairs (`w1 == w2` rejected as lexical repetition, closing `لَقِيَ/لَقَي` and `إِلَهَ/إَلَهٍ`).
+  - Added deterministic post-vLLM `tasybih` consistency validation (`_DELETED_ADAT_EXPL_RE`) in `postprocess_majaz_items()`: drops `تشبيه بليغ` items containing explicit simile particles (`كأن`, `مثل`, `شبه`, `كالشمس`/`كالنقس`) when `explanation` claims `"حذفت أداة التشبيه"` (reclassifying to `تشبيه مرسل` otherwise), and drops `تشبيه مرسل` items whose `explanation` claims `"حُذفت فيه أداة التشبيه"` or `"حذفت أداة التشبيه"` (closing `زيد أسد` and `ماء على الرضراض` contradictions).
+  - Added `_ANALYTICAL_METADESC_PHRASE_RE` to reject analytical meta-description phrases starting with `تشبيه ... بـ` (`تشبيه الثريا بالعنقود`) or `جعل ما ليس بـ ...`.
+  - Updated `MAJAZ_SYSTEM_PROMPT` to explicitly instruct abstaining on `مجاز مرسل` (`واسأل القرية`, `جلّت يده`) and `مجاز عقلي` (`يطؤهم الطريق`) rather than forcing them into `istiarah`, and replaced the unique few-shot phrase `وجه مقنّع` (which leaked into unrelated verse explanations) with the classical Qazwini example `وإذا المنية أنشبت أظفارها`.
+- **Meja H — `lab_comparative_semitic` (`recipes/lab_comparative_semitic.py`):**
+  - Added two morphological stemmer guards in `_strip_affixes_and_match_wazn()`: `و` + 2-consonant mudha'af verbs (`وقل` → `قلل`, while keeping definite `الوقل` → `وقل` and `وجد`/`وعد` intact) and proclitic `لِ` + defective `اء` masdars (`لبقاء` → `بقي`, blocking `فعلاء` → `لبق`).
+- **Obsidian Vault — `obsidian_vault_builder` (`runner/obsidian_semantics.py`):**
+  - Added Arabic *jārr + dhamir* function words (`لكم`, `لهم`, `لنا`, `له`, `لها`, `عليهم`, `عليكم`, `علينا`, `فيهم`, `فيكم`, `فينا`, `منهم`, `منكم`, `منا`, `بهم`, `بكم`, `بنا`, `إليهم`, `إليكم`, `إلينا`, and variants) to `_THEME_STOPWORDS` so they are excluded from `02_Peta_Tema` c-TF-IDF labels.
+- **Tests:** Added `tests/python/test_v33c_micro_patches.py` and updated `tests/python/test_patch_v3_2_fixes.py` & `tests/python/test_turats_vllm_balaghah.py`; verified 109 Python tests passing across all Meja E, F, H, and Obsidian Vault suites.
+
+---
+
 ## [1.13.17] — 2026-12-14 (Patch V3.3B: Phase 3B Audit Fixes — Meja F, Meja G, Meja H & Obsidian Vault)
 
 ### Fixed & Improved

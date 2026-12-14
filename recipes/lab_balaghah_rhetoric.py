@@ -1025,12 +1025,15 @@ def detect_jinas(
 
                 ctx_window = _extract_centered_context(sent, min(st1, st2), max(en1, en2), radius=120)
 
-                # 1. Jinas Tamm: identical normalized proclitic-stripped form (p1 == p2 or s1 == s2) is REJECTED as takrar unless:
-                #    (a) explicit letter-aligned internal harakat conflict (e.g. البِرّ / البُرّ), OR
-                #    (b) verified contextual/LLM semantic difference, OR
-                #    (c) curated Classical Arabic homonym with definite vs indefinite form contrast (الساعة / ساعة),
-                #        and not blocked by identical CAMeL lemma/root.
+                # 1. Jinas Tamm: identical fully-normalized surface form (strip_diacritics + أ/إ/آ->ا + ى->ي)
+                #    is REJECTED as lexical repetition (closes لَقِيَ/لَقَي and إِلَهَ/إَلَهٍ).
+                #    For proclitic/article-stripped matches with distinct normalized forms (e.g. الساعة / ساعة),
+                #    accept only curated Classical Arabic homonyms or verified contextual semantic diff.
                 if p1 == p2 or s1 == s2:
+                    has_ctx_diff = bool(verified_semantic_diff and verified_semantic_diff(raw_w1, raw_w2, ctx_window))
+                    if w1 == w2 and not has_ctx_diff:
+                        lexical_repetition_count += 1
+                        continue
                     has_internal_harakat_contrast = _has_letter_aligned_vowel_conflict(raw_w1, raw_w2)
                     core1 = re.sub(r"^(?:[وفبكل])+", "", w1)
                     core2 = re.sub(r"^(?:[وفبكل])+", "", w2)
@@ -1049,7 +1052,6 @@ def detect_jinas(
                         and core1 != core2
                         and not same_camel_lemma_root
                     )
-                    has_ctx_diff = bool(verified_semantic_diff and verified_semantic_diff(raw_w1, raw_w2, ctx_window))
                     if not has_internal_harakat_contrast and not is_known_homonym and not has_ctx_diff:
                         lexical_repetition_count += 1
                         continue
@@ -1435,21 +1437,21 @@ MAJAZ_SYSTEM_PROMPT = (
     "التعريفات التشغيلية الصارمة لأقسام علم البيان الثلاثة المطلوبة فقط:\n"
     "- tasybih (التشبيه): الدلالة على مشاركة أمر لآخر في معنى مع حضور الطرفين (المشبه والمشبه به) معاً في العبارة، سواء ذُكرت أداة التشبيه (تشبيه مرسل) أو حُذفت (تشبيه بليغ مثل «نور اليقين»).\n"
     "- istiarah (الاستعارة): لفظ استُعمل في غير ما وُضع له لعلاقة المشابهة مع قرينة مانعة من إرادة المعنى الحقيقي، ويشترط فيها حذف أحد طرفي التشبيه. يجب التمييز الدقيق بين أنواعها الثلاثة وعدم جعل «استعارة مكنية» تصنيفاً افتراضياً:\n"
-    "  * استعارة مكنية: حُذف فيها المشبه به ورُمز له بشيء من لوازمه (مثل «كشف قناع المعنى»).\n"
+    "  * استعارة مكنية: حُذف فيها المشبه به ورُمز له بشيء من لوازمه (مثل «وإذا المنية أنشبت أظفارها»).\n"
     "  * استعارة تصريحية: صُرّح فيها بلفظ المشبه به وحُذف المشبه (مثل «رأيت بحراً يعظ الناس» عن العالم).\n"
     "  * استعارة تمثيلية: تركيب شُبّهت فيه هيئة منتزعة من متعدد بهيئة أخرى (مثل «أراك تقدّم رجلاً وتؤخّر أخرى»).\n"
     "- kinayah (الكناية): لفظ أُريد به لازم معناه مع جواز إرادة المعنى الأصلي الحقيقي (مثل «كثير الرماد» عن الكرم)، ولا يجوز أن يكون شرحها قائماً على التشبيه أو الاستعارة.\n\n"
     "قواعد صارمة يجب الالتزام بها حرفياً:\n"
     "1. اكتب جميع الشروحات والحقول باللغة العربية الفصحى فقط. يُمنع منعاً باتاً استخدام أي أحرف صينية أو سيريلية أو إنجليزية أو فارسية (مثل پ چ ژ گ أو كلمات فارسية مثل آب، است، سرد، نبيذ) أو تعليقات جانبية.\n"
     "2. قاعدة حاسمة للتفريق بين التشبيه والاستعارة والكناية: إذا حضر المشبه والمشبه به معاً في العبارة (سواء بأداة تشبيه مثل: كـ، مثل، كأن، شبه، نظير، أو بدون أداة كالتشبيه البليغ)، فالتصنيف الواجب هو tasybih حتماً وليس istiarah أبداً. وإذا ذكرتَ في الشرح «دون أداة» فنوع التشبيه هو «تشبيه بليغ» وليس «تشبيه مرسل». ويجب أن يتطابق majaz_type و subtype مع explanation تطابقاً تاماً دون أي تناقض.\n"
-    "3. لا تستخرج أي صنف خارج الفئات الثلاث (istiarah, tasybih, kinayah) ولا تصنّف العبارة الواحدة في أكثر من نوع؛ استخرج بحد أقصى 6 مواضع مجازية هي الأوضح والأقوى في الصفحة.\n"
+    "3. لا تستخرج أي صنف خارج الفئات الثلاث (istiarah, tasybih, kinayah) ولا تصنّف العبارة الواحدة في أكثر من نوع؛ استخرج بحد أقصى 6 مواضع مجازية هي الأوضح والأقوى في الصفحة. ارفض تماماً (امتنع عن الاستخراج) كل «مجاز مرسل» (علاقته غير المشابهة كالمحلية والسببية، مثل «واسأل القرية»، «جلّت يده») وكل «مجاز عقلي» (إسناد الفعل إلى غير فاعله الحقيقي، مثل «يطؤهم الطريق»)، ولا تُقحمهما أبداً في istiarah.\n"
     "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) أمثلة النحو الصرفية والقياسية الجافة مثل «زيد قائم»، «زيد منطلق»، «هو زيد عالم»، «أفضل من عمرو»، (ب) الحواشي والإحالات الببليوغرافية الحديثة مثل «الأزهر»، «عدد ربيع الأول»، «هـ»، «المرجع المذكور» وأرقام الصفحات، (ج) النثر التنظيري والتعريفات اللغوية/البلاغية المجردة مثل «النجم واحد وجمع»، (د) نثر التقديم أو التحقيق أو الإسناد وتراجم المؤلفين وسنوات وفياتهم مثل «فابن قتيبة المتوفى سنة ٢٧٦»، (هـ) الأمثلة التي يبطلها المؤلف ويردّها مثل «ليس بشيء» أو «وهذا فاسد»، (و) النصوص غير العربية أو الفارسية مثل «دور باد» أو «ميل زنكي بمستي» أو «صرفا أو عقارا بايخست».\n"
     "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أو إذا شككت هل المعنى مجازي حقاً أم حقيقي/حرفي، فأرجع فوراً {\"has_majaz\": false, \"items\": []}.\n"
     "6. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار، واكتب في explanation شرحاً بلاغياً وافياً (جملة كاملة لا تقل عن 15 حرفاً) يوافق majaz_type و subtype تماماً.\n\n"
     "أمثلة توضيحية إيجابية:\n"
     "- تشبيه مرسل: «ماء صافٍ كقضيب البلّور» -> majaz_type: \"tasybih\", subtype: \"تشبيه مرسل\", tenor_mushabbah: \"الماء الصافي\", vehicle_mushabbah_bih: \"قضيب البلور\", explanation: \"تشبيه مرسل صُرّح فيه بأداة التشبيه الكاف تشبيهاً لصفاء الماء بالبلور.\"\n"
     "- تشبيه بليغ: «العلم نور» -> majaz_type: \"tasybih\", subtype: \"تشبيه بليغ\", tenor_mushabbah: \"العلم\", vehicle_mushabbah_bih: \"النور\", explanation: \"تشبيه بليغ حُذفت فيه أداة التشبيه ووجه الشبه للمبالغة في اتحاد الطرفين.\"\n"
-    "- استعارة مكنية: «كشف لك قناع المعنى» -> majaz_type: \"istiarah\", subtype: \"استعارة مكنية\", tenor_mushabbah: \"المعنى\", vehicle_mushabbah_bih: \"وجه مقنّع\", explanation: \"استعارة مكنية شُبّه فيها المعنى بشخص يرتدي قناعاً وحُذف المشبه به ورُمز له بالقناع.\"\n"
+    "- استعارة مكنية: «وإذا المنية أنشبت أظفارها» -> majaz_type: \"istiarah\", subtype: \"استعارة مكنية\", tenor_mushabbah: \"المنية\", vehicle_mushabbah_bih: \"السبع (محذوف)\", explanation: \"استعارة مكنية شُبّهت فيها المنية بالسبع وحُذف المشبه به ورُمز له بشيء من لوازمه وهو الأظفار.\"\n"
     "- استعارة تصريحية: «رأيت بحراً يفيض علماً» -> majaz_type: \"istiarah\", subtype: \"استعارة تصريحية\", tenor_mushabbah: \"العالم\", vehicle_mushabbah_bih: \"البحر\", explanation: \"استعارة تصريحية صُرّح فيها بلفظ المشبه به البحر وحُذف المشبه وهو العالم.\"\n"
     "- كناية: «فلان كثير الرماد» -> majaz_type: \"kinayah\", subtype: \"كناية عن صفة\", tenor_mushabbah: \"كثرة الرماد\", vehicle_mushabbah_bih: \"الكرم والجود\", explanation: \"كناية عن صفة الكرم؛ لأن كثرة الرماد تستلزم كثرة إيقاد النار لإطعام الضيوف.\"\n\n"
     "أمثلة سلبية واجب إرجاع {\"has_majaz\": false, \"items\": []} لها (يُمنع استخراجها مجازاً):\n"
@@ -1458,6 +1460,7 @@ MAJAZ_SYSTEM_PROMPT = (
     "- نثر تنظيري بلاغي: «الاستعارة هي استعمال اللفظ في غير ما وُضع له لعلاقة المشابهة.» -> {\"has_majaz\": false, \"items\": []}\n"
     "- جملة حرفية أو تقديم محقق: «أنشد قول ابن لنكك في دمامة الجاحظ.» -> {\"has_majaz\": false, \"items\": []}\n"
     "- نص فارسي أو غير عربي: «آب است» أو «دور باد» أو «ميل زنكي بمستي» -> {\"has_majaz\": false, \"items\": []}\n"
+    "- مجاز مرسل أو مجاز عقلي (خارج الفئات الثلاث): «واسأل القرية» أو «جلّت يده» أو «يطؤهم الطريق» -> {\"has_majaz\": false, \"items\": []}\n"
     "- سلسلة إسناد أو أسماء: «حدثنا محمد بن إسحاق عن عبد الله بن عباس قال.» -> {\"has_majaz\": false, \"items\": []}"
 )
 
@@ -1492,6 +1495,13 @@ _MODERN_BIBLIO_FOOTNOTE_RE = re.compile(
 _METALANGUAGE_DEF_RE = re.compile(
     r"^\s*(?:اعلم\s+ان|المراد\s+ب|ينقسم\s+(?:المجاز|التشبيه|الاستعارة|الكناية)|"
     r"(?:الاستعارة|التشبيه|الكناية|المجاز)\s+(?:هي|هو|في\s+اللغة|في\s+الاصطلاح|عبارة\s+عن))\b"
+)
+_ANALYTICAL_METADESC_PHRASE_RE = re.compile(
+    r"^\s*(?:تشبيه\s+\S+(?:\s+\S+){0,8}\s+ب\s*\S+|"
+    r"جعل\s+ما\s+ليس\s+ب\s*\S+)"
+)
+_DELETED_ADAT_EXPL_RE = re.compile(
+    r"حذف(?:ت)?\s+(?:فيه\s+|فيها\s+|منه\s+|منها\s+)?(?:اداة\s+التشبيه|الاداة)"
 )
 
 
@@ -1605,9 +1615,9 @@ def _has_explicit_tasybih_adat(phrase: str) -> bool:
     if _KAANNA_RAW_RE.search(raw_no_h):
         return True
     for w in tokenize_arabic_words(phrase):
-        if w in _TASYBIH_ADAT_WORDS:
+        if w in _TASYBIH_ADAT_WORDS or (len(w) >= 4 and w[0] in ("و", "ف") and w[1:] in _TASYBIH_ADAT_WORDS):
             return True
-        if w.startswith("كال") and len(w) >= 5:
+        if (w.startswith("كال") and len(w) >= 5) or (w.startswith(("وكال", "فكال")) and len(w) >= 6):
             return True
         if w.startswith("ك") and len(w) >= 4 and w not in _TASYBIH_KAF_NON_ADAT and w not in _ARABIC_STOPWORDS:
             # Exclude common ك-initial verbs/nouns that are not proclitic كـ + noun
@@ -1680,6 +1690,7 @@ def postprocess_majaz_items(
             _NAHWU_GENERIC_EXAMPLE_RE.search(phrase_norm)
             or _MODERN_BIBLIO_FOOTNOTE_RE.search(phrase_norm)
             or _METALANGUAGE_DEF_RE.search(phrase_norm)
+            or _ANALYTICAL_METADESC_PHRASE_RE.search(phrase_norm)
         ):
             counts["non_majaz_filtered_count"] += 1
             continue
@@ -1712,7 +1723,8 @@ def postprocess_majaz_items(
         )
         has_tasybih_kw = "تشبيه" in expl_norm
         has_kinayah_kw = "كناية" in expl_norm or "كنى" in expl_norm or "لازم" in expl_norm
-        has_no_adat_kw = any(
+        has_deleted_adat_expl = bool(_DELETED_ADAT_EXPL_RE.search(expl_norm))
+        has_no_adat_kw = has_deleted_adat_expl or any(
             kw in expl_norm
             for kw in (
                 "دون اداة",
@@ -1721,6 +1733,8 @@ def postprocess_majaz_items(
                 "بغير اداة",
                 "حذف الاداة",
                 "حذفت الاداة",
+                "حذفت اداة التشبيه",
+                "حذفت فيه اداة التشبيه",
                 "تشبيه بليغ",
             )
         )
@@ -1765,6 +1779,17 @@ def postprocess_majaz_items(
             elif has_istiarah_kw and not has_tasybih_kw:
                 counts["device_explanation_dropped_count"] += 1
                 continue
+            elif "مرسل" in sub_norm and has_deleted_adat_expl:
+                # Deterministic contradiction: subtype claims مرسل while explanation states أداة التشبيه was omitted -> drop
+                counts["device_explanation_dropped_count"] += 1
+                continue
+            elif "بليغ" in sub_norm and has_adat:
+                if has_deleted_adat_expl or has_no_adat_kw:
+                    # Deterministic contradiction: explicit adat in phrase vs explanation claiming omitted adat -> drop
+                    counts["device_explanation_dropped_count"] += 1
+                    continue
+                item["subtype"] = "تشبيه مرسل"
+                counts["device_explanation_reclassified_count"] += 1
             elif "مرسل" in sub_norm and has_no_adat_kw:
                 item["subtype"] = "تشبيه بليغ"
                 counts["device_explanation_reclassified_count"] += 1
@@ -1783,7 +1808,14 @@ def postprocess_majaz_items(
                 continue
 
         # Final device-vs-explanation consistency gate: never emit contradictory items
-        if mtype == "tasybih" and (has_explicit_istiarah_sub or (has_istiarah_kw and not has_tasybih_kw)):
+        final_sub_norm = normalize_arabic(str(item.get("subtype") or ""))
+        if mtype == "tasybih" and (
+            has_explicit_istiarah_sub
+            or (has_istiarah_kw and not has_tasybih_kw)
+            or (has_adat and has_deleted_adat_expl)
+            or ("مرسل" in final_sub_norm and has_deleted_adat_expl)
+            or ("بليغ" in final_sub_norm and has_adat)
+        ):
             counts["device_explanation_dropped_count"] += 1
             continue
         if mtype == "istiarah" and has_tasybih_kw and not has_istiarah_kw:

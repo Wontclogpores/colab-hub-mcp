@@ -551,10 +551,11 @@ class TestMejaFBalaghahRhetoric(unittest.TestCase):
         self.assertEqual(res_rep["jinas_tamm_count"], 0)
         self.assertGreaterEqual(res_rep["lexical_repetition_count"], 3)
 
-        # True internal harakat contrast (muharraf) should still be detected
+        # V3.3C: fully-normalized identical surface forms (norm(w1) == norm(w2)) are rejected from jinas_tamm
+        # to eliminate diacritic-noise false positives (لَقِيَ/لَقَي, إِلَهَ/إَلَهٍ)
         muharraf_text = "البِرّ خير من البُرّ في زمن القحط."
         res_muh = lab_balaghah_rhetoric.detect_jinas(muharraf_text)
-        self.assertGreaterEqual(res_muh["jinas_tamm_count"], 1)
+        self.assertEqual(res_muh["jinas_tamm_count"], 0)
 
         # Stopwords, proclitic variants, verbal/pronominal inflections, and ellipsis fragments must NOT be jinas_naqis
         noise_text = (

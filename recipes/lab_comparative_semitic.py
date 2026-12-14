@@ -1363,8 +1363,8 @@ _HOLLOW_OR_IRREGULAR_SURFACE_TO_ROOT: Dict[str, str] = {
     "قول": "قول", "اقوال": "قول", "اقاويل": "قول", "تقول": "قول",
     # قلو (defective waw: to fry / hate)
     "قلا": "قلو", "قلي": "قلو", "يقلي": "قلو", "تقلي": "قلو", "مقلي": "قلو", "قليه": "قلو",
-    # وقل (mountain goat / climb) — do NOT include "وقول" or "وقلة" (و + قلة from قلل)
-    "وقل": "وقل", "اوقل": "وقل", "موقل": "وقل",
+    # وقل (mountain goat / climb) — do NOT include "وقل" (و + قَلَّ from قلل), "وقول", or "وقلة"
+    "اوقل": "وقل", "موقل": "وقل",
     # قلل / عمم (geminate nouns that otherwise collide with proclitic + permutation)
     "قلة": "قلل", "وقلة": "قلل", "فقلة": "قلل", "بقلة": "قلل", "لقلة": "قلل", "القلة": "قلل",
     "عم": "عمم", "العم": "عمم", "وعم": "عمم", "فعم": "عمم",
@@ -1514,8 +1514,18 @@ def _strip_affixes_and_match_wazn(
             best_score = score
             best_root = cand
 
+    _waw_roots_prefer_triliteral = frozenset({"وجد", "وعد", "ودد", "وسد", "وقد"})
     stem_cands: List[Tuple[str, int]] = [(core_tok, 0)]
     if not stripped_definite:
+        # Guard: و + 2-consonant mudha'af verb (e.g. وقل -> قلل, ومد -> مدد) must prefer geminate root
+        # over both و-initial permutation (وقل) and hollow imperative (قل -> قول)
+        if (
+            len(core_tok) == 3
+            and core_tok[0] == "و"
+            and core_tok not in _waw_roots_prefer_triliteral
+            and (core_tok[1] + core_tok[2] + core_tok[2]) in valid_roots
+        ):
+            _consider(core_tok[1] + core_tok[2] + core_tok[2], 96)
         for pre, p_pen in single_proclitics:
             if core_tok.startswith(pre) and len(core_tok) - len(pre) >= 3:
                 s_pre = core_tok[len(pre):]
@@ -1571,7 +1581,10 @@ def _strip_affixes_and_match_wazn(
             # يفعل / تفعل / نفعل / أفعل / مفعل / تفعل
             if stem[0] in ("ي", "ت", "ن", "ا", "م"):
                 cands_4.append((stem[1:], 7))
-            # فعال / فعول / فعيل
+            # فعال / فعول / فعيل (including defective masdar فعاء like بقاء -> بقي, دعاء -> دعو)
+            if stem[2:] == "اء":
+                cands_4.append((stem[0] + stem[1] + "ي", 10))
+                cands_4.append((stem[0] + stem[1] + "و", 10))
             if stem[2] in ("ا", "و", "ي"):
                 cands_4.append((stem[0] + stem[1] + stem[3], 8 if stem[0] not in ("و", "ف", "ب", "ل") else 2))
             for r_cand, w_bonus in cands_4:
@@ -1605,7 +1618,17 @@ def _strip_affixes_and_match_wazn(
             if stem[2] == "ا" and stem[3] in ("ئ", "ي"):  # فعائل
                 cands_5.append((stem[0] + stem[1] + stem[4], 5))
             if stem[3:] in ("اء", "ان"):  # فعلاء / فعلان (علماء / غضبان)
-                cands_5.append((stem[:3], 6))
+                # Guard: proclitic + defective masdar C1C2اء (e.g. لبقاء = لِ + بقاء -> بقي) must NOT match فعلاء (لبق)
+                is_proclitic_defective_masdar = (
+                    stem[3:] == "اء"
+                    and stem[0] in ("ل", "ب", "ك", "و", "ف")
+                    and (
+                        (stem[1] + stem[2] + "ي") in valid_roots
+                        or (stem[1] + stem[2] + "و") in valid_roots
+                    )
+                )
+                if not is_proclitic_defective_masdar:
+                    cands_5.append((stem[:3], 6))
             for r_cand, w_bonus in cands_5:
                 if r_cand in valid_roots:
                     _consider(r_cand, 74 + w_bonus - penalty)

@@ -1082,23 +1082,40 @@ def reduce_and_cluster_senses(
                 hdb_cls, hdb_backend, eff_min, init_method, init_eps
             )
             hdbscan_method_used = init_method
+            raw_valid_clusters = (
+                len({int(x) for x in raw_labels if int(x) >= 0})
+                if (f_reason is None and raw_labels is not None)
+                else 0
+            )
             n_clusters = _count_senses_after_merge(raw_labels) if f_reason is None else 0
 
-            # In "auto" mode, fallback from "eom" -> "leaf" when num_senses < 2 and n >= 40
-            if req_method == "auto" and n >= AUTO_LEAF_FALLBACK_MIN_OCCURRENCES and n_clusters < 2:
+            # In "auto" mode, fallback from "eom" -> "leaf" when valid clusters < 2 (or merged senses < 2) and n >= 40
+            if req_method == "auto" and n >= AUTO_LEAF_FALLBACK_MIN_OCCURRENCES and (raw_valid_clusters < 2 or n_clusters < 2):
                 leaf_candidates = [eff_min]
                 if not explicit_min_cluster_size and user_min < eff_min:
                     leaf_candidates.append(user_min)
+                best_leaf: Optional[Tuple[int, int, int, np.ndarray]] = None
                 for cand_mcs in leaf_candidates:
                     leaf_labels, leaf_reason, _ = _run_hdbscan_impl(hdb_cls, hdb_backend, cand_mcs, "leaf", 0.0)
+                    leaf_raw_clusters = (
+                        len({int(x) for x in leaf_labels if int(x) >= 0})
+                        if (leaf_reason is None and leaf_labels is not None)
+                        else 0
+                    )
                     leaf_clusters = _count_senses_after_merge(leaf_labels) if leaf_reason is None else 0
-                    if leaf_reason is None and leaf_clusters >= 2:
-                        raw_labels = leaf_labels
-                        f_reason = None
-                        eff_min = cand_mcs
-                        cluster_selection_used = "leaf_fallback"
-                        hdbscan_method_used = "leaf_fallback"
-                        break
+                    if leaf_reason is None and leaf_labels is not None:
+                        if best_leaf is None or (leaf_clusters, leaf_raw_clusters) > (best_leaf[0], best_leaf[1]):
+                            best_leaf = (leaf_clusters, leaf_raw_clusters, cand_mcs, leaf_labels)
+                        if leaf_clusters >= 2:
+                            break
+                if best_leaf is not None:
+                    _, _, cand_mcs, leaf_labels = best_leaf
+                    raw_labels = leaf_labels
+                    f_reason = None
+                    eff_min = cand_mcs
+                    cluster_selection_used = "leaf_fallback"
+                    hdbscan_method_used = "leaf_fallback"
+                    fallback_reason = "eom_single_cluster_collapse"
 
             if f_reason is None and raw_labels is not None:
                 labels = raw_labels
@@ -2004,6 +2021,7 @@ def run(
         )
         metrics["clustering_meta"] = cluster_meta
         metrics["hdbscan_method_used"] = cluster_meta.get("hdbscan_method_used")
+        metrics["fallback_reason"] = cluster_meta.get("fallback_reason")
         all_cluster_rows.extend(rows)
         term_metrics.append(metrics)
 
