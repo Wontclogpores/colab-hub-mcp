@@ -1443,7 +1443,7 @@ MAJAZ_SYSTEM_PROMPT = (
     "1. اكتب جميع الشروحات والحقول باللغة العربية الفصحى فقط. يُمنع منعاً باتاً استخدام أي أحرف صينية أو سيريلية أو إنجليزية أو فارسية (مثل پ چ ژ گ أو كلمات فارسية مثل آب، است، سرد، نبيذ) أو تعليقات جانبية.\n"
     "2. قاعدة حاسمة للتفريق بين التشبيه والاستعارة والكناية: إذا حضر المشبه والمشبه به معاً في العبارة (سواء بأداة تشبيه مثل: كـ، مثل، كأن، شبه، نظير، أو بدون أداة كالتشبيه البليغ)، فالتصنيف الواجب هو tasybih حتماً وليس istiarah أبداً. وإذا ذكرتَ في الشرح «دون أداة» فنوع التشبيه هو «تشبيه بليغ» وليس «تشبيه مرسل». ويجب أن يتطابق majaz_type و subtype مع explanation تطابقاً تاماً دون أي تناقض.\n"
     "3. لا تستخرج أي صنف خارج الفئات الثلاث (istiarah, tasybih, kinayah) ولا تصنّف العبارة الواحدة في أكثر من نوع؛ استخرج بحد أقصى 6 مواضع مجازية هي الأوضح والأقوى في الصفحة.\n"
-    "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) أمثلة النحو الصرفية والقياسية الجافة مثل «زيد قائم»، «زيد منطلق»، «هو زيد عالم»، «أفضل من عمرو»، (ب) الحواشي والإحالات الببليوغرافية الحديثة مثل «الأزهر»، «عدد ربيع الأول»، «هـ»، «المرجع المذكور» وأرقام الصفحات، (ج) النثر التنظيري والتعريفات البلاغية المجردة التي تشرح المصطلح دون عبارة مجازية فعلية، (د) نثر التقديم أو التحقيق أو الإسناد وتراجم المؤلفين وسنوات وفياتهم، (هـ) الأمثلة التي يبطلها المؤلف ويردّها، (و) النصوص غير العربية أو الفارسية.\n"
+    "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) أمثلة النحو الصرفية والقياسية الجافة مثل «زيد قائم»، «زيد منطلق»، «هو زيد عالم»، «أفضل من عمرو»، (ب) الحواشي والإحالات الببليوغرافية الحديثة مثل «الأزهر»، «عدد ربيع الأول»، «هـ»، «المرجع المذكور» وأرقام الصفحات، (ج) النثر التنظيري والتعريفات اللغوية/البلاغية المجردة مثل «النجم واحد وجمع»، (د) نثر التقديم أو التحقيق أو الإسناد وتراجم المؤلفين وسنوات وفياتهم مثل «فابن قتيبة المتوفى سنة ٢٧٦»، (هـ) الأمثلة التي يبطلها المؤلف ويردّها مثل «ليس بشيء» أو «وهذا فاسد»، (و) النصوص غير العربية أو الفارسية مثل «دور باد» أو «ميل زنكي بمستي» أو «صرفا أو عقارا بايخست».\n"
     "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أو إذا شككت هل المعنى مجازي حقاً أم حقيقي/حرفي، فأرجع فوراً {\"has_majaz\": false, \"items\": []}.\n"
     "6. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار، واكتب في explanation شرحاً بلاغياً وافياً (جملة كاملة لا تقل عن 15 حرفاً) يوافق majaz_type و subtype تماماً.\n\n"
     "أمثلة توضيحية إيجابية:\n"
@@ -1744,13 +1744,28 @@ def postprocess_majaz_items(
                 counts["reclassified_to_tasybih_count"] += 1
         elif mtype == "tasybih":
             if has_explicit_istiarah_sub:
-                # Contradictory tasybih labeled with explicit istiarah subtype in explanation -> drop
+                # Contradictory tasybih + istiarah subtype: drop if self-contradictory (also mentions تشبيه)
+                # or has explicit simile particle / both parties; otherwise reclassify cleanly to istiarah.
+                if (
+                    has_tasybih_kw
+                    or has_adat
+                    or (tenor and vehicle and _both_parties_explicit_in_phrase(phrase, tenor, vehicle))
+                ):
+                    counts["device_explanation_dropped_count"] += 1
+                    continue
+                item["majaz_type"] = "istiarah"
+                mtype = "istiarah"
+                if "مكنية" in expl_norm:
+                    item["subtype"] = "استعارة مكنية"
+                elif "تصريحية" in expl_norm:
+                    item["subtype"] = "استعارة تصريحية"
+                elif "تمثيلية" in expl_norm:
+                    item["subtype"] = "استعارة تمثيلية"
+                counts["device_explanation_reclassified_count"] += 1
+            elif has_istiarah_kw and not has_tasybih_kw:
                 counts["device_explanation_dropped_count"] += 1
                 continue
-            if has_istiarah_kw and not has_tasybih_kw:
-                counts["device_explanation_dropped_count"] += 1
-                continue
-            if "مرسل" in sub_norm and has_no_adat_kw:
+            elif "مرسل" in sub_norm and has_no_adat_kw:
                 item["subtype"] = "تشبيه بليغ"
                 counts["device_explanation_reclassified_count"] += 1
             elif has_adat and not has_no_adat_kw:

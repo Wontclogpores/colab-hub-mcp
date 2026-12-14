@@ -78,12 +78,12 @@ class TestV33BMejaFBalaghah(unittest.TestCase):
         self.assertEqual(enum_vals, ["istiarah", "tasybih", "kinayah"])
 
         items = [
-            # Contradiction: tasybih + explanation calls it استعارة مكنية -> MUST drop
+            # Contradiction: tasybih with explicit simile particle + explanation calls it استعارة مكنية -> MUST drop
             {
                 "majaz_type": "tasybih",
-                "subtype": "تشبيه بليغ",
-                "phrase": "كشف لك قناع المعنى",
-                "explanation": "استعارة مكنية شُبّه فيها المعنى بشخص يرتدي قناعاً.",
+                "subtype": "تشبيه مرسل",
+                "phrase": "وجهه كالبدر المنير",
+                "explanation": "استعارة مكنية شُبّه فيها الوجه بالبدر المنير.",
             },
             # Contradiction: tasybih mentioning both تشبيه and استعارة مكنية -> MUST drop
             {
