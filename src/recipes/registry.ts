@@ -274,7 +274,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       max_pages: "number (default 300)",
       max_pages_per_book: "number (optional, default max_pages / book_ids.length)",
       start_page: "number (default 1)",
-      turath_context_window: "number (0-5, default 5; pages before/after per turath_portal_get_page call, up to 11 pages/request)",
+      turath_context_window: "number (0-5, default 5; pages before/after per turath_az_get_page call, up to 11 pages/request)",
       formats: "('jsonl' | 'parquet' | 'markdown' | 'obsidian' | 'epub')[] (default ['jsonl', 'markdown'])",
       preserve_citations: "boolean (default true)",
       min_arabic_words: "number (default 5; drop empty/dot-only pages with fewer Arabic words)",

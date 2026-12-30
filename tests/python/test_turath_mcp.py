@@ -99,20 +99,52 @@ class TestTurathMcpBulkExport(unittest.TestCase):
                 ]
             }
         }
-        pages, total = shamela_bulk_export._parse_turath_get_page_result(page_resp)
+        pages, total, has_more = shamela_bulk_export._parse_turath_get_page_result(page_resp)
         self.assertEqual(total, 1982)
+        self.assertFalse(has_more)
         self.assertEqual(len(pages), 3)
         self.assertEqual(pages[0][:4], (499, 2, 64, ""))
         self.assertEqual(pages[1][:3], (500, 2, 65))
         self.assertEqual(pages[1][4], "باب الابتداء")
         self.assertEqual(pages[2][:3], (501, 1, 66))
 
+    def test_parse_rust_turath_az_get_page_format(self) -> None:
+        az_resp = {
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "### [الكتاب لسيبويه (2 / 65)](https://turath.io/book/23018?page=500)\n"
+                            "- **Lokasi Halaman**: `printed: ج 2 ص 65 | internal_page: 500 (https://turath.io/book/23018?page=500)`\n"
+                            "- **Halaman tercakup**: 499–501 (dari 1982) | **Bab**: باب الابتداء\n"
+                            "- **has_more**: `false`\n"
+                            "#### [الكتاب لسيبويه (2 / 64)](https://turath.io/book/23018?page=499) *(konteks)*\n"
+                            "- `printed: ج 2 ص 64 | internal_page: 499 (https://turath.io/book/23018?page=499)`\n\n"
+                            "هذا نص الصفحة الأولى من سيبويه في النحو العربي.\n\n"
+                            "#### [الكتاب لسيبويه (2 / 65)](https://turath.io/book/23018?page=500) *(halaman target)*\n"
+                            "- `printed: ج 2 ص 65 | internal_page: 500 (https://turath.io/book/23018?page=500)`\n\n"
+                            "وزعم يونس أن من العرب من يقول هذا باب علم ما الكلم.\n"
+                        ),
+                    }
+                ]
+            }
+        }
+        pages, total, has_more = shamela_bulk_export._parse_turath_get_page_result(az_resp)
+        self.assertEqual(total, 1982)
+        self.assertFalse(has_more)
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(pages[0][:3], (499, 2, 64))
+        self.assertEqual(pages[1][:3], (500, 2, 65))
+        self.assertEqual(pages[1][4], "باب الابتداء")
+        self.assertIn("وزعم يونس", pages[1][3])
+
     def test_turath_batch_window_export_checkpoint_and_resume(self) -> None:
         calls: list[tuple[str, dict]] = []
 
         def fake_mcp_call(url, tool_name, arguments, token=None, timeout=15.0, provider_label="Shamela MCP"):
             calls.append((tool_name, dict(arguments)))
-            if tool_name == "turath_portal_get_book":
+            if tool_name == "turath_az_get_book":
                 return {
                     "result": {
                         "content": [
@@ -129,7 +161,7 @@ class TestTurathMcpBulkExport(unittest.TestCase):
                         ]
                     }
                 }
-            if tool_name == "turath_portal_get_page":
+            if tool_name == "turath_az_get_page":
                 center = int(arguments["page"])
                 ctx_w = int(arguments.get("context", 0))
                 lo = max(1, center - ctx_w)
@@ -138,13 +170,14 @@ class TestTurathMcpBulkExport(unittest.TestCase):
                     f"### [صلاة الغائب](https://turath.io/book/1723?page={center})",
                     "- **Koleksi**: مكتبة تراث (Turath) (`turath`)",
                     "- **Penulis**: حسام الدين عفانة",
-                    f"- **Halaman**: {center} / 15 | Bab: المقدمة",
-                    "",
+                    f"- **Halaman tercakup**: {lo}–{hi} (dari 15) | **Bab**: المقدمة",
+                    "- **has_more**: `false`",
                 ]
                 for p in range(lo, hi + 1):
                     kind = "halaman target" if p == center else "konteks"
-                    chunks.append("---")
-                    chunks.append(f"#### Halaman {p} — {p + 3} *({kind})*")
+                    chunks.append(f"#### [صلاة الغائب ({p + 3})](https://turath.io/book/1723?page={p}) *({kind})*")
+                    chunks.append(f"- `printed: ص {p + 3} | internal_page: {p} (https://turath.io/book/1723?page={p})`")
+                    chunks.append("")
                     chunks.append(f"بسم الله الرحمن الرحيم هذه صفحة رقم {p} من كتاب صلاة الغائب الفقهي.")
                     chunks.append("")
                 return {"result": {"content": [{"type": "text", "text": "\n".join(chunks)}]}}
@@ -172,7 +205,7 @@ class TestTurathMcpBulkExport(unittest.TestCase):
 
         self.assertIsNone(res)
         # 15 pages with context=5 (11 pages/req) should take 1 get_book + 2 get_page calls
-        page_calls = [c for c in calls if c[0] == "turath_portal_get_page"]
+        page_calls = [c for c in calls if c[0] == "turath_az_get_page"]
         self.assertEqual(len(page_calls), 2)
         self.assertEqual(page_calls[0][1]["page"], 6)
         self.assertEqual(page_calls[1][1]["page"], 15)
@@ -213,6 +246,35 @@ class TestTurathMcpBulkExport(unittest.TestCase):
         self.assertFalse(
             colab_runner._should_skip_drive_input_download("shamela_bulk_export", {"source": "drive_dump"})
         )
+
+    def test_mcp_call_sends_custom_user_agent_and_bearer_token(self) -> None:
+        captured: dict = {}
+
+        class _DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}'
+
+        def fake_urlopen(req, timeout=15.0):
+            captured["ua"] = req.get_header("User-agent")
+            captured["auth"] = req.get_header("Authorization")
+            return _DummyResp()
+
+        with mock.patch.object(shamela_bulk_export.urllib.request, "urlopen", side_effect=fake_urlopen):
+            shamela_bulk_export._mcp_call(
+                "https://turath.example/mcp",
+                "turath_az_get_book",
+                {"book_id": 1723},
+                token="m2m_secret_123",
+                provider_label="Turath MCP",
+            )
+        self.assertEqual(captured["ua"], "colab-hub-mcp/1.0")
+        self.assertEqual(captured["auth"], "Bearer m2m_secret_123")
 
 
 if __name__ == "__main__":

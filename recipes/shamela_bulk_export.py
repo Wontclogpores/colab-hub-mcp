@@ -67,6 +67,7 @@ def _mcp_call(
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
+        "User-Agent": "colab-hub-mcp/1.0",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -810,12 +811,19 @@ def _extract_from_shamela_mcp(
 
 
 _BIDI_CTRL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_TURATH_AZ_PAGE_HEADER_RE = re.compile(
+    r"(?m)^####\s+\[([^\]]+)\]\(https?://turath\.io/book/\d+\?page=(\d+)\)(?:\s*\*\((konteks|halaman target)\)\*)?\s*$"
+)
+_TURATH_AZ_META_LINE_RE = re.compile(
+    r"^\s*-\s+`printed:\s*([^|`]+?)\s*\|\s*internal_page:\s*(\d+)[^`]*`\s*(?:\n|$)"
+)
 _TURATH_PAGE_HEADER_RE = re.compile(
     r"(?m)^####\s+Halaman\s+(\d+)(?:\s*[—–-]\s*([^\n*]+?))?\s*\*\((konteks|halaman target)\)\*\s*$"
 )
 _TURATH_EMPTY_PAGE_MARKERS = (
     "_(Halaman kosong atau tidak memiliki teks OCR)_",
     "(Halaman kosong atau tidak memiliki teks OCR)",
+    "_(Halaman kosong)_",
 )
 
 
@@ -913,10 +921,13 @@ def _parse_turath_get_book_result(
 
 
 def _parse_turath_page_ref(ref_label: str, fallback_page: int) -> Tuple[int, int]:
-    """Parse Turath page citation label (e.g. '٢ ‏/ ٦٥', '٥', 'ص٥') into (juz, page)."""
+    """Parse Turath page citation label (e.g. 'ج 2 ص 64', '٢ ‏/ ٦٥', '٥', 'ص٥') into (juz, page)."""
     cleaned = _BIDI_CTRL_RE.sub("", normalize_nfc(ref_label or "")).translate(_ARABIC_DIGITS).strip()
-    if not cleaned:
+    if not cleaned or cleaned.lower() == "auto-pg":
         return 1, fallback_page
+    m_jp = re.search(r"ج\s*(\d+)\s*[/،,]?\s*ص\s*(\d+)", cleaned)
+    if m_jp:
+        return max(1, int(m_jp.group(1))), max(1, int(m_jp.group(2)))
     if "/" in cleaned:
         left, right = cleaned.split("/", 1)
         m_l = re.search(r"\d+", left)
@@ -932,27 +943,71 @@ def _parse_turath_page_ref(ref_label: str, fallback_page: int) -> Tuple[int, int
 
 def _parse_turath_get_page_result(
     resp: Dict[str, Any],
-) -> Tuple[List[Tuple[int, int, int, str, str]], Optional[int]]:
-    """Parse turath_portal_get_page response into ([(internal_pid, juz, page_num, text, chapter)], total_pages)."""
+) -> Tuple[List[Tuple[int, int, int, str, str]], Optional[int], bool]:
+    """Parse turath_az_get_page / turath_portal_get_page response into (pages, total_pages, has_more)."""
     raw_text = normalize_nfc(_extract_mcp_text_content(resp))
     if not raw_text:
-        return [], None
+        return [], None, False
 
     total_pages: Optional[int] = None
     top_chapter = ""
-    m_hdr = re.search(
-        r"(?m)^-\s+\*\*Halaman\*\*:\s*[٠-٩\d]+\s*/\s*([٠-٩\d]+)(?:\s*\|\s*Bab:\s*(.+?))?\s*$",
+    has_more = bool(re.search(r"(?m)^-\s+\*\*has_more\*\*:\s*`true`", raw_text))
+
+    # Rust turath_az_get_page header: - **Halaman tercakup**: 1–3 (dari 64) | **Bab**: المقدمة
+    m_az_hdr = re.search(
+        r"(?m)^-\s+\*\*Halaman tercakup\*\*:[^\n]*?\(dari\s+([٠-٩\d]+)\)(?:\s*\|\s*\*\*Bab\*\*:\s*(.+?))?\s*$",
         raw_text,
     )
-    if m_hdr:
-        tp_str = m_hdr.group(1).translate(_ARABIC_DIGITS)
+    if m_az_hdr:
+        tp_str = m_az_hdr.group(1).translate(_ARABIC_DIGITS)
         if tp_str.isdigit() and int(tp_str) > 0:
             total_pages = int(tp_str)
-        if m_hdr.group(2):
-            top_chapter = normalize_nfc(m_hdr.group(2)).strip()
+        if m_az_hdr.group(2):
+            top_chapter = normalize_nfc(m_az_hdr.group(2)).strip()
+    else:
+        # Legacy turath_portal_get_page header: - **Halaman**: 2 / 64 | Bab: المقدمة
+        m_hdr = re.search(
+            r"(?m)^-\s+\*\*Halaman\*\*:\s*[٠-٩\d]+\s*/\s*([٠-٩\d]+)(?:\s*\|\s*(?:\*\*)?Bab(?:\*\*)?:\s*(.+?))?\s*$",
+            raw_text,
+        )
+        if m_hdr:
+            tp_str = m_hdr.group(1).translate(_ARABIC_DIGITS)
+            if tp_str.isdigit() and int(tp_str) > 0:
+                total_pages = int(tp_str)
+            if m_hdr.group(2):
+                top_chapter = normalize_nfc(m_hdr.group(2)).strip()
+
+    pages: List[Tuple[int, int, int, str, str]] = []
+
+    az_matches = list(_TURATH_AZ_PAGE_HEADER_RE.finditer(raw_text))
+    if az_matches:
+        for i, m in enumerate(az_matches):
+            title_with_ref = m.group(1)
+            internal_pid = int(m.group(2))
+            kind = m.group(3) or "halaman target"
+            start_idx = m.end()
+            end_idx = az_matches[i + 1].start() if i + 1 < len(az_matches) else len(raw_text)
+            body = raw_text[start_idx:end_idx].lstrip("\r\n")
+
+            ref_label = ""
+            m_meta = _TURATH_AZ_META_LINE_RE.match(body)
+            if m_meta:
+                ref_label = m_meta.group(1).strip()
+                body = body[m_meta.end() :]
+            else:
+                m_paren = re.search(r"\(([^)]+)\)\s*$", title_with_ref)
+                if m_paren:
+                    ref_label = m_paren.group(1).strip()
+
+            body = re.sub(r"\n+---\s*$", "", body.strip()).strip()
+            if body in _TURATH_EMPTY_PAGE_MARKERS:
+                body = ""
+            juz, page_num = _parse_turath_page_ref(ref_label, internal_pid)
+            chapter = top_chapter if kind == "halaman target" else ""
+            pages.append((internal_pid, juz, page_num, body, chapter))
+        return pages, total_pages, has_more
 
     matches = list(_TURATH_PAGE_HEADER_RE.finditer(raw_text))
-    pages: List[Tuple[int, int, int, str, str]] = []
     for i, m in enumerate(matches):
         internal_pid = int(m.group(1))
         ref_label = (m.group(2) or "").strip()
@@ -967,7 +1022,7 @@ def _parse_turath_get_page_result(
         chapter = top_chapter if kind == "halaman target" else ""
         pages.append((internal_pid, juz, page_num, body, chapter))
 
-    return pages, total_pages
+    return pages, total_pages, has_more
 
 
 def _extract_from_turath_mcp(
@@ -1065,7 +1120,7 @@ def _extract_from_turath_mcp(
 
         # Fetch book metadata + total_pages (doubles as fail-fast probe on first book)
         book_resp = _call_turath_with_retry(
-            "turath_portal_get_book",
+            "turath_az_get_book",
             {"book_id": bid_int, "toc_limit": 0},
             timeout=TURATH_PROBE_TIMEOUT_SEC if idx == 0 else 20.0,
         )
@@ -1115,14 +1170,14 @@ def _extract_from_turath_mcp(
             center_page = max(cur_page, center_page)
 
             resp = _call_turath_with_retry(
-                "turath_portal_get_page",
-                {"book_id": bid_int, "page": center_page, "context": context_window},
+                "turath_az_get_page",
+                {"book_id": bid_int, "page": center_page, "context": context_window, "max_chars": 64000},
                 timeout=30.0,
             )
             if not resp:
                 break
 
-            parsed_pages, discovered_total = _parse_turath_get_page_result(resp)
+            parsed_pages, discovered_total, has_more = _parse_turath_get_page_result(resp)
             if discovered_total is not None and (book_total_pages is None or discovered_total > 0):
                 book_total_pages = discovered_total
 
@@ -1130,6 +1185,10 @@ def _extract_from_turath_mcp(
                 (p for p in parsed_pages if p[0] >= cur_page),
                 key=lambda x: x[0],
             )
+            # If response hit max_chars truncation across multiple pages, drop the last page
+            # so the next batch window re-fetches it completely without truncation.
+            if has_more and len(forward_pages) > 1:
+                forward_pages = forward_pages[:-1]
             if not forward_pages:
                 break
 
