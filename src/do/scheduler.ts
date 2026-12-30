@@ -32,6 +32,13 @@ export const STARTUP_GRACE_MS = 180_000;
 export const HEARTBEAT_WATCHDOG_MS = 600_000;
 export const CACHE_SYNC_STALL_WATCHDOG_MS = 180_000;
 export const DAY_6_MS = 6 * 86_400_000;
+
+export function isDay6ReminderEnabled(
+  env?: Pick<Env, "OAUTH_DAY6_REMINDER_ENABLED">
+): boolean {
+  const raw = env?.OAUTH_DAY6_REMINDER_ENABLED?.trim().toLowerCase();
+  return raw !== "false" && raw !== "0" && raw !== "no" && raw !== "off";
+}
 export const PROVISION_COOLDOWN_UNTIL_KEY = "provision_cooldown_until";
 export const PROVISION_COOLDOWN_STREAK_KEY = "provision_cooldown_streak";
 export const GPU_PROFILE_HEALTH_KEY = "gpu_profile_health";
@@ -614,7 +621,12 @@ export function computeNextAlarmAt(
   }
 
   // 6. Idle-safe proactive Day-6 OAuth reminder (respects retry backoff if TG send failed)
-  if (authRow && authRow.auth_state === "valid" && authRow.reauth_warned_at === null) {
+  if (
+    isDay6ReminderEnabled(env) &&
+    authRow &&
+    authRow.auth_state === "valid" &&
+    authRow.reauth_warned_at === null
+  ) {
     const retryAfter = parseFiniteNum(stateMap.get("day6_retry_after"));
     push(
       Math.max(

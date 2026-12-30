@@ -303,6 +303,10 @@ describe("DO SQLite schema, state machine, and deterministic scheduler", () => {
     seedValidOAuth(store, BASE_NOW, null);
     // Idle with valid OAuth -> schedules Day-6 reminder
     expect(computeNextAlarmAt(store.sql, BASE_NOW, CAPS)).toBe(BASE_NOW + 6 * 86_400_000);
+    // Disabled via OAUTH_DAY6_REMINDER_ENABLED="false" (Production OAuth app) -> 0 idle alarms
+    expect(
+      computeNextAlarmAt(store.sql, BASE_NOW, CAPS, { OAUTH_DAY6_REMINDER_ENABLED: "false" })
+    ).toBeNull();
 
     // Once warned and idle -> returns null (0 idle invocations)
     store.sql.exec(`UPDATE oauth_tokens SET reauth_warned_at = ?`, BASE_NOW + 6 * 86_400_000);

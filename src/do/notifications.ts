@@ -4,7 +4,13 @@ import { getValidGoogleAccessToken } from "../auth/google";
 import type { DriveClient } from "../drive/client";
 import { escapeHtml, type TelegramClient } from "../telegram/client";
 import { maybeSendDailyCuAlert } from "./cu_ledger";
-import { DAY_6_MS, getAuthRow, getTgRateLimitedUntil, tgBackoffMs } from "./scheduler";
+import {
+  DAY_6_MS,
+  getAuthRow,
+  getTgRateLimitedUntil,
+  isDay6ReminderEnabled,
+  tgBackoffMs,
+} from "./scheduler";
 
 export interface TelegramNotificationStepDeps {
   env: Env;
@@ -132,6 +138,7 @@ export async function runTelegramAndRemindersStep(
     .toArray()[0];
   const day6RetryAfter = day6RetryRow ? Number(day6RetryRow.value) : 0;
   if (
+    isDay6ReminderEnabled(env) &&
     auth &&
     auth.auth_state === "valid" &&
     auth.reauth_warned_at === null &&

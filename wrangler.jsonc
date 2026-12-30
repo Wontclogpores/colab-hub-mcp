@@ -32,6 +32,7 @@
     "MAX_CONCURRENT_GPU": "1",
     "MAX_CONCURRENT_CPU": "2",
     "DEFAULT_MAX_RUNTIME_MINUTES": "90",
-    "CACHE_HF_TO_DRIVE": "true"
+    "CACHE_HF_TO_DRIVE": "true",
+    "OAUTH_DAY6_REMINDER_ENABLED": "false"
   }
 }

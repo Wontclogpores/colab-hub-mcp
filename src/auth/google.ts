@@ -4,7 +4,7 @@ import {
   timingSafeEqualStr,
   verifyReauthSignature,
 } from "../utils/crypto";
-import { DAY_6_MS, getAuthRow } from "../do/scheduler";
+import { DAY_6_MS, getAuthRow, isDay6ReminderEnabled } from "../do/scheduler";
 import { consumeOneTimeAction, createTgAction } from "../do/state";
 
 export const GOOGLE_COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory";
@@ -286,7 +286,9 @@ export async function getValidGoogleAccessToken(
   }
 
   const day6WarningDue =
-    row.reauth_warned_at === null && nowMs - row.refresh_token_issued_at >= DAY_6_MS;
+    isDay6ReminderEnabled(env) &&
+    row.reauth_warned_at === null &&
+    nowMs - row.refresh_token_issued_at >= DAY_6_MS;
 
   // Return cached access_token if still valid for at least 2 minutes
   if (row.expires_at > nowMs + 120_000 && row.access_token) {

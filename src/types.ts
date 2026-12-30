@@ -114,6 +114,7 @@ export interface Env {
   IDLE_GPU_TTL_MINUTES?: string;
   LOCK_CHECKIN_INTERVAL_MINUTES?: string;
   LOCK_CHECKIN_GRACE_MINUTES?: string;
+  OAUTH_DAY6_REMINDER_ENABLED?: string;
 }
 
 export interface SqlCursorLike<T = Record<string, unknown>> {
