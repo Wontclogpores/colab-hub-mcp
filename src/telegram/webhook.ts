@@ -925,16 +925,34 @@ async function handleReleaseRuntimeRequest(
   deps: TelegramWebhookDeps,
   opts: { runtime_name?: string; pool?: "gpu" | "cpu" | "all"; force?: boolean; mode?: string },
   forceNew: boolean,
-  nowMs: number
+  nowMs: number,
+  clickedMessageId?: number
 ): Promise<void> {
+  const menuRow = deps.sql
+    .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'menu_message_id' LIMIT 1`)
+    .toArray()[0];
+  const menuMessageId = menuRow ? Number(menuRow.value) : null;
+  const isExternalCard =
+    typeof clickedMessageId === "number" &&
+    Number.isFinite(clickedMessageId) &&
+    clickedMessageId !== menuMessageId;
+
+  const deliver = async (text: string, kb: InlineButton[][]): Promise<void> => {
+    if (isExternalCard && typeof clickedMessageId === "number") {
+      const edited = await deps.tg.editMessage(clickedMessageId, text, kb, nowMs);
+      if (edited.ok) return;
+    }
+    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
+    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+  };
+
   if (opts.mode === "after_job" && opts.runtime_name) {
     const res = unlockAfterCurrentJobState(deps.sql, deps.tx, opts.runtime_name);
     const text = res.ok
       ? `🔓 <b>Kunci GPU Dilepas</b>\nGPU akan tetap menyelesaikan pekerjaan yang sedang berjalan, lalu dimatikan otomatis setelah selesai.`
       : `ℹ️ Pekerjaan sudah selesai atau GPU sudah dilepas sebelumnya.`;
     const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
-    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
-    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    await deliver(text, kb);
     return;
   }
 
@@ -977,12 +995,20 @@ async function handleReleaseRuntimeRequest(
       [{ text: "🛑 Hentikan Kerja & Matikan Sekarang", callback_data: `a:${forceTok}` }],
       [makeNavBtn(deps.sql, "❌ Batal", "main", nowMs)],
     ];
-    if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
-    else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+    await deliver(text, kb);
     return;
   }
 
   await deps.scheduleAlarm();
+
+  // Clear stale inline keyboard on the last "GPU Berhasil Dinyalakan & Dikunci!" card if it's a different message
+  const lockCardRow = deps.sql
+    .exec<{ value: string }>(`SELECT value FROM tg_state WHERE key = 'last_lock_card_message_id' LIMIT 1`)
+    .toArray()[0];
+  const lockCardMessageId = lockCardRow ? Number(lockCardRow.value) : null;
+  if (lockCardMessageId !== null) {
+    deps.sql.exec(`DELETE FROM tg_state WHERE key = 'last_lock_card_message_id'`);
+  }
 
   let text: string;
   if (rel.released.length > 0) {
@@ -1001,8 +1027,16 @@ async function handleReleaseRuntimeRequest(
   }
 
   const kb: InlineButton[][] = [[makeNavBtn(deps.sql, "⬅️ Kembali ke Menu", "main", nowMs)]];
-  if (forceNew) await deps.tg.sendReply(text, kb, { nowMs });
-  else await deps.tg.upsertMenuMessage(text, kb, { forceNew: false, nowMs });
+  await deliver(text, kb);
+
+  if (
+    lockCardMessageId !== null &&
+    Number.isFinite(lockCardMessageId) &&
+    lockCardMessageId !== clickedMessageId &&
+    (forceNew || lockCardMessageId !== menuMessageId)
+  ) {
+    await deps.tg.clearMessageKeyboard(lockCardMessageId, nowMs);
+  }
 }
 
 async function renderActiveJobs(
@@ -2377,7 +2411,7 @@ export async function handleTelegramWebhook(
           mode?: string;
         };
         await deps.tg.answerCallbackQuery(cq.id, "Memproses...");
-        await handleReleaseRuntimeRequest(deps, p, false, nowMs);
+        await handleReleaseRuntimeRequest(deps, p, false, nowMs, cq.message?.message_id);
         return new Response("OK", { status: 200 });
       }
 

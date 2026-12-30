@@ -3230,7 +3230,7 @@ export class OrchestratorCore {
       ttl_ms: 86_400_000,
       nowMs: now,
     });
-    await this.tg.sendReply(
+    const sent = await this.tg.sendReply(
       `🔒 <b>GPU ${targetLabel} Berhasil Dinyalakan &amp; Dikunci!</b>\n` +
         `• Semua pekerjaan Anda berikutnya akan langsung berjalan tanpa menunggu lama.\n` +
         `• GPU tidak akan mati otomatis setelah pekerjaan selesai atau dibatalkan.\n` +
@@ -3238,6 +3238,13 @@ export class OrchestratorCore {
       [[{ text: "🔓 Lepas & Matikan GPU", callback_data: `a:${releaseTok}` }]],
       { nowMs: now }
     );
+    if (sent.ok && sent.messageId) {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES ('last_lock_card_message_id', ?, ?)`,
+        String(sent.messageId),
+        now
+      );
+    }
   }
 
   private async ensureJobDriveFolders(

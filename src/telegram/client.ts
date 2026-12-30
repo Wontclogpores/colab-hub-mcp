@@ -515,6 +515,70 @@ export class TelegramClient {
     return res;
   }
 
+  async editMessage(
+    messageId: number,
+    htmlText: string,
+    keyboard: InlineButton[][],
+    nowMs = Date.now()
+  ): Promise<TgCallResult> {
+    const text = capText(htmlText, 4000);
+    const res = await this.postJson(
+      "editMessageText",
+      {
+        chat_id: this.chatId,
+        message_id: messageId,
+        text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: keyboard },
+      },
+      nowMs
+    );
+    if (res.ok) {
+      return { ok: true, messageId };
+    }
+    const desc = (res.description ?? "").toLowerCase();
+    if (res.status === 400 && desc.includes("message is not modified")) {
+      return { ok: true, messageId };
+    }
+    return {
+      ok: false,
+      retryAfterSec: res.retryAfterSec,
+      permanentBadRequest: res.status === 400,
+      error: res.description,
+    };
+  }
+
+  async clearMessageKeyboard(messageId: number, nowMs = Date.now()): Promise<TgCallResult> {
+    const res = await this.postJson(
+      "editMessageReplyMarkup",
+      {
+        chat_id: this.chatId,
+        message_id: messageId,
+        reply_markup: { inline_keyboard: [] },
+      },
+      nowMs
+    );
+    if (res.ok) {
+      return { ok: true, messageId };
+    }
+    const desc = (res.description ?? "").toLowerCase();
+    if (
+      res.status === 400 &&
+      (desc.includes("message is not modified") ||
+        desc.includes("message to edit not found") ||
+        desc.includes("message_id_invalid"))
+    ) {
+      return { ok: true, messageId };
+    }
+    return {
+      ok: false,
+      retryAfterSec: res.retryAfterSec,
+      permanentBadRequest: res.status === 400,
+      error: res.description,
+    };
+  }
+
   async sendPhotoFromBytes(
     bytes: Uint8Array,
     filename: string,
