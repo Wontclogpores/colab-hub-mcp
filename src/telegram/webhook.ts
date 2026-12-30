@@ -19,6 +19,7 @@ import {
   clearProvisionCooldown,
   getAuthRow,
   getPoolOccupancy,
+  isDay6ReminderEnabled,
   isGoogleAuthValid,
 } from "../do/scheduler";
 import {
@@ -225,11 +226,19 @@ const LOCK_GPU_HINTS: Record<LockableGpuProfile, string> = {
   a100_highmem: "A100 + HighMem RAM",
 };
 
-function formatOAuthStatus(sql: SqlStorageLike, nowMs: number): string {
+function formatOAuthStatus(
+  sql: SqlStorageLike,
+  nowMs: number,
+  env?: Pick<Env, "OAUTH_DAY6_REMINDER_ENABLED">
+): string {
   const auth = getAuthRow(sql);
   if (!auth) return "Belum terhubung ❌";
   if (auth.auth_state === "expired") return "Kedaluwarsa (Perlu Re-Auth) ⚠️";
-  const days = Math.max(1, Math.min(7, Math.floor((nowMs - auth.refresh_token_issued_at) / 86_400_000) + 1));
+  const elapsedDays = Math.max(1, Math.floor((nowMs - auth.refresh_token_issued_at) / 86_400_000) + 1);
+  if (!isDay6ReminderEnabled(env)) {
+    return `Aktif (${elapsedDays} hari) ✅`;
+  }
+  const days = Math.min(7, elapsedDays);
   return `Hari ke-${days}/7 ✅`;
 }
 
@@ -530,7 +539,7 @@ async function renderMainMenu(
   const queued = deps.sql
     .exec<{ c: number }>(`SELECT COUNT(*) as c FROM jobs WHERE status IN ('queued', 'awaiting_auth')`)
     .one().c;
-  const authTxt = formatOAuthStatus(deps.sql, nowMs);
+  const authTxt = formatOAuthStatus(deps.sql, nowMs, env);
   const prefs = getComputePrefs(deps.sql);
   const rtLines = formatActiveRuntimesLines(deps.sql, nowMs);
   const liveGpu = getLiveGpuRuntime(deps.sql);
@@ -1615,7 +1624,7 @@ async function renderAuthStatus(
   nowMs: number
 ): Promise<void> {
   const link = await signReauthUrl(deps.baseUrl, env.ADMIN_SECRET, 3600, nowMs);
-  const status = formatOAuthStatus(deps.sql, nowMs);
+  const status = formatOAuthStatus(deps.sql, nowMs, env);
   const text =
     `🔑 <b>Status Google OAuth</b>\n` +
     `• Status: ${status}\n` +
