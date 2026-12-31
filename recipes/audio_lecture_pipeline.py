@@ -5,8 +5,10 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, List
@@ -294,6 +296,78 @@ def _build_worker_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> d
     return env
 
 
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9_-]{6,}\b")
+_HF_REPO_URL_RE = re.compile(r"https://huggingface\.co/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _redact_hf_tokens(text: str, extra_secret: str = "") -> str:
+    out = _HF_TOKEN_RE.sub("[REDACTED_HF_TOKEN]", text)
+    if extra_secret and len(extra_secret) >= 6:
+        out = out.replace(extra_secret, "[REDACTED_HF_TOKEN]")
+    return out
+
+
+def _build_gated_repo_hint(stderr_text: str) -> str:
+    low = stderr_text.lower()
+    is_gated = (
+        "gatedrepoerror" in low
+        or "cannot access gated repo" in low
+        or "speaker-diarization-community-1" in low
+        or ("403 client error" in low and "huggingface.co" in low)
+    )
+    if not is_gated:
+        return ""
+    urls: List[str] = []
+    for match in _HF_REPO_URL_RE.findall(stderr_text):
+        clean_url = match.rstrip(".,;:)'\"")
+        if clean_url not in urls:
+            urls.append(clean_url)
+    if "speaker-diarization-community-1" in low:
+        comm_url = "https://huggingface.co/pyannote/speaker-diarization-community-1"
+        if comm_url not in urls:
+            urls.append(comm_url)
+    if not urls:
+        urls = [
+            "https://huggingface.co/pyannote/speaker-diarization-3.1",
+            "https://huggingface.co/pyannote/segmentation-3.0",
+            "https://huggingface.co/pyannote/speaker-diarization-community-1",
+        ]
+    return (
+        " Petunjuk: Setujui syarat akses repo gated Hugging Face dengan akun pemilik HF_TOKEN di: "
+        + ", ".join(urls)
+    )
+
+
+def _run_worker_subprocess(
+    cmd: List[str],
+    *,
+    env: dict[str, str],
+    stage_label: str,
+    max_tail_lines: int = 20,
+) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(
+        cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    hf_secret = str(env.get("HF_TOKEN") or "")
+    stderr_raw = getattr(res, "stderr", None) or ""
+    stdout_raw = getattr(res, "stdout", None) or ""
+    if res.returncode == 0:
+        if stderr_raw.strip():
+            print(_redact_hf_tokens(stderr_raw, hf_secret), file=sys.stderr, end="" if stderr_raw.endswith("\n") else "\n")
+        return res
+
+    combined = (stderr_raw.strip() or stdout_raw.strip())
+    redacted = _redact_hf_tokens(combined, hf_secret)
+    tail_lines = redacted.splitlines()[-max_tail_lines:] if redacted else []
+    tail_text = "\n".join(tail_lines) if tail_lines else "(tidak ada output stderr)"
+    hint = _build_gated_repo_hint(redacted)
+    raise RuntimeError(f"{stage_label} gagal (exit {res.returncode}).{hint}\nStderr tail:\n{tail_text}")
+
+
 def run(ctx: Any) -> None:
     language = str(ctx.params.get("language") or "ar")
     denoise = bool(ctx.params.get("denoise", False))
@@ -347,10 +421,10 @@ def run(ctx: Any) -> None:
         actual_src = src
         if denoise:
             demucs_out = ctx.output_dir / "_demucs"
-            subprocess.run(
+            _run_worker_subprocess(
                 [str(py_bin), "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), str(src)],
                 env=worker_env,
-                check=True,
+                stage_label=f"Demucs vocal denoise ({src.name})",
             )
             vocals = list(demucs_out.rglob("vocals.wav"))
             if vocals:
@@ -363,20 +437,20 @@ def run(ctx: Any) -> None:
 
         with tempfile.TemporaryDirectory() as td:
             wav_src = _prepare_16k_mono_wav(actual_src, Path(td))
-            subprocess.run(
+            _run_worker_subprocess(
                 [str(py_bin), "-c", _AUDIO_WORKER_SCRIPT, str(wav_src), language, str(out_json), str(out_md), out_srt, out_apkg],
                 env=worker_env,
-                check=True,
+                stage_label=f"Faster-Whisper ASR ({src.name})",
             )
 
             if diarize:
                 out_speakers = ctx.output_dir / f"{src.stem}.speakers.json"
                 diar_env = dict(worker_env)
                 diar_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
-                subprocess.run(
+                _run_worker_subprocess(
                     [str(py_bin), "-c", _DIARIZE_WORKER_SCRIPT, str(wav_src), str(out_speakers)],
                     env=diar_env,
-                    check=True,
+                    stage_label=f"Pyannote speaker diarization ({src.name})",
                 )
                 _apply_diarization_to_outputs(
                     out_json=out_json,

@@ -531,6 +531,68 @@ class WhisperModel:
         vmi_src = (REPO_ROOT / "recipes" / "video_multimodal_intel.py").read_text(encoding="utf-8")
         self.assertNotIn('"hf_token": ctx.tokens.get("hf_token"', vmi_src)
 
+    def test_run_worker_subprocess_surfaces_redacted_stderr_tail_and_gated_repo_hint(self) -> None:
+        noisy_lines = [f"noise_line_{i}" for i in range(1, 30)]
+        stderr_body = "\n".join(
+            [
+                *noisy_lines,
+                "huggingface_hub.errors.GatedRepoError: 403 Client Error.",
+                "Cannot access gated repo for url https://huggingface.co/pyannote/speaker-diarization-community-1/resolve/main/config.yaml",
+                "Token used: hf_SecretLeakToken123456",
+            ]
+        )
+
+        with mock.patch.object(
+            audio_lecture_pipeline.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=1, stdout="", stderr=stderr_body),
+        ):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                audio_lecture_pipeline._run_worker_subprocess(
+                    ["python", "-c", "fail"],
+                    env={"HF_TOKEN": "hf_SecretLeakToken123456"},
+                    stage_label="Pyannote speaker diarization (dars.mp3)",
+                )
+
+        msg = str(err_ctx.exception)
+        self.assertIn("Pyannote speaker diarization (dars.mp3) gagal (exit 1)", msg)
+        self.assertIn("GatedRepoError", msg)
+        self.assertIn("https://huggingface.co/pyannote/speaker-diarization-community-1", msg)
+        self.assertIn("Petunjuk:", msg)
+        self.assertNotIn("hf_SecretLeakToken123456", msg)
+        self.assertIn("[REDACTED_HF_TOKEN]", msg)
+        # Tail limited to last 20 lines (early noise_line_1 truncated out)
+        self.assertNotIn("noise_line_1\n", msg)
+        self.assertIn("noise_line_29", msg)
+
+    def test_audio_lecture_pipeline_asr_failure_raises_runtime_error_with_stderr(self) -> None:
+        ctx = _make_ctx(
+            self.tmp_path / "asr_fail_case",
+            params={"language": "ar", "diarize": False, "export_srt": True},
+        )
+        (ctx.input_dir / "broken.mp3").write_bytes(b"fake")
+
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(
+                audio_lecture_pipeline.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB",
+                ),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                audio_lecture_pipeline.run(ctx)
+
+        msg = str(err_ctx.exception)
+        self.assertIn("Faster-Whisper ASR (broken.mp3) gagal (exit 1)", msg)
+        self.assertIn("CUDA out of memory", msg)
+        self.assertNotIn("Petunjuk:", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
