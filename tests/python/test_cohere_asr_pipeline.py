@@ -324,6 +324,11 @@ class TestCohereAsrPipeline(unittest.TestCase):
                 self.assertEqual(cfg["model_id"], "CohereLabs/cohere-transcribe-2.0")
                 self.assertEqual(cfg["language"], "ar")
                 self.assertEqual(cfg["transcript_mode"], "clean")
+                self.assertTrue(str(cfg["hf_cache_dir"]).endswith("hf_cohere"))
+                # Simulate downloaded model weights inside hf_cohere/hub/models--CohereLabs--cohere-transcribe-2.0/blobs/
+                blobs_dir = Path(cfg["hf_cache_dir"]) / audio_lecture_pipeline.COHERE_MODEL_HUB_REL / "blobs"
+                blobs_dir.mkdir(parents=True, exist_ok=True)
+                (blobs_dir / "weights_sha").write_bytes(b"W" * 4096)
                 segs = [
                     {"start": 0.5, "end": 5.0, "text": "في علم اللغה العربية"},
                     {"start": 65.0, "end": 72.0, "text": "سؤال الطالب حول الدلالة"},
@@ -355,6 +360,15 @@ class TestCohereAsrPipeline(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HF_HOME": "/tmp/stale/hf",
+                    "HUGGINGFACE_HUB_CACHE": "/tmp/stale/hf/hub",
+                    "TRANSFORMERS_CACHE": "/tmp/stale/hf/hub",
+                },
+            ),
+            mock.patch.object(audio_lecture_pipeline, "COHERE_CACHE_MIN_BYTES", 1024),
             mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", side_effect=fake_venv),
             mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
             mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
@@ -370,10 +384,17 @@ class TestCohereAsrPipeline(unittest.TestCase):
         self.assertEqual(venv_calls[1][2], "audio_pyannote.txt")
         self.assertNotIn("faster-whisper", venv_calls[0][1])
 
-        # 2. Separate HF_HOME caches so Pyannote does not pollute Cohere Drive cache
+        # 2. Separate HF_HOME + HF_HUB_CACHE + HUGGINGFACE_HUB_CACHE (never stale colab_runner hf/hub)
         self.assertEqual(len(subproc_calls), 2)
-        self.assertTrue(subproc_calls[0][1]["HF_HOME"].endswith("hf_cohere"))
-        self.assertTrue(subproc_calls[1][1]["HF_HOME"].endswith("hf_diarize"))
+        cohere_sub_env = subproc_calls[0][1]
+        diar_sub_env = subproc_calls[1][1]
+        self.assertTrue(cohere_sub_env["HF_HOME"].endswith("hf_cohere"))
+        self.assertEqual(cohere_sub_env["HF_HUB_CACHE"], str(ctx.cache_dir / "hf_cohere" / "hub"))
+        self.assertEqual(cohere_sub_env["HUGGINGFACE_HUB_CACHE"], str(ctx.cache_dir / "hf_cohere" / "hub"))
+        self.assertNotIn("TRANSFORMERS_CACHE", cohere_sub_env)
+        self.assertEqual(cohere_sub_env["HF_XET_CACHE"], str(ctx.cache_dir / "hf_xet"))
+        self.assertTrue(diar_sub_env["HF_HOME"].endswith("hf_diarize"))
+        self.assertEqual(diar_sub_env["HF_HUB_CACHE"], str(ctx.cache_dir / "hf_diarize" / "hub"))
         self.assertTrue(all(secret_tok not in str(a) for a in subproc_calls[1][0]))
 
         # 3. Drive cache bundle audio_cohere_transcribe2 synced & uploaded once on miss
@@ -394,6 +415,167 @@ class TestCohereAsrPipeline(unittest.TestCase):
         self.assertIn("audio_cohere_transcribe2", summary)
         self.assertIn("Peak VRAM: `7.42 GB`", summary)
         self.assertNotIn("Whisper", summary)
+
+    def test_cohere_cache_min_size_guard_blocks_tiny_upload_and_heals_corrupt_drive_cache(self) -> None:
+        # 1. Tiny (20 KB) cache dir MUST be blocked from uploading to Drive (default 1 GiB guard)
+        self.assertEqual(audio_lecture_pipeline.COHERE_CACHE_MIN_BYTES, 1 * 1024 * 1024 * 1024)
+        warnings_logged: list[str] = []
+        ctx_tiny, synced_tiny, uploaded_tiny = _make_ctx(
+            self.tmp_path / "tiny_cache",
+            params={"language": "ar", "enable_diarization": False},
+            cache_hit=False,
+        )
+        ctx_tiny.cache_hf_to_drive = True
+        ctx_tiny.report_progress = lambda pct, msg, level="info": warnings_logged.append(f"{level}:{msg}")
+        (ctx_tiny.input_dir / "clip.mp3").write_bytes(b"fake")
+
+        def fake_subproc_tiny(cmd, **kwargs):
+            cfg = json.loads(Path(cmd[3]).read_text(encoding="utf-8"))
+            # Write only ~20 KB metadata (reproducing the 0.02 MB bug)
+            tiny_dir = Path(cfg["hf_cache_dir"]) / "hub"
+            tiny_dir.mkdir(parents=True, exist_ok=True)
+            (tiny_dir / "version.txt").write_bytes(b"x" * 20_000)
+            Path(cfg["out_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_words_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_md"]).write_text("", encoding="utf-8")
+            Path(cfg["out_srt"]).write_text("", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc_tiny),
+        ):
+            audio_lecture_pipeline.run(ctx_tiny)
+
+        self.assertEqual(synced_tiny, ["audio_cohere_transcribe2"])
+        self.assertEqual(uploaded_tiny, [])
+        self.assertTrue(any("Skip upload cache" in w and "version.txt" in w for w in warnings_logged))
+
+        # 2. Corrupt 20 KB Drive cache restored as "hit" MUST be invalidated and rebuilt once real weights appear
+        warnings_heal: list[str] = []
+        uploaded_with_include: list[tuple[str, object]] = []
+        ctx_heal, synced_heal, _ = _make_ctx(
+            self.tmp_path / "heal_cache",
+            params={"language": "ar", "enable_diarization": False},
+            cache_hit=True,
+        )
+        ctx_heal.cache_hf_to_drive = True
+        ctx_heal.report_progress = lambda pct, msg, level="info": warnings_heal.append(f"{level}:{msg}")
+        (ctx_heal.input_dir / "clip.mp3").write_bytes(b"fake")
+
+        def fake_sync_corrupt(bundle, dst, on_heartbeat=None):
+            synced_heal.append(bundle)
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / "junk.txt").write_bytes(b"tiny")
+            return True
+
+        def fake_upload_capture(bundle, src, on_heartbeat=None, include_paths=None):
+            uploaded_with_include.append((bundle, include_paths))
+            return "healed_id"
+
+        ctx_heal.drive_io = SimpleNamespace(
+            sync_cache_bundle=fake_sync_corrupt,
+            upload_cache_bundle_atomic=fake_upload_capture,
+        )
+
+        def fake_subproc_real(cmd, **kwargs):
+            cfg = json.loads(Path(cmd[3]).read_text(encoding="utf-8"))
+            model_dir = Path(cfg["hf_cache_dir"]) / audio_lecture_pipeline.COHERE_MODEL_HUB_REL
+            (model_dir / "blobs").mkdir(parents=True, exist_ok=True)
+            (model_dir / "snapshots" / "rev1").mkdir(parents=True, exist_ok=True)
+            (model_dir / "blobs" / "blob_safetensors").write_bytes(b"Z" * 8192)
+            (model_dir / "snapshots" / "rev1" / "config.json").write_text("{}", encoding="utf-8")
+            Path(cfg["out_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_words_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_md"]).write_text("", encoding="utf-8")
+            Path(cfg["out_srt"]).write_text("", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(audio_lecture_pipeline, "COHERE_CACHE_MIN_BYTES", 4096),
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc_real),
+        ):
+            audio_lecture_pipeline.run(ctx_heal)
+
+        self.assertTrue(any("tidak valid/terlalu kecil" in w for w in warnings_heal))
+        self.assertEqual(
+            uploaded_with_include,
+            [("audio_cohere_transcribe2", [audio_lecture_pipeline.COHERE_MODEL_HUB_REL])],
+        )
+
+    def test_load_cohere_model_and_processor_passes_explicit_cache_dir_and_driveio_roundtrip(self) -> None:
+        # 1. Verify load_cohere_model_and_processor forwards cache_dir to BOTH AutoProcessor and AutoModel
+        seen_proc_kwargs = {}
+        seen_model_kwargs = {}
+
+        class FakeProc:
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                seen_proc_kwargs.update({"model_id": model_id, **kwargs})
+                return SimpleNamespace()
+
+        class FakeModel:
+            device = "cuda:0"
+
+            def eval(self):
+                return self
+
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                seen_model_kwargs.update({"model_id": model_id, **kwargs})
+                return cls()
+
+        fake_transformers = SimpleNamespace(
+            AutoProcessor=FakeProc,
+            AutoModelForSpeechSeq2Seq=FakeModel,
+        )
+        fake_torch = SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: False),
+        )
+
+        target_hub = str(self.tmp_path / "hf_cohere" / "hub")
+        cohere_asr_worker.load_cohere_model_and_processor(
+            cohere_asr_worker.MODEL_ID,
+            fake_transformers,
+            fake_torch,
+            cache_dir=target_hub,
+        )
+        self.assertEqual(seen_proc_kwargs.get("cache_dir"), target_hub)
+        self.assertEqual(seen_model_kwargs.get("cache_dir"), target_hub)
+
+        # 2. DriveIO _compress_dir + _extract_archive roundtrip keeps blobs/snapshots/refs intact
+        import drive_io
+
+        src_cache = self.tmp_path / "src_hf_cohere"
+        model_root = src_cache / audio_lecture_pipeline.COHERE_MODEL_HUB_REL
+        (model_root / "blobs").mkdir(parents=True)
+        (model_root / "snapshots" / "abc123").mkdir(parents=True)
+        (model_root / "refs").mkdir(parents=True)
+        blob_file = model_root / "blobs" / "deadbeef"
+        blob_file.write_bytes(b"SAFETENSORS_PAYLOAD" * 512)
+        (model_root / "refs" / "main").write_text("abc123", encoding="utf-8")
+        (model_root / "snapshots" / "abc123" / "config.json").write_text('{"model_type":"cohere_asr_v2"}', encoding="utf-8")
+        # Also write an unrelated file outside COHERE_MODEL_HUB_REL to verify include_paths excludes it
+        (src_cache / "unrelated_junk.bin").write_bytes(b"JUNK" * 100)
+
+        dio = drive_io.DriveIO.__new__(drive_io.DriveIO)
+        dio.use_zstd = False
+        arch = self.tmp_path / "audio_cohere_transcribe2.tar.gz"
+        dio._compress_dir(src_cache, arch, include_paths=[audio_lecture_pipeline.COHERE_MODEL_HUB_REL])
+
+        dst_cache = self.tmp_path / "dst_hf_cohere"
+        dio._extract_archive(arch, dst_cache)
+        restored_blob = dst_cache / audio_lecture_pipeline.COHERE_MODEL_HUB_REL / "blobs" / "deadbeef"
+        self.assertTrue(restored_blob.exists())
+        self.assertEqual(restored_blob.read_bytes(), blob_file.read_bytes())
+        self.assertTrue((dst_cache / audio_lecture_pipeline.COHERE_MODEL_HUB_REL / "snapshots" / "abc123" / "config.json").exists())
+        self.assertFalse((dst_cache / "unrelated_junk.bin").exists())
 
     def test_param_validation_and_default_diarization_requires_hf_token(self) -> None:
         # Default enable_diarization=True requires HF_TOKEN

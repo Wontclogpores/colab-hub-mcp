@@ -607,10 +607,15 @@ class WhisperModel:
 
             def fake_sync(bundle, dst):
                 synced_bundles.append(bundle)
-                Path(dst).mkdir(parents=True, exist_ok=True)
+                dst_path = Path(dst)
+                dst_path.mkdir(parents=True, exist_ok=True)
+                if cache_hit:
+                    blobs = dst_path / audio_lecture_pipeline.COHERE_MODEL_HUB_REL / "blobs"
+                    blobs.mkdir(parents=True, exist_ok=True)
+                    (blobs / "weights_sha").write_bytes(b"W" * 4096)
                 return cache_hit
 
-            def fake_upload(bundle, src, on_heartbeat=None):
+            def fake_upload(bundle, src, on_heartbeat=None, include_paths=None):
                 uploaded_bundles.append(bundle)
                 return "file_cache_id"
 
@@ -626,6 +631,9 @@ class WhisperModel:
         def fake_subproc(cmd, **kwargs):
             cfg = json.loads(Path(cmd[3]).read_text(encoding="utf-8"))
             seen_models.append(cfg["model_id"])
+            blobs = Path(cfg["hf_cache_dir"]) / audio_lecture_pipeline.COHERE_MODEL_HUB_REL / "blobs"
+            blobs.mkdir(parents=True, exist_ok=True)
+            (blobs / "weights_sha").write_bytes(b"W" * 4096)
             Path(cfg["out_json"]).write_text("[]", encoding="utf-8")
             Path(cfg["out_words_json"]).write_text("[]", encoding="utf-8")
             Path(cfg["out_md"]).write_text("", encoding="utf-8")
@@ -634,6 +642,7 @@ class WhisperModel:
 
         ctx_miss = make_cached_ctx("cache_miss_case", cache_hit=False)
         with (
+            mock.patch.object(audio_lecture_pipeline, "COHERE_CACHE_MIN_BYTES", 1024),
             mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
             mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
             mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
@@ -648,6 +657,7 @@ class WhisperModel:
         uploaded_bundles.clear()
         ctx_hit = make_cached_ctx("cache_hit_case", cache_hit=True, params={"language": "ar", "enable_diarization": False})
         with (
+            mock.patch.object(audio_lecture_pipeline, "COHERE_CACHE_MIN_BYTES", 1024),
             mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
             mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
             mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),

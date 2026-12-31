@@ -29,6 +29,8 @@ RECIPE_META = {
 
 ASR_MODEL_ID = "CohereLabs/cohere-transcribe-2.0"
 COHERE_CACHE_BUNDLE = "audio_cohere_transcribe2"
+COHERE_MODEL_HUB_REL = "hub/models--CohereLabs--cohere-transcribe-2.0"
+COHERE_CACHE_MIN_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB guard against empty/corrupt archives
 COHERE_SUPPORTED_LANGUAGES = (
     "ar",
     "de",
@@ -342,9 +344,23 @@ def _prepare_16k_mono_wav(src: Path, tmp_dir: Path) -> Path:
     return src
 
 
-def _build_worker_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> dict[str, str]:
+def _build_worker_env(
+    py_bin: Path,
+    cache_hf_dir: Path,
+    hf_token: str = "",
+    xet_cache_dir: Optional[Path] = None,
+) -> dict[str, str]:
     env = dict(os.environ)
+    hub_dir = cache_hf_dir / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
     env["HF_HOME"] = str(cache_hf_dir)
+    env["HF_HUB_CACHE"] = str(hub_dir)
+    env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    # Prevent stale TRANSFORMERS_CACHE inherited from colab_runner.py from overriding HF_HUB_CACHE
+    env.pop("TRANSFORMERS_CACHE", None)
+    if xet_cache_dir is not None:
+        xet_cache_dir.mkdir(parents=True, exist_ok=True)
+        env["HF_XET_CACHE"] = str(xet_cache_dir)
     if hf_token:
         env["HF_TOKEN"] = hf_token
     ld_path = build_cuda_ld_library_path(py_bin, env)
@@ -356,6 +372,42 @@ def _build_worker_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> d
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.pathsep.join([*extra_py, *([existing_pp] if existing_pp else [])])
     return env
+
+
+def _inspect_cohere_cache(cache_dir: Path) -> tuple[int, List[str]]:
+    """Measure unique non-symlink payload bytes in cache_dir and return a diagnostic summary."""
+    if not cache_dir.exists():
+        return 0, ["(direktori cache tidak ada)"]
+    total_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    sized_entries: List[tuple[int, str]] = []
+    for p in cache_dir.rglob("*"):
+        name = p.name
+        if name.startswith(".colab_hub_cache_") or name.endswith(".lock"):
+            continue
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        ino_key = (int(st.st_dev), int(st.st_ino))
+        if st.st_ino and ino_key in seen_inodes:
+            continue
+        if st.st_ino:
+            seen_inodes.add(ino_key)
+        total_bytes += int(st.st_size)
+        try:
+            rel = p.relative_to(cache_dir).as_posix()
+        except ValueError:
+            rel = p.name
+        sized_entries.append((int(st.st_size), rel))
+    sized_entries.sort(key=lambda item: item[0], reverse=True)
+    summary = [f"{rel} ({sz / (1024 * 1024):.2f} MB)" for sz, rel in sized_entries[:10]]
+    if not summary:
+        top_items = sorted(p.name for p in cache_dir.iterdir())[:10]
+        summary = top_items or ["(kosong)"]
+    return total_bytes, summary
 
 
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9_-]{6,}\b")
@@ -469,10 +521,22 @@ def run(ctx: Any) -> None:
 
     cohere_cache_dir = ctx.cache_dir / "hf_cohere"
     diarize_cache_dir = ctx.cache_dir / "hf_diarize"
+    xet_cache_dir = ctx.cache_dir / "hf_xet"
     cohere_cache_hit = False
     if ctx.cache_hf_to_drive:
         ctx.report_progress(10, f"Menyinkronkan cache {COHERE_CACHE_BUNDLE} dari Google Drive...")
         cohere_cache_hit = _sync_bundle_safe(ctx, COHERE_CACHE_BUNDLE, cohere_cache_dir, pct=10)
+        if cohere_cache_hit:
+            restored_bytes, restored_entries = _inspect_cohere_cache(cohere_cache_dir)
+            if restored_bytes < COHERE_CACHE_MIN_BYTES:
+                warn_msg = (
+                    f"[audio_lecture_pipeline] Cache Drive '{COHERE_CACHE_BUNDLE}' tidak valid/terlalu kecil "
+                    f"({restored_bytes / (1024 * 1024):.2f} MB < {COHERE_CACHE_MIN_BYTES / (1024 * 1024):.0f} MB; "
+                    f"isi: {', '.join(restored_entries)}). Mengabaikan cache hit dan akan membangun ulang cache setelah ASR."
+                )
+                print(warn_msg, file=sys.stderr)
+                ctx.report_progress(12, warn_msg, "warning")
+                cohere_cache_hit = False
 
     # Isolated uv venv 1: Cohere Transcribe 2.0 ASR (transformers>=5.27.0, Python 3.11+)
     cohere_constraints = resolve_constraints_path("audio_lecture_pipeline.txt")
@@ -494,7 +558,12 @@ def run(ctx: Any) -> None:
     if sys.version_info < (3, 11) and "python_spec" in inspect.signature(ensure_recipe_venv).parameters:
         venv_kwargs["python_spec"] = ">=3.11"
     cohere_py_bin = ensure_recipe_venv("audio_cohere_asr", **venv_kwargs)
-    cohere_env = _build_worker_env(cohere_py_bin, cohere_cache_dir, hf_token=hf_token)
+    cohere_env = _build_worker_env(
+        cohere_py_bin,
+        cohere_cache_dir,
+        hf_token=hf_token,
+        xet_cache_dir=xet_cache_dir,
+    )
 
     # Isolated uv venv 2 (optional): Demucs vocal separation
     demucs_py_bin: Optional[Path] = None
@@ -520,7 +589,12 @@ def run(ctx: Any) -> None:
             constraints_path=diarize_constraints,
             system_site_packages=True,
         )
-        diarize_env = _build_worker_env(diarize_py_bin, diarize_cache_dir, hf_token=hf_token)
+        diarize_env = _build_worker_env(
+            diarize_py_bin,
+            diarize_cache_dir,
+            hf_token=hf_token,
+            xet_cache_dir=xet_cache_dir,
+        )
 
     worker_script = resolve_worker_script_path("cohere_asr_worker.py")
 
@@ -536,22 +610,39 @@ def run(ctx: Any) -> None:
         nonlocal cohere_cache_hit
         if not ctx.cache_hf_to_drive or cohere_cache_hit or not cohere_cache_dir.exists():
             return
-        ctx.report_progress(88, f"Menyimpan cache {COHERE_CACHE_BUNDLE} ke Google Drive...")
-        upload_fn = ctx.drive_io.upload_cache_bundle_atomic
-        if "on_heartbeat" in inspect.signature(upload_fn).parameters:
-            upload_fn(
-                COHERE_CACHE_BUNDLE,
-                cohere_cache_dir,
-                on_heartbeat=lambda msg: ctx.report_progress(
-                    88,
-                    msg.get("message", f"Upload cache {COHERE_CACHE_BUNDLE}...")
-                    if isinstance(msg, dict)
-                    else str(msg),
-                    "info",
-                ),
+        cached_bytes, cache_entries = _inspect_cohere_cache(cohere_cache_dir)
+        if cached_bytes < COHERE_CACHE_MIN_BYTES:
+            warn_msg = (
+                f"[audio_lecture_pipeline] Skip upload cache '{COHERE_CACHE_BUNDLE}': ukuran direktori cache "
+                f"{cohere_cache_dir} hanya {cached_bytes / (1024 * 1024):.2f} MB "
+                f"(< {COHERE_CACHE_MIN_BYTES / (1024 * 1024):.0f} MB). "
+                f"Isi aktual: {', '.join(cache_entries)}"
             )
-        else:
-            upload_fn(COHERE_CACHE_BUNDLE, cohere_cache_dir)
+            print(warn_msg, file=sys.stderr)
+            ctx.report_progress(88, warn_msg, "warning")
+            return
+
+        ctx.report_progress(
+            88,
+            f"Menyimpan cache {COHERE_CACHE_BUNDLE} ({cached_bytes / (1024 ** 3):.2f} GB) ke Google Drive...",
+        )
+        upload_fn = ctx.drive_io.upload_cache_bundle_atomic
+        sig_params = inspect.signature(upload_fn).parameters
+        upload_kwargs: dict[str, Any] = {}
+        if "on_heartbeat" in sig_params:
+            upload_kwargs["on_heartbeat"] = lambda msg: ctx.report_progress(
+                88,
+                msg.get("message", f"Upload cache {COHERE_CACHE_BUNDLE}...")
+                if isinstance(msg, dict)
+                else str(msg),
+                "info",
+            )
+        model_hub_path = cohere_cache_dir / COHERE_MODEL_HUB_REL
+        if "include_paths" in sig_params and model_hub_path.exists():
+            hub_bytes, _ = _inspect_cohere_cache(model_hub_path)
+            if hub_bytes >= COHERE_CACHE_MIN_BYTES:
+                upload_kwargs["include_paths"] = [COHERE_MODEL_HUB_REL]
+        upload_fn(COHERE_CACHE_BUNDLE, cohere_cache_dir, **upload_kwargs)
         cohere_cache_hit = True
 
     for idx, src in enumerate(inputs):
@@ -589,6 +680,7 @@ def run(ctx: Any) -> None:
                         "model_id": ASR_MODEL_ID,
                         "language": language,
                         "transcript_mode": transcript_mode,
+                        "hf_cache_dir": str(cohere_cache_dir),
                         "out_json": str(out_json),
                         "out_words_json": str(out_words_json),
                         "out_md": str(out_md),

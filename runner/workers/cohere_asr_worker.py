@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import re
 import sys
 import wave
@@ -572,12 +573,17 @@ def load_cohere_model_and_processor(
     model_id: str,
     transformers_mod: Any,
     torch_mod: Any,
+    cache_dir: Optional[str] = None,
 ) -> Tuple[Any, Any, Any, str]:
     dtype, device_map = select_torch_dtype(torch_mod)
-    processor = transformers_mod.AutoProcessor.from_pretrained(model_id)
+    proc_kwargs: dict[str, Any] = {}
     load_kwargs: dict[str, Any] = {}
+    if cache_dir:
+        proc_kwargs["cache_dir"] = cache_dir
+        load_kwargs["cache_dir"] = cache_dir
     if device_map is not None:
         load_kwargs["device_map"] = device_map
+    processor = transformers_mod.AutoProcessor.from_pretrained(model_id, **proc_kwargs)
     try:
         model = transformers_mod.AutoModelForSpeechSeq2Seq.from_pretrained(
             model_id,
@@ -767,6 +773,29 @@ def run_worker(src_wav: str, cfg_path: str) -> dict[str, Any]:
     out_apkg = str(cfg.get("out_apkg") or "NONE")
     stats_path = str(cfg.get("stats_path") or "")
 
+    # Configure HF cache env vars BEFORE importing transformers/huggingface_hub so downloads
+    # always land inside the exact directory packed by DriveIO (never stale colab_runner defaults).
+    hf_cache_dir_raw = str(cfg.get("hf_cache_dir") or "").strip()
+    hf_hub_cache_dir: Optional[str] = None
+    if hf_cache_dir_raw:
+        hf_home_path = Path(hf_cache_dir_raw)
+        hf_hub_path = hf_home_path / "hub"
+        hf_hub_path.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = str(hf_home_path)
+        os.environ["HF_HUB_CACHE"] = str(hf_hub_path)
+        os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_hub_path)
+        os.environ.pop("TRANSFORMERS_CACHE", None)
+        hf_hub_cache_dir = str(hf_hub_path)
+    elif os.environ.get("HF_HUB_CACHE"):
+        hf_hub_cache_dir = os.environ["HF_HUB_CACHE"]
+    elif os.environ.get("HF_HOME"):
+        hf_hub_path = Path(os.environ["HF_HOME"]) / "hub"
+        hf_hub_path.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HUB_CACHE"] = str(hf_hub_path)
+        os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_hub_path)
+        os.environ.pop("TRANSFORMERS_CACHE", None)
+        hf_hub_cache_dir = str(hf_hub_path)
+
     import torch
     import torchaudio
     import transformers
@@ -801,7 +830,10 @@ def run_worker(src_wav: str, cfg_path: str) -> dict[str, Any]:
     all_words: List[dict[str, Any]] = []
     try:
         model, processor, dtype, device_label = load_cohere_model_and_processor(
-            MODEL_ID, transformers, torch
+            MODEL_ID,
+            transformers,
+            torch,
+            cache_dir=hf_hub_cache_dir,
         )
         stats["dtype"] = str(dtype)
         stats["device"] = device_label
