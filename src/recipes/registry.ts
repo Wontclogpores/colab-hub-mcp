@@ -46,30 +46,28 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 1,
     runnable: true,
     default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
+    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4", "a100"],
     description:
-      "Faster-Whisper large-v3 anti-hallucination transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
+      "CohereLabs/cohere-transcribe-2.0 (Apache 2.0) ASR with 10ms word timestamps, VAD macro-windowing (5-8 min anti-OOM), Arabic script sanitization, and sequential isolated Pyannote speaker diarization.",
     params_schema: {
-      language: "string (default 'ar')",
-      model_size: "'large-v3' (default 'large-v3'; full high-accuracy Whisper model)",
-      initial_prompt:
-        "string (optional; defaults to 'محاضرة جامعية باللغة العربية الفصحى.' when empty and language === 'ar')",
-      beam_size: "number (integer 1-10, default 5)",
-      condition_on_previous_text:
-        "boolean (default false to prevent long-audio hallucination loops)",
-      denoise: "boolean (default false)",
-      diarize: "boolean (default false, requires HF_TOKEN)",
+      language:
+        "string | null (default 'ar'; supports 14 Cohere Transcribe 2 languages: ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh, or null/'auto' for automatic detection)",
+      transcript_mode: "'clean' | 'verbatim' (default 'clean')",
+      enable_diarization:
+        "boolean (default true; runs isolated Pyannote diarization sequentially after ASR unload, requires HF_TOKEN when true)",
+      denoise: "boolean (default false, optional Demucs vocal isolation)",
       export_srt: "boolean (default true)",
       export_anki: "boolean (default false)",
     },
     outputs: [
-      "transcript.md",
-      "transcript.srt",
-      "segments.json",
-      "optional .apkg",
+      "*.transcript.md ([MM:SS] + [SPEAKER_XX])",
+      "*.segments.json",
+      "*.words.json",
+      "*.srt",
+      "optional *.apkg",
       "SUMMARY_FOR_GEMINI.md",
     ],
-    requires_hf_token_when: "diarize === true",
+    requires_hf_token_when: "enable_diarization !== false",
   },
   {
     name: "video_multimodal_intel",
@@ -752,7 +750,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree and pre-warms core .tar.zst caches.",
     params_schema: {
-      warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'waraqa', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
+      warm_caches: "string[] (optional, e.g. ['cohere_transcribe', 'whisper', 'camel', 'surya', 'waraqa', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
     },
     outputs: ["bootstrap_report.json", "SUMMARY_FOR_GEMINI.md"],
   },

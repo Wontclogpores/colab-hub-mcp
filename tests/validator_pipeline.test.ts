@@ -99,11 +99,13 @@ describe("Recipe Validator & Pipeline Module", () => {
     expect(bigParams.ok).toBe(false);
 
     const missingHf = validateAndNormalizeSubmission(
-      { recipe: "audio_lecture_pipeline", params: { diarize: true } },
+      { recipe: "audio_lecture_pipeline", params: { enable_diarization: true } },
       opts
     );
     expect(missingHf.ok).toBe(false);
-    expect(computeStageNeedsHfToken({ recipe: "audio_lecture_pipeline", params: { diarize: true } })).toBe(true);
+    expect(computeStageNeedsHfToken({ recipe: "audio_lecture_pipeline", params: {} })).toBe(true);
+    expect(computeStageNeedsHfToken({ recipe: "audio_lecture_pipeline", params: { enable_diarization: true } })).toBe(true);
+    expect(computeStageNeedsHfToken({ recipe: "audio_lecture_pipeline", params: { enable_diarization: false } })).toBe(false);
 
     const highCostPrompt = validateAndNormalizeSubmission(
       { recipe: "finetune_model", gpu_profile: "a100", max_runtime_minutes: 180 },
@@ -967,7 +969,7 @@ describe("Recipe Validator & Pipeline Module", () => {
     ).toBe(false);
   });
 
-  it("validates audio_lecture_pipeline Whisper model_size, beam_size, initial_prompt, and condition_on_previous_text", () => {
+  it("validates audio_lecture_pipeline Cohere Transcribe 2.0 schema and rejects removed Whisper parameters", () => {
     const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: true };
 
     const valid = validateAndNormalizeSubmission(
@@ -977,76 +979,80 @@ describe("Recipe Validator & Pipeline Module", () => {
         drive_input: "inbox/dalalah.mp3",
         recipe_params: {
           language: "ar",
-          model_size: "large-v3",
-          initial_prompt: "محاضرة في علم الدلالة باللغة العربية الفصحى.",
-          beam_size: 5,
-          condition_on_previous_text: false,
-          diarize: true,
+          transcript_mode: "clean",
+          enable_diarization: true,
         },
       },
       opts
     );
     expect(valid.ok).toBe(true);
 
-    // Legacy turbo alias is coerced cleanly to large-v3
-    const legacyModel = "large-v3-" + "turbo";
-    const legacyCoerced = validateAndNormalizeSubmission(
+    // Auto-detect language (null or "auto") normalized to null, works without HF_TOKEN when enable_diarization=false
+    const autoNoDiarize = validateAndNormalizeSubmission(
       {
-        name: "Legacy Caller",
+        name: "Auto Lecture",
         recipe: "audio_lecture_pipeline",
         drive_input: "inbox/dalalah.mp3",
-        recipe_params: { model_size: legacyModel },
+        recipe_params: { language: "auto", transcript_mode: "verbatim", enable_diarization: false },
       },
-      opts
+      { defaultMaxRuntimeMinutes: 90, hasHfToken: false }
     );
-    expect(legacyCoerced.ok).toBe(true);
-    if (legacyCoerced.ok) {
-      expect(legacyCoerced.stages?.[0]?.params?.model_size).toBe("large-v3");
+    expect(autoNoDiarize.ok).toBe(true);
+    if (autoNoDiarize.ok) {
+      expect(autoNoDiarize.stages?.[0]?.params?.language).toBeNull();
+      expect(autoNoDiarize.stages?.[0]?.params?.transcript_mode).toBe("verbatim");
     }
 
-    // Invalid model_size rejected
+    // Legacy Whisper & old diarize params explicitly rejected
+    for (const legacyParams of [
+      { model_size: "large-v3" },
+      { initial_prompt: "prompt" },
+      { beam_size: 5 },
+      { condition_on_previous_text: false },
+      { diarize: true },
+    ]) {
+      const res = validateAndNormalizeSubmission(
+        {
+          name: "Legacy Caller",
+          recipe: "audio_lecture_pipeline",
+          recipe_params: legacyParams,
+        },
+        opts
+      );
+      expect(res.ok).toBe(false);
+    }
+
+    // Unsupported language rejected
     expect(
       validateAndNormalizeSubmission(
         {
-          name: "Bad Model",
+          name: "Bad Lang",
           recipe: "audio_lecture_pipeline",
-          recipe_params: { model_size: "whisper-tiny" },
+          recipe_params: { language: "id" },
         },
         opts
       ).ok
     ).toBe(false);
 
-    // Out-of-range or non-integer beam_size rejected
+    // Invalid transcript_mode rejected
     expect(
       validateAndNormalizeSubmission(
         {
-          name: "Bad Beam",
+          name: "Bad Mode",
           recipe: "audio_lecture_pipeline",
-          recipe_params: { beam_size: 0 },
+          recipe_params: { transcript_mode: "raw" },
         },
         opts
       ).ok
     ).toBe(false);
 
-    // Non-boolean condition_on_previous_text rejected
+    // Non-boolean enable_diarization rejected
     expect(
       validateAndNormalizeSubmission(
         {
-          name: "Bad Cond",
+          name: "Bad Diarize",
           recipe: "audio_lecture_pipeline",
-          recipe_params: { condition_on_previous_text: "false" },
-        },
-        opts
-      ).ok
-    ).toBe(false);
-
-    // Oversized initial_prompt rejected
-    expect(
-      validateAndNormalizeSubmission(
-        {
-          name: "Long Prompt",
-          recipe: "audio_lecture_pipeline",
-          recipe_params: { initial_prompt: "أ".repeat(1001) },
+          recipe_params: { enable_diarization: "true" },
         },
         opts
       ).ok

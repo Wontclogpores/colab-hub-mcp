@@ -842,13 +842,23 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         # Ensure video_multimodal_intel uses uv_env directly (no local duplicate)
         self.assertFalse(hasattr(vmi, "_build_cuda_ld_library_path"))
 
-        # 2. Verify audio_lecture_pipeline installs cublas/cudnn, sets LD_LIBRARY_PATH, and bypasses PyAV via wave+numpy
-        ctx_a, _, _ = make_ctx(self.tmp_path / "audio_case", params={"language": "auto", "export_srt": True})
+        # 2. Verify audio_lecture_pipeline prepares isolated Cohere ASR venv, sets LD_LIBRARY_PATH, and uses cohere_asr_worker
+        ctx_a, _, _ = make_ctx(
+            self.tmp_path / "audio_case",
+            params={"language": "auto", "enable_diarization": False, "export_srt": True},
+        )
         (ctx_a.input_dir / "lecture.mp3").write_bytes(b"fake-mp3")
         seen_audio_pkgs = []
         seen_audio_envs = []
 
-        def fake_audio_venv(recipe, packages=None, constraints_path=None, system_site_packages=True, venv_root=Path("/tmp/colab_hub_venvs")):
+        def fake_audio_venv(
+            recipe,
+            packages=None,
+            constraints_path=None,
+            system_site_packages=True,
+            venv_root=Path("/tmp/colab_hub_venvs"),
+            **kwargs,
+        ):
             seen_audio_pkgs.extend(packages or [])
             return py_bin
 
@@ -863,11 +873,9 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         ):
             audio_lecture_pipeline.run(ctx_a)
 
-        self.assertIn("nvidia-cublas-cu12", seen_audio_pkgs)
-        self.assertIn("nvidia-cudnn-cu12", seen_audio_pkgs)
+        self.assertTrue(any("transformers[torch,audio]>=5.27.0" in p for p in seen_audio_pkgs))
         self.assertTrue(any(str(cublas_lib) in e.get("LD_LIBRARY_PATH", "") for e in seen_audio_envs))
-        self.assertIn("load_wav_16k_float32", audio_lecture_pipeline._AUDIO_WORKER_SCRIPT)
-        self.assertIn("is_cuda_shared_lib_error", audio_lecture_pipeline._AUDIO_WORKER_SCRIPT)
+        self.assertEqual(audio_lecture_pipeline.ASR_MODEL_ID, "CohereLabs/cohere-transcribe-2.0")
 
         # 3. Verify ocr_pdf_to_drive uses Surya FoundationPredictor + inspect.signature adaptor and sets MODEL_CACHE_DIR
         ctx_o, _, _ = make_ctx(self.tmp_path / "ocr_case", params={"engine": "surya", "languages": ["ar", "en"]})

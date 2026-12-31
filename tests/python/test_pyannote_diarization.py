@@ -326,7 +326,7 @@ class TestPyannoteDiarization(unittest.TestCase):
         secret_tok = "hf_never_in_cli_argv_99999"
         ctx = _make_ctx(
             self.tmp_path / "run_case",
-            params={"language": "ar", "diarize": True, "export_srt": True},
+            params={"language": "ar", "enable_diarization": True, "export_srt": True},
             tokens={"hf_token": secret_tok},
         )
         (ctx.input_dir / "dars01.mp3").write_bytes(b"fake-audio")
@@ -334,24 +334,25 @@ class TestPyannoteDiarization(unittest.TestCase):
         seen_pkgs = []
         seen_calls = []
 
-        def fake_venv(recipe, packages=None, constraints_path=None, system_site_packages=True):
+        def fake_venv(recipe, packages=None, constraints_path=None, system_site_packages=True, **kwargs):
             seen_pkgs.extend(packages or [])
             return Path(sys.executable)
 
         def fake_subproc(cmd, **kwargs):
             seen_calls.append((cmd, kwargs.get("env") or {}))
             if len(seen_calls) == 1:
-                # ASR worker call: cmd = [py, "-c", _AUDIO_WORKER_SCRIPT, wav, lang, out_json, out_md, out_srt, out_apkg]
-                out_json = Path(cmd[5])
-                out_md = Path(cmd[6])
-                out_srt = Path(cmd[7])
+                # Cohere ASR worker call: cmd = [py, worker_script, wav, cfg_path]
+                cfg = json.loads(Path(cmd[3]).read_text(encoding="utf-8"))
+                out_json = Path(cfg["out_json"])
+                out_md = Path(cfg["out_md"])
+                out_srt = Path(cfg["out_srt"])
                 segs = [
                     {"start": 0.0, "end": 4.0, "text": "بسم الله الرحمن الرحيم"},
                     {"start": 5.0, "end": 12.0, "text": "ما حكم هذه المسألة؟"},
                     {"start": 20.0, "end": 22.0, "text": "فاصل صامت"},
                 ]
                 out_json.write_text(json.dumps(segs, ensure_ascii=False, indent=2), encoding="utf-8")
-                out_md.write_text("\n".join(f"[{s['start']}s] {s['text']}" for s in segs), encoding="utf-8")
+                out_md.write_text(audio_lecture_pipeline._render_transcript_md(segs), encoding="utf-8")
                 out_srt.write_text("placeholder", encoding="utf-8")
             else:
                 # Diarize worker call: cmd = [py, "-c", _DIARIZE_WORKER_SCRIPT, wav, out_speakers]
@@ -391,9 +392,9 @@ class TestPyannoteDiarization(unittest.TestCase):
         self.assertEqual(
             md_text.splitlines(),
             [
-                "[0.0s] [SPEAKER_00] بسم الله الرحمن الرحيم",
-                "[5.0s] [SPEAKER_01] ما حكم هذه المسألة؟",
-                "[20.0s] فاصل صامت",
+                "[00:00] [SPEAKER_00] بسم الله الرحمن الرحيم",
+                "[00:05] [SPEAKER_01] ما حكم هذه المسألة؟",
+                "[00:20] فاصل صامت",
             ],
         )
 
@@ -568,7 +569,7 @@ class WhisperModel:
     def test_audio_lecture_pipeline_asr_failure_raises_runtime_error_with_stderr(self) -> None:
         ctx = _make_ctx(
             self.tmp_path / "asr_fail_case",
-            params={"language": "ar", "diarize": False, "export_srt": True},
+            params={"language": "ar", "enable_diarization": False, "export_srt": True},
         )
         (ctx.input_dir / "broken.mp3").write_bytes(b"fake")
 
@@ -589,198 +590,19 @@ class WhisperModel:
                 audio_lecture_pipeline.run(ctx)
 
         msg = str(err_ctx.exception)
-        self.assertIn("Faster-Whisper ASR (broken.mp3) gagal (exit 1)", msg)
+        self.assertIn("Cohere Transcribe 2.0 ASR (broken.mp3) gagal (exit 1)", msg)
         self.assertIn("CUDA out of memory", msg)
         self.assertNotIn("Petunjuk:", msg)
 
-    def test_audio_worker_script_passes_anti_hallucination_kwargs_and_filters_youtube_boilerplate(self) -> None:
-        site_dir = self.tmp_path / "fake_site_asr"
-        site_dir.mkdir()
-        marker = self.tmp_path / "asr_marker.json"
-        _write_fake_torch(site_dir, cuda_available=True)
-        (site_dir / "faster_whisper.py").write_text(
-            f"""
-import json
-from pathlib import Path
-from types import SimpleNamespace
-
-MARKER = Path({str(marker)!r})
-
-class WhisperModel:
-    def __init__(self, model_size, device=None, compute_type=None):
-        self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-
-    def transcribe(self, audio_input, **kwargs):
-        MARKER.write_text(
-            json.dumps({{
-                "model_size": self.model_size,
-                "device": self.device,
-                "compute_type": self.compute_type,
-                "kwargs": kwargs,
-            }}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        return [
-            SimpleNamespace(start=0.0, end=5.0, text="إن علم الدلالة يبحث في المعنى اللغوي"),
-            SimpleNamespace(start=5.5, end=7.0, text="ترجمة نانسي قنقر"),
-            SimpleNamespace(start=7.5, end=9.0, text="نانسي قنقر."),
-            SimpleNamespace(start=9.5, end=11.0, text="اشتركوا في القناة!"),
-            SimpleNamespace(start=12.0, end=18.0, text="قال الأستاذ في ترجمة هذا المصطلح اللغوي"),
-            SimpleNamespace(start=18.5, end=22.0, text="لا تنسوا الاشتراك في الدورة العلمية"),
-        ], None
-""",
-            encoding="utf-8",
-        )
-
-        wav = self.tmp_path / "dalalah_16k.wav"
-        _make_16k_mono_wav(wav)
-        out_json = self.tmp_path / "dalalah.segments.json"
-        out_md = self.tmp_path / "dalalah.transcript.md"
-        out_srt = self.tmp_path / "dalalah.srt"
-        stats_path = self.tmp_path / "asr_stats.json"
-        cfg_path = self.tmp_path / "asr_cfg.json"
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "model_size": "large-v3",
-                    "initial_prompt": audio_lecture_pipeline.DEFAULT_ARABIC_INITIAL_PROMPT,
-                    "beam_size": 7,
-                    "condition_on_previous_text": False,
-                    "stats_path": str(stats_path),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([str(site_dir), str(REPO_ROOT / "runner")])
-        res = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                audio_lecture_pipeline._AUDIO_WORKER_SCRIPT,
-                str(wav),
-                "ar",
-                str(out_json),
-                str(out_md),
-                str(out_srt),
-                "NONE",
-                str(cfg_path),
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}")
-
-        recorded = json.loads(marker.read_text(encoding="utf-8"))
-        self.assertEqual(recorded["model_size"], "large-v3")
-        kw = recorded["kwargs"]
-        self.assertEqual(kw["language"], "ar")
-        self.assertEqual(kw["beam_size"], 7)
-        self.assertIs(kw["condition_on_previous_text"], False)
-        self.assertIs(kw["vad_filter"], True)
-        self.assertEqual(
-            kw["vad_parameters"],
-            {"min_silence_duration_ms": 500, "speech_pad_ms": 300, "threshold": 0.4},
-        )
-        self.assertEqual(kw["hallucination_silence_threshold"], 2.0)
-        self.assertEqual(kw["repetition_penalty"], 1.1)
-        self.assertEqual(kw["no_repeat_ngram_size"], 3)
-        self.assertEqual(kw["compression_ratio_threshold"], 2.2)
-        self.assertEqual(kw["no_speech_threshold"], 0.6)
-        self.assertEqual(kw["initial_prompt"], "محاضرة جامعية باللغة العربية الفصحى.")
-
-        segs = json.loads(out_json.read_text(encoding="utf-8"))
-        texts = [s["text"] for s in segs]
-        self.assertEqual(
-            texts,
-            [
-                "إن علم الدلالة يبحث في المعنى اللغوي",
-                "قال الأستاذ في ترجمة هذا المصطلح اللغوي",
-                "لا تنسوا الاشتراك في الدورة العلمية",
-            ],
-        )
-        stats = json.loads(stats_path.read_text(encoding="utf-8"))
-        self.assertEqual(stats["filtered_hallucinations"], 3)
-        self.assertNotIn("نانسي قنقر", out_md.read_text(encoding="utf-8"))
-        self.assertNotIn("نانسي قنقر", out_srt.read_text(encoding="utf-8"))
-
-    def test_audio_lecture_pipeline_defaults_validation_and_summary_filtered_count(self) -> None:
-        # 1. Invalid model_size and beam_size fail fast
-        ctx_bad_model = _make_ctx(self.tmp_path / "bad_m", params={"model_size": "tiny"})
-        with self.assertRaises(ValueError):
-            audio_lecture_pipeline.run(ctx_bad_model)
-
-        ctx_bad_beam = _make_ctx(self.tmp_path / "bad_b", params={"beam_size": 0})
-        with self.assertRaises(ValueError):
-            audio_lecture_pipeline.run(ctx_bad_beam)
-
-        # 2. Arabic default prompt + condition_on_previous_text=False + fallback post-filter & summary count
-        ctx = _make_ctx(
-            self.tmp_path / "ar_defaults",
-            params={"language": "ar", "model_size": "large-v3", "export_srt": True},
-        )
-        (ctx.input_dir / "dalalah.mp3").write_bytes(b"fake")
-        captured_cfg = {}
-
-        def fake_subproc(cmd, **kwargs):
-            cfg = json.loads(Path(cmd[9]).read_text(encoding="utf-8"))
-            captured_cfg.update(cfg)
-            out_json = Path(cmd[5])
-            out_md = Path(cmd[6])
-            out_srt = Path(cmd[7])
-            segs = [
-                {"start": 0.0, "end": 4.0, "text": "الدرس الأول في علم الدلالة"},
-                {"start": 5.0, "end": 6.5, "text": "ترجمة نانسي قنقر"},
-                {"start": 7.0, "end": 8.5, "text": "اشتركوا في القناة"},
-            ]
-            out_json.write_text(json.dumps(segs, ensure_ascii=False), encoding="utf-8")
-            out_md.write_text("raw", encoding="utf-8")
-            out_srt.write_text("raw", encoding="utf-8")
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-        with (
-            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
-            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
-            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
-        ):
-            audio_lecture_pipeline.run(ctx)
-
-        self.assertEqual(captured_cfg["model_size"], "large-v3")
-        self.assertEqual(captured_cfg["initial_prompt"], "محاضرة جامعية باللغة العربية الفصحى.")
-        self.assertEqual(captured_cfg["beam_size"], 5)
-        self.assertIs(captured_cfg["condition_on_previous_text"], False)
-
-        final_segs = json.loads((ctx.output_dir / "dalalah.segments.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(final_segs), 1)
-        self.assertEqual(final_segs[0]["text"], "الدرس الأول في علم الدلالة")
-
-        summary = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
-        self.assertIn("Model: `large-v3`", summary)
-        self.assertIn("Condition on previous text: `False`", summary)
-        self.assertIn("Whisper Drive cache bundle: `audio_whisper_large_v3`", summary)
-        self.assertIn("Filtered Whisper hallucination segments: `2`", summary)
-
-    def test_large_v3_exclusive_normalization_and_drive_cache_sync_upload_behavior(self) -> None:
-        legacy_turbo = "large-v3-" + "turbo"
-        self.assertEqual(audio_lecture_pipeline._normalize_model_size(None), "large-v3")
-        self.assertEqual(audio_lecture_pipeline._normalize_model_size(""), "large-v3")
-        self.assertEqual(audio_lecture_pipeline._normalize_model_size("large-v3"), "large-v3")
-        self.assertEqual(audio_lecture_pipeline._normalize_model_size(legacy_turbo), "large-v3")
-        with self.assertRaises(ValueError):
-            audio_lecture_pipeline._normalize_model_size("medium")
-
-        # 1. Cache miss -> syncs audio_whisper_large_v3, then uploads it once after ASR succeeds
+    def test_cohere_drive_cache_sync_upload_and_hit_skip(self) -> None:
         synced_bundles = []
         uploaded_bundles = []
 
         def make_cached_ctx(subdir: str, cache_hit: bool, params=None):
-            ctx = _make_ctx(self.tmp_path / subdir, params=params or {"language": "ar", "model_size": legacy_turbo})
+            ctx = _make_ctx(
+                self.tmp_path / subdir,
+                params=params or {"language": "ar", "enable_diarization": False},
+            )
             ctx.cache_hf_to_drive = True
 
             def fake_sync(bundle, dst):
@@ -802,11 +624,12 @@ class WhisperModel:
         seen_models = []
 
         def fake_subproc(cmd, **kwargs):
-            cfg = json.loads(Path(cmd[9]).read_text(encoding="utf-8"))
-            seen_models.append(cfg["model_size"])
-            Path(cmd[5]).write_text("[]", encoding="utf-8")
-            Path(cmd[6]).write_text("", encoding="utf-8")
-            Path(cmd[7]).write_text("", encoding="utf-8")
+            cfg = json.loads(Path(cmd[3]).read_text(encoding="utf-8"))
+            seen_models.append(cfg["model_id"])
+            Path(cfg["out_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_words_json"]).write_text("[]", encoding="utf-8")
+            Path(cfg["out_md"]).write_text("", encoding="utf-8")
+            Path(cfg["out_srt"]).write_text("", encoding="utf-8")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         ctx_miss = make_cached_ctx("cache_miss_case", cache_hit=False)
@@ -817,14 +640,13 @@ class WhisperModel:
         ):
             audio_lecture_pipeline.run(ctx_miss)
 
-        self.assertEqual(seen_models[-1], "large-v3")
-        self.assertEqual(synced_bundles, ["audio_whisper_large_v3"])
-        self.assertEqual(uploaded_bundles, ["audio_whisper_large_v3"])
+        self.assertEqual(seen_models[-1], "CohereLabs/cohere-transcribe-2.0")
+        self.assertEqual(synced_bundles, ["audio_cohere_transcribe2"])
+        self.assertEqual(uploaded_bundles, ["audio_cohere_transcribe2"])
 
-        # 2. Cache hit -> syncs audio_whisper_large_v3 and skips redundant upload
         synced_bundles.clear()
         uploaded_bundles.clear()
-        ctx_hit = make_cached_ctx("cache_hit_case", cache_hit=True, params={"language": "ar"})
+        ctx_hit = make_cached_ctx("cache_hit_case", cache_hit=True, params={"language": "ar", "enable_diarization": False})
         with (
             mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
             mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
@@ -832,8 +654,8 @@ class WhisperModel:
         ):
             audio_lecture_pipeline.run(ctx_hit)
 
-        self.assertEqual(seen_models[-1], "large-v3")
-        self.assertEqual(synced_bundles, ["audio_whisper_large_v3"])
+        self.assertEqual(seen_models[-1], "CohereLabs/cohere-transcribe-2.0")
+        self.assertEqual(synced_bundles, ["audio_cohere_transcribe2"])
         self.assertEqual(uploaded_bundles, [])
 
     def test_arabic_foreign_script_sanitizer_fixes_hebrew_cjk_cyrillic_and_preserves_latin_digits(self) -> None:

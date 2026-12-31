@@ -78,6 +78,7 @@ def ensure_recipe_venv(
     constraints_path: Optional[Path] = None,
     system_site_packages: bool = True,
     venv_root: Path = Path("/tmp/colab_hub_venvs"),
+    python_spec: Optional[str] = None,
 ) -> Path:
     """Create (or reuse) an isolated uv venv and return its python executable path."""
     uv = ensure_uv_installed()
@@ -88,6 +89,8 @@ def ensure_recipe_venv(
     if not python_bin.exists():
         venv_root.mkdir(parents=True, exist_ok=True)
         cmd = [uv, "venv", str(venv_dir)]
+        if python_spec:
+            cmd.extend(["--python", str(python_spec)])
         if system_site_packages:
             cmd.append("--system-site-packages")
         subprocess.run(cmd, env=uv_env, check=True)
@@ -102,6 +105,7 @@ def ensure_recipe_venv(
         sig_payload = {
             "packages": sorted(str(p).strip() for p in packages),
             "system_site_packages": bool(system_site_packages),
+            "python_spec": str(python_spec or ""),
             "constraints_sha256": (
                 hashlib.sha256(constraints_path.read_bytes()).hexdigest()
                 if constraints_path and constraints_path.exists()

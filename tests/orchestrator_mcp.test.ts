@@ -280,12 +280,12 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
     });
     expect(bigCode.isError).toBe(true);
 
-    // diarize: true without HF_TOKEN rejected
+    // enable_diarization: true (default) without HF_TOKEN rejected
     const noHf = await core.callMcpTool("submit_colab_job", {
       name: "Audio",
       recipe: "audio_lecture_pipeline",
       gpu_profile: "t4",
-      recipe_params: { diarize: true },
+      recipe_params: { enable_diarization: true },
     });
     expect(noHf.isError).toBe(true);
 
@@ -403,7 +403,7 @@ describe("OrchestratorCore, Alarm Engine, 8-Tool Streamable HTTP MCP & Token Bro
       name: "LongAudio",
       recipe: "audio_lecture_pipeline",
       gpu_profile: "t4",
-      recipe_params: { diarize: true },
+      recipe_params: { enable_diarization: true },
     });
     const jobId = (sub.data as { job_id: string }).job_id;
     const rawSec = "test_job_secret_999";

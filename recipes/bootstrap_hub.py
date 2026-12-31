@@ -21,6 +21,12 @@ RECIPE_META = {
 
 # Registry of warmable .tar.zst cache bundles synced to Drive:/Colab-Hub/cache/
 WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
+    "cohere_transcribe": {
+        "bundle": "audio_cohere_transcribe2",
+        "kind": "hf_repo",
+        "repo_id": "CohereLabs/cohere-transcribe-2.0",
+        "packages": ["huggingface_hub"],
+    },
     "whisper": {
         "bundle": "audio_whisper_large_v3",
         "kind": "hf_repo",

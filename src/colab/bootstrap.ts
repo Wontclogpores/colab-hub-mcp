@@ -165,6 +165,13 @@ export function buildBootstrapPython(
       "_dl('recipes/constraints/ocr_waraqa.txt', '/tmp/colab_hub/recipes/constraints/ocr_waraqa.txt', optional=True)"
     );
   }
+  if (safeRecipe === "audio_lecture_pipeline") {
+    lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
+    lines.push("_dl('runner/workers/cohere_asr_worker.py', '/tmp/colab_hub/runner/workers/cohere_asr_worker.py')");
+    lines.push(
+      "_dl('recipes/constraints/audio_pyannote.txt', '/tmp/colab_hub/recipes/constraints/audio_pyannote.txt', optional=True)"
+    );
+  }
   if (safeRecipe === "obsidian_vault_builder") {
     lines.push("_dl('runner/obsidian_ingest.py', '/tmp/colab_hub/runner/obsidian_ingest.py')");
     lines.push("_dl('runner/obsidian_semantics.py', '/tmp/colab_hub/runner/obsidian_semantics.py')");

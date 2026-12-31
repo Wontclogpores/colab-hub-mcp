@@ -1,4 +1,4 @@
-"""Wave 1 Recipe: Audio/Lecture Pipeline (Faster-Whisper + optional Demucs, Pyannote, SRT, Anki)."""
+"""Wave 1 Recipe: Audio/Lecture Pipeline (CohereLabs/cohere-transcribe-2.0 + isolated Pyannote diarization)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,14 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional
 
-from uv_env import build_cuda_ld_library_path, ensure_recipe_venv
+from uv_env import (
+    build_cuda_ld_library_path,
+    ensure_recipe_venv,
+    resolve_constraints_path,
+    resolve_worker_script_path,
+)
 
 RECIPE_META = {
     "name": "audio_lecture_pipeline",
@@ -22,15 +27,32 @@ RECIPE_META = {
     "default_gpu_profile": "t4",
 }
 
-WHISPER_MODEL_SIZE = "large-v3"
-WHISPER_CACHE_BUNDLE = "audio_whisper_large_v3"
-ALLOWED_WHISPER_MODELS = (WHISPER_MODEL_SIZE,)
-DEFAULT_ARABIC_INITIAL_PROMPT = "محاضرة جامعية باللغة العربية الفصحى."
+ASR_MODEL_ID = "CohereLabs/cohere-transcribe-2.0"
+COHERE_CACHE_BUNDLE = "audio_cohere_transcribe2"
+COHERE_SUPPORTED_LANGUAGES = (
+    "ar",
+    "de",
+    "el",
+    "en",
+    "es",
+    "fr",
+    "it",
+    "ja",
+    "ko",
+    "nl",
+    "pl",
+    "pt",
+    "vi",
+    "zh",
+)
+ALLOWED_TRANSCRIPT_MODES = ("clean", "verbatim")
 
-_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
-_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
-_ARABIC_LETTER_CLS = r"\u0621-\u064A\u066E-\u06D3\u06D5\u0671\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+_ARABIC_LETTER_CLS = (
+    r"\u0621-\u064A\u066E-\u06D3\u06D5\u0671\u0750-\u077F"
+    r"\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+)
 _ARABIC_MARK_CLS = r"\u064B-\u065F\u0670\u0640"
+_ARABIC_LETTER_RE = re.compile(rf"[{_ARABIC_LETTER_CLS}]")
 _HEBREW_HE_WORD_FINAL_RE = re.compile(
     rf"(?<=[{_ARABIC_LETTER_CLS}{_ARABIC_MARK_CLS}])\u05D4(?![{_ARABIC_LETTER_CLS}])"
 )
@@ -41,32 +63,38 @@ _FOREIGN_SCRIPT_RE = re.compile(
     r"[\u0370-\u03FF\u0400-\u052F\u0590-\u05FF\u0900-\u097F\u0E00-\u0E7F"
     r"\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]+"
 )
-_KNOWN_ARABIC_HALLUCINATION_PHRASES = (
-    "لا تنسوا الاعجاب بالفيديو والاشتراك في القناه",
-    "اشتركوا في القناه وفعلوا الجرس",
-    "لا تنسوا الاشتراك في القناه",
-    "اشتركوا في القناه",
-    "اشترك في القناه",
-    "لا تنسوا الاشتراك",
-    "ترجمه نانسي قنقر",
-    "شكرا علي المشاهده",
-    "شكرا للمشاهده",
-    "نانسي قنقر",
-)
+
+_LANG_UNSET = object()
 
 
-def _normalize_model_size(raw: Any) -> str:
-    """Enforce Faster-Whisper large-v3 exclusively (coercing empty or legacy large-v3-* aliases)."""
-    s = str(raw or "").strip().lower()
-    if not s or s == WHISPER_MODEL_SIZE or s.startswith(f"{WHISPER_MODEL_SIZE}-"):
-        return WHISPER_MODEL_SIZE
-    raise ValueError(
-        f"model_size tidak valid: {s!r}. Pilihan yang didukung: {WHISPER_MODEL_SIZE}."
-    )
+def _normalize_language(raw: Any) -> Optional[str]:
+    """Normalize language param: omitted -> 'ar', None/'auto'/'' -> None (auto-detect), else 14 Cohere codes."""
+    if raw is _LANG_UNSET:
+        return "ar"
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s or s in ("auto", "none"):
+        return None
+    if s not in COHERE_SUPPORTED_LANGUAGES:
+        raise ValueError(
+            f"language tidak valid untuk {ASR_MODEL_ID}: {s!r}. "
+            f"Didukung: {', '.join(COHERE_SUPPORTED_LANGUAGES)}, atau null/'auto' untuk deteksi otomatis."
+        )
+    return s
+
+
+def _normalize_transcript_mode(raw: Any) -> str:
+    s = str("clean" if raw is None else raw).strip().lower() or "clean"
+    if s not in ALLOWED_TRANSCRIPT_MODES:
+        raise ValueError(
+            f"transcript_mode tidak valid: {s!r}. Pilihan yang didukung: {', '.join(ALLOWED_TRANSCRIPT_MODES)}."
+        )
+    return s
 
 
 def _sanitize_arabic_foreign_script(text: str) -> str:
-    """Remove/replace stray non-Arabic script characters (Hebrew/Cyrillic/CJK/etc.) while preserving digits, punctuation, and Latin terms."""
+    """Remove/replace stray non-Arabic script characters (Hebrew/Greek/Cyrillic/CJK/Thai) while preserving digits, punctuation, and Latin terms."""
     if not text:
         return text
     s = _HEBREW_HE_WORD_FINAL_RE.sub("ة", text)
@@ -75,248 +103,35 @@ def _sanitize_arabic_foreign_script(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", s).strip()
 
 
+def _is_predominantly_arabic(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    return (len(_ARABIC_LETTER_RE.findall(text)) / float(len(letters))) >= 0.30
+
+
 def _sanitize_arabic_segments(
-    segments: List[dict[str, Any]], language: str
+    segments: List[dict[str, Any]], language: Optional[str]
 ) -> tuple[List[dict[str, Any]], int]:
-    if str(language or "").strip().lower() != "ar":
+    lang_norm = (language or "").strip().lower()
+    if lang_norm and lang_norm != "ar":
         return segments, 0
     cleaned: List[dict[str, Any]] = []
     modified = 0
     for seg in segments:
         item = dict(seg)
         orig = str(item.get("text") or "")
-        fixed = _sanitize_arabic_foreign_script(orig)
-        if fixed != orig:
-            modified += 1
-            item["text"] = fixed
+        if lang_norm == "ar" or _is_predominantly_arabic(orig):
+            fixed = _sanitize_arabic_foreign_script(orig)
+            if fixed != orig:
+                modified += 1
+                item["text"] = fixed
         cleaned.append(item)
     return cleaned, modified
 
 
-def _normalize_arabic_hallucination_text(text: str) -> str:
-    s = _ARABIC_DIACRITICS_RE.sub("", str(text or ""))
-    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-    s = s.replace("ة", "ه").replace("ى", "ي")
-    s = _NON_WORD_RE.sub(" ", s)
-    return " ".join(s.lower().split())
-
-
-def _is_known_whisper_hallucination(text: str) -> bool:
-    """Return True only when a short segment consists 100% of known Arabic YouTube subtitle hallucinations."""
-    norm = _normalize_arabic_hallucination_text(text)
-    if not norm or len(norm) > 160:
-        return False
-    remaining = norm
-    matched = False
-    for phrase in _KNOWN_ARABIC_HALLUCINATION_PHRASES:
-        if phrase in remaining:
-            matched = True
-            remaining = remaining.replace(phrase, " ")
-    return matched and not remaining.strip()
-
-
-def _filter_whisper_hallucinations(segments: List[dict[str, Any]]) -> tuple[List[dict[str, Any]], int]:
-    kept: List[dict[str, Any]] = []
-    removed = 0
-    for seg in segments:
-        if _is_known_whisper_hallucination(str(seg.get("text") or "")):
-            removed += 1
-            continue
-        kept.append(seg)
-    return kept, removed
-
-
-_AUDIO_WORKER_SCRIPT = r'''
-import json
-import re
-import sys
-import wave
-from pathlib import Path
-
-src, lang, out_json, out_md, out_srt, out_apkg = sys.argv[1:7]
-cfg_path = sys.argv[7] if len(sys.argv) > 7 else ""
-asr_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8")) if cfg_path and Path(cfg_path).exists() else {}
-
-model_size_raw = str(asr_cfg.get("model_size") or "large-v3").strip().lower()
-model_size = "large-v3" if (not model_size_raw or model_size_raw == "large-v3" or model_size_raw.startswith("large-v3-")) else model_size_raw
-initial_prompt = str(asr_cfg.get("initial_prompt") or "")
-beam_size = int(asr_cfg.get("beam_size", 5))
-condition_on_previous_text = bool(asr_cfg.get("condition_on_previous_text", False))
-stats_path = str(asr_cfg.get("stats_path") or "")
-
-_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
-_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
-_ARABIC_LETTER_CLS = r"\u0621-\u064A\u066E-\u06D3\u06D5\u0671\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
-_ARABIC_MARK_CLS = r"\u064B-\u065F\u0670\u0640"
-_HEBREW_HE_WORD_FINAL_RE = re.compile(
-    rf"(?<=[{_ARABIC_LETTER_CLS}{_ARABIC_MARK_CLS}])\u05D4(?![{_ARABIC_LETTER_CLS}])"
-)
-_HEBREW_HE_ADJ_ARABIC_RE = re.compile(
-    rf"(?:(?<=[{_ARABIC_LETTER_CLS}{_ARABIC_MARK_CLS}])\u05D4|\u05D4(?=[{_ARABIC_LETTER_CLS}]))"
-)
-_FOREIGN_SCRIPT_RE = re.compile(
-    r"[\u0370-\u03FF\u0400-\u052F\u0590-\u05FF\u0900-\u097F\u0E00-\u0E7F"
-    r"\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]+"
-)
-_KNOWN_HALLUCINATIONS = (
-    "لا تنسوا الاعجاب بالفيديو والاشتراك في القناه",
-    "اشتركوا في القناه وفعلوا الجرس",
-    "لا تنسوا الاشتراك في القناه",
-    "اشتركوا في القناه",
-    "اشترك في القناه",
-    "لا تنسوا الاشتراك",
-    "ترجمه نانسي قنقر",
-    "شكرا علي المشاهده",
-    "شكرا للمشاهده",
-    "نانسي قنقر",
-)
-
-
-def _sanitize_arabic_foreign_script(text: str) -> str:
-    if not text:
-        return text
-    s = _HEBREW_HE_WORD_FINAL_RE.sub("ة", text)
-    s = _HEBREW_HE_ADJ_ARABIC_RE.sub("ه", s)
-    s = _FOREIGN_SCRIPT_RE.sub("", s)
-    return re.sub(r"[ \t]{2,}", " ", s).strip()
-
-
-def _is_known_hallucination(text: str) -> bool:
-    s = _ARABIC_DIACRITICS_RE.sub("", str(text or ""))
-    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
-    s = " ".join(_NON_WORD_RE.sub(" ", s).lower().split())
-    if not s or len(s) > 160:
-        return False
-    rem = s
-    matched = False
-    for phrase in _KNOWN_HALLUCINATIONS:
-        if phrase in rem:
-            matched = True
-            rem = rem.replace(phrase, " ")
-    return matched and not rem.strip()
-
-
-try:
-    from uv_env import is_cuda_shared_lib_error
-except Exception:
-    def is_cuda_shared_lib_error(exc):
-        msg = str(exc).lower()
-        if any(f in msg for f in ("out of memory", "oom", "device-side assert", "illegal memory access")):
-            return False
-        return any(
-            m in msg
-            for m in ("libcublas", "libcudnn", "cannot open shared object", "cublas_status_not_initialized", "cudnn_status")
-        )
-
-
-def load_wav_16k_float32(path: str):
-    """Decode 16kHz mono PCM16 WAV via stdlib wave + numpy, bypassing PyAV 16+ incompatibilities."""
-    try:
-        with wave.open(path, "rb") as wf:
-            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-                import numpy as np
-
-                raw = wf.readframes(wf.getnframes())
-                return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    except Exception:
-        pass
-    return path
-
-
-import torch
-from faster_whisper import WhisperModel
-
-has_cuda = torch.cuda.is_available()
-lang_arg = None if lang == "auto" else lang
-audio_input = load_wav_16k_float32(src)
-
-
-def _transcribe_with(device_name: str, ctype: str):
-    model = WhisperModel(model_size, device=device_name, compute_type=ctype)
-    segs, _info = model.transcribe(
-        audio_input,
-        language=lang_arg,
-        beam_size=beam_size,
-        condition_on_previous_text=condition_on_previous_text,
-        vad_filter=True,
-        vad_parameters={
-            "min_silence_duration_ms": 500,
-            "speech_pad_ms": 300,
-            "threshold": 0.4,
-        },
-        hallucination_silence_threshold=2.0,
-        repetition_penalty=1.1,
-        no_repeat_ngram_size=3,
-        compression_ratio_threshold=2.2,
-        no_speech_threshold=0.6,
-        initial_prompt=initial_prompt or None,
-    )
-    return [{"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()} for s in segs]
-
-
-try:
-    raw_items = _transcribe_with("cuda" if has_cuda else "cpu", "float16" if has_cuda else "int8")
-except (RuntimeError, OSError) as exc:
-    if has_cuda and is_cuda_shared_lib_error(exc):
-        print(f"[audio_lecture_pipeline] Fallback ASR ke CPU int8 karena CUDA shared lib: {str(exc)[:140]}", file=sys.stderr)
-        raw_items = _transcribe_with("cpu", "int8")
-    else:
-        raise
-
-items = []
-filtered_hallucinations = 0
-sanitized_arabic_segments = 0
-is_arabic_lang = str(lang or "").strip().lower() == "ar"
-for it in raw_items:
-    if _is_known_hallucination(it.get("text", "")):
-        filtered_hallucinations += 1
-        continue
-    if is_arabic_lang:
-        orig_txt = str(it.get("text") or "")
-        fixed_txt = _sanitize_arabic_foreign_script(orig_txt)
-        if fixed_txt != orig_txt:
-            sanitized_arabic_segments += 1
-            it = dict(it, text=fixed_txt)
-    items.append(it)
-
-Path(out_json).write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-Path(out_md).write_text("\n".join(f"[{i['start']}s] {i['text']}" for i in items), encoding="utf-8")
-if out_srt != "NONE":
-    def ts(t):
-        h, rem = divmod(int(t), 3600)
-        m, s = divmod(rem, 60)
-        ms = int((t - int(t)) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-    srt = "\n\n".join(f"{k + 1}\n{ts(i['start'])} --> {ts(i['end'])}\n{i['text']}" for k, i in enumerate(items))
-    Path(out_srt).write_text(srt, encoding="utf-8")
-if out_apkg != "NONE":
-    import genanki
-
-    deck = genanki.Deck(2059400110, "Colab-Hub Lecture Deck")
-    m = genanki.Model(
-        1607392319,
-        "Simple",
-        fields=[{"name": "Time"}, {"name": "Text"}],
-        templates=[{"name": "Card 1", "qfmt": "{{Time}}", "afmt": "{{FrontSide}}<hr>{{Text}}"}],
-    )
-    for it in items:
-        deck.add_note(genanki.Note(model=m, fields=[f"{it['start']}s-{it['end']}s", it["text"]]))
-    genanki.Package(deck).write_to_file(out_apkg)
-if stats_path:
-    Path(stats_path).write_text(
-        json.dumps(
-            {
-                "filtered_hallucinations": filtered_hallucinations,
-                "sanitized_arabic_segments": sanitized_arabic_segments,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-'''
-
 _DIARIZE_WORKER_SCRIPT = r'''
+import gc
 import json
 import os
 import sys
@@ -372,23 +187,38 @@ def _load_diarization_input(path: str):
 
 
 pipe = _load_pipeline(hf_tok)
-if torch.cuda.is_available():
-    pipe.to(torch.device("cuda"))
+try:
+    if torch.cuda.is_available():
+        pipe.to(torch.device("cuda"))
 
-diar = pipe(_load_diarization_input(src))
-ann = getattr(diar, "speaker_diarization", diar)
-turns = [
-    {"start": round(float(t.start), 2), "end": round(float(t.end), 2), "speaker": str(spk)}
-    for t, _, spk in ann.itertracks(yield_label=True)
-]
-Path(out_p).write_text(json.dumps(turns, ensure_ascii=False, indent=2), encoding="utf-8")
+    diar = pipe(_load_diarization_input(src))
+    ann = getattr(diar, "speaker_diarization", diar)
+    turns = [
+        {"start": round(float(t.start), 2), "end": round(float(t.end), 2), "speaker": str(spk)}
+        for t, _, spk in ann.itertracks(yield_label=True)
+    ]
+    Path(out_p).write_text(json.dumps(turns, ensure_ascii=False, indent=2), encoding="utf-8")
+finally:
+    del pipe
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 '''
 
 
+def _format_mmss(t: float) -> str:
+    total = max(0, int(float(t)))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
 def _format_srt_ts(t: float) -> str:
+    t = max(0.0, float(t))
     h, rem = divmod(int(t), 3600)
     m, s = divmod(rem, 60)
-    ms = int((t - int(t)) * 1000)
+    ms = int(round((t - int(t)) * 1000))
+    if ms >= 1000:
+        ms = 999
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
@@ -420,8 +250,9 @@ def _merge_speakers_into_segments(
 def _render_transcript_md(segments: List[dict[str, Any]]) -> str:
     lines: List[str] = []
     for seg in segments:
+        ts = _format_mmss(float(seg["start"]))
         spk = seg.get("speaker")
-        prefix = f"[{seg['start']}s] [{spk}] " if spk else f"[{seg['start']}s] "
+        prefix = f"[{ts}] [{spk}] " if spk else f"[{ts}] "
         lines.append(f"{prefix}{seg['text']}")
     return "\n".join(lines)
 
@@ -437,26 +268,25 @@ def _render_srt(segments: List[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
-def _apply_hallucination_filter_to_outputs(
+def _apply_arabic_sanitization_to_outputs(
     out_json: Path,
     out_md: Path,
     out_srt: Path | None,
-    language: str = "ar",
-) -> tuple[int, int]:
-    """Apply conservative hallucination filter and Arabic script sanitation to outputs on disk."""
+    language: Optional[str] = "ar",
+) -> int:
+    """Apply Arabic foreign-script sanitation safety pass to outputs on disk."""
     if not out_json.exists():
-        return 0, 0
+        return 0
     segments = json.loads(out_json.read_text(encoding="utf-8"))
     if not isinstance(segments, list):
-        return 0, 0
-    kept, removed = _filter_whisper_hallucinations(segments)
-    cleaned, sanitized = _sanitize_arabic_segments(kept, language)
-    if removed > 0 or sanitized > 0:
+        return 0
+    cleaned, sanitized = _sanitize_arabic_segments(segments, language)
+    if sanitized > 0:
         out_json.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
         out_md.write_text(_render_transcript_md(cleaned), encoding="utf-8")
         if out_srt is not None:
             out_srt.write_text(_render_srt(cleaned), encoding="utf-8")
-    return removed, sanitized
+    return sanitized
 
 
 def _apply_diarization_to_outputs(
@@ -480,7 +310,7 @@ def _apply_diarization_to_outputs(
 
 
 def _prepare_16k_mono_wav(src: Path, tmp_dir: Path) -> Path:
-    """Convert arbitrary audio/video input to 16kHz mono PCM16 WAV via ffmpeg to bypass PyAV 16+ decoding issues."""
+    """Convert arbitrary audio/video input to 16kHz mono PCM16 WAV via ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return src
@@ -514,7 +344,7 @@ def _prepare_16k_mono_wav(src: Path, tmp_dir: Path) -> Path:
 
 def _build_worker_env(py_bin: Path, cache_hf_dir: Path, hf_token: str = "") -> dict[str, str]:
     env = dict(os.environ)
-    env.setdefault("HF_HOME", str(cache_hf_dir))
+    env["HF_HOME"] = str(cache_hf_dir)
     if hf_token:
         env["HF_TOKEN"] = hf_token
     ld_path = build_cuda_ld_library_path(py_bin, env)
@@ -600,94 +430,142 @@ def _run_worker_subprocess(
     raise RuntimeError(f"{stage_label} gagal (exit {res.returncode}).{hint}\nStderr tail:\n{tail_text}")
 
 
+def _sync_bundle_safe(ctx: Any, bundle_name: str, target_dir: Path, pct: int) -> bool:
+    sync_fn = ctx.drive_io.sync_cache_bundle
+    if "on_heartbeat" in inspect.signature(sync_fn).parameters:
+        return bool(
+            sync_fn(
+                bundle_name,
+                target_dir,
+                on_heartbeat=lambda payload: ctx.report_progress(
+                    pct,
+                    payload.get("message", f"Sync cache {bundle_name}...")
+                    if isinstance(payload, dict)
+                    else str(payload),
+                    "info",
+                ),
+            )
+        )
+    return bool(sync_fn(bundle_name, target_dir))
+
+
 def run(ctx: Any) -> None:
-    language = str(ctx.params.get("language") or "ar").strip() or "ar"
-    model_size = _normalize_model_size(ctx.params.get("model_size"))
-    raw_prompt = ctx.params.get("initial_prompt")
-    if raw_prompt is None or not str(raw_prompt).strip():
-        initial_prompt = DEFAULT_ARABIC_INITIAL_PROMPT if language.lower() == "ar" else ""
-    else:
-        initial_prompt = str(raw_prompt).strip()
-    beam_size_raw = ctx.params.get("beam_size", 5)
-    beam_size = int(5 if beam_size_raw is None else beam_size_raw)
-    if beam_size < 1 or beam_size > 10:
-        raise ValueError(f"beam_size harus antara 1 dan 10 (diterima: {beam_size}).")
-    cond_prev_raw = ctx.params.get("condition_on_previous_text", False)
-    condition_on_previous_text = False if cond_prev_raw is None else bool(cond_prev_raw)
+    language = _normalize_language(ctx.params.get("language", _LANG_UNSET))
+    transcript_mode = _normalize_transcript_mode(ctx.params.get("transcript_mode", "clean"))
+    raw_diarize = ctx.params.get("enable_diarization", True)
+    enable_diarization = True if raw_diarize is None else bool(raw_diarize)
     denoise = bool(ctx.params.get("denoise", False))
-    diarize = bool(ctx.params.get("diarize", False))
     export_srt = bool(ctx.params.get("export_srt", True))
     export_anki = bool(ctx.params.get("export_anki", False))
 
-    if diarize and not ctx.tokens.get("hf_token"):
-        raise RuntimeError("diarize=true memerlukan HF_TOKEN (pyannote/speaker-diarization-3.1).")
+    hf_token = str((ctx.tokens or {}).get("hf_token") or "")
+    if enable_diarization and not hf_token:
+        raise RuntimeError("enable_diarization=true memerlukan HF_TOKEN (pyannote/speaker-diarization-3.1).")
 
     audio_exts = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".opus", ".mp4", ".mkv", ".webm")
     inputs = sorted(p for p in ctx.input_dir.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts)
     if not inputs:
         raise FileNotFoundError("Tidak ada file audio/video ditemukan pada drive_input.")
 
-    whisper_cache_dir = ctx.cache_dir / "hf"
-    whisper_cache_hit = False
+    cohere_cache_dir = ctx.cache_dir / "hf_cohere"
+    diarize_cache_dir = ctx.cache_dir / "hf_diarize"
+    cohere_cache_hit = False
     if ctx.cache_hf_to_drive:
-        ctx.report_progress(10, "Menyinkronkan cache Faster-Whisper large-v3 dari Google Drive...")
-        whisper_cache_hit = bool(ctx.drive_io.sync_cache_bundle(WHISPER_CACHE_BUNDLE, whisper_cache_dir))
+        ctx.report_progress(10, f"Menyinkronkan cache {COHERE_CACHE_BUNDLE} dari Google Drive...")
+        cohere_cache_hit = _sync_bundle_safe(ctx, COHERE_CACHE_BUNDLE, cohere_cache_dir, pct=10)
 
-    constraints = Path("/tmp/colab_hub/recipes/constraints/audio.txt")
-    pkgs = ["faster-whisper", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
-    if denoise:
-        pkgs.append("demucs")
-    if diarize:
-        pkgs.extend(["pyannote.audio", "soundfile"])
+    # Isolated uv venv 1: Cohere Transcribe 2.0 ASR (transformers>=5.27.0, Python 3.11+)
+    cohere_constraints = resolve_constraints_path("audio_lecture_pipeline.txt")
+    cohere_pkgs = [
+        "transformers[torch,audio]>=5.27.0",
+        "accelerate>=1.1.0",
+        "soundfile>=0.13.0",
+        "soxr>=0.5.0",
+    ]
     if export_anki:
-        pkgs.append("genanki")
+        cohere_pkgs.append("genanki")
 
-    ctx.report_progress(20, "Menyiapkan environment uv untuk audio_lecture_pipeline...")
-    py_bin = ensure_recipe_venv(
-        "audio_lecture_pipeline",
-        packages=pkgs,
-        constraints_path=constraints if constraints.exists() else None,
-        system_site_packages=True,
-    )
-    worker_env = _build_worker_env(
-        py_bin,
-        whisper_cache_dir,
-        hf_token=str((ctx.tokens or {}).get("hf_token") or ""),
-    )
+    ctx.report_progress(18, "Menyiapkan venv terisolasi audio_cohere_asr (transformers>=5.27.0)...")
+    venv_kwargs: dict[str, Any] = {
+        "packages": cohere_pkgs,
+        "constraints_path": cohere_constraints,
+        "system_site_packages": True,
+    }
+    if sys.version_info < (3, 11) and "python_spec" in inspect.signature(ensure_recipe_venv).parameters:
+        venv_kwargs["python_spec"] = ">=3.11"
+    cohere_py_bin = ensure_recipe_venv("audio_cohere_asr", **venv_kwargs)
+    cohere_env = _build_worker_env(cohere_py_bin, cohere_cache_dir, hf_token=hf_token)
+
+    # Isolated uv venv 2 (optional): Demucs vocal separation
+    demucs_py_bin: Optional[Path] = None
+    demucs_env: Optional[dict[str, str]] = None
+    if denoise:
+        ctx.report_progress(21, "Menyiapkan venv terisolasi audio_demucs...")
+        demucs_py_bin = ensure_recipe_venv(
+            "audio_demucs",
+            packages=["demucs"],
+            system_site_packages=True,
+        )
+        demucs_env = _build_worker_env(demucs_py_bin, ctx.cache_dir / "demucs")
+
+    # Isolated uv venv 3 (optional): Pyannote speaker diarization (isolated from transformers>=5.27.0)
+    diarize_py_bin: Optional[Path] = None
+    diarize_env: Optional[dict[str, str]] = None
+    if enable_diarization:
+        ctx.report_progress(23, "Menyiapkan venv terisolasi audio_pyannote_diarize...")
+        diarize_constraints = resolve_constraints_path("audio_pyannote.txt")
+        diarize_py_bin = ensure_recipe_venv(
+            "audio_pyannote_diarize",
+            packages=["pyannote.audio", "soundfile"],
+            constraints_path=diarize_constraints,
+            system_site_packages=True,
+        )
+        diarize_env = _build_worker_env(diarize_py_bin, diarize_cache_dir, hf_token=hf_token)
+
+    worker_script = resolve_worker_script_path("cohere_asr_worker.py")
 
     completed_files = set(ctx.checkpoint.get("completed_files") or [])
     transcript_summaries: List[str] = []
-    total_filtered_hallucinations = 0
     total_sanitized_arabic = 0
+    total_oom_retries = 0
+    total_windows = 0
+    peak_vram_gb = 0.0
+    observed_dtype = "auto"
 
-    def _upload_whisper_cache_if_needed() -> None:
-        nonlocal whisper_cache_hit
-        if not ctx.cache_hf_to_drive or whisper_cache_hit or not whisper_cache_dir.exists():
+    def _upload_cohere_cache_if_needed() -> None:
+        nonlocal cohere_cache_hit
+        if not ctx.cache_hf_to_drive or cohere_cache_hit or not cohere_cache_dir.exists():
             return
-        ctx.report_progress(88, f"Menyimpan cache {WHISPER_CACHE_BUNDLE} ke Google Drive...")
+        ctx.report_progress(88, f"Menyimpan cache {COHERE_CACHE_BUNDLE} ke Google Drive...")
         upload_fn = ctx.drive_io.upload_cache_bundle_atomic
         if "on_heartbeat" in inspect.signature(upload_fn).parameters:
             upload_fn(
-                WHISPER_CACHE_BUNDLE,
-                whisper_cache_dir,
-                on_heartbeat=lambda msg: ctx.report_progress(88, msg, "info"),
+                COHERE_CACHE_BUNDLE,
+                cohere_cache_dir,
+                on_heartbeat=lambda msg: ctx.report_progress(
+                    88,
+                    msg.get("message", f"Upload cache {COHERE_CACHE_BUNDLE}...")
+                    if isinstance(msg, dict)
+                    else str(msg),
+                    "info",
+                ),
             )
         else:
-            upload_fn(WHISPER_CACHE_BUNDLE, whisper_cache_dir)
-        whisper_cache_hit = True
+            upload_fn(COHERE_CACHE_BUNDLE, cohere_cache_dir)
+        cohere_cache_hit = True
 
     for idx, src in enumerate(inputs):
         if src.name in completed_files:
             continue
         pct = 25 + int((idx / max(1, len(inputs))) * 60)
-        ctx.report_progress(pct, f"Mentranskrip {src.name} ({idx + 1}/{len(inputs)})...")
+        ctx.report_progress(pct, f"Mentranskrip {src.name} dengan Cohere Transcribe 2.0 ({idx + 1}/{len(inputs)})...")
 
         actual_src = src
-        if denoise:
+        if denoise and demucs_py_bin is not None and demucs_env is not None:
             demucs_out = ctx.output_dir / "_demucs"
             _run_worker_subprocess(
-                [str(py_bin), "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), str(src)],
-                env=worker_env,
+                [str(demucs_py_bin), "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), str(src)],
+                env=demucs_env,
                 stage_label=f"Demucs vocal denoise ({src.name})",
             )
             vocals = list(demucs_out.rglob("vocals.wav"))
@@ -695,6 +573,7 @@ def run(ctx: Any) -> None:
                 actual_src = vocals[0]
 
         out_json = ctx.output_dir / f"{src.stem}.segments.json"
+        out_words_json = ctx.output_dir / f"{src.stem}.words.json"
         out_md = ctx.output_dir / f"{src.stem}.transcript.md"
         out_srt = str(ctx.output_dir / f"{src.stem}.srt") if export_srt else "NONE"
         out_apkg = str(ctx.output_dir / f"{src.stem}.apkg") if export_anki else "NONE"
@@ -707,58 +586,54 @@ def run(ctx: Any) -> None:
             asr_cfg_path.write_text(
                 json.dumps(
                     {
-                        "model_size": model_size,
-                        "initial_prompt": initial_prompt,
-                        "beam_size": beam_size,
-                        "condition_on_previous_text": condition_on_previous_text,
+                        "model_id": ASR_MODEL_ID,
+                        "language": language,
+                        "transcript_mode": transcript_mode,
+                        "out_json": str(out_json),
+                        "out_words_json": str(out_words_json),
+                        "out_md": str(out_md),
+                        "out_srt": out_srt,
+                        "out_apkg": out_apkg,
                         "stats_path": str(asr_stats_path),
                     },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
+            # Phase 1: Cohere ASR subprocess (unloads model + exits cleanly before Pyannote starts)
             _run_worker_subprocess(
-                [
-                    str(py_bin),
-                    "-c",
-                    _AUDIO_WORKER_SCRIPT,
-                    str(wav_src),
-                    language,
-                    str(out_json),
-                    str(out_md),
-                    out_srt,
-                    out_apkg,
-                    str(asr_cfg_path),
-                ],
-                env=worker_env,
-                stage_label=f"Faster-Whisper ASR ({src.name})",
+                [str(cohere_py_bin), str(worker_script), str(wav_src), str(asr_cfg_path)],
+                env=cohere_env,
+                stage_label=f"Cohere Transcribe 2.0 ASR ({src.name})",
             )
-            _upload_whisper_cache_if_needed()
+            _upload_cohere_cache_if_needed()
 
             if asr_stats_path.exists():
                 try:
                     st = json.loads(asr_stats_path.read_text(encoding="utf-8"))
-                    total_filtered_hallucinations += int(st.get("filtered_hallucinations") or 0)
                     total_sanitized_arabic += int(st.get("sanitized_arabic_segments") or 0)
+                    total_oom_retries += int(st.get("oom_retries") or 0)
+                    total_windows += int(st.get("windows_count") or 0)
+                    peak_vram_gb = max(peak_vram_gb, float(st.get("peak_vram_gb") or 0.0))
+                    if st.get("dtype"):
+                        observed_dtype = str(st["dtype"])
                 except Exception:
                     pass
-            rem_disk, san_disk = _apply_hallucination_filter_to_outputs(
+
+            san_disk = _apply_arabic_sanitization_to_outputs(
                 out_json=out_json,
                 out_md=out_md,
                 out_srt=Path(out_srt) if export_srt else None,
                 language=language,
             )
-            total_filtered_hallucinations += rem_disk
             total_sanitized_arabic += san_disk
 
-            if diarize:
+            # Phase 2: Sequential isolated Pyannote diarization (only after Cohere ASR process exited)
+            if enable_diarization and diarize_py_bin is not None and diarize_env is not None:
                 out_speakers = ctx.output_dir / f"{src.stem}.speakers.json"
-                diar_env = dict(worker_env)
-                diar_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
-                diar_env["HF_HOME"] = str(ctx.cache_dir / "hf_diarize")
                 _run_worker_subprocess(
-                    [str(py_bin), "-c", _DIARIZE_WORKER_SCRIPT, str(wav_src), str(out_speakers)],
-                    env=diar_env,
+                    [str(diarize_py_bin), "-c", _DIARIZE_WORKER_SCRIPT, str(wav_src), str(out_speakers)],
+                    env=diarize_env,
                     stage_label=f"Pyannote speaker diarization ({src.name})",
                 )
                 _apply_diarization_to_outputs(
@@ -772,16 +647,17 @@ def run(ctx: Any) -> None:
         transcript_summaries.append(src.name)
         ctx.save_checkpoint({"completed_files": sorted(completed_files)})
 
-    _upload_whisper_cache_if_needed()
+    _upload_cohere_cache_if_needed()
 
+    lang_display = language if language is not None else "auto"
     (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_text(
         f"# Audio Lecture Pipeline Summary\n\n"
-        f"- Language: `{language}` | Model: `{model_size}` | Beam size: `{beam_size}` | Condition on previous text: `{condition_on_previous_text}`\n"
-        f"- Denoise (Demucs): `{denoise}` | Diarize (Pyannote): `{diarize}`\n"
+        f"- Model: `{ASR_MODEL_ID}` | Language: `{lang_display}` | Transcript mode: `{transcript_mode}`\n"
+        f"- Denoise (Demucs): `{denoise}` | Diarize (Pyannote): `{enable_diarization}`\n"
         f"- Export SRT: `{export_srt}` | Export Anki: `{export_anki}`\n"
-        f"- Whisper Drive cache bundle: `{WHISPER_CACHE_BUNDLE}`\n"
-        f"- Filtered Whisper hallucination segments: `{total_filtered_hallucinations}` | Sanitized Arabic foreign-script segments: `{total_sanitized_arabic}`\n"
+        f"- ASR Drive cache bundle: `{COHERE_CACHE_BUNDLE}` | Dtype: `{observed_dtype}` | Peak VRAM: `{peak_vram_gb:.2f} GB`\n"
+        f"- Macro-windows processed: `{total_windows}` | OOM auto-retries: `{total_oom_retries}` | Sanitized Arabic segments: `{total_sanitized_arabic}`\n"
         f"- Processed files ({len(transcript_summaries)}): {', '.join(transcript_summaries[:20])}\n",
         encoding="utf-8",
     )
-    ctx.report_progress(92, "Pipeline transkripsi audio selesai.")
+    ctx.report_progress(92, "Pipeline transkripsi audio Cohere Transcribe 2.0 selesai.")

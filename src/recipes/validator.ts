@@ -60,11 +60,17 @@ export function computeStageNeedsHfToken(input: {
   needs_hf_token?: boolean;
   params?: Record<string, unknown>;
 }): boolean {
+  const audioNeedsDiarize =
+    input.recipe === "audio_lecture_pipeline" &&
+    input.params?.enable_diarization !== false;
+  const videoNeedsDiarize =
+    input.recipe === "video_multimodal_intel" &&
+    input.params?.diarize === true;
   return (
     input.needs_hf_token === true ||
     input.params?.needs_hf_token === true ||
-    ((input.recipe === "audio_lecture_pipeline" || input.recipe === "video_multimodal_intel") &&
-      input.params?.diarize === true)
+    audioNeedsDiarize ||
+    videoNeedsDiarize
   );
 }
 
@@ -325,65 +331,95 @@ export function validateAndNormalizeSubmission(
     }
 
     if (recipeName === "audio_lecture_pipeline") {
-      if (params.model_size !== undefined && params.model_size !== null) {
-        if (typeof params.model_size !== "string") {
+      const removedLegacyKeys = [
+        "model_size",
+        "initial_prompt",
+        "beam_size",
+        "condition_on_previous_text",
+        "diarize",
+      ];
+      for (const legacyKey of removedLegacyKeys) {
+        if (params[legacyKey] !== undefined) {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: model_size audio_lecture_pipeline harus berupa string ('large-v3').`,
+            error: `Stage ${i}: parameter '${legacyKey}' sudah dihapus dari audio_lecture_pipeline (kini menggunakan CohereLabs/cohere-transcribe-2.0). Gunakan language, transcript_mode ('clean' | 'verbatim'), dan enable_diarization (boolean).`,
           };
         }
-        const rawModel = params.model_size.trim().toLowerCase();
-        if (!rawModel || rawModel === "large-v3" || rawModel.startsWith("large-v3-")) {
-          params.model_size = "large-v3";
+      }
+
+      const cohereLanguages = new Set([
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh",
+      ]);
+      if (params.language !== undefined) {
+        if (params.language === null) {
+          params.language = null;
+        } else if (typeof params.language === "string") {
+          const langNorm = params.language.trim().toLowerCase();
+          if (!langNorm || langNorm === "auto" || langNorm === "none") {
+            params.language = null;
+          } else if (cohereLanguages.has(langNorm)) {
+            params.language = langNorm;
+          } else {
+            return {
+              ok: false,
+              isError: true,
+              error: `Stage ${i}: language audio_lecture_pipeline tidak valid ('${String(params.language)}'). Didukung 14 bahasa Cohere Transcribe 2 (${Array.from(cohereLanguages).join(", ")}) atau null/'auto'.`,
+            };
+          }
         } else {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: model_size audio_lecture_pipeline tidak valid ('${String(params.model_size)}'). Pilihan yang didukung: large-v3.`,
+            error: `Stage ${i}: language audio_lecture_pipeline harus berupa string kode bahasa atau null.`,
           };
         }
       }
-      if (params.initial_prompt !== undefined && params.initial_prompt !== null) {
-        if (typeof params.initial_prompt !== "string") {
+
+      if (params.transcript_mode !== undefined && params.transcript_mode !== null) {
+        if (typeof params.transcript_mode !== "string") {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: initial_prompt harus berupa string.`,
+            error: `Stage ${i}: transcript_mode harus berupa string ('clean' atau 'verbatim').`,
           };
         }
-        if (params.initial_prompt.length > 1000) {
+        const modeNorm = params.transcript_mode.trim().toLowerCase();
+        if (modeNorm !== "clean" && modeNorm !== "verbatim") {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: initial_prompt terlalu panjang (maks 1000 karakter).`,
+            error: `Stage ${i}: transcript_mode tidak valid ('${String(params.transcript_mode)}'). Pilihan: clean, verbatim.`,
           };
         }
+        params.transcript_mode = modeNorm;
       }
-      if (params.beam_size !== undefined && params.beam_size !== null) {
+
+      for (const boolKey of ["enable_diarization", "denoise", "export_srt", "export_anki"] as const) {
         if (
-          typeof params.beam_size !== "number" ||
-          !Number.isInteger(params.beam_size) ||
-          params.beam_size < 1 ||
-          params.beam_size > 10
+          params[boolKey] !== undefined &&
+          params[boolKey] !== null &&
+          typeof params[boolKey] !== "boolean"
         ) {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: beam_size harus berupa bilangan bulat antara 1 dan 10.`,
+            error: `Stage ${i}: ${boolKey} harus berupa boolean.`,
           };
         }
-      }
-      if (
-        params.condition_on_previous_text !== undefined &&
-        params.condition_on_previous_text !== null &&
-        typeof params.condition_on_previous_text !== "boolean"
-      ) {
-        return {
-          ok: false,
-          isError: true,
-          error: `Stage ${i}: condition_on_previous_text harus berupa boolean.`,
-        };
       }
     }
 
