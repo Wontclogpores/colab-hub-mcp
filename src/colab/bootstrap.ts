@@ -160,6 +160,11 @@ export function buildBootstrapPython(
   lines.push("_dl('recipes/constraints/ocr.txt', '/tmp/colab_hub/recipes/constraints/ocr.txt', optional=True)");
   lines.push("_dl('recipes/constraints/audio.txt', '/tmp/colab_hub/recipes/constraints/audio.txt', optional=True)");
   lines.push(`_dl('recipes/constraints/${safeRecipe}.txt', '/tmp/colab_hub/recipes/constraints/${safeRecipe}.txt', optional=True)`);
+  if (safeRecipe === "ocr_pdf_to_drive" || safeRecipe === "bootstrap_hub") {
+    lines.push(
+      "_dl('recipes/constraints/ocr_waraqa.txt', '/tmp/colab_hub/recipes/constraints/ocr_waraqa.txt', optional=True)"
+    );
+  }
   if (safeRecipe === "obsidian_vault_builder") {
     lines.push("_dl('runner/obsidian_ingest.py', '/tmp/colab_hub/runner/obsidian_ingest.py')");
     lines.push("_dl('runner/obsidian_semantics.py', '/tmp/colab_hub/runner/obsidian_semantics.py')");

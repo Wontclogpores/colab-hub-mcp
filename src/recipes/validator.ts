@@ -169,11 +169,19 @@ export function validateAndNormalizeSubmission(
       typeof s.gpu_profile === "string" && s.gpu_profile.trim()
         ? s.gpu_profile.trim().toLowerCase()
         : null;
+    const rawStageParams =
+      s.params && typeof s.params === "object" && !Array.isArray(s.params)
+        ? (s.params as Record<string, unknown>)
+        : undefined;
+    const isWaraqaOcr =
+      recipeName === "ocr_pdf_to_drive" &&
+      String(rawStageParams?.engine ?? "").trim().toLowerCase() === "waraqa";
+    const autoDefaultGpu: GpuProfile = isWaraqaOcr ? "cpu" : def.default_gpu_profile;
     const rawGpu =
       explicitGpu ??
       (opts.defaultGpuPref && opts.defaultGpuPref !== "auto"
         ? opts.defaultGpuPref
-        : def.default_gpu_profile);
+        : autoDefaultGpu);
     if (!isValidGpuProfile(rawGpu)) {
       return {
         ok: false,
@@ -313,6 +321,65 @@ export function validateAndNormalizeSubmission(
           isError: true,
           error: `Stage ${i}: ukuran custom_code melebihi batas 64 KB (${byteLen(customCode)} B).`,
         };
+      }
+    }
+
+    if (recipeName === "ocr_pdf_to_drive") {
+      if (params.engine !== undefined && params.engine !== null) {
+        const validEngines = ["surya", "marker", "kraken", "waraqa"];
+        if (
+          typeof params.engine !== "string" ||
+          !validEngines.includes(params.engine.trim().toLowerCase())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: engine ocr_pdf_to_drive tidak valid ('${String(params.engine)}'). Pilihan: ${validEngines.join(", ")}.`,
+          };
+        }
+        params.engine = params.engine.trim().toLowerCase();
+      }
+      if (params.workers !== undefined && params.workers !== null) {
+        if (
+          typeof params.workers !== "number" ||
+          !Number.isInteger(params.workers) ||
+          params.workers < 1 ||
+          params.workers > 8
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: workers harus berupa bilangan bulat antara 1 dan 8.`,
+          };
+        }
+      }
+      if (
+        params.page_breaks !== undefined &&
+        params.page_breaks !== null &&
+        typeof params.page_breaks !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: page_breaks harus berupa boolean.`,
+        };
+      }
+      if (params.outputs !== undefined && params.outputs !== null) {
+        const validOutputs = ["markdown", "searchable_pdf", "epub", "docx", "jsonl", "html"];
+        if (
+          !Array.isArray(params.outputs) ||
+          params.outputs.length === 0 ||
+          params.outputs.some(
+            (o) => typeof o !== "string" || !validOutputs.includes(o.trim().toLowerCase())
+          )
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: outputs harus berupa array non-kosong dari: ${validOutputs.join(", ")}.`,
+          };
+        }
+        params.outputs = params.outputs.map((o) => String(o).trim().toLowerCase());
       }
     }
 

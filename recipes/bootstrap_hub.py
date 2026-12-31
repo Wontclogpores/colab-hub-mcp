@@ -35,6 +35,12 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "constraints": "ocr.txt",
         "packages": ["surya-ocr", "pillow"],
     },
+    "waraqa": {
+        "bundle": "ocr_waraqa",
+        "kind": "hf_repo",
+        "repo_id": "ieasybooks-org/waraqa",
+        "packages": ["huggingface_hub"],
+    },
     "qwen25_vl_4bit": {
         "bundle": "vision_qwen25_vl_4bit",
         "kind": "hf_repo",

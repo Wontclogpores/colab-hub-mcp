@@ -169,19 +169,21 @@ export const RECIPES: readonly RecipeDefinition[] = [
     wave: 1,
     runnable: true,
     default_gpu_profile: "t4",
-    recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
+    recommended_profiles: ["cpu", "cpu_highram", "t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
-      "Surya/Marker printed Arabic/RTL OCR + Kraken manuscript OCR (Lab Meja D) + optional CATT/CAMeLBERT-Tashkeel.",
+      "Arabic/RTL PDF & book OCR: Waraqa (CPU-only ONNX specialist for printed Arabic/turath books with tashkil, matn/sharh/footnotes), Surya/Marker (modern bilingual/tables), and Kraken (manuscripts, Lab Meja D).",
     params_schema: {
-      engine: "'surya' | 'marker' | 'kraken' (default 'surya')",
-      languages: "string[] (default ['ar', 'en'])",
-      tashkeel: "boolean (default false)",
-      outputs: "('markdown' | 'searchable_pdf' | 'epub')[] (default ['markdown', 'searchable_pdf'])",
+      engine: "'surya' | 'marker' | 'kraken' | 'waraqa' (default 'surya'; use 'waraqa' for printed Arabic/turath books on CPU)",
+      languages: "string[] (default ['ar', 'en']; ignored by waraqa which is Arabic-specialized)",
+      tashkeel: "boolean (default false; unnecessary for waraqa which reads printed tashkil natively)",
+      outputs: "('markdown' | 'searchable_pdf' | 'epub' | 'docx' | 'jsonl' | 'html')[] (default ['markdown', 'searchable_pdf'])",
+      workers: "number (optional 1-8 for waraqa CPU worker threads, default 4)",
+      page_breaks: "boolean (optional for waraqa, default true to preserve strict page breaks)",
     },
     outputs: [
       "*.md",
       "report.pdf / searchable PDF",
-      "optional .epub",
+      "optional .epub / .docx / .jsonl / .html",
       "SUMMARY_FOR_GEMINI.md",
     ],
   },
@@ -744,7 +746,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "One-time Day-0 initializer: verifies Drive:/Colab-Hub/ tree and pre-warms core .tar.zst caches.",
     params_schema: {
-      warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
+      warm_caches: "string[] (optional, e.g. ['whisper', 'camel', 'surya', 'waraqa', 'qwen25_vl_4bit', 'qwen25_omni_7b', 'vllm_env'])",
     },
     outputs: ["bootstrap_report.json", "SUMMARY_FOR_GEMINI.md"],
   },

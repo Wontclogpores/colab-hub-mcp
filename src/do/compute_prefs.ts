@@ -253,8 +253,12 @@ export function isCpuProfile(profile: GpuProfile): boolean {
   return profile === "cpu" || profile === "cpu_highram";
 }
 
-export function isCpuFriendlyRecipe(recipe: string): boolean {
+export function isCpuFriendlyRecipe(recipe: string, params?: Record<string, unknown>): boolean {
   if (CUDA_ONLY_RECIPES.has(recipe)) return false;
+  if (recipe === "ocr_pdf_to_drive") {
+    const engine = typeof params?.engine === "string" ? params.engine.trim().toLowerCase() : "surya";
+    return engine === "waraqa";
+  }
   const def = getRecipe(recipe);
   if (!def) return false;
   return (
@@ -371,7 +375,7 @@ export function getNextFallbackProfile(
   const highVramOnly = isHighVramOnlyJob(recipe, params);
   const allowCpu =
     !isCudaOnlyJob(recipe, params) &&
-    (policy === "step_down_cpu" || (policy === "smart_gpu" && isCpuFriendlyRecipe(recipe)));
+    (policy === "step_down_cpu" || (policy === "smart_gpu" && isCpuFriendlyRecipe(recipe, params)));
 
   const allowed = chain.filter((candidate) => {
     if (excludeProfiles?.has(candidate)) return false;
