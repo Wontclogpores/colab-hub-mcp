@@ -1,7 +1,7 @@
 """Wave 2 Recipe (Zone 1): 2-Venv Isolated Multimodal Video Intelligence Worker.
 
 Architecture (Sprint 1 — Sprint 2 Omni Drop-in Ready):
-- Phase 1 (Audio Subprocess, /tmp/venv_audio): FFmpeg 16kHz mono demux -> Faster-Whisper large-v3-turbo
+- Phase 1 (Audio Subprocess, /tmp/venv_audio): FFmpeg 16kHz mono demux -> Faster-Whisper large-v3
   (+ optional Demucs denoise & Pyannote diarization) -> segments.json, transcript.md, transcript.srt, optional .apkg
 - Phase 2 (3-Layer Smart Keyframe Sampler, CPU): FFmpeg scene-change with accurate VFR pts_time parsing,
   periodic heartbeat filtered by pHash/SSIM, and Audio-Guided Deictic Triggers (AR/ID/EN at t + 1.5s) ->
@@ -49,7 +49,7 @@ SUMMARY_TARGET_MAX_BYTES = 58 * 1024  # 59,392 UTF-8 bytes (< 64 KB runner cap)
 HEARTBEAT_INTERVAL_SEC = 40.0  # <= 45s safety margin for STARTUP_GRACE_MS (180s) & HEARTBEAT_WATCHDOG_MS (600s)
 MAX_GPU_AUTO_CACHE_UPLOAD_BYTES = 2_500_000_000  # ~2.5 GB safe threshold for synchronous GPU cache upload
 BUNDLE_WARM_CACHE_NAME: Dict[str, str] = {
-    "audio_whisper": "whisper",
+    "audio_whisper_large_v3": "whisper",
     "vision_surya": "surya",
     "vision_qwen25_vl_4bit": "qwen25_vl_4bit",
     "vision_qwen25_omni_7b": "qwen25_omni_7b",
@@ -1738,7 +1738,7 @@ def run(ctx: Any) -> None:
     if not (cp.get("phase_audio_done") and segments_path.exists()):
         ctx.report_progress(8, "Fase 1: Menyinkronkan cache Faster-Whisper & menyiapkan /tmp/venv_audio...")
         audio_hf_dir = ctx.cache_dir / "hf_audio"
-        cache_status["audio_whisper"] = _sync_bundle_with_local_check(ctx, "audio_whisper", audio_hf_dir)
+        cache_status["audio_whisper_large_v3"] = _sync_bundle_with_local_check(ctx, "audio_whisper_large_v3", audio_hf_dir)
 
         audio_pkgs = ["faster-whisper", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
         if params["denoise"]:
@@ -1836,10 +1836,10 @@ def run(ctx: Any) -> None:
                     env=audio_env,
                 )
 
-        if cache_status.get("audio_whisper") == "miss" and ctx.cache_hf_to_drive and audio_hf_dir.exists():
+        if cache_status.get("audio_whisper_large_v3") == "miss" and ctx.cache_hf_to_drive and audio_hf_dir.exists():
             _upload_cache_bundle_safe(
                 ctx,
-                bundle_name="audio_whisper",
+                bundle_name="audio_whisper_large_v3",
                 src_dir=audio_hf_dir,
                 progress_pct=36,
                 cache_status=cache_status,

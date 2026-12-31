@@ -326,18 +326,23 @@ export function validateAndNormalizeSubmission(
 
     if (recipeName === "audio_lecture_pipeline") {
       if (params.model_size !== undefined && params.model_size !== null) {
-        const validModels = ["large-v3-turbo", "large-v3"];
-        if (
-          typeof params.model_size !== "string" ||
-          !validModels.includes(params.model_size.trim().toLowerCase())
-        ) {
+        if (typeof params.model_size !== "string") {
           return {
             ok: false,
             isError: true,
-            error: `Stage ${i}: model_size audio_lecture_pipeline tidak valid ('${String(params.model_size)}'). Pilihan: ${validModels.join(", ")}.`,
+            error: `Stage ${i}: model_size audio_lecture_pipeline harus berupa string ('large-v3').`,
           };
         }
-        params.model_size = params.model_size.trim().toLowerCase();
+        const rawModel = params.model_size.trim().toLowerCase();
+        if (!rawModel || rawModel === "large-v3" || rawModel.startsWith("large-v3-")) {
+          params.model_size = "large-v3";
+        } else {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: model_size audio_lecture_pipeline tidak valid ('${String(params.model_size)}'). Pilihan yang didukung: large-v3.`,
+          };
+        }
       }
       if (params.initial_prompt !== undefined && params.initial_prompt !== null) {
         if (typeof params.initial_prompt !== "string") {

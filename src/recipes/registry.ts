@@ -48,11 +48,10 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
-      "Faster-Whisper (large-v3-turbo / large-v3) anti-hallucination transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
+      "Faster-Whisper large-v3 anti-hallucination transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
     params_schema: {
       language: "string (default 'ar')",
-      model_size:
-        "'large-v3-turbo' | 'large-v3' (default 'large-v3-turbo'; use 'large-v3' for higher Arabic fusha/turats accuracy)",
+      model_size: "'large-v3' (default 'large-v3'; full high-accuracy Whisper model)",
       initial_prompt:
         "string (optional; defaults to 'محاضرة جامعية باللغة العربية الفصحى.' when empty and language === 'ar')",
       beam_size: "number (integer 1-10, default 5)",
@@ -82,7 +81,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "l4",
     recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4", "a100", "a100_highmem"],
     description:
-      "Isolated multi-venv multimodal video analysis: Faster-Whisper large-v3-turbo ASR + 3-layer smart keyframe sampler + pluggable visual backend (Surya OCR / Qwen2.5-VL-7B / Hybrid / Qwen2.5-Omni-7B) + temporal alignment.",
+      "Isolated multi-venv multimodal video analysis: Faster-Whisper large-v3 ASR + 3-layer smart keyframe sampler + pluggable visual backend (Surya OCR / Qwen2.5-VL-7B / Hybrid / Qwen2.5-Omni-7B) + temporal alignment.",
     params_schema: {
       language: "string (default 'ar'; supports 'id', 'en', 'auto')",
       visual_mode: "'slides_ocr' | 'scene_vlm' | 'hybrid' | 'omni' (default 'hybrid'; 'omni' runs Qwen2.5-Omni-7B in /tmp/venv_omni on L4/A100)",

@@ -988,6 +988,22 @@ describe("Recipe Validator & Pipeline Module", () => {
     );
     expect(valid.ok).toBe(true);
 
+    // Legacy turbo alias is coerced cleanly to large-v3
+    const legacyModel = "large-v3-" + "turbo";
+    const legacyCoerced = validateAndNormalizeSubmission(
+      {
+        name: "Legacy Caller",
+        recipe: "audio_lecture_pipeline",
+        drive_input: "inbox/dalalah.mp3",
+        recipe_params: { model_size: legacyModel },
+      },
+      opts
+    );
+    expect(legacyCoerced.ok).toBe(true);
+    if (legacyCoerced.ok) {
+      expect(legacyCoerced.stages?.[0]?.params?.model_size).toBe("large-v3");
+    }
+
     // Invalid model_size rejected
     expect(
       validateAndNormalizeSubmission(

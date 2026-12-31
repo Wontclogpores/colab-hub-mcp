@@ -22,9 +22,9 @@ RECIPE_META = {
 # Registry of warmable .tar.zst cache bundles synced to Drive:/Colab-Hub/cache/
 WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
     "whisper": {
-        "bundle": "audio_whisper",
+        "bundle": "audio_whisper_large_v3",
         "kind": "hf_repo",
-        "repo_id": "Systran/faster-whisper-large-v3-turbo",
+        "repo_id": "Systran/faster-whisper-large-v3",
         "packages": ["huggingface_hub"],
     },
     "surya": {

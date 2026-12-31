@@ -300,7 +300,7 @@ class TestVideoMultimodalIntel(unittest.TestCase):
             params=vmi.normalize_recipe_params({"language": "ar", "visual_mode": "hybrid"}),
             timeline=tl,
             timings={"cold_start": 12.4, "audio": 35.1, "sampling": 4.2, "visual": 48.0, "align": 1.3},
-            cache_status={"audio_whisper": "drive", "vision_surya": "local", "vision_qwen25_vl_4bit": "drive"},
+            cache_status={"audio_whisper_large_v3": "drive", "vision_surya": "local", "vision_qwen25_vl_4bit": "drive"},
             output_dir=out_dir,
             max_bytes=58 * 1024,
         )
@@ -333,7 +333,7 @@ class TestVideoMultimodalIntel(unittest.TestCase):
             json.dumps({"title": "درس النحو", "duration": 40.0, "chapters": [{"title": "مقدمة", "start_time": 0.0, "end_time": 40.0}]}),
             encoding="utf-8",
         )
-        ctx.drive_io.cache_hits.add("audio_whisper")
+        ctx.drive_io.cache_hits.add("audio_whisper_large_v3")
         ctx.drive_io.cache_hits.add("vision_surya")
 
         venv_calls = []
@@ -426,7 +426,7 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertTrue(saved_cp.get("phase_sampling_done"))
         self.assertTrue(saved_cp.get("phase_visual_done"))
         self.assertTrue(saved_cp.get("phase_align_done"))
-        self.assertEqual(saved_cp["cache_status"]["audio_whisper"], "drive")
+        self.assertEqual(saved_cp["cache_status"]["audio_whisper_large_v3"], "drive")
         self.assertEqual(saved_cp["cache_status"]["vision_surya"], "drive")
         self.assertEqual(saved_cp["cache_status"]["vision_qwen25_vl_4bit"], "miss")
         self.assertGreaterEqual(len(progress), 6)
@@ -504,7 +504,7 @@ class TestVideoMultimodalIntel(unittest.TestCase):
             cache_hf=True,
         )
         (ctx.input_dir / "ref_video.mp4").write_bytes(b"fake-mp4")
-        ctx.drive_io.cache_hits.add("audio_whisper")
+        ctx.drive_io.cache_hits.add("audio_whisper_large_v3")
         ctx.drive_io.cache_hits.add("vision_qwen25_omni_7b")
 
         venv_calls = []

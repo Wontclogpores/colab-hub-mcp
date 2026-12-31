@@ -152,10 +152,10 @@ def main(cfg_path: str) -> None:
         emit(
             {
                 "progress_pct": 18,
-                "message": f"Fase 1: Memuat Faster-Whisper large-v3-turbo (device={device_name}, {ctype})...",
+                "message": f"Fase 1: Memuat Faster-Whisper large-v3 (device={device_name}, {ctype})...",
             }
         )
-        mdl = WhisperModel("large-v3-turbo", device=device_name, compute_type=ctype)
+        mdl = WhisperModel("large-v3", device=device_name, compute_type=ctype)
         segs_iter, _info = mdl.transcribe(audio_input, language=lang_arg, vad_filter=True)
         out: List[Dict[str, Any]] = []
         for idx, s in enumerate(segs_iter, start=1):

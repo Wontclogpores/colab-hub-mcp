@@ -763,7 +763,113 @@ class WhisperModel:
         summary = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("Model: `large-v3`", summary)
         self.assertIn("Condition on previous text: `False`", summary)
+        self.assertIn("Whisper Drive cache bundle: `audio_whisper_large_v3`", summary)
         self.assertIn("Filtered Whisper hallucination segments: `2`", summary)
+
+    def test_large_v3_exclusive_normalization_and_drive_cache_sync_upload_behavior(self) -> None:
+        legacy_turbo = "large-v3-" + "turbo"
+        self.assertEqual(audio_lecture_pipeline._normalize_model_size(None), "large-v3")
+        self.assertEqual(audio_lecture_pipeline._normalize_model_size(""), "large-v3")
+        self.assertEqual(audio_lecture_pipeline._normalize_model_size("large-v3"), "large-v3")
+        self.assertEqual(audio_lecture_pipeline._normalize_model_size(legacy_turbo), "large-v3")
+        with self.assertRaises(ValueError):
+            audio_lecture_pipeline._normalize_model_size("medium")
+
+        # 1. Cache miss -> syncs audio_whisper_large_v3, then uploads it once after ASR succeeds
+        synced_bundles = []
+        uploaded_bundles = []
+
+        def make_cached_ctx(subdir: str, cache_hit: bool, params=None):
+            ctx = _make_ctx(self.tmp_path / subdir, params=params or {"language": "ar", "model_size": legacy_turbo})
+            ctx.cache_hf_to_drive = True
+
+            def fake_sync(bundle, dst):
+                synced_bundles.append(bundle)
+                Path(dst).mkdir(parents=True, exist_ok=True)
+                return cache_hit
+
+            def fake_upload(bundle, src, on_heartbeat=None):
+                uploaded_bundles.append(bundle)
+                return "file_cache_id"
+
+            ctx.drive_io = SimpleNamespace(
+                sync_cache_bundle=fake_sync,
+                upload_cache_bundle_atomic=fake_upload,
+            )
+            (ctx.input_dir / "lecture.mp3").write_bytes(b"fake")
+            return ctx
+
+        seen_models = []
+
+        def fake_subproc(cmd, **kwargs):
+            cfg = json.loads(Path(cmd[9]).read_text(encoding="utf-8"))
+            seen_models.append(cfg["model_size"])
+            Path(cmd[5]).write_text("[]", encoding="utf-8")
+            Path(cmd[6]).write_text("", encoding="utf-8")
+            Path(cmd[7]).write_text("", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        ctx_miss = make_cached_ctx("cache_miss_case", cache_hit=False)
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
+        ):
+            audio_lecture_pipeline.run(ctx_miss)
+
+        self.assertEqual(seen_models[-1], "large-v3")
+        self.assertEqual(synced_bundles, ["audio_whisper_large_v3"])
+        self.assertEqual(uploaded_bundles, ["audio_whisper_large_v3"])
+
+        # 2. Cache hit -> syncs audio_whisper_large_v3 and skips redundant upload
+        synced_bundles.clear()
+        uploaded_bundles.clear()
+        ctx_hit = make_cached_ctx("cache_hit_case", cache_hit=True, params={"language": "ar"})
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
+        ):
+            audio_lecture_pipeline.run(ctx_hit)
+
+        self.assertEqual(seen_models[-1], "large-v3")
+        self.assertEqual(synced_bundles, ["audio_whisper_large_v3"])
+        self.assertEqual(uploaded_bundles, [])
+
+    def test_arabic_foreign_script_sanitizer_fixes_hebrew_cjk_cyrillic_and_preserves_latin_digits(self) -> None:
+        # Real audit case: Hebrew ה attached at end of Arabic word -> ة
+        self.assertEqual(
+            audio_lecture_pipeline._sanitize_arabic_foreign_script("في علم اللغה العربية"),
+            "في علم اللغة العربية",
+        )
+        # Medial Hebrew ה inside Arabic word -> ه
+        self.assertEqual(
+            audio_lecture_pipeline._sanitize_arabic_foreign_script("نستشهد بהا في الدرس"),
+            "نستشهد بها في الدرس",
+        )
+        # Stray CJK & Cyrillic attached to Arabic words are stripped cleanly
+        self.assertEqual(
+            audio_lecture_pipeline._sanitize_arabic_foreign_script("المعنى的 الدلالыي في النص"),
+            "المعنى الدلالي في النص",
+        )
+        # Digits, punctuation, and standalone Latin/English terms in parentheses/spaces are preserved 100%
+        preserved = "في علم الدلالة (Semantics) عام 2024، ندرس pragmatics و syntax بنسبة 100% (١٤٤٧ هـ)!"
+        self.assertEqual(
+            audio_lecture_pipeline._sanitize_arabic_foreign_script(preserved),
+            preserved,
+        )
+
+        # Non-Arabic language mode does NOT run Arabic foreign-script sanitizer
+        segs_en = [{"start": 0.0, "end": 2.0, "text": "Hebrew letter ה and CJK 的 kept for non-ar"}]
+        cleaned_en, mod_en = audio_lecture_pipeline._sanitize_arabic_segments(segs_en, "en")
+        self.assertEqual(mod_en, 0)
+        self.assertEqual(cleaned_en[0]["text"], segs_en[0]["text"])
+
+        # Arabic mode runs sanitizer on segments
+        segs_ar = [{"start": 0.0, "end": 2.0, "text": "قواعد اللغה (Semantics) 2024"}]
+        cleaned_ar, mod_ar = audio_lecture_pipeline._sanitize_arabic_segments(segs_ar, "ar")
+        self.assertEqual(mod_ar, 1)
+        self.assertEqual(cleaned_ar[0]["text"], "قواعد اللغة (Semantics) 2024")
 
 
 if __name__ == "__main__":

@@ -906,10 +906,10 @@ def _run_audio_stage(
         transcribe_engine_used = "tts_manifest_fallback"
         asr_error_msg: Optional[str] = None
         try:
-            whisper_cache_dir = ctx.cache_dir / "audio_whisper"
+            whisper_cache_dir = ctx.cache_dir / "audio_whisper_large_v3"
             if not whisper_cache_dir.exists() or not any(whisper_cache_dir.iterdir()):
                 if hasattr(ctx.drive_io, "sync_cache_bundle"):
-                    ctx.drive_io.sync_cache_bundle("audio_whisper", whisper_cache_dir)
+                    ctx.drive_io.sync_cache_bundle("audio_whisper_large_v3", whisper_cache_dir)
 
             py_bin = ensure_recipe_venv(
                 "hyperframes_asr",
@@ -928,7 +928,7 @@ def _run_audio_stage(
                 "from faster_whisper import WhisperModel\n"
                 "wav, out_json, lang = sys.argv[1], sys.argv[2], sys.argv[3]\n"
                 "try:\n"
-                "    model = WhisperModel('large-v3-turbo', device='cuda', compute_type='float16')\n"
+                "    model = WhisperModel('large-v3', device='cuda', compute_type='float16')\n"
                 "except Exception as cuda_exc:\n"
                 "    print(f'CUDA faster-whisper fallback ke CPU small/int8: {cuda_exc}', file=sys.stderr)\n"
                 "    model = WhisperModel('small', device='cpu', compute_type='int8')\n"
