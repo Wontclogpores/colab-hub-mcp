@@ -324,6 +324,64 @@ export function validateAndNormalizeSubmission(
       }
     }
 
+    if (recipeName === "audio_lecture_pipeline") {
+      if (params.model_size !== undefined && params.model_size !== null) {
+        const validModels = ["large-v3-turbo", "large-v3"];
+        if (
+          typeof params.model_size !== "string" ||
+          !validModels.includes(params.model_size.trim().toLowerCase())
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: model_size audio_lecture_pipeline tidak valid ('${String(params.model_size)}'). Pilihan: ${validModels.join(", ")}.`,
+          };
+        }
+        params.model_size = params.model_size.trim().toLowerCase();
+      }
+      if (params.initial_prompt !== undefined && params.initial_prompt !== null) {
+        if (typeof params.initial_prompt !== "string") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: initial_prompt harus berupa string.`,
+          };
+        }
+        if (params.initial_prompt.length > 1000) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: initial_prompt terlalu panjang (maks 1000 karakter).`,
+          };
+        }
+      }
+      if (params.beam_size !== undefined && params.beam_size !== null) {
+        if (
+          typeof params.beam_size !== "number" ||
+          !Number.isInteger(params.beam_size) ||
+          params.beam_size < 1 ||
+          params.beam_size > 10
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: beam_size harus berupa bilangan bulat antara 1 dan 10.`,
+          };
+        }
+      }
+      if (
+        params.condition_on_previous_text !== undefined &&
+        params.condition_on_previous_text !== null &&
+        typeof params.condition_on_previous_text !== "boolean"
+      ) {
+        return {
+          ok: false,
+          isError: true,
+          error: `Stage ${i}: condition_on_previous_text harus berupa boolean.`,
+        };
+      }
+    }
+
     if (recipeName === "ocr_pdf_to_drive") {
       if (params.engine !== undefined && params.engine !== null) {
         const validEngines = ["surya", "marker", "kraken", "waraqa"];

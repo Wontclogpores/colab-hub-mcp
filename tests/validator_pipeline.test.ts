@@ -966,4 +966,74 @@ describe("Recipe Validator & Pipeline Module", () => {
       ).ok
     ).toBe(false);
   });
+
+  it("validates audio_lecture_pipeline Whisper model_size, beam_size, initial_prompt, and condition_on_previous_text", () => {
+    const opts = { defaultMaxRuntimeMinutes: 90, hasHfToken: true };
+
+    const valid = validateAndNormalizeSubmission(
+      {
+        name: "Dalalah Lecture",
+        recipe: "audio_lecture_pipeline",
+        drive_input: "inbox/dalalah.mp3",
+        recipe_params: {
+          language: "ar",
+          model_size: "large-v3",
+          initial_prompt: "محاضرة في علم الدلالة باللغة العربية الفصحى.",
+          beam_size: 5,
+          condition_on_previous_text: false,
+          diarize: true,
+        },
+      },
+      opts
+    );
+    expect(valid.ok).toBe(true);
+
+    // Invalid model_size rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          name: "Bad Model",
+          recipe: "audio_lecture_pipeline",
+          recipe_params: { model_size: "whisper-tiny" },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Out-of-range or non-integer beam_size rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          name: "Bad Beam",
+          recipe: "audio_lecture_pipeline",
+          recipe_params: { beam_size: 0 },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Non-boolean condition_on_previous_text rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          name: "Bad Cond",
+          recipe: "audio_lecture_pipeline",
+          recipe_params: { condition_on_previous_text: "false" },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+
+    // Oversized initial_prompt rejected
+    expect(
+      validateAndNormalizeSubmission(
+        {
+          name: "Long Prompt",
+          recipe: "audio_lecture_pipeline",
+          recipe_params: { initial_prompt: "أ".repeat(1001) },
+        },
+        opts
+      ).ok
+    ).toBe(false);
+  });
 });

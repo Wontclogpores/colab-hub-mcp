@@ -593,6 +593,178 @@ class WhisperModel:
         self.assertIn("CUDA out of memory", msg)
         self.assertNotIn("Petunjuk:", msg)
 
+    def test_audio_worker_script_passes_anti_hallucination_kwargs_and_filters_youtube_boilerplate(self) -> None:
+        site_dir = self.tmp_path / "fake_site_asr"
+        site_dir.mkdir()
+        marker = self.tmp_path / "asr_marker.json"
+        _write_fake_torch(site_dir, cuda_available=True)
+        (site_dir / "faster_whisper.py").write_text(
+            f"""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+MARKER = Path({str(marker)!r})
+
+class WhisperModel:
+    def __init__(self, model_size, device=None, compute_type=None):
+        self.model_size = model_size
+        self.device = device
+        self.compute_type = compute_type
+
+    def transcribe(self, audio_input, **kwargs):
+        MARKER.write_text(
+            json.dumps({{
+                "model_size": self.model_size,
+                "device": self.device,
+                "compute_type": self.compute_type,
+                "kwargs": kwargs,
+            }}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return [
+            SimpleNamespace(start=0.0, end=5.0, text="إن علم الدلالة يبحث في المعنى اللغوي"),
+            SimpleNamespace(start=5.5, end=7.0, text="ترجمة نانسي قنقر"),
+            SimpleNamespace(start=7.5, end=9.0, text="نانسي قنقر."),
+            SimpleNamespace(start=9.5, end=11.0, text="اشتركوا في القناة!"),
+            SimpleNamespace(start=12.0, end=18.0, text="قال الأستاذ في ترجمة هذا المصطلح اللغوي"),
+            SimpleNamespace(start=18.5, end=22.0, text="لا تنسوا الاشتراك في الدورة العلمية"),
+        ], None
+""",
+            encoding="utf-8",
+        )
+
+        wav = self.tmp_path / "dalalah_16k.wav"
+        _make_16k_mono_wav(wav)
+        out_json = self.tmp_path / "dalalah.segments.json"
+        out_md = self.tmp_path / "dalalah.transcript.md"
+        out_srt = self.tmp_path / "dalalah.srt"
+        stats_path = self.tmp_path / "asr_stats.json"
+        cfg_path = self.tmp_path / "asr_cfg.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "model_size": "large-v3",
+                    "initial_prompt": audio_lecture_pipeline.DEFAULT_ARABIC_INITIAL_PROMPT,
+                    "beam_size": 7,
+                    "condition_on_previous_text": False,
+                    "stats_path": str(stats_path),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join([str(site_dir), str(REPO_ROOT / "runner")])
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                audio_lecture_pipeline._AUDIO_WORKER_SCRIPT,
+                str(wav),
+                "ar",
+                str(out_json),
+                str(out_md),
+                str(out_srt),
+                "NONE",
+                str(cfg_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}")
+
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(recorded["model_size"], "large-v3")
+        kw = recorded["kwargs"]
+        self.assertEqual(kw["language"], "ar")
+        self.assertEqual(kw["beam_size"], 7)
+        self.assertIs(kw["condition_on_previous_text"], False)
+        self.assertIs(kw["vad_filter"], True)
+        self.assertEqual(
+            kw["vad_parameters"],
+            {"min_silence_duration_ms": 500, "speech_pad_ms": 300, "threshold": 0.4},
+        )
+        self.assertEqual(kw["hallucination_silence_threshold"], 2.0)
+        self.assertEqual(kw["repetition_penalty"], 1.1)
+        self.assertEqual(kw["no_repeat_ngram_size"], 3)
+        self.assertEqual(kw["compression_ratio_threshold"], 2.2)
+        self.assertEqual(kw["no_speech_threshold"], 0.6)
+        self.assertEqual(kw["initial_prompt"], "محاضرة جامعية باللغة العربية الفصحى.")
+
+        segs = json.loads(out_json.read_text(encoding="utf-8"))
+        texts = [s["text"] for s in segs]
+        self.assertEqual(
+            texts,
+            [
+                "إن علم الدلالة يبحث في المعنى اللغوي",
+                "قال الأستاذ في ترجمة هذا المصطلح اللغوي",
+                "لا تنسوا الاشتراك في الدورة العلمية",
+            ],
+        )
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        self.assertEqual(stats["filtered_hallucinations"], 3)
+        self.assertNotIn("نانسي قنقر", out_md.read_text(encoding="utf-8"))
+        self.assertNotIn("نانسي قنقر", out_srt.read_text(encoding="utf-8"))
+
+    def test_audio_lecture_pipeline_defaults_validation_and_summary_filtered_count(self) -> None:
+        # 1. Invalid model_size and beam_size fail fast
+        ctx_bad_model = _make_ctx(self.tmp_path / "bad_m", params={"model_size": "tiny"})
+        with self.assertRaises(ValueError):
+            audio_lecture_pipeline.run(ctx_bad_model)
+
+        ctx_bad_beam = _make_ctx(self.tmp_path / "bad_b", params={"beam_size": 0})
+        with self.assertRaises(ValueError):
+            audio_lecture_pipeline.run(ctx_bad_beam)
+
+        # 2. Arabic default prompt + condition_on_previous_text=False + fallback post-filter & summary count
+        ctx = _make_ctx(
+            self.tmp_path / "ar_defaults",
+            params={"language": "ar", "model_size": "large-v3", "export_srt": True},
+        )
+        (ctx.input_dir / "dalalah.mp3").write_bytes(b"fake")
+        captured_cfg = {}
+
+        def fake_subproc(cmd, **kwargs):
+            cfg = json.loads(Path(cmd[9]).read_text(encoding="utf-8"))
+            captured_cfg.update(cfg)
+            out_json = Path(cmd[5])
+            out_md = Path(cmd[6])
+            out_srt = Path(cmd[7])
+            segs = [
+                {"start": 0.0, "end": 4.0, "text": "الدرس الأول في علم الدلالة"},
+                {"start": 5.0, "end": 6.5, "text": "ترجمة نانسي قنقر"},
+                {"start": 7.0, "end": 8.5, "text": "اشتركوا في القناة"},
+            ]
+            out_json.write_text(json.dumps(segs, ensure_ascii=False), encoding="utf-8")
+            out_md.write_text("raw", encoding="utf-8")
+            out_srt.write_text("raw", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(audio_lecture_pipeline, "ensure_recipe_venv", return_value=Path(sys.executable)),
+            mock.patch.object(audio_lecture_pipeline, "_prepare_16k_mono_wav", side_effect=lambda src, td: src),
+            mock.patch.object(audio_lecture_pipeline.subprocess, "run", side_effect=fake_subproc),
+        ):
+            audio_lecture_pipeline.run(ctx)
+
+        self.assertEqual(captured_cfg["model_size"], "large-v3")
+        self.assertEqual(captured_cfg["initial_prompt"], "محاضرة جامعية باللغة العربية الفصحى.")
+        self.assertEqual(captured_cfg["beam_size"], 5)
+        self.assertIs(captured_cfg["condition_on_previous_text"], False)
+
+        final_segs = json.loads((ctx.output_dir / "dalalah.segments.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(final_segs), 1)
+        self.assertEqual(final_segs[0]["text"], "الدرس الأول في علم الدلالة")
+
+        summary = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
+        self.assertIn("Model: `large-v3`", summary)
+        self.assertIn("Condition on previous text: `False`", summary)
+        self.assertIn("Filtered Whisper hallucination segments: `2`", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

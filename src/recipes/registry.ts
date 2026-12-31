@@ -48,9 +48,16 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "g4"],
     description:
-      "Faster-Whisper large-v3-turbo transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
+      "Faster-Whisper (large-v3-turbo / large-v3) anti-hallucination transcription + optional Demucs denoise, Pyannote diarization (HF_TOKEN), SRT & Anki .apkg.",
     params_schema: {
       language: "string (default 'ar')",
+      model_size:
+        "'large-v3-turbo' | 'large-v3' (default 'large-v3-turbo'; use 'large-v3' for higher Arabic fusha/turats accuracy)",
+      initial_prompt:
+        "string (optional; defaults to 'محاضرة جامعية باللغة العربية الفصحى.' when empty and language === 'ar')",
+      beam_size: "number (integer 1-10, default 5)",
+      condition_on_previous_text:
+        "boolean (default false to prevent long-audio hallucination loops)",
       denoise: "boolean (default false)",
       diarize: "boolean (default false, requires HF_TOKEN)",
       export_srt: "boolean (default true)",

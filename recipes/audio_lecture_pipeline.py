@@ -22,13 +22,105 @@ RECIPE_META = {
     "default_gpu_profile": "t4",
 }
 
+ALLOWED_WHISPER_MODELS = ("large-v3-turbo", "large-v3")
+DEFAULT_ARABIC_INITIAL_PROMPT = "محاضرة جامعية باللغة العربية الفصحى."
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+_KNOWN_ARABIC_HALLUCINATION_PHRASES = (
+    "لا تنسوا الاعجاب بالفيديو والاشتراك في القناه",
+    "اشتركوا في القناه وفعلوا الجرس",
+    "لا تنسوا الاشتراك في القناه",
+    "اشتركوا في القناه",
+    "اشترك في القناه",
+    "لا تنسوا الاشتراك",
+    "ترجمه نانسي قنقر",
+    "شكرا علي المشاهده",
+    "شكرا للمشاهده",
+    "نانسي قنقر",
+)
+
+
+def _normalize_arabic_hallucination_text(text: str) -> str:
+    s = _ARABIC_DIACRITICS_RE.sub("", str(text or ""))
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    s = s.replace("ة", "ه").replace("ى", "ي")
+    s = _NON_WORD_RE.sub(" ", s)
+    return " ".join(s.lower().split())
+
+
+def _is_known_whisper_hallucination(text: str) -> bool:
+    """Return True only when a short segment consists 100% of known Arabic YouTube subtitle hallucinations."""
+    norm = _normalize_arabic_hallucination_text(text)
+    if not norm or len(norm) > 160:
+        return False
+    remaining = norm
+    matched = False
+    for phrase in _KNOWN_ARABIC_HALLUCINATION_PHRASES:
+        if phrase in remaining:
+            matched = True
+            remaining = remaining.replace(phrase, " ")
+    return matched and not remaining.strip()
+
+
+def _filter_whisper_hallucinations(segments: List[dict[str, Any]]) -> tuple[List[dict[str, Any]], int]:
+    kept: List[dict[str, Any]] = []
+    removed = 0
+    for seg in segments:
+        if _is_known_whisper_hallucination(str(seg.get("text") or "")):
+            removed += 1
+            continue
+        kept.append(seg)
+    return kept, removed
+
+
 _AUDIO_WORKER_SCRIPT = r'''
 import json
+import re
 import sys
 import wave
 from pathlib import Path
 
 src, lang, out_json, out_md, out_srt, out_apkg = sys.argv[1:7]
+cfg_path = sys.argv[7] if len(sys.argv) > 7 else ""
+asr_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8")) if cfg_path and Path(cfg_path).exists() else {}
+
+model_size = str(asr_cfg.get("model_size") or "large-v3-turbo")
+initial_prompt = str(asr_cfg.get("initial_prompt") or "")
+beam_size = int(asr_cfg.get("beam_size", 5))
+condition_on_previous_text = bool(asr_cfg.get("condition_on_previous_text", False))
+stats_path = str(asr_cfg.get("stats_path") or "")
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+_KNOWN_HALLUCINATIONS = (
+    "لا تنسوا الاعجاب بالفيديو والاشتراك في القناه",
+    "اشتركوا في القناه وفعلوا الجرس",
+    "لا تنسوا الاشتراك في القناه",
+    "اشتركوا في القناه",
+    "اشترك في القناه",
+    "لا تنسوا الاشتراك",
+    "ترجمه نانسي قنقر",
+    "شكرا علي المشاهده",
+    "شكرا للمشاهده",
+    "نانسي قنقر",
+)
+
+
+def _is_known_hallucination(text: str) -> bool:
+    s = _ARABIC_DIACRITICS_RE.sub("", str(text or ""))
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
+    s = " ".join(_NON_WORD_RE.sub(" ", s).lower().split())
+    if not s or len(s) > 160:
+        return False
+    rem = s
+    matched = False
+    for phrase in _KNOWN_HALLUCINATIONS:
+        if phrase in rem:
+            matched = True
+            rem = rem.replace(phrase, " ")
+    return matched and not rem.strip()
+
 
 try:
     from uv_env import is_cuda_shared_lib_error
@@ -66,19 +158,44 @@ audio_input = load_wav_16k_float32(src)
 
 
 def _transcribe_with(device_name: str, ctype: str):
-    model = WhisperModel("large-v3-turbo", device=device_name, compute_type=ctype)
-    segs, _info = model.transcribe(audio_input, language=lang_arg, vad_filter=True)
+    model = WhisperModel(model_size, device=device_name, compute_type=ctype)
+    segs, _info = model.transcribe(
+        audio_input,
+        language=lang_arg,
+        beam_size=beam_size,
+        condition_on_previous_text=condition_on_previous_text,
+        vad_filter=True,
+        vad_parameters={
+            "min_silence_duration_ms": 500,
+            "speech_pad_ms": 300,
+            "threshold": 0.4,
+        },
+        hallucination_silence_threshold=2.0,
+        repetition_penalty=1.1,
+        no_repeat_ngram_size=3,
+        compression_ratio_threshold=2.2,
+        no_speech_threshold=0.6,
+        initial_prompt=initial_prompt or None,
+    )
     return [{"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": s.text.strip()} for s in segs]
 
 
 try:
-    items = _transcribe_with("cuda" if has_cuda else "cpu", "float16" if has_cuda else "int8")
+    raw_items = _transcribe_with("cuda" if has_cuda else "cpu", "float16" if has_cuda else "int8")
 except (RuntimeError, OSError) as exc:
     if has_cuda and is_cuda_shared_lib_error(exc):
         print(f"[audio_lecture_pipeline] Fallback ASR ke CPU int8 karena CUDA shared lib: {str(exc)[:140]}", file=sys.stderr)
-        items = _transcribe_with("cpu", "int8")
+        raw_items = _transcribe_with("cpu", "int8")
     else:
         raise
+
+items = []
+filtered_hallucinations = 0
+for it in raw_items:
+    if _is_known_hallucination(it.get("text", "")):
+        filtered_hallucinations += 1
+        continue
+    items.append(it)
 
 Path(out_json).write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 Path(out_md).write_text("\n".join(f"[{i['start']}s] {i['text']}" for i in items), encoding="utf-8")
@@ -104,6 +221,11 @@ if out_apkg != "NONE":
     for it in items:
         deck.add_note(genanki.Note(model=m, fields=[f"{it['start']}s-{it['end']}s", it["text"]]))
     genanki.Package(deck).write_to_file(out_apkg)
+if stats_path:
+    Path(stats_path).write_text(
+        json.dumps({"filtered_hallucinations": filtered_hallucinations}, ensure_ascii=False),
+        encoding="utf-8",
+    )
 '''
 
 _DIARIZE_WORKER_SCRIPT = r'''
@@ -225,6 +347,26 @@ def _render_srt(segments: List[dict[str, Any]]) -> str:
             f"{idx + 1}\n{_format_srt_ts(float(seg['start']))} --> {_format_srt_ts(float(seg['end']))}\n{text}"
         )
     return "\n\n".join(blocks)
+
+
+def _apply_hallucination_filter_to_outputs(
+    out_json: Path,
+    out_md: Path,
+    out_srt: Path | None,
+) -> int:
+    """Apply conservative post-filter to outputs on disk (safety net if worker stats unavailable)."""
+    if not out_json.exists():
+        return 0
+    segments = json.loads(out_json.read_text(encoding="utf-8"))
+    if not isinstance(segments, list):
+        return 0
+    kept, removed = _filter_whisper_hallucinations(segments)
+    if removed > 0:
+        out_json.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_md.write_text(_render_transcript_md(kept), encoding="utf-8")
+        if out_srt is not None:
+            out_srt.write_text(_render_srt(kept), encoding="utf-8")
+    return removed
 
 
 def _apply_diarization_to_outputs(
@@ -369,7 +511,23 @@ def _run_worker_subprocess(
 
 
 def run(ctx: Any) -> None:
-    language = str(ctx.params.get("language") or "ar")
+    language = str(ctx.params.get("language") or "ar").strip() or "ar"
+    model_size = str(ctx.params.get("model_size") or "large-v3-turbo").strip().lower()
+    if model_size not in ALLOWED_WHISPER_MODELS:
+        raise ValueError(
+            f"model_size tidak valid: {model_size!r}. Pilihan: {', '.join(ALLOWED_WHISPER_MODELS)}."
+        )
+    raw_prompt = ctx.params.get("initial_prompt")
+    if raw_prompt is None or not str(raw_prompt).strip():
+        initial_prompt = DEFAULT_ARABIC_INITIAL_PROMPT if language.lower() == "ar" else ""
+    else:
+        initial_prompt = str(raw_prompt).strip()
+    beam_size_raw = ctx.params.get("beam_size", 5)
+    beam_size = int(5 if beam_size_raw is None else beam_size_raw)
+    if beam_size < 1 or beam_size > 10:
+        raise ValueError(f"beam_size harus antara 1 dan 10 (diterima: {beam_size}).")
+    cond_prev_raw = ctx.params.get("condition_on_previous_text", False)
+    condition_on_previous_text = False if cond_prev_raw is None else bool(cond_prev_raw)
     denoise = bool(ctx.params.get("denoise", False))
     diarize = bool(ctx.params.get("diarize", False))
     export_srt = bool(ctx.params.get("export_srt", True))
@@ -411,6 +569,7 @@ def run(ctx: Any) -> None:
 
     completed_files = set(ctx.checkpoint.get("completed_files") or [])
     transcript_summaries: List[str] = []
+    total_filtered_hallucinations = 0
 
     for idx, src in enumerate(inputs):
         if src.name in completed_files:
@@ -436,11 +595,49 @@ def run(ctx: Any) -> None:
         out_apkg = str(ctx.output_dir / f"{src.stem}.apkg") if export_anki else "NONE"
 
         with tempfile.TemporaryDirectory() as td:
-            wav_src = _prepare_16k_mono_wav(actual_src, Path(td))
+            td_path = Path(td)
+            wav_src = _prepare_16k_mono_wav(actual_src, td_path)
+            asr_stats_path = td_path / "asr_stats.json"
+            asr_cfg_path = td_path / "asr_cfg.json"
+            asr_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "model_size": model_size,
+                        "initial_prompt": initial_prompt,
+                        "beam_size": beam_size,
+                        "condition_on_previous_text": condition_on_previous_text,
+                        "stats_path": str(asr_stats_path),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
             _run_worker_subprocess(
-                [str(py_bin), "-c", _AUDIO_WORKER_SCRIPT, str(wav_src), language, str(out_json), str(out_md), out_srt, out_apkg],
+                [
+                    str(py_bin),
+                    "-c",
+                    _AUDIO_WORKER_SCRIPT,
+                    str(wav_src),
+                    language,
+                    str(out_json),
+                    str(out_md),
+                    out_srt,
+                    out_apkg,
+                    str(asr_cfg_path),
+                ],
                 env=worker_env,
                 stage_label=f"Faster-Whisper ASR ({src.name})",
+            )
+            if asr_stats_path.exists():
+                try:
+                    st = json.loads(asr_stats_path.read_text(encoding="utf-8"))
+                    total_filtered_hallucinations += int(st.get("filtered_hallucinations") or 0)
+                except Exception:
+                    pass
+            total_filtered_hallucinations += _apply_hallucination_filter_to_outputs(
+                out_json=out_json,
+                out_md=out_md,
+                out_srt=Path(out_srt) if export_srt else None,
             )
 
             if diarize:
@@ -477,9 +674,10 @@ def run(ctx: Any) -> None:
 
     (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_text(
         f"# Audio Lecture Pipeline Summary\n\n"
-        f"- Language: `{language}`\n"
+        f"- Language: `{language}` | Model: `{model_size}` | Beam size: `{beam_size}` | Condition on previous text: `{condition_on_previous_text}`\n"
         f"- Denoise (Demucs): `{denoise}` | Diarize (Pyannote): `{diarize}`\n"
         f"- Export SRT: `{export_srt}` | Export Anki: `{export_anki}`\n"
+        f"- Filtered Whisper hallucination segments: `{total_filtered_hallucinations}`\n"
         f"- Processed files ({len(transcript_summaries)}): {', '.join(transcript_summaries[:20])}\n",
         encoding="utf-8",
     )
