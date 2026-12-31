@@ -104,6 +104,146 @@ if out_apkg != "NONE":
     genanki.Package(deck).write_to_file(out_apkg)
 '''
 
+_DIARIZE_WORKER_SCRIPT = r'''
+import json
+import os
+import sys
+import wave
+from pathlib import Path
+
+src, out_p = sys.argv[1:3]
+hf_tok = os.environ.get("HF_TOKEN") or ""
+if not hf_tok:
+    raise RuntimeError("HF_TOKEN env tidak tersedia untuk Pyannote speaker diarization.")
+
+import torch
+from pyannote.audio import Pipeline
+
+
+def _load_pipeline(token: str):
+    try:
+        return Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", token=token)
+    except TypeError as exc:
+        msg = str(exc).lower()
+        if "token" in msg or "unexpected keyword" in msg or not msg:
+            return Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=token)
+        raise
+
+
+def _load_diarization_input(path: str):
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        data, sr = sf.read(path, dtype="float32")
+        if getattr(data, "ndim", 1) > 1:
+            data = data.mean(axis=1)
+        data = np.ascontiguousarray(data, dtype=np.float32)
+        waveform = torch.from_numpy(data).unsqueeze(0)
+        return {"waveform": waveform, "sample_rate": int(sr)}
+    except Exception:
+        pass
+    try:
+        import numpy as np
+
+        with wave.open(path, "rb") as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+                raw = wf.readframes(wf.getnframes())
+                arr = np.ascontiguousarray(
+                    np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0,
+                    dtype=np.float32,
+                )
+                return {"waveform": torch.from_numpy(arr).unsqueeze(0), "sample_rate": 16000}
+    except Exception:
+        pass
+    return path
+
+
+pipe = _load_pipeline(hf_tok)
+if torch.cuda.is_available():
+    pipe.to(torch.device("cuda"))
+
+diar = pipe(_load_diarization_input(src))
+ann = getattr(diar, "speaker_diarization", diar)
+turns = [
+    {"start": round(float(t.start), 2), "end": round(float(t.end), 2), "speaker": str(spk)}
+    for t, _, spk in ann.itertracks(yield_label=True)
+]
+Path(out_p).write_text(json.dumps(turns, ensure_ascii=False, indent=2), encoding="utf-8")
+'''
+
+
+def _format_srt_ts(t: float) -> str:
+    h, rem = divmod(int(t), 3600)
+    m, s = divmod(rem, 60)
+    ms = int((t - int(t)) * 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _merge_speakers_into_segments(
+    segments: List[dict[str, Any]], turns: List[dict[str, Any]]
+) -> List[dict[str, Any]]:
+    """Assign each transcript segment the speaker with largest total temporal overlap."""
+    merged: List[dict[str, Any]] = []
+    for seg in segments:
+        item = dict(seg)
+        seg_start = float(item.get("start", 0.0))
+        seg_end = float(item.get("end", seg_start))
+        overlap_by_speaker: dict[str, float] = {}
+        for tr in turns:
+            spk = tr.get("speaker")
+            if not spk:
+                continue
+            ov = max(0.0, min(seg_end, float(tr["end"])) - max(seg_start, float(tr["start"])))
+            if ov > 0.0:
+                spk_key = str(spk)
+                overlap_by_speaker[spk_key] = overlap_by_speaker.get(spk_key, 0.0) + ov
+        if overlap_by_speaker:
+            best_spk = max(overlap_by_speaker.items(), key=lambda kv: kv[1])[0]
+            item["speaker"] = best_spk
+        merged.append(item)
+    return merged
+
+
+def _render_transcript_md(segments: List[dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for seg in segments:
+        spk = seg.get("speaker")
+        prefix = f"[{seg['start']}s] [{spk}] " if spk else f"[{seg['start']}s] "
+        lines.append(f"{prefix}{seg['text']}")
+    return "\n".join(lines)
+
+
+def _render_srt(segments: List[dict[str, Any]]) -> str:
+    blocks: List[str] = []
+    for idx, seg in enumerate(segments):
+        spk = seg.get("speaker")
+        text = f"[{spk}] {seg['text']}" if spk else str(seg["text"])
+        blocks.append(
+            f"{idx + 1}\n{_format_srt_ts(float(seg['start']))} --> {_format_srt_ts(float(seg['end']))}\n{text}"
+        )
+    return "\n\n".join(blocks)
+
+
+def _apply_diarization_to_outputs(
+    out_json: Path,
+    out_speakers: Path,
+    out_md: Path,
+    out_srt: Path | None,
+) -> int:
+    if not out_json.exists() or not out_speakers.exists():
+        return 0
+    segments = json.loads(out_json.read_text(encoding="utf-8"))
+    turns = json.loads(out_speakers.read_text(encoding="utf-8"))
+    if not isinstance(segments, list) or not isinstance(turns, list):
+        return 0
+    merged = _merge_speakers_into_segments(segments, turns)
+    out_json.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_md.write_text(_render_transcript_md(merged), encoding="utf-8")
+    if out_srt is not None:
+        out_srt.write_text(_render_srt(merged), encoding="utf-8")
+    return sum(1 for seg in merged if seg.get("speaker"))
+
 
 def _prepare_16k_mono_wav(src: Path, tmp_dir: Path) -> Path:
     """Convert arbitrary audio/video input to 16kHz mono PCM16 WAV via ffmpeg to bypass PyAV 16+ decoding issues."""
@@ -178,7 +318,7 @@ def run(ctx: Any) -> None:
     if denoise:
         pkgs.append("demucs")
     if diarize:
-        pkgs.append("pyannote.audio")
+        pkgs.extend(["pyannote.audio", "soundfile"])
     if export_anki:
         pkgs.append("genanki")
 
@@ -230,19 +370,19 @@ def run(ctx: Any) -> None:
             )
 
             if diarize:
-                diar_script = (
-                    "import json, sys\n"
-                    "from pyannote.audio import Pipeline\n"
-                    "src, hf_tok, out_p = sys.argv[1:4]\n"
-                    "pipe = Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', use_auth_token=hf_tok)\n"
-                    "diar = pipe(src)\n"
-                    "turns = [{'start': round(t.start, 2), 'end': round(t.end, 2), 'speaker': spk} for t, _, spk in diar.itertracks(yield_label=True)]\n"
-                    "open(out_p, 'w', encoding='utf-8').write(json.dumps(turns, ensure_ascii=False, indent=2))\n"
-                )
+                out_speakers = ctx.output_dir / f"{src.stem}.speakers.json"
+                diar_env = dict(worker_env)
+                diar_env["HF_TOKEN"] = str(ctx.tokens["hf_token"])
                 subprocess.run(
-                    [str(py_bin), "-c", diar_script, str(wav_src), ctx.tokens["hf_token"], str(ctx.output_dir / f"{src.stem}.speakers.json")],
-                    env=worker_env,
+                    [str(py_bin), "-c", _DIARIZE_WORKER_SCRIPT, str(wav_src), str(out_speakers)],
+                    env=diar_env,
                     check=True,
+                )
+                _apply_diarization_to_outputs(
+                    out_json=out_json,
+                    out_speakers=out_speakers,
+                    out_md=out_md,
+                    out_srt=Path(out_srt) if export_srt else None,
                 )
 
         completed_files.add(src.name)

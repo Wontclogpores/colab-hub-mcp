@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import os
 import sys
 import wave
 from pathlib import Path
@@ -54,13 +56,86 @@ def srt_ts(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def load_pyannote_pipeline(hf_token: str, pipeline_cls: Any = None) -> Any:
+    """Load pyannote/speaker-diarization-3.1 across pyannote.audio v4.x (token=) and v3.x (use_auth_token=)."""
+    if pipeline_cls is None:
+        from pyannote.audio import Pipeline as pipeline_cls
+    try:
+        return pipeline_cls.from_pretrained("pyannote/speaker-diarization-3.1", token=hf_token)
+    except TypeError as exc:
+        msg = str(exc).lower()
+        if "token" in msg or "unexpected keyword" in msg or not msg:
+            return pipeline_cls.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
+        raise
+
+
+def load_diarization_input(path: str) -> Any:
+    """Preload mono float32 waveform [1, N] via soundfile (or stdlib wave) to bypass torchcodec issues."""
+    try:
+        import numpy as np
+        import soundfile as sf
+        import torch
+
+        data, sr = sf.read(path, dtype="float32")
+        if getattr(data, "ndim", 1) > 1:
+            data = data.mean(axis=1)
+        data = np.ascontiguousarray(data, dtype=np.float32)
+        return {"waveform": torch.from_numpy(data).unsqueeze(0), "sample_rate": int(sr)}
+    except Exception:
+        pass
+    try:
+        import numpy as np
+        import torch
+
+        arr = load_wav_16k_float32(path)
+        if isinstance(arr, np.ndarray):
+            arr = np.ascontiguousarray(arr, dtype=np.float32)
+            return {"waveform": torch.from_numpy(arr).unsqueeze(0), "sample_rate": 16000}
+    except Exception:
+        pass
+    return path
+
+
+def extract_diarization_turns(diar: Any) -> List[Dict[str, Any]]:
+    """Extract speaker turns from pyannote v4.x DiarizeOutput or v3.x Annotation."""
+    ann = getattr(diar, "speaker_diarization", diar)
+    return [
+        {"start": round(float(t.start), 2), "end": round(float(t.end), 2), "speaker": str(spk)}
+        for t, _, spk in ann.itertracks(yield_label=True)
+    ]
+
+
+def merge_speakers_into_segments(
+    segments: List[Dict[str, Any]], turns: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Assign each transcript segment the speaker with largest total temporal overlap."""
+    merged: List[Dict[str, Any]] = []
+    for seg in segments:
+        item = dict(seg)
+        seg_start = float(item.get("start", 0.0))
+        seg_end = float(item.get("end", seg_start))
+        overlap_by_speaker: Dict[str, float] = {}
+        for tr in turns:
+            spk = tr.get("speaker")
+            if not spk:
+                continue
+            ov = max(0.0, min(seg_end, float(tr["end"])) - max(seg_start, float(tr["start"])))
+            if ov > 0.0:
+                spk_key = str(spk)
+                overlap_by_speaker[spk_key] = overlap_by_speaker.get(spk_key, 0.0) + ov
+        if overlap_by_speaker:
+            item["speaker"] = max(overlap_by_speaker.items(), key=lambda kv: kv[1])[0]
+        merged.append(item)
+    return merged
+
+
 def main(cfg_path: str) -> None:
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     src_wav = cfg["wav_path"]
     language = cfg["language"]
     diarize = bool(cfg["diarize"])
     export_anki = bool(cfg["export_anki"])
-    hf_token = cfg.get("hf_token") or ""
+    hf_token = os.environ.get("HF_TOKEN") or cfg.get("hf_token") or ""
     out_json = Path(cfg["out_json"])
     out_md = Path(cfg["out_md"])
     out_srt = Path(cfg["out_srt"])
@@ -106,35 +181,27 @@ def main(cfg_path: str) -> None:
 
     if diarize and hf_token:
         emit({"progress_pct": 31, "message": "Fase 1: Menjalankan Pyannote speaker diarization..."})
-        from pyannote.audio import Pipeline
-
-        pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
-        diar = pipe(src_wav)
-        turns = [
-            {"start": float(t.start), "end": float(t.end), "speaker": str(spk)}
-            for t, _, spk in diar.itertracks(yield_label=True)
-        ]
-        for it in items:
-            best_spk, best_ov = None, 0.0
-            for tr in turns:
-                ov = max(0.0, min(it["end"], tr["end"]) - max(it["start"], tr["start"]))
-                if ov > best_ov:
-                    best_ov = ov
-                    best_spk = tr["speaker"]
-            if best_spk:
-                it["speaker"] = best_spk
+        if has_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
+        pipe = load_pyannote_pipeline(hf_token)
+        if has_cuda:
+            pipe.to(torch.device("cuda"))
+        diar = pipe(load_diarization_input(src_wav))
+        turns = extract_diarization_turns(diar)
+        items = merge_speakers_into_segments(items, turns)
 
     out_json.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
     out_md.write_text(
         "\n".join(
-            f"[{i['start']}s]{' (' + i['speaker'] + ')' if i.get('speaker') else ''} {i['text']}"
+            f"[{i['start']}s]{' [' + i['speaker'] + ']' if i.get('speaker') else ''} {i['text']}"
             for i in items
         ),
         encoding="utf-8",
     )
     out_srt.write_text(
         "\n\n".join(
-            f"{k + 1}\n{srt_ts(i['start'])} --> {srt_ts(i['end'])}\n{i['text']}"
+            f"{k + 1}\n{srt_ts(i['start'])} --> {srt_ts(i['end'])}\n{'[' + i['speaker'] + '] ' if i.get('speaker') else ''}{i['text']}"
             for k, i in enumerate(items)
         ),
         encoding="utf-8",

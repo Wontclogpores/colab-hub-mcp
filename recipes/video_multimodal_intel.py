@@ -1744,7 +1744,7 @@ def run(ctx: Any) -> None:
         if params["denoise"]:
             audio_pkgs.append("demucs")
         if params["diarize"]:
-            audio_pkgs.append("pyannote.audio")
+            audio_pkgs.extend(["pyannote.audio", "soundfile"])
         if params["export_anki"]:
             audio_pkgs.append("genanki")
 
@@ -1810,7 +1810,6 @@ def run(ctx: Any) -> None:
                             "language": params["language"],
                             "diarize": params["diarize"],
                             "export_anki": params["export_anki"],
-                            "hf_token": ctx.tokens.get("hf_token", ""),
                             "out_json": str(segments_path),
                             "out_md": str(transcript_md_path),
                             "out_srt": str(transcript_srt_path),
