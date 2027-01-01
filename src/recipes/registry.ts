@@ -365,14 +365,12 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "t4_highmem"],
     description:
-      "Meja B ('Ilm al-Ashwat): Parselmouth (Praat), Librosa, and Wav2Vec2-XLSR-Arabic for F0, F1/F2/F3 formants, mad/harakah ms, VOT, TextGrid & spectrograms.",
+      "Meja B ('Ilm al-Ashwat): Parselmouth (Praat), Librosa, and w2v-bert-2.0-arabic-phoneme-asr for F0, F1/F2/F3 formants, mad/harakah ms, VOT, TextGrid & spectrograms.",
     params_schema: {
       measure_vot: "boolean (default true)",
       export_textgrid: "boolean (default true)",
-      align_arabic: "boolean (default true, Arabic word-level ASR alignment)",
-      asr_model: "string (default 'jonatasgrosman/wav2vec2-large-xlsr-53-arabic')",
-      phoneme_align: "boolean (default false; add phoneme-level TextGrid tier via w2v-bert-2.0)",
-      phoneme_model: "string (default 'MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr')",
+      align_arabic: "boolean (default true, Arabic phoneme-level alignment via w2v-bert-2.0)",
+      asr_model: "string (default 'MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr')",
       f0_min: "number (default 75)",
       f0_max: "number (default 500)",
       max_formant_hz: "number (default 5500)",
@@ -713,7 +711,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     default_gpu_profile: "t4",
     recommended_profiles: ["t4", "t4_highmem", "l4", "l4_highmem", "cpu"],
     description:
-      "Meja J (Fonologi Akustik Qirāʾāt & Kartografi Lahajāt Klasik): Ekstraksi forman F1/F2/F3 (Praat/Parselmouth + Wav2Vec2-XLSR-Arabic) untuk peta ruang vokal fatḥ/taqlīl/imālah kubrā (Hz & Bark), normalisasi durasi madd per harakat (2/4/5/6), TextGrid, serta ekstraksi atribusi lahajāt kabilah klasik + peta skematik Jazirah Arab.",
+      "Meja J (Fonologi Akustik Qirāʾāt & Kartografi Lahajāt Klasik): Ekstraksi forman F1/F2/F3 (Praat/Parselmouth + w2v-bert-2.0-arabic-phoneme-asr) untuk peta ruang vokal fatḥ/taqlīl/imālah kubrā (Hz & Bark), normalisasi durasi madd per harakat (2/4/5/6), TextGrid, serta ekstraksi atribusi lahajāt kabilah klasik + peta skematik Jazirah Arab.",
     params_schema: {
       mode: "'audio_qiraat' | 'text_lahajat' | 'both' (default 'audio_qiraat')",
       riwayah_labels:
@@ -725,10 +723,6 @@ export const RECIPES: readonly RecipeDefinition[] = [
       reference_harakah_ms:
         "number (optional; auto-computed from median short-vowel duration per qāriʾ for ḥadr/tadwīr/taḥqīq tempo normalization)",
       asr_model:
-        "string (default 'jonatasgrosman/wav2vec2-large-xlsr-53-arabic'; e.g. 'rabah2026/wav2vec2-large-xlsr-53-arabic-quran-v_final')",
-      phoneme_align:
-        "boolean (default false; add phoneme-level TextGrid tier via MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr)",
-      phoneme_model:
         "string (default 'MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr')",
       tribes_filter:
         "string[] (optional for text_lahajat; defaults to 28 classical tribes & dialect regions including حجاز, تميم, هذيل, عقيل, قريش, أهل العالية, أهل مكة, أهل المدينة, أهل الحرمين)",

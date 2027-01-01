@@ -1,4 +1,4 @@
-"""Wave 2 Recipe (Zone 3 — Meja B): 'Ilm al-Ashwat Arabic Acoustic Phonetics (Parselmouth/Praat, Librosa, Wav2Vec2-XLSR-Arabic)."""
+"""Wave 2 Recipe (Zone 3 — Meja B): 'Ilm al-Ashwat Arabic Acoustic Phonetics (Parselmouth/Praat, Librosa, w2v-bert-2.0-arabic-phoneme-asr)."""
 
 from __future__ import annotations
 
@@ -137,40 +137,22 @@ max_formant_hz = float(cfg.get("max_formant_hz", 5500.0))
 measure_vot = bool(cfg.get("measure_vot", True))
 export_textgrid = bool(cfg.get("export_textgrid", True))
 align_arabic = bool(cfg.get("align_arabic", True))
-asr_model = str(cfg.get("asr_model") or "jonatasgrosman/wav2vec2-large-xlsr-53-arabic").strip()
-phoneme_align = bool(cfg.get("phoneme_align", False))
-phoneme_model = str(cfg.get("phoneme_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr").strip()
+asr_model = str(cfg.get("asr_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr").strip()
 
 asr_pipe = None
-phoneme_pipe = None
-if align_arabic or phoneme_align:
+if align_arabic:
     try:
         import torch
         from transformers import pipeline
         device = 0 if torch.cuda.is_available() else -1
-        if align_arabic:
-            try:
-                asr_pipe = pipeline(
-                    "automatic-speech-recognition",
-                    model=asr_model,
-                    device=device,
-                    chunk_length_s=30,
-                )
-            except Exception:
-                asr_pipe = None
-        if phoneme_align:
-            try:
-                phoneme_pipe = pipeline(
-                    "automatic-speech-recognition",
-                    model=phoneme_model,
-                    device=device,
-                    chunk_length_s=30,
-                )
-            except Exception:
-                phoneme_pipe = None
+        asr_pipe = pipeline(
+            "automatic-speech-recognition",
+            model=asr_model,
+            device=device,
+            chunk_length_s=30,
+        )
     except Exception:
         asr_pipe = None
-        phoneme_pipe = None
 
 rows = []
 primary_plot_data = None
@@ -232,43 +214,27 @@ for item in cfg["wav_items"]:
     transcript = ""
     if asr_pipe is not None:
         try:
-            asr_out = asr_pipe(str(wav_path), return_timestamps="word")
+            try:
+                asr_out = asr_pipe(str(wav_path), return_timestamps="word")
+            except Exception:
+                asr_out = asr_pipe(str(wav_path), return_timestamps="char")
             transcript = str(asr_out.get("text") or "").strip()
             chunks = asr_out.get("chunks") or []
             word_ints = []
             for ch in chunks:
                 ts = ch.get("timestamp")
-                if ts and ts[0] is not None and ts[1] is not None:
-                    word_ints.append((float(ts[0]), float(ts[1]), str(ch.get("text") or "").strip()))
+                lbl = str(ch.get("text") or "").strip()
+                if ts and ts[0] is not None and ts[1] is not None and lbl:
+                    word_ints.append((float(ts[0]), float(ts[1]), lbl))
             if word_ints:
                 aligned_intervals = word_ints
         except Exception:
             pass
 
-    phoneme_intervals = []
-    phoneme_transcript = ""
-    if phoneme_pipe is not None:
-        try:
-            try:
-                ph_out = phoneme_pipe(str(wav_path), return_timestamps="word")
-            except Exception:
-                ph_out = phoneme_pipe(str(wav_path), return_timestamps="char")
-            phoneme_transcript = str(ph_out.get("text") or "").strip()
-            for ch in (ph_out.get("chunks") or []):
-                ts = ch.get("timestamp")
-                lbl = str(ch.get("text") or "").strip()
-                if ts and ts[0] is not None and ts[1] is not None and lbl:
-                    phoneme_intervals.append((float(ts[0]), float(ts[1]), lbl))
-        except Exception:
-            pass
-
     if export_textgrid:
-        tg_tiers = {"segments": aligned_intervals}
-        if phoneme_intervals:
-            tg_tiers["phonemes"] = phoneme_intervals
         tg_text = format_textgrid(
             duration_sec=dur,
-            interval_tiers=tg_tiers,
+            interval_tiers={"segments": aligned_intervals},
             point_tiers={"vot_bursts": vot_points} if vot_points else None,
         )
         (output_dir / f"{Path(orig_name).stem}.TextGrid").write_text(tg_text, encoding="utf-8")
@@ -287,8 +253,6 @@ for item in cfg["wav_items"]:
         "vot_count": len(vot_ms_list),
         "vot_mean_ms": round(float(np.mean(vot_ms_list)), 1) if vot_ms_list else 0.0,
         "transcript_preview": transcript[:160],
-        "phoneme_count": len(phoneme_intervals),
-        "phoneme_preview": phoneme_transcript[:160],
     }
     rows.append(row)
 
@@ -337,7 +301,7 @@ if primary_plot_data is not None:
 
 highlights = [
     f"Analyzed {len(rows)} audio file(s) with Parselmouth (Praat) + Librosa"
-    + (" + Wav2Vec2-XLSR-Arabic." if asr_pipe else "."),
+    + (f" + {asr_model}." if asr_pipe else "."),
 ]
 if rows:
     r0 = rows[0]
@@ -378,9 +342,7 @@ def run(ctx: Any) -> None:
     measure_vot = bool(ctx.params.get("measure_vot", True))
     export_textgrid = bool(ctx.params.get("export_textgrid", True))
     align_arabic = bool(ctx.params.get("align_arabic", True))
-    asr_model = str(ctx.params.get("asr_model") or "jonatasgrosman/wav2vec2-large-xlsr-53-arabic").strip()
-    phoneme_align = bool(ctx.params.get("phoneme_align", False))
-    phoneme_model = str(ctx.params.get("phoneme_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr").strip()
+    asr_model = str(ctx.params.get("asr_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr").strip()
     f0_min = float(ctx.params.get("f0_min", 75))
     f0_max = float(ctx.params.get("f0_max", 500))
     max_formant_hz = float(ctx.params.get("max_formant_hz", 5500))
@@ -388,8 +350,8 @@ def run(ctx: Any) -> None:
     if ctx.tokens.get("hf_token"):
         os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
 
-    if ctx.cache_hf_to_drive and ctx.drive_io and (align_arabic or phoneme_align):
-        ctx.report_progress(10, "Menyinkronkan cache ASR/Phoneme Meja B dari Drive...")
+    if ctx.cache_hf_to_drive and ctx.drive_io and align_arabic:
+        ctx.report_progress(10, "Menyinkronkan cache model fonetik Arab dari Drive...")
         ctx.drive_io.sync_cache_bundle("lab_meja_b_hf", ctx.cache_dir / "hf")
 
     ctx.report_progress(20, "Menyiapkan environment uv untuk Meja B (Parselmouth/Librosa)...")
@@ -404,7 +366,7 @@ def run(ctx: Any) -> None:
         "arabic-reshaper",
         "python-bidi",
     ]
-    if align_arabic or phoneme_align:
+    if align_arabic:
         pkgs.append("transformers")
 
     py_bin = ensure_recipe_venv(
@@ -454,8 +416,6 @@ def run(ctx: Any) -> None:
                     "export_textgrid": export_textgrid,
                     "align_arabic": align_arabic,
                     "asr_model": asr_model,
-                    "phoneme_align": phoneme_align,
-                    "phoneme_model": phoneme_model,
                     "f0_min": f0_min,
                     "f0_max": f0_max,
                     "max_formant_hz": max_formant_hz,
@@ -477,7 +437,7 @@ def run(ctx: Any) -> None:
         ctx.save_checkpoint({"completed_files": sorted(completed)})
         res_data = json.loads(result_json.read_text(encoding="utf-8")) if result_json.exists() else {}
 
-    if ctx.cache_hf_to_drive and ctx.drive_io and (align_arabic or phoneme_align) and (ctx.cache_dir / "hf").exists():
+    if ctx.cache_hf_to_drive and ctx.drive_io and align_arabic and (ctx.cache_dir / "hf").exists():
         ctx.drive_io.upload_cache_bundle_atomic("lab_meja_b_hf", ctx.cache_dir / "hf")
 
     write_summary_markdown(
@@ -489,8 +449,6 @@ def run(ctx: Any) -> None:
             "export_textgrid": export_textgrid,
             "align_arabic": align_arabic,
             "asr_model": asr_model if align_arabic else "disabled",
-            "phoneme_align": phoneme_align,
-            "phoneme_model": phoneme_model if phoneme_align else "disabled",
             "f0_range_hz": f"{f0_min}-{f0_max}",
             "max_formant_hz": max_formant_hz,
         },
