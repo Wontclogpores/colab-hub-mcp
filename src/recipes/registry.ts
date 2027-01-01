@@ -184,6 +184,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       outputs: "('markdown' | 'searchable_pdf' | 'epub' | 'docx' | 'jsonl' | 'html')[] (default ['markdown', 'searchable_pdf'])",
       workers: "number (optional 1-8 for waraqa CPU worker threads, default 4)",
       page_breaks: "boolean (optional for waraqa, default true to preserve strict page breaks)",
+      max_pages: "number (optional max PDF pages to OCR for nuqta, default 0 = all pages)",
     },
     outputs: [
       "*.md",
