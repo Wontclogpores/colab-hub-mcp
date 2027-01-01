@@ -465,7 +465,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       "Intertextuality (Tanassus & Muqabalah) detector across multi-book corpora via 2-stage MinHash/LSH n-gram shingling + GPU Qwen3-Embedding-4B (MRL 1024-d) dense cosine similarity with RTL matrix chart & PDF report.",
     params_schema: {
       min_ngram_jaccard: "number (0.0-1.0, default 0.35)",
-      min_semantic_sim: "number (0.0-1.0, default 0.75)",
+      min_semantic_sim: "number (0.0-1.0, default 0.60)",
       window_words: "number (50-300, default 120; sliding paragraph window size in words)",
       overlap_words: "number (0-100, default 30; word overlap between consecutive windows)",
       match_mode: "'or' | 'and' (default 'or')",
