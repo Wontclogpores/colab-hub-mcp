@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -174,12 +175,11 @@ def ensure_recipe_venv(
             for p in packages
         ):
             # Prevent venv-local PyPI torch (e.g. cu132) from shadowing Colab's matched system torch/torchaudio (cu130)
-            sys_torch_ok = subprocess.run(
-                [sys.executable, "-c", "import torch"],
-                capture_output=True,
-                check=False,
-            ).returncode == 0
-            if sys_torch_ok:
+            has_venv_torch = any(
+                (sp / "torch").is_dir()
+                for sp in venv_dir.glob("lib/python*/site-packages")
+            )
+            if has_venv_torch and importlib.util.find_spec("torch") is not None:
                 subprocess.run(
                     [uv, "pip", "uninstall", "--python", str(python_bin), "torch"],
                     env=uv_env,
