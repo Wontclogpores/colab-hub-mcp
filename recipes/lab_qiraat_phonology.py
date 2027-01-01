@@ -751,9 +751,25 @@ def classify_madd_harakat(duration_ms: float, reference_harakah_ms: float) -> Di
 
 
 def compute_imalah_shifts(file_summaries: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compare F1/F2 centroids across riwāyāt against the fatḥ reference (Hafs or highest F1)."""
+    """Compare F1/F2 centroids across riwāyāt against the fatḥ reference (Hafs or highest F1).
+
+    Prefers imālah-focused vowel centroids (`imalah_f1_mean_hz` / `imalah_f2_mean_hz`,
+    filtered to long non-/u/ vocalic targets) when available so short non-imālah
+    syllables do not dilute the file-level imālah shift; falls back seamlessly to
+    whole-file `f1_mean_hz` / `f2_mean_hz`.
+    """
     if not file_summaries:
         return {"reference_riwayah": "", "reference_f1_hz": 0.0, "reference_f2_hz": 0.0, "comparisons": []}
+
+    def _get_f1(it: Dict[str, Any]) -> float:
+        v = float(it.get("imalah_f1_mean_hz") or 0.0)
+        return v if v > 0 else float(it.get("f1_mean_hz") or 0.0)
+
+    def _get_f2(it: Dict[str, Any]) -> float:
+        v = float(it.get("imalah_f2_mean_hz") or 0.0)
+        return v if v > 0 else float(it.get("f2_mean_hz") or 0.0)
+
+    used_focused = any(float(it.get("imalah_f1_mean_hz") or 0.0) > 0 for it in file_summaries)
 
     # Prefer Hafs as fatḥ baseline if present; otherwise pick the riwāyah with highest F1 (most open /a/)
     ref_item = None
@@ -763,16 +779,16 @@ def compute_imalah_shifts(file_summaries: List[Dict[str, Any]]) -> Dict[str, Any
             ref_item = item
             break
     if ref_item is None:
-        ref_item = max(file_summaries, key=lambda x: float(x.get("f1_mean_hz") or 0.0))
+        ref_item = max(file_summaries, key=_get_f1)
 
-    ref_f1 = float(ref_item.get("f1_mean_hz") or 0.0)
-    ref_f2 = float(ref_item.get("f2_mean_hz") or 0.0)
+    ref_f1 = _get_f1(ref_item)
+    ref_f2 = _get_f2(ref_item)
 
     comparisons: List[Dict[str, Any]] = []
     for item in file_summaries:
         res = classify_imalah_degree(
-            float(item.get("f1_mean_hz") or 0.0),
-            float(item.get("f2_mean_hz") or 0.0),
+            _get_f1(item),
+            _get_f2(item),
             ref_f1_hz=ref_f1 if len(file_summaries) > 1 else None,
             ref_f2_hz=ref_f2 if len(file_summaries) > 1 else None,
         )
@@ -797,6 +813,7 @@ def compute_imalah_shifts(file_summaries: List[Dict[str, Any]]) -> Dict[str, Any
         "reference_file": ref_item["file"],
         "reference_f1_hz": round(ref_f1, 1),
         "reference_f2_hz": round(ref_f2, 1),
+        "imalah_focus_mode": "long_non_u_targets" if used_focused else "all_segments",
         "comparisons": comparisons,
     }
 
@@ -1033,30 +1050,68 @@ def _detect_idgham_tashil_heuristics(
     return info
 
 
-_CTC_SIL_TOKENS = frozenset({"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>"})
+_CTC_SIL_TOKENS = frozenset({"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>", "[unk]"})
+# Note: in MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr vocab.json, uppercase E/EE is ayn (ع), NOT a vowel!
 _CTC_PHONEME_VOWEL_RE = re.compile(r"^(?:aa|ii|uu|AA|II|UU|ee|oo|a|i|u|A|I|U|e|o)$")
+
+
+def _classify_vowel_type(label: str) -> str:
+    """Classify a phoneme or syllable label into its primary Arabic vocalic nucleus type."""
+    lbl = str(label or "").strip()
+    if not lbl or lbl.startswith("seg_"):
+        return "unknown"
+    if "aa" in lbl or "AA" in lbl or "ا" in lbl or "ى" in lbl:
+        return "long_a"
+    if "ii" in lbl or "II" in lbl or "ي" in lbl:
+        return "long_i"
+    if "uu" in lbl or "UU" in lbl or "و" in lbl:
+        return "long_u"
+    if "ee" in lbl or "oo" in lbl or "e" in lbl or "o" in lbl:
+        return "mid_vowel"
+    if "a" in lbl or "A" in lbl:
+        return "short_a"
+    if "i" in lbl or "I" in lbl:
+        return "short_i"
+    if "u" in lbl or "U" in lbl:
+        return "short_u"
+    return "unknown"
+
+
+def _is_imalah_candidate(seg: Dict[str, Any]) -> bool:
+    """Return True if a segment is a valid vocalic target for file-level imālah aggregation.
+
+    Excludes back-rounded /u/ vowels and short non-madd syllables when long/madd
+    candidates exist, preventing ~80+ short neutral syllables from diluting the
+    imālah shift of alif maqṣūrah / long-vowel endings.
+    """
+    if float(seg.get("f1_hz") or 0.0) <= 0 or float(seg.get("f2_hz") or 0.0) <= 0:
+        return False
+    vtype = str(seg.get("vowel_type") or _classify_vowel_type(str(seg.get("label") or "")))
+    if vtype in {"long_u", "short_u"}:
+        return False
+    if vtype in {"long_a", "long_i", "mid_vowel"}:
+        return True
+    return int(seg.get("canonical_harakat") or 1) >= 2
 
 
 def _parse_ctc_chunks(
     chunks: Sequence[Dict[str, Any]],
     raw_text: str = "",
     gap_split_sec: float = 0.15,
-    min_vowel_sec: float = 0.025,
+    min_vowel_sec: float = 0.015,
+    max_vowel_sustain_sec: float = 1.2,
 ) -> Tuple[List[Tuple[float, float, str]], List[Tuple[float, float, str]], str]:
     """Parse CTC char/phoneme chunks into (analysis_segments, phrase_segments, clean_transcript).
 
     Splits phrases on silence/delimiter tokens ('sil', '|', whitespace) and
-    inter-token silence gaps >= gap_split_sec. When phoneme-level vowel tokens
-    (a/i/u/aa/ii/uu/A/I/U/AA/II/UU) are present (e.g. w2v-bert-2.0-arabic-phoneme-asr),
-    returns merged vowel nuclei as analysis_segments so Praat formants, imalah,
-    and madd harakat ratios are measured on actual vowels rather than whole verses.
+    inter-token silence gaps >= gap_split_sec. For phoneme-level vowel tokens
+    (a/i/u/aa/ii/uu/A/I/U/AA/II/UU from w2v-bert-2.0-arabic-phoneme-asr), extends
+    each CTC spike across trailing blank frames up to the next token/silence
+    boundary (capped at max_vowel_sustain_sec) so Praat formants, imālah, and
+    madd harakat ratios are measured on true sustained vowel nuclei rather than
+    20ms spikes or whole consonant+vowel syllables.
     """
-    phrase_segments: List[Tuple[float, float, str]] = []
-    vowel_segments: List[Tuple[float, float, str]] = []
-    cur_toks: List[str] = []
-    cur_start: Optional[float] = None
-    cur_end: Optional[float] = None
-
+    norm_chunks: List[Tuple[float, float, str, bool]] = []
     for ch in chunks or []:
         ts = ch.get("timestamp")
         raw_lbl = str(ch.get("text") or "")
@@ -1067,6 +1122,15 @@ def _parse_ctc_chunks(
         if t1 <= t0:
             continue
         is_sep = (lbl.lower() in _CTC_SIL_TOKENS) or (raw_lbl != "" and raw_lbl.strip() == "")
+        norm_chunks.append((t0, t1, lbl, is_sep))
+
+    phrase_segments: List[Tuple[float, float, str]] = []
+    vowel_segments: List[Tuple[float, float, str]] = []
+    cur_toks: List[str] = []
+    cur_start: Optional[float] = None
+    cur_end: Optional[float] = None
+
+    for idx, (t0, t1, lbl, is_sep) in enumerate(norm_chunks):
         if is_sep:
             if cur_toks and cur_start is not None and cur_end is not None:
                 phrase_segments.append((cur_start, cur_end, "".join(cur_toks)))
@@ -1081,6 +1145,14 @@ def _parse_ctc_chunks(
         cur_toks.append(lbl)
 
         if _CTC_PHONEME_VOWEL_RE.match(lbl):
+            eff_end = t1
+            if idx + 1 < len(norm_chunks):
+                next_t0 = norm_chunks[idx + 1][0]
+                if next_t0 > t1:
+                    if (next_t0 - t1) <= max_vowel_sustain_sec:
+                        eff_end = next_t0
+                    else:
+                        eff_end = min(next_t0, t1 + gap_split_sec)
             if (
                 vowel_segments
                 and vowel_segments[-1][2].lower() == lbl.lower()
@@ -1088,9 +1160,9 @@ def _parse_ctc_chunks(
             ):
                 prev_s, _, prev_l = vowel_segments[-1]
                 merged_l = prev_l if len(prev_l) >= 2 else (lbl if len(lbl) >= 2 else prev_l * 2)
-                vowel_segments[-1] = (prev_s, t1, merged_l)
+                vowel_segments[-1] = (prev_s, eff_end, merged_l)
             else:
-                vowel_segments.append((t0, t1, lbl))
+                vowel_segments.append((t0, eff_end, lbl))
 
     if cur_toks and cur_start is not None and cur_end is not None:
         phrase_segments.append((cur_start, cur_end, "".join(cur_toks)))
@@ -1275,10 +1347,12 @@ def analyze_wav_acoustics(
     for seg in seg_records:
         madd_info = classify_madd_harakat(seg["duration_ms"], ref_harakah)
         imalah_info = classify_imalah_degree(seg["f1_hz"], seg["f2_hz"])
+        vtype = _classify_vowel_type(seg["label"])
         enriched = {
             "file": display_name,
             "riwayah": riw_label,
             **seg,
+            "vowel_type": vtype,
             "f1_bark": imalah_info["f1_bark"],
             "f2_bark": imalah_info["f2_bark"],
             "imalah_class": imalah_info["imalah_class"],
@@ -1290,6 +1364,7 @@ def analyze_wav_acoustics(
             "madd_arabic": madd_info["madd_arabic"],
             "deviation_harakat": madd_info["deviation_harakat"],
         }
+        enriched["is_imalah_candidate"] = _is_imalah_candidate(enriched)
         enriched_segments.append(enriched)
 
     valid_f1 = [s["f1_hz"] for s in enriched_segments if s["f1_hz"] > 0]
@@ -1301,10 +1376,20 @@ def analyze_wav_acoustics(
     f3_mean = float(np.median(valid_f3)) if valid_f3 else 0.0
     f0_mean = float(np.mean(f0_vals)) if f0_vals else 0.0
 
+    # Imālah-focused subset (long non-/u/ vocalic targets) to avoid dilution from short neutral syllables
+    imalah_candidates = [s for s in enriched_segments if s["is_imalah_candidate"]]
+    if len(imalah_candidates) < 2:
+        imalah_candidates = [s for s in enriched_segments if s["f1_hz"] > 0 and s["f2_hz"] > 0]
+    imalah_f1_mean = float(np.median([s["f1_hz"] for s in imalah_candidates])) if imalah_candidates else f1_mean
+    imalah_f2_mean = float(np.median([s["f2_hz"] for s in imalah_candidates])) if imalah_candidates else f2_mean
+    imalah_seg_dist = Counter(s["imalah_class"] for s in imalah_candidates)
+    imalah_shifted = int(imalah_seg_dist.get("taqlil", 0)) + int(imalah_seg_dist.get("imalah_kubra", 0))
+    imalah_rate_pct = round(100.0 * imalah_shifted / max(1, len(imalah_candidates)), 1)
+
     madd_dist = Counter(s["canonical_harakat"] for s in enriched_segments)
     max_ratio = max((s["harakat_ratio"] for s in enriched_segments), default=0.0)
     extra_phenomena = _detect_idgham_tashil_heuristics(enriched_segments, dur, target_phenomena)
-    file_imalah = classify_imalah_degree(f1_mean, f2_mean)
+    file_imalah = classify_imalah_degree(imalah_f1_mean, imalah_f2_mean)
 
     file_summary = {
         "file": display_name,
@@ -1316,8 +1401,17 @@ def analyze_wav_acoustics(
         "f1_mean_hz": round(f1_mean, 1),
         "f2_mean_hz": round(f2_mean, 1),
         "f3_mean_hz": round(f3_mean, 1),
-        "f1_bark": hz_to_bark(f1_mean),
-        "f2_bark": hz_to_bark(f2_mean),
+        "imalah_target_count": len(imalah_candidates),
+        "imalah_f1_mean_hz": round(imalah_f1_mean, 1),
+        "imalah_f2_mean_hz": round(imalah_f2_mean, 1),
+        "imalah_segment_counts": {
+            "fath": int(imalah_seg_dist.get("fath", 0)),
+            "taqlil": int(imalah_seg_dist.get("taqlil", 0)),
+            "imalah_kubra": int(imalah_seg_dist.get("imalah_kubra", 0)),
+        },
+        "imalah_rate_pct": imalah_rate_pct,
+        "f1_bark": hz_to_bark(imalah_f1_mean),
+        "f2_bark": hz_to_bark(imalah_f2_mean),
         "imalah_class": file_imalah["imalah_class"],
         "imalah_arabic": file_imalah["imalah_arabic"],
         "reference_harakah_ms": ref_harakah,
@@ -1422,6 +1516,8 @@ def _analyze_audio_batch(
         "f1_hz": 0.0,
         "f2_hz": 0.0,
         "f3_hz": 0.0,
+        "vowel_type": "unknown",
+        "is_imalah_candidate": False,
         "f1_bark": 0.0,
         "f2_bark": 0.0,
         "imalah_class": "fath",
@@ -1944,8 +2040,8 @@ def _plot_vowel_space_ax(ax: Any, audio_res: Dict[str, Any]) -> None:
     ref_f2 = float(ref_info.get("reference_f2_hz") or 0.0)
 
     for idx, item in enumerate(summaries):
-        f1 = float(item.get("f1_mean_hz") or 0.0)
-        f2 = float(item.get("f2_mean_hz") or 0.0)
+        f1 = float(item.get("imalah_f1_mean_hz") or item.get("f1_mean_hz") or 0.0)
+        f2 = float(item.get("imalah_f2_mean_hz") or item.get("f2_mean_hz") or 0.0)
         if f1 <= 0 or f2 <= 0:
             continue
         color = palette[idx % len(palette)]

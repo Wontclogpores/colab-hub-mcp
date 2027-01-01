@@ -221,11 +221,9 @@ for item in cfg["wav_items"]:
                 asr_out = asr_pipe(str(wav_path), return_timestamps="word")
             raw_text = str(asr_out.get("text") or "").strip()
             chunks = asr_out.get("chunks") or []
-            sil_tokens = {"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>"}
-            phrase_ints = []
-            cur_toks = []
-            cur_start = None
-            cur_end = None
+            sil_tokens = {"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>", "[unk]"}
+            vowel_tokens = {"a", "aa", "A", "AA", "i", "ii", "I", "II", "u", "uu", "U", "UU", "e", "ee", "o", "oo"}
+            norm_chunks = []
             for ch in chunks:
                 ts = ch.get("timestamp")
                 raw_lbl = str(ch.get("text") or "")
@@ -236,6 +234,12 @@ for item in cfg["wav_items"]:
                 if t1 <= t0:
                     continue
                 is_sep = (lbl.lower() in sil_tokens) or (raw_lbl != "" and raw_lbl.strip() == "")
+                norm_chunks.append((t0, t1, lbl, is_sep))
+            phrase_ints = []
+            cur_toks = []
+            cur_start = None
+            cur_end = None
+            for idx_c, (t0, t1, lbl, is_sep) in enumerate(norm_chunks):
                 if is_sep:
                     if cur_toks and cur_start is not None and cur_end is not None:
                         phrase_ints.append((cur_start, cur_end, "".join(cur_toks)))
@@ -248,11 +252,17 @@ for item in cfg["wav_items"]:
                     cur_start = t0
                 cur_end = t1
                 cur_toks.append(lbl)
+                eff_end = t1
+                if idx_c + 1 < len(norm_chunks):
+                    next_t0 = norm_chunks[idx_c + 1][0]
+                    max_sustain = 1.2 if lbl in vowel_tokens else 0.15
+                    if next_t0 > t1 and (next_t0 - t1) <= max_sustain:
+                        eff_end = next_t0
                 if phoneme_intervals and phoneme_intervals[-1][2] == lbl and (t0 - phoneme_intervals[-1][1]) < 0.02:
                     prev_s, _, prev_l = phoneme_intervals[-1]
-                    phoneme_intervals[-1] = (prev_s, t1, prev_l)
+                    phoneme_intervals[-1] = (prev_s, eff_end, prev_l)
                 else:
-                    phoneme_intervals.append((t0, t1, lbl))
+                    phoneme_intervals.append((t0, eff_end, lbl))
             if cur_toks and cur_start is not None and cur_end is not None:
                 phrase_ints.append((cur_start, cur_end, "".join(cur_toks)))
             if phrase_ints:

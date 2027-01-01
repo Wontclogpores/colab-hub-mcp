@@ -489,6 +489,59 @@ class TestMejaJQiraatPhonology(unittest.TestCase):
         synced = lab_qiraat_phonology._get_synced_lahajat_rows(res)
         self.assertEqual([r["tribe"] for r in synced], ["قيس"])
 
+    def test_parse_ctc_chunks_extends_20ms_vowel_spikes_and_excludes_ayn_E(self):
+        # Simulate w2v-bert-2.0-arabic-phoneme-asr 20ms CTC spikes with blank-frame sustain
+        chunks = [
+            {"text": "s", "timestamp": (0.00, 0.02)},
+            {"text": "a", "timestamp": (0.02, 0.04)},     # short vowel -> extends to 0.10
+            {"text": "j", "timestamp": (0.10, 0.12)},
+            {"text": "aa", "timestamp": (0.12, 0.14)},    # sustained madd -> extends to sil at 0.52 (400ms)
+            {"text": "sil", "timestamp": (0.52, 0.60)},
+            {"text": "E", "timestamp": (0.60, 0.62)},     # uppercase E = ayn (consonant!), must NOT be vowel
+            {"text": "ii", "timestamp": (0.62, 0.64)},    # sustained vowel -> extends to sil at 0.90 (280ms)
+            {"text": "sil", "timestamp": (0.90, 0.98)},
+        ]
+        analysis_segs, phrase_segs, transcript = lab_qiraat_phonology._parse_ctc_chunks(chunks)
+        self.assertEqual(len(analysis_segs), 3)
+        self.assertEqual([s[2] for s in analysis_segs], ["a", "aa", "ii"])
+        # Verify 20ms spike on 'aa' extended across blank frames to 0.52 (400ms)
+        self.assertAlmostEqual(analysis_segs[1][1] - analysis_segs[1][0], 0.40, places=2)
+        self.assertEqual(len(phrase_segs), 2)
+        self.assertIn("sajaa", transcript)
+        self.assertIn("Eii", transcript)
+
+    def test_imalah_candidate_filter_and_focused_file_shift(self):
+        self.assertEqual(lab_qiraat_phonology._classify_vowel_type("sajaa"), "long_a")
+        self.assertEqual(lab_qiraat_phonology._classify_vowel_type("sajii"), "long_i")
+        self.assertEqual(lab_qiraat_phonology._classify_vowel_type("nuu"), "long_u")
+        self.assertFalse(lab_qiraat_phonology._is_imalah_candidate({"label": "nuu", "f1_hz": 380.0, "f2_hz": 900.0, "canonical_harakat": 2}))
+        self.assertTrue(lab_qiraat_phonology._is_imalah_candidate({"label": "sajii", "f1_hz": 440.0, "f2_hz": 1880.0, "canonical_harakat": 2}))
+        self.assertFalse(lab_qiraat_phonology._is_imalah_candidate({"label": "bis", "f1_hz": 550.0, "f2_hz": 1500.0, "canonical_harakat": 1}))
+
+        # Even if whole-file f1_mean_hz is diluted (645 Hz), focused imalah_f1_mean_hz drives accurate classification
+        summaries = [
+            {
+                "file": "hafs.mp3",
+                "riwayah": "حفص",
+                "f1_mean_hz": 677.0,
+                "f2_mean_hz": 1360.0,
+                "imalah_f1_mean_hz": 710.0,
+                "imalah_f2_mean_hz": 1320.0,
+            },
+            {
+                "file": "kisai.mp3",
+                "riwayah": "الكسائي",
+                "f1_mean_hz": 645.0,
+                "f2_mean_hz": 1410.0,
+                "imalah_f1_mean_hz": 450.0,
+                "imalah_f2_mean_hz": 1920.0,
+            },
+        ]
+        comp = lab_qiraat_phonology.compute_imalah_shifts(summaries)
+        self.assertEqual(comp["imalah_focus_mode"], "long_non_u_targets")
+        self.assertEqual(summaries[0]["imalah_class"], "fath")
+        self.assertEqual(summaries[1]["imalah_class"], "imalah_kubra")
+
 
 if __name__ == "__main__":
     unittest.main()
