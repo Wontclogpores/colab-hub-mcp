@@ -83,20 +83,27 @@ def _load_nuqta_model(model_id: str):
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
     try:
-        from transformers import AutoModelForMultimodalLM as ModelCls  # type: ignore[import-not-found]
+        from transformers import AutoModelForImageTextToText as ModelCls  # type: ignore[import-not-found]
     except ImportError:
         try:
-            from transformers import AutoModelForImageTextToText as ModelCls  # type: ignore[import-not-found]
+            from transformers import AutoModelForMultimodalLM as ModelCls  # type: ignore[import-not-found]
         except ImportError:
             from transformers import AutoModelForVision2Seq as ModelCls  # type: ignore[import-not-found]
 
     processor = AutoProcessor.from_pretrained(model_id)
     if vram_gb >= 18.0:
-        model = ModelCls.from_pretrained(
-            model_id,
-            device_map="auto",
-            torch_dtype=torch.bfloat16,
-        )
+        try:
+            model = ModelCls.from_pretrained(
+                model_id,
+                device_map="auto",
+                dtype=torch.bfloat16,
+            )
+        except TypeError:
+            model = ModelCls.from_pretrained(
+                model_id,
+                device_map="auto",
+                torch_dtype=torch.bfloat16,
+            )
     else:
         bnb_cfg = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -113,25 +120,54 @@ def _load_nuqta_model(model_id: str):
     return model, processor
 
 
+def _prepare_nuqta_image(image: Any) -> Any:
+    """Resize page images to Nuqta-Arabic-OCR-4B's recommended 2.4 MP training cap."""
+    size = getattr(image, "size", None)
+    if not (isinstance(size, tuple) and len(size) == 2 and hasattr(image, "resize")):
+        return image
+    w, h = int(size[0]), int(size[1])
+    if w <= 0 or h <= 0:
+        return image
+    is_page = max(w, h) <= 2 * min(w, h) and min(w, h) >= 450
+    if is_page or (w * h) > 2_400_000:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        resample = getattr(Image, "LANCZOS", getattr(Image, "BICUBIC", 3))
+        k = (2_400_000 / float(w * h)) ** 0.5
+        return image.resize((max(32, int(w * k)), max(32, int(h * k))), resample)
+    return image
+
+
 def _transcribe_image(model: Any, processor: Any, image: Any) -> str:
     import torch  # type: ignore[import-not-found]
 
+    prepared = _prepare_nuqta_image(image)
     messages = [
         {
             "role": "user",
             "content": [
-                {"type": "image", "image": image},
+                {"type": "image", "image": prepared},
                 {"type": "text", "text": NUQTA_OCR_PROMPT},
             ],
         }
     ]
-    inputs = processor.apply_chat_template(
-        messages,
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-    ).to(model.device)
+    try:
+        inputs = processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            enable_thinking=False,
+        ).to(model.device)
+    except TypeError:
+        inputs = processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to(model.device)
     with torch.inference_mode():
         outputs = model.generate(
             **inputs,
@@ -148,11 +184,19 @@ def main() -> None:
     out_md_path = Path(sys.argv[2])
     out_json_path = Path(sys.argv[3])
     model_id = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4].strip() else NUQTA_DEFAULT_MODEL_ID
+    max_pages = 0
+    if len(sys.argv) > 5 and sys.argv[5].strip():
+        try:
+            max_pages = max(0, int(sys.argv[5]))
+        except ValueError:
+            max_pages = 0
 
     from PIL import Image  # type: ignore[import-not-found]
 
     model, processor = _load_nuqta_model(model_id)
     total_pages = _count_pdf_pages(src_path)
+    if max_pages > 0:
+        total_pages = min(total_pages, max_pages)
     page_results: List[Dict[str, Any]] = []
 
     try:

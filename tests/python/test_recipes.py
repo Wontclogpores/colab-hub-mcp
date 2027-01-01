@@ -270,7 +270,7 @@ class TestWave1Recipes(unittest.TestCase):
         self.assertIn("transformers", ocr_constraints)
         self.assertIn("<5.0.0", ocr_constraints)
         nuqta_constraints = (REPO_ROOT / "recipes" / "constraints" / "ocr_nuqta.txt").read_text(encoding="utf-8")
-        self.assertIn("transformers>=4.51.0,<5.0.0", nuqta_constraints)
+        self.assertIn("transformers>=5.8.1,<6.0.0", nuqta_constraints)
 
         # Surya AttributeError inside video_vision_worker FoundationPredictor must NOT be masked as ModuleNotFoundError
         fake_site = self.tmp_path / "broken_surya"

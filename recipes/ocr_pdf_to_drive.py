@@ -144,6 +144,10 @@ def run(ctx: Any) -> None:
     workers = max(1, min(8, int(ctx.params.get("workers") or 4)))
     page_breaks = bool(ctx.params.get("page_breaks", True))
     model_id = str(ctx.params.get("model_id") or NUQTA_MODEL_ID).strip()
+    try:
+        max_pages = max(0, int(ctx.params.get("max_pages") or 0))
+    except (TypeError, ValueError):
+        max_pages = 0
 
     inputs = sorted(
         p for p in ctx.input_dir.rglob("*")
@@ -226,6 +230,8 @@ def run(ctx: Any) -> None:
                     str(out_json),
                     model_id,
                 ]
+                if max_pages > 0:
+                    cmd.append(str(max_pages))
 
             res = subprocess.run(
                 cmd,
