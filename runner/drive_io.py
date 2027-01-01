@@ -1409,10 +1409,17 @@ class DriveIO:
         hf_cache_dir: Path,
         *,
         min_bytes: Optional[int] = None,
+        force: bool = False,
         **kwargs: Any,
     ) -> str:
         """Upload only the subpaths for `model_id` into an isolated per-model cache archive (refuses empty/corrupt caches)."""
         bundle = hf_model_bundle_name(model_id)
+        if not force and self._cache_marker_path(hf_cache_dir, bundle).exists():
+            print(
+                f"[cache_upload] SKIPPED '{bundle}': already synced/cached locally (marker present).",
+                file=sys.stderr,
+            )
+            return ""
         model_rel_paths = _find_hf_model_rel_paths(hf_cache_dir, model_id, include_shared=False)
         measure_rel_paths = _find_hf_model_rel_paths(hf_cache_dir, model_id, include_shared=True)
         threshold = HF_MODEL_MIN_BYTES.get(bundle, 0) if min_bytes is None else int(min_bytes)

@@ -881,18 +881,20 @@ def run(ctx: Any) -> None:
 
     hf_cache_dir = Path(ctx.cache_dir) / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
+    emb_cache_hit = False
+    rerank_cache_hit = False
     if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
         emb_bundle = hf_model_bundle_name(embedding_model)
         rerank_bundle = hf_model_bundle_name(reranker_model)
         ctx.report_progress(22, f"Menyinkronkan cache {emb_bundle} (.tar.zst) dari Drive...")
         if hasattr(ctx.drive_io, "sync_hf_model_cache"):
-            ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir)
+            emb_cache_hit = bool(ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir))
             if use_reranker:
-                ctx.drive_io.sync_hf_model_cache(reranker_model, hf_cache_dir)
+                rerank_cache_hit = bool(ctx.drive_io.sync_hf_model_cache(reranker_model, hf_cache_dir))
         else:
-            ctx.drive_io.sync_cache_bundle(emb_bundle, hf_cache_dir)
+            emb_cache_hit = bool(ctx.drive_io.sync_cache_bundle(emb_bundle, hf_cache_dir))
             if use_reranker:
-                ctx.drive_io.sync_cache_bundle(rerank_bundle, hf_cache_dir)
+                rerank_cache_hit = bool(ctx.drive_io.sync_cache_bundle(rerank_bundle, hf_cache_dir))
 
     ctx.report_progress(45, f"Menjalankan {len(queries)} query semantik (top_k={top_k}, reranker={use_reranker})...")
     result = run_semantic_queries(
@@ -908,6 +910,7 @@ def run(ctx: Any) -> None:
         hf_cache_dir=hf_cache_dir,
     )
 
+    ctx.report_progress(85, "Menyusun laporan hasil query semantik...")
     out_dir = Path(ctx.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -924,11 +927,24 @@ def run(ctx: Any) -> None:
 
     if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None) and hf_cache_dir.exists():
         if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
-            ctx.drive_io.upload_hf_model_cache_atomic(embedding_model, hf_cache_dir)
-            if use_reranker:
-                ctx.drive_io.upload_hf_model_cache_atomic(reranker_model, hf_cache_dir)
-        elif use_reranker:
-            ctx.drive_io.upload_cache_bundle_atomic(hf_model_bundle_name(reranker_model), hf_cache_dir)
+            if not emb_cache_hit:
+                ctx.drive_io.upload_hf_model_cache_atomic(
+                    embedding_model,
+                    hf_cache_dir,
+                    on_heartbeat=lambda msg: ctx.report_progress(90, msg),
+                )
+            if use_reranker and not rerank_cache_hit:
+                ctx.drive_io.upload_hf_model_cache_atomic(
+                    reranker_model,
+                    hf_cache_dir,
+                    on_heartbeat=lambda msg: ctx.report_progress(92, msg),
+                )
+        elif use_reranker and not rerank_cache_hit:
+            ctx.drive_io.upload_cache_bundle_atomic(
+                hf_model_bundle_name(reranker_model),
+                hf_cache_dir,
+                on_heartbeat=lambda msg: ctx.report_progress(92, msg),
+            )
 
     highlights: List[str] = [
         f"Backend retrieval: `{result['backend']}` ({result['total_passages_indexed']} passages indexed).",
