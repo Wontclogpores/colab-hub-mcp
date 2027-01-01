@@ -140,6 +140,7 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     expect(mejaJ!.default_gpu_profile).toBe("t4");
     expect(mejaJ!.recommended_profiles).toEqual(["t4", "t4_highmem", "l4", "l4_highmem", "cpu"]);
     expect(Object.keys(mejaJ!.params_schema).sort()).toEqual([
+      "asr_model",
       "f0_max",
       "f0_min",
       "max_formant_hz",
