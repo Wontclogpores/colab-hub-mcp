@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -173,11 +174,47 @@ def load_metadata_records(input_dir: Path) -> List[Dict[str, Any]]:
         if p.is_file()
         and p.name not in ("SUMMARY_FOR_GEMINI.md", "README.md", "query_results.md")
         and not p.name.startswith("00_")
+        and not p.name.startswith("_Peta_")
+        and "02_Peta_Tema" not in p.parts
     )
     md_records: List[Dict[str, Any]] = []
     for mf in md_files:
         md_records.extend(_parse_markdown_records(mf))
     return md_records
+
+
+def _extract_vault_zips(input_dir: Path) -> int:
+    """Safely extract any .zip vault archives in input_dir (with Zip Slip protection)."""
+    extracted_count = 0
+    if not input_dir.exists():
+        return 0
+    out_root = input_dir / "_unzipped"
+    for zp in sorted(input_dir.rglob("*.zip")):
+        if not zp.is_file() or "_unzipped" in zp.parts:
+            continue
+        dest = out_root / zp.stem
+        if dest.exists():
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        dest_resolved = dest.resolve()
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    rel = Path(member.filename)
+                    if rel.is_absolute() or ".." in rel.parts:
+                        continue
+                    target = (dest / rel).resolve()
+                    if not target.is_relative_to(dest_resolved):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src, open(target, "wb") as dst:
+                        dst.write(src.read())
+            extracted_count += 1
+        except (zipfile.BadZipFile, OSError):
+            continue
+    return extracted_count
 
 
 _CITATION_PARSE_RE = re.compile(
@@ -768,11 +805,27 @@ def run(ctx: Any) -> None:
 
     ctx.report_progress(10, "Memindai semantic.index dan metadata korpus dari drive_input...")
     records = load_metadata_records(ctx.input_dir)
+    assets = discover_semantic_assets(ctx.input_dir)
+    if not records or (not assets["faiss_index"] and not assets["npz_cache"]):
+        if _extract_vault_zips(ctx.input_dir) > 0:
+            records = load_metadata_records(ctx.input_dir)
+            assets = discover_semantic_assets(ctx.input_dir)
+    if (
+        not records
+        and getattr(ctx, "drive_io", None)
+        and getattr(ctx, "drive_input", None)
+        and hasattr(ctx.drive_io, "download_folder_recursive")
+    ):
+        try:
+            ctx.drive_io.download_folder_recursive(str(ctx.drive_input), ctx.input_dir / "_recursive")
+            records = load_metadata_records(ctx.input_dir)
+            assets = discover_semantic_assets(ctx.input_dir)
+        except Exception:
+            pass
     if not records:
         raise FileNotFoundError(
             "Tidak ada metadata korpus (results.parquet, corpus.jsonl, atau catatan .md) di drive_input."
         )
-    assets = discover_semantic_assets(ctx.input_dir)
 
     hf_cache_dir = Path(ctx.cache_dir) / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
