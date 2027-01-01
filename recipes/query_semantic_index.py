@@ -101,26 +101,82 @@ def _read_jsonl_rows(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def _strip_obsidian_boilerplate(body: str) -> str:
+    """Remove Colab-Hub Obsidian navigation headers, leading section title, and related-links footer."""
+    for marker in ("\n---\n## Bagian Terkait di Buku Lain", "\n## Bagian Terkait di Buku Lain"):
+        if marker in body:
+            body = body.split(marker, 1)[0]
+    lines = body.strip().splitlines()
+    if lines and lines[0].lstrip().startswith("# "):
+        lines = lines[1:]
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    if lines and lines[0].lstrip().startswith("> Navigasi:"):
+        lines = lines[1:]
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
 def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
     """Parse book_*.md or Obsidian vault markdown notes into queryable passage records."""
     raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     if not raw:
         return []
 
-    book_title = path.stem
+    fm_meta: Dict[str, str] = {}
     body = raw
     if raw.startswith("---"):
         parts = raw.split("---", 2)
         if len(parts) == 3:
             fm, body = parts[1], parts[2].strip()
             for line in fm.splitlines():
-                m = re.match(r"^\s*(?:book_title|title)\s*:\s*['\"]?(.+?)['\"]?\s*$", line)
-                if m:
-                    book_title = m.group(1).strip()
-                    break
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                fm_meta[k.strip()] = val.strip()
 
+    book_title = fm_meta.get("book_title") or fm_meta.get("title") or path.stem
     page_re = re.compile(r"\[ج\s*(\d+)\s*/\s*ص\s*(\d+)\]")
-    chunks = [b.strip() for b in re.split(r"\n\s*\n+", body) if len(b.strip()) >= 12]
+
+    # Colab-Hub Obsidian vault section note: emit 1 clean section record aligned 1:1 with embeddings.npz source_hash
+    if fm_meta.get("generated_by") == "colab-hub":
+        clean_body = _strip_obsidian_boilerplate(body)
+        if len(clean_body) < 12:
+            return []
+        m = page_re.search(clean_body) or page_re.search(fm_meta.get("section_title", ""))
+        juz = int(m.group(1)) if m else None
+        try:
+            fallback_page = int(fm_meta.get("section_index") or "1")
+        except ValueError:
+            fallback_page = 1
+        page = int(m.group(2)) if m else fallback_page
+        sha = fm_meta.get("source_hash") or hashlib.sha256(clean_body.encode("utf-8")).hexdigest()
+        return [
+            {
+                "book_id": fm_meta.get("book_slug") or path.stem,
+                "book_title": book_title,
+                "author": fm_meta.get("author", ""),
+                "juz": juz,
+                "page": page,
+                "citation": m.group(0) if m else f"{path.stem}#{fallback_page}",
+                "text": clean_body,
+                "content_sha256": sha,
+            }
+        ]
+
+    # Generic markdown fallback: strip any Obsidian boilerplate & heading-only lines
+    clean_body = _strip_obsidian_boilerplate(body)
+    chunks = [
+        b.strip()
+        for b in re.split(r"\n\s*\n+", clean_body)
+        if len(b.strip()) >= 12
+        and not b.strip().startswith("> Navigasi:")
+        and not re.fullmatch(r"#{1,6}\s+[^\n]+", b.strip())
+    ]
     records: List[Dict[str, Any]] = []
     for idx, chunk in enumerate(chunks, start=1):
         m = page_re.search(chunk)
@@ -322,8 +378,9 @@ def _load_npz_vectors(
 
     if aligned_vecs:
         return np.stack(aligned_vecs, axis=0), aligned_recs, "ok"
-    n = min(len(records), len(vecs))
-    return vecs[:n], records[:n], "ok"
+    if len(records) == len(vecs):
+        return vecs, records, "ok"
+    return None, records, f"key_mismatch(records={len(records)}!=npz={len(vecs)})"
 
 
 _WORKER_SCRIPT = r'''
