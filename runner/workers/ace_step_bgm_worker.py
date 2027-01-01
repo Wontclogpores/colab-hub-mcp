@@ -142,6 +142,7 @@ def main(cfg_path: str) -> None:
         shutil.copy2(audio_path, out_wav)
         emit({"stage": "ace_step_done", "out_wav": str(out_wav), "model": repo_id, "duration_sec": duration_sec})
     finally:
+        shutil.rmtree(tmp_out_dir, ignore_errors=True)
         del dit_handler
         if llm_handler is not None:
             del llm_handler

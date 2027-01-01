@@ -436,6 +436,62 @@ class TestHyperFramesRenderRecipe(unittest.TestCase):
             self.assertIn("simulated faster-whisper failure", timings.get("asr_error", ""))
             self.assertTrue(any("faster-whisper gagal" in msg for _, msg in ctx.progress_events))
 
+    def test_transcribe_vo_false_skips_faster_whisper_without_existing_timings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "project"
+            (proj_dir / "assets").mkdir(parents=True, exist_ok=True)
+            (proj_dir / "assets" / "vo.mp3").write_bytes(b"ID3fake")
+            work_root = root / "work"
+            work_root.mkdir(parents=True, exist_ok=True)
+            ctx = _DummyCtx(root, {})
+
+            asr_called = False
+
+            def _fake_subproc(cmd, *args, **kwargs):
+                nonlocal asr_called
+                if len(cmd) >= 3 and "faster_whisper" in str(cmd[2]):
+                    asr_called = True
+                if cmd and cmd[0] == "ffmpeg":
+                    out_file = Path(cmd[-1])
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(b"RIFF0000WAVEfmt ")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hyperframes_render.subprocess, "run", side_effect=_fake_subproc),
+                mock.patch.object(hyperframes_render, "_ffprobe_media", return_value={"duration_sec": 27.87}),
+            ):
+                hyperframes_render._run_audio_stage(
+                    ctx=ctx,
+                    project_id="blanche_ep01",
+                    project_dir=proj_dir,
+                    stage_audio={},
+                    scenario_manifest={},
+                    tts_cfg={"engine": "prebuilt_assets"},
+                    bgm_cfg={"source": "none"},
+                    transcribe_vo=False,
+                    work_root=work_root,
+                    project_drive_dirs={},
+                )
+
+            self.assertFalse(asr_called)
+            timings = json.loads((ctx.output_dir / "timings.json").read_text(encoding="utf-8"))
+            words = json.loads((ctx.output_dir / "words.json").read_text(encoding="utf-8"))
+            self.assertEqual(timings["engine"], "skipped")
+            self.assertEqual(timings["total_duration_sec"], 27.87)
+            self.assertNotIn("asr_error", timings)
+            self.assertTrue(words.get("skipped"))
+
+    def test_asr_script_decodes_pcm_via_ffmpeg_and_ace_step_cleans_temp_dir(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        src = (repo_root / "recipes" / "hyperframes_render.py").read_text(encoding="utf-8")
+        self.assertIn("np.frombuffer(raw_pcm, dtype=np.float32)", src)
+        self.assertIn("model.transcribe(audio_np,", src)
+        self.assertIn('shutil.rmtree(audio_out_dir / "_ace_step_out", ignore_errors=True)', src)
+        worker_src = (repo_root / "runner" / "workers" / "ace_step_bgm_worker.py").read_text(encoding="utf-8")
+        self.assertIn("shutil.rmtree(tmp_out_dir, ignore_errors=True)", worker_src)
+
 
 if __name__ == "__main__":
     unittest.main()

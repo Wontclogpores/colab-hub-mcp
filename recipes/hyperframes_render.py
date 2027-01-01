@@ -916,8 +916,31 @@ def _run_audio_stage(
     words_path = audio_out_dir / "words.json"
     existing_timings = stage_audio.get("timings.json") or (project_dir / "timings.json")
 
-    if not transcribe_vo and existing_timings and existing_timings.is_file():
-        shutil.copy2(existing_timings, timings_path)
+    if not transcribe_vo:
+        if existing_timings and existing_timings.is_file():
+            shutil.copy2(existing_timings, timings_path)
+        else:
+            probe_audio = _ffprobe_media(narration_wav) if narration_wav.is_file() else {"duration_sec": 0.0}
+            dur_val = probe_audio["duration_sec"] or tts_meta.get("total_duration_sec") or 0.0
+            timings_path.write_text(
+                json.dumps(
+                    {
+                        "project_id": project_id,
+                        "engine": "skipped",
+                        "language": language,
+                        "total_duration_sec": dur_val,
+                        "acts": tts_meta.get("acts") or [],
+                        "words": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            words_path.write_text(
+                json.dumps({"language": language, "duration": dur_val, "words": [], "skipped": True}, indent=2),
+                encoding="utf-8",
+            )
     else:
         ctx.report_progress(65, "Mengekstrak word-level timestamps (faster-whisper)...")
         words: List[Dict[str, Any]] = []
@@ -942,15 +965,20 @@ def _run_audio_stage(
             if ld_path:
                 asr_env["LD_LIBRARY_PATH"] = ld_path
             asr_script = (
-                "import json, sys\n"
+                "import json, subprocess, sys\n"
+                "import numpy as np\n"
                 "from faster_whisper import WhisperModel\n"
                 "wav, out_json, lang = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "raw_pcm = subprocess.check_output([\n"
+                "    'ffmpeg', '-v', 'error', '-i', wav, '-f', 'f32le', '-ac', '1', '-ar', '16000', 'pipe:1'\n"
+                "])\n"
+                "audio_np = np.frombuffer(raw_pcm, dtype=np.float32)\n"
                 "try:\n"
                 "    model = WhisperModel('large-v3', device='cuda', compute_type='float16')\n"
                 "except Exception as cuda_exc:\n"
                 "    print(f'CUDA faster-whisper fallback ke CPU small/int8: {cuda_exc}', file=sys.stderr)\n"
                 "    model = WhisperModel('small', device='cpu', compute_type='int8')\n"
-                "segs, info = model.transcribe(wav, language=None if lang=='auto' else lang, word_timestamps=True)\n"
+                "segs, info = model.transcribe(audio_np, language=None if lang=='auto' else lang, word_timestamps=True)\n"
                 "words = []\n"
                 "for s in segs:\n"
                 "    for w in (s.words or []):\n"
@@ -1152,6 +1180,9 @@ def _run_audio_stage(
             check=True,
             capture_output=True,
         )
+
+    # Clean up any leftover ACE-Step temp directory before syncing audio/ to Drive
+    shutil.rmtree(audio_out_dir / "_ace_step_out", ignore_errors=True)
 
     # Copy all audio outputs into ctx.output_dir ($STAGE_0) and Drive:/Colab-Hub/video_projects/<id>/audio/
     for fname in ("narration.wav", "timings.json", "words.json", "mixed_audio.m4a", "tts_manifest.json"):
