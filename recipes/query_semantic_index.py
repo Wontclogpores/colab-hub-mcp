@@ -345,20 +345,54 @@ os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
 os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root)
 os.environ.pop("TRANSFORMERS_CACHE", None)
 
+
+def _resolve_local_model_path(model_id: str, cache_root: Path):
+    """Resolve an HF repo ID to a local cached snapshot directory (searching both root/hub and root)."""
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        return cleaned, False
+    direct = Path(cleaned)
+    if direct.is_dir() and (direct / "config.json").is_file():
+        return str(direct), True
+    parts = [p for p in cleaned.replace("\\", "/").split("/") if p]
+    hf_folder = f"models--{parts[-2]}--{parts[-1]}" if len(parts) >= 2 else f"models--{parts[0]}"
+    for base in (cache_root / "hub" / hf_folder, cache_root / hf_folder):
+        if not base.is_dir():
+            continue
+        if (base / "config.json").is_file():
+            return str(base), True
+        refs_main = base / "refs" / "main"
+        if refs_main.is_file():
+            rev = refs_main.read_text(encoding="utf-8").strip()
+            snap = base / "snapshots" / rev
+            if snap.is_dir() and (snap / "config.json").is_file():
+                return str(snap), True
+        snaps_dir = base / "snapshots"
+        if snaps_dir.is_dir():
+            for snap in sorted(snaps_dir.iterdir(), reverse=True):
+                if snap.is_dir() and (snap / "config.json").is_file():
+                    return str(snap), True
+    return cleaned, False
+
+
 if mode == "embed":
     import torch
     from sentence_transformers import SentenceTransformer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     truncate_dim = int(cfg.get("truncate_dim") or 1024)
+    resolved_model, is_local = _resolve_local_model_path(cfg["model_name"], hf_root)
+    if is_local:
+        os.environ["HF_HUB_OFFLINE"] = "1"
     st_kwargs = {
         "device": device,
         "truncate_dim": truncate_dim,
         "tokenizer_kwargs": {"padding_side": "left"},
+        "local_files_only": is_local,
     }
     if device == "cuda":
         st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
-    model = SentenceTransformer(cfg["model_name"], **st_kwargs)
+    model = SentenceTransformer(resolved_model, **st_kwargs)
     texts = cfg["texts"]
     is_query = bool(cfg.get("is_query", False))
     vecs = None
@@ -396,12 +430,14 @@ elif mode == "rerank":
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model_name = cfg["model_name"]
-    tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
+    resolved_model, is_local = _resolve_local_model_path(cfg["model_name"], hf_root)
+    if is_local:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    tokenizer = AutoTokenizer.from_pretrained(resolved_model, padding_side="left", local_files_only=is_local)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype).to(device).eval()
+    model = AutoModelForCausalLM.from_pretrained(resolved_model, torch_dtype=dtype, local_files_only=is_local).to(device).eval()
 
     token_false_id = tokenizer.convert_tokens_to_ids("no")
     token_true_id = tokenizer.convert_tokens_to_ids("yes")
@@ -716,7 +752,10 @@ def run_semantic_queries(
     if use_reranker:
         _release_cuda_memory()
 
-    query_entries: List[Dict[str, Any]] = []
+    # Build candidate lists for all queries first, then run reranker in a single batched pass
+    per_query_candidates: List[List[Dict[str, Any]]] = []
+    all_rerank_pairs: List[Tuple[str, str]] = []
+    rerank_slices: List[Tuple[int, int]] = []
     for qi, q_text in enumerate(queries):
         candidates: List[Dict[str, Any]] = []
         seen_idx: set[int] = set()
@@ -738,11 +777,24 @@ def run_semantic_queries(
                     "rerank_score": None,
                 }
             )
-
+        per_query_candidates.append(candidates)
+        start_pos = len(all_rerank_pairs)
         if use_reranker and candidates:
             q_norm = strip_tashkil(q_text)
-            pairs = [(q_norm, strip_tashkil(c["text"][:1500])) for c in candidates]
-            rr_scores = do_rerank(pairs, reranker_model, cache_dir)
+            for c in candidates:
+                all_rerank_pairs.append((q_norm, strip_tashkil(c["text"][:1500])))
+        rerank_slices.append((start_pos, len(all_rerank_pairs)))
+
+    all_rr_scores: List[float] = []
+    if use_reranker and all_rerank_pairs:
+        all_rr_scores = do_rerank(all_rerank_pairs, reranker_model, cache_dir)
+
+    query_entries: List[Dict[str, Any]] = []
+    for qi, q_text in enumerate(queries):
+        candidates = per_query_candidates[qi]
+        start_pos, end_pos = rerank_slices[qi]
+        if use_reranker and candidates and end_pos > start_pos:
+            rr_scores = all_rr_scores[start_pos:end_pos]
             for c, rr in zip(candidates, rr_scores):
                 c["rerank_score"] = round(float(rr), 6)
             candidates.sort(key=lambda c: (c["rerank_score"], c["similarity_score"]), reverse=True)
