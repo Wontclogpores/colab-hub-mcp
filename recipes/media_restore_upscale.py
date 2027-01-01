@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from reporting import write_summary_markdown
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "media_restore_upscale",
@@ -382,7 +382,11 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
+            run_worker_subprocess(
+                [str(py_bin), str(worker_py), str(cfg_json)],
+                label="media_restore_upscale worker",
+                stderr_tail_lines=40,
+            )
             preview_made = True
             info = json.loads(res_json.read_text(encoding="utf-8")) if res_json.exists() else {}
             processed_meta.append({"file": src.name, **info})

@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Mapping, Optional, Union
+from typing import Dict, List, Mapping, Optional, Sequence, Union
 
 _CUDA_SHARED_LIB_MARKERS = (
     "libcublas",
@@ -23,6 +23,41 @@ _CUDA_FATAL_NO_FALLBACK_MARKERS = (
     "device-side assert",
     "illegal memory access",
 )
+
+
+def run_worker_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    cwd: Optional[Union[str, Path]] = None,
+    label: str = "worker",
+    stderr_tail_lines: int = 40,
+) -> subprocess.CompletedProcess[str]:
+    """Run an isolated recipe worker subprocess, surfacing the last N lines of stderr on non-zero exit."""
+    res = subprocess.run(
+        list(cmd),
+        env=dict(env) if env is not None else None,
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        stderr_lines = (res.stderr or "").splitlines()
+        stdout_lines = (res.stdout or "").splitlines()
+        stderr_tail = "\n".join(stderr_lines[-stderr_tail_lines:]).strip()
+        stdout_tail = "\n".join(stdout_lines[-20:]).strip()
+        parts = [f"{label} subprocess failed with exit code {res.returncode}."]
+        if stderr_tail:
+            parts.append(
+                f"--- stderr (last {min(len(stderr_lines), stderr_tail_lines)} lines) ---\n{stderr_tail}"
+            )
+        elif stdout_tail:
+            parts.append(
+                f"--- stdout (last {min(len(stdout_lines), 20)} lines) ---\n{stdout_tail}"
+            )
+        raise RuntimeError("\n".join(parts))
+    return res
 
 
 def is_cuda_shared_lib_error(exc: Union[BaseException, str]) -> bool:

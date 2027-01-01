@@ -236,11 +236,15 @@ class TestSlot6CacheIntegrityAndWarmCacheCleanup(unittest.TestCase):
             env = drive_io.build_isolated_hf_env(
                 cache_dir,
                 hf_token="hf_test",
-                base_env={"TRANSFORMERS_CACHE": "/stale/global/cache"},
+                base_env={"TRANSFORMERS_CACHE": "/stale/global/cache", "USE_TF": "1"},
             )
             self.assertEqual(env["HF_HOME"], str(cache_dir))
             self.assertEqual(env["HF_HUB_CACHE"], str(cache_dir / "hub"))
             self.assertEqual(env["HUGGINGFACE_HUB_CACHE"], str(cache_dir / "hub"))
+            self.assertEqual(env["USE_TF"], "0")
+            self.assertEqual(env["TRANSFORMERS_NO_TF"], "1")
+            self.assertEqual(env["USE_TORCH"], "1")
+            self.assertEqual(env["USE_FLAX"], "0")
             self.assertNotIn("TRANSFORMERS_CACHE", env)
 
             # Corrupt/tiny camelbert-ca cache must be rejected on sync and refused on upload
@@ -258,6 +262,86 @@ class TestSlot6CacheIntegrityAndWarmCacheCleanup(unittest.TestCase):
                 res_id = dio.upload_hf_model_cache_atomic("CAMeL-Lab/bert-base-arabic-camelbert-ca", cache_dir)
             self.assertEqual(res_id, "")
             up_mock.assert_not_called()
+
+    def test_measure_hf_payload_resolves_symlinks_dedups_inodes_and_includes_xet(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "hf"
+            model_dir = cache_dir / "hub" / "models--Qwen--Qwen3-Embedding-4B"
+            blobs_dir = model_dir / "blobs"
+            snap_dir = model_dir / "snapshots" / "rev123"
+            blobs_dir.mkdir(parents=True, exist_ok=True)
+            snap_dir.mkdir(parents=True, exist_ok=True)
+
+            # 12 MiB weight blob + symlink in snapshots/
+            blob_file = blobs_dir / "deadbeef0123456789"
+            blob_size = 12 * 1024 * 1024
+            blob_file.write_bytes(b"\x00" * blob_size)
+            (snap_dir / "config.json").write_text("{}", encoding="utf-8")
+
+            symlink_created = False
+            try:
+                (snap_dir / "model-00001-of-00002.safetensors").symlink_to(blob_file)
+                symlink_created = True
+            except OSError:
+                # Windows without Developer Mode / symlink privilege: test via regular file + xet/
+                pass
+
+            # Measure snapshots-only when symlink exists: must resolve target blob and report has_weights=True
+            if symlink_created:
+                snap_bytes, snap_has_weights = drive_io.measure_hf_payload_bytes(
+                    cache_dir, ["hub/models--Qwen--Qwen3-Embedding-4B/snapshots"]
+                )
+                self.assertGreaterEqual(snap_bytes, blob_size)
+                self.assertTrue(snap_has_weights)
+
+            # Measure whole model dir: inode dedup ensures blob is NOT double-counted
+            full_bytes, full_has_weights = drive_io.measure_hf_payload_bytes(
+                cache_dir, ["hub/models--Qwen--Qwen3-Embedding-4B"]
+            )
+            self.assertEqual(full_bytes, blob_size + 2)
+            self.assertTrue(full_has_weights)
+
+            # Case-insensitive model_id lookup + xet/ store detection
+            xet_dir = cache_dir / "xet" / "chunk-cache"
+            xet_dir.mkdir(parents=True, exist_ok=True)
+            xet_chunk = xet_dir / "chunk_01"
+            xet_chunk.write_bytes(b"\x01" * (11 * 1024 * 1024))
+            rels = drive_io._find_hf_model_rel_paths(cache_dir, "qwen/qwen3-embedding-4b")
+            self.assertIn("hub/models--Qwen--Qwen3-Embedding-4B", rels)
+            self.assertIn("xet", rels)
+
+            # sync_hf_model_cache with custom min_bytes=20 MiB must succeed (12 + 11 = 23 MiB) and NOT purge
+            dio = drive_io.DriveIO("https://worker.test", "job1", "sec", {"cache": "cid"})
+            with mock.patch.object(dio, "sync_cache_bundle", return_value=True):
+                ok = dio.sync_hf_model_cache(
+                    "qwen/qwen3-embedding-4b",
+                    cache_dir,
+                    min_bytes=20 * 1024 * 1024,
+                )
+            self.assertTrue(ok)
+            self.assertTrue(model_dir.exists())
+
+    def test_run_worker_subprocess_surfaces_stderr_tail_and_colab_runner_forces_no_tf(self):
+        import colab_runner
+        import uv_env
+
+        self.assertEqual(os.environ.get("USE_TF"), "0")
+        self.assertEqual(os.environ.get("TRANSFORMERS_NO_TF"), "1")
+        self.assertEqual(os.environ.get("USE_TORCH"), "1")
+        self.assertEqual(os.environ.get("USE_FLAX"), "0")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            uv_env.run_worker_subprocess(
+                [sys.executable, "-c", "import sys; sys.stderr.write('line1\\nImportError: boom_trace\\n'); sys.exit(2)"],
+                label="test_embed_worker",
+                stderr_tail_lines=40,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("exit code 2", msg)
+        self.assertIn("ImportError: boom_trace", msg)
+        kind, code = colab_runner._classify_failure(ctx.exception)
+        self.assertEqual(kind, "user_script_error")
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":

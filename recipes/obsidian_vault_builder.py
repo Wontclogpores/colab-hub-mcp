@@ -40,7 +40,7 @@ try:
 except ImportError:
     from runner.plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import truncate_utf8_bytes
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "obsidian_vault_builder",
@@ -115,10 +115,11 @@ def _build_embed_fn(
             worker.write_text(_EMBED_SUBPROCESS_SCRIPT, encoding="utf-8")
             texts_json.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
             env = build_isolated_hf_env(hf_cache_dir, hf_token=hf_token) if hf_cache_dir else None
-            subprocess.run(
+            run_worker_subprocess(
                 [str(py_bin), str(worker), model_name, str(texts_json), str(out_npy), str(DEFAULT_EMBEDDING_DIM)],
                 env=env,
-                check=True,
+                label="obsidian_vault_builder embed",
+                stderr_tail_lines=40,
             )
             return np.load(out_npy).astype(np.float32)
 

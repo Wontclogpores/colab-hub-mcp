@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from reporting import write_summary_markdown
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "data_crunch",
@@ -289,7 +289,11 @@ def run(ctx: Any) -> None:
         cfg_json = Path(td) / "worker_cfg.json"
         worker_py.write_text(_WORKER_SCRIPT, encoding="utf-8")
         cfg_json.write_text(json.dumps(worker_cfg, ensure_ascii=False), encoding="utf-8")
-        subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
+        run_worker_subprocess(
+            [str(py_bin), str(worker_py), str(cfg_json)],
+            label="data_crunch worker",
+            stderr_tail_lines=40,
+        )
 
     profile_path = ctx.output_dir / "profile.json"
     profile: Dict[str, Any] = {}

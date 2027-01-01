@@ -316,7 +316,7 @@ export const MCP_TOOLS = [
   {
     name: "prune_caches",
     description:
-      "Safely moves targeted cache files/folders inside Drive:/Colab-Hub/models/ to Google Drive Trash (never permanent delete). Defaults to dry_run: true; requires confirm_delete: true when dry_run: false. Enforces strict parent folder ID verification so nothing outside Colab-Hub/models/ can ever be trashed.",
+      "Safely moves targeted cache files/folders inside Drive:/Colab-Hub/models/ or Drive:/Colab-Hub/cache/ to Google Drive Trash (never permanent delete). Defaults to dry_run: true; requires confirm_delete: true when dry_run: false. Enforces strict parent folder ID verification so nothing outside Colab-Hub/models/ or Colab-Hub/cache/ can ever be trashed.",
     inputSchema: {
       type: "object",
       required: ["targets"],
@@ -326,7 +326,7 @@ export const MCP_TOOLS = [
           minItems: 1,
           maxItems: 100,
           items: { type: "string" },
-          description: "List of Drive file/folder IDs or exact names directly inside Colab-Hub/models/.",
+          description: "List of Drive file/folder IDs or exact names directly inside Colab-Hub/models/ or Colab-Hub/cache/.",
         },
         dry_run: {
           type: "boolean",

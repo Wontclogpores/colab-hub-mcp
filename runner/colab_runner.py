@@ -24,6 +24,12 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from drive_io import DriveIO, JobRevokedError
 from reporting import truncate_utf8_bytes
 
+# Prevent transformers from importing Colab's system TensorFlow (Python 3.13 + NumPy 2.x np.issubdtype crash)
+os.environ["USE_TF"] = "0"
+os.environ["TRANSFORMERS_NO_TF"] = "1"
+os.environ["USE_TORCH"] = "1"
+os.environ["USE_FLAX"] = "0"
+
 MAX_SUMMARY_BYTES = 65_536
 MAX_PREVIEW_CHART_BYTES = 1_500_000
 HEARTBEAT_INTERVAL_SEC = 60.0
@@ -566,6 +572,12 @@ def run_job(
     resume = bool(cfg.get("resume_from_checkpoint", False))
     cache_hf = bool(cfg.get("cache_hf_to_drive", True))
     gpu_profile = str(cfg.get("gpu_profile") or "").strip().lower() or None
+
+    # Force PyTorch-only backend in transformers before any recipe or venv worker runs
+    os.environ["USE_TF"] = "0"
+    os.environ["TRANSFORMERS_NO_TF"] = "1"
+    os.environ["USE_TORCH"] = "1"
+    os.environ["USE_FLAX"] = "0"
 
     # Prevent BLAS thread thrashing on 2-vCPU T4 runtimes
     if gpu_profile == "t4" or (os.cpu_count() is not None and os.cpu_count() <= 2):

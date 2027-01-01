@@ -45,7 +45,7 @@ from reporting import (
     save_preview_chart,
     write_summary_markdown,
 )
-from uv_env import ensure_recipe_venv, resolve_constraints_path
+from uv_env import ensure_recipe_venv, resolve_constraints_path, run_worker_subprocess
 
 try:
     from lab_acoustic_phonetics import AUDIO_EXTS as _MEJA_B_AUDIO_EXTS
@@ -2286,7 +2286,11 @@ def run(ctx: Any) -> None:
                     f"import sys; sys.path[:0]=[{runner_dir!r},{recipes_dir!r}]; "
                     f"import lab_qiraat_phonology as m; m._run_audio_worker(sys.argv[1])"
                 )
-                subprocess.run([str(py_bin), "-c", cmd_code, str(cfg_json)], check=True)
+                run_worker_subprocess(
+                    [str(py_bin), "-c", cmd_code, str(cfg_json)],
+                    label="lab_qiraat_phonology audio worker",
+                    stderr_tail_lines=40,
+                )
                 audio_res = json.loads(res_json.read_text(encoding="utf-8"))
             else:
                 ctx.report_progress(45, "Menjalankan ekstraksi forman F1/F2/F3, imālah, madd, & TextGrid...")

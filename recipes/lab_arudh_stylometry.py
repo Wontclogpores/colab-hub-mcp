@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from corpus_loader import load_corpus_records
 from reporting import render_report_pdf, write_summary_markdown
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "lab_arudh_stylometry",
@@ -1383,7 +1383,11 @@ def run(ctx: Any) -> None:
                     ),
                     encoding="utf-8",
                 )
-                subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
+                run_worker_subprocess(
+                    [str(py_bin), str(worker_py), str(cfg_json)],
+                    label="lab_arudh_stylometry byt5 worker",
+                    stderr_tail_lines=40,
+                )
                 preds = json.loads(preds_out.read_text(encoding="utf-8"))
                 for idx, v in enumerate(scanned):
                     p_sadr = parse_byt5_arudh_output(preds[idx * 2])

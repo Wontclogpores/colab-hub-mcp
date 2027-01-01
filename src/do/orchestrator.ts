@@ -1059,7 +1059,7 @@ export class OrchestratorCore {
         isError: true,
         data: {
           error:
-            "Permintaan ditolak: target mengandung path traversal dan hanya item langsung di dalam Colab-Hub/models/ yang diizinkan.",
+            "Permintaan ditolak: target mengandung path traversal dan hanya item langsung di dalam Colab-Hub/models/ atau Colab-Hub/cache/ yang diizinkan.",
           dry_run: dryRun,
           blocked: traversalBlocked,
           trashed: [],
@@ -1075,7 +1075,15 @@ export class OrchestratorCore {
 
     try {
       const modelsFolderId = await this.drive.resolveAreaFolderId(tok.accessToken, "models", now);
-      const children = await this.drive.listAllFolderChildren(tok.accessToken, modelsFolderId);
+      const cacheFolderId = await this.drive.resolveAreaFolderId(tok.accessToken, "cache", now);
+      const allowedParentIds = new Set<string>([modelsFolderId, cacheFolderId]);
+
+      const modelChildren = await this.drive.listAllFolderChildren(tok.accessToken, modelsFolderId);
+      const cacheChildren =
+        cacheFolderId !== modelsFolderId
+          ? await this.drive.listAllFolderChildren(tok.accessToken, cacheFolderId)
+          : [];
+      const children = [...modelChildren, ...cacheChildren];
       const byId = new Map(children.map((f) => [f.id, f]));
       const byName = new Map(children.map((f) => [f.name, f]));
 
@@ -1084,11 +1092,11 @@ export class OrchestratorCore {
       const notFound: string[] = [];
 
       for (const target of normalizedTargets) {
-        if (target === modelsFolderId) {
+        if (allowedParentIds.has(target)) {
           blocked.push({
             target,
-            drive_id: modelsFolderId,
-            reason: "Tidak diizinkan menghapus folder akar Colab-Hub/models/.",
+            drive_id: target,
+            reason: "Tidak diizinkan menghapus folder akar Colab-Hub/models/ atau Colab-Hub/cache/.",
           });
           continue;
         }
@@ -1100,11 +1108,11 @@ export class OrchestratorCore {
             const meta = await this.drive.getDriveFileMeta(tok.accessToken, direct.id);
             parents = meta?.parents;
           }
-          if (!Array.isArray(parents) || !parents.includes(modelsFolderId)) {
+          if (!Array.isArray(parents) || !parents.some((pid) => allowedParentIds.has(pid))) {
             blocked.push({
               target,
               drive_id: direct.id,
-              reason: `Verifikasi parent folder ID gagal: item '${direct.name}' bukan anak langsung Colab-Hub/models/.`,
+              reason: `Verifikasi parent folder ID gagal: item '${direct.name}' bukan anak langsung Colab-Hub/models/ atau Colab-Hub/cache/.`,
             });
             continue;
           }
@@ -1112,16 +1120,16 @@ export class OrchestratorCore {
           continue;
         }
 
-        // Not in models/ listing: check if it is a Drive ID belonging to another folder
+        // Not in models/ or cache/ listing: check if it is a Drive ID belonging to another folder
         const meta = await this.drive.getDriveFileMeta(tok.accessToken, target);
         if (meta && !meta.trashed) {
-          if (Array.isArray(meta.parents) && meta.parents.includes(modelsFolderId)) {
+          if (Array.isArray(meta.parents) && meta.parents.some((pid) => allowedParentIds.has(pid))) {
             matchedById.set(meta.id, meta);
           } else {
             blocked.push({
               target,
               drive_id: meta.id,
-              reason: `Akses ditolak: '${meta.name}' (${meta.id}) berada di luar folder Colab-Hub/models/ (verifikasi parent folder ID gagal).`,
+              reason: `Akses ditolak: '${meta.name}' (${meta.id}) berada di luar folder Colab-Hub/models/ dan Colab-Hub/cache/ (verifikasi parent folder ID gagal).`,
             });
           }
         } else {
@@ -1134,8 +1142,9 @@ export class OrchestratorCore {
           isError: true,
           data: {
             error:
-              "Permintaan dibatalkan demi keamanan: terdapat target di luar folder Colab-Hub/models/.",
+              "Permintaan dibatalkan demi keamanan: terdapat target di luar folder Colab-Hub/models/ dan Colab-Hub/cache/.",
             models_folder_id: modelsFolderId,
+            cache_folder_id: cacheFolderId,
             dry_run: dryRun,
             blocked,
             not_found: notFound,
@@ -1181,6 +1190,7 @@ export class OrchestratorCore {
         data: {
           dry_run: dryRun,
           models_folder_id: modelsFolderId,
+          cache_folder_id: cacheFolderId,
           items: results,
           not_found: notFound,
           freed_mb: freedMb,

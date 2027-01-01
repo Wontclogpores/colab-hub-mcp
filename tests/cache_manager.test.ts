@@ -456,13 +456,20 @@ describe("Drive Cache Manager (list_caches / prune_caches) & Optional CU Daily A
       expect((res.data as { blocked: unknown[] }).blocked.length).toBe(1);
     }
 
-    // 2. Attempting to trash the models folder itself
+    // 2. Attempting to trash the models or cache root folder itself
     const resSelf = await core.callMcpTool("prune_caches", {
       targets: [FOLDER_IDS.models],
       dry_run: false,
       confirm_delete: true,
     });
     expect(resSelf.isError).toBe(true);
+
+    const resSelfCache = await core.callMcpTool("prune_caches", {
+      targets: [FOLDER_IDS.cache],
+      dry_run: false,
+      confirm_delete: true,
+    });
+    expect(resSelfCache.isError).toBe(true);
 
     // 3. Attempting to trash a drive_id from corpora/ or inbox/ (even mixed with a valid models/ target)
     const resOutside = await core.callMcpTool("prune_caches", {
@@ -483,6 +490,52 @@ describe("Drive Cache Manager (list_caches / prune_caches) & Optional CU Daily A
     expect(driveEntries.get("mod_whisper")?.trashed).toBe(false);
     expect(driveEntries.get("corp_shamela")?.trashed).toBe(false);
     expect(driveEntries.get("inbox_secret")?.trashed).toBe(false);
+  });
+
+  it("prune_caches allows trashing cache archives directly inside Colab-Hub/cache/ by drive_id and filename", async () => {
+    driveEntries.set("cache_qwen_emb", {
+      id: "cache_qwen_emb",
+      name: "qwen3-embedding-4b.tar.gz",
+      mimeType: "application/gzip",
+      size: String(524_288_000), // 500 MB
+      modifiedTime: "2026-12-12T16:00:00Z",
+      webViewLink: "https://drive.google.com/file/d/cache_qwen_emb/view",
+      parents: [FOLDER_IDS.cache],
+      trashed: false,
+    });
+    driveEntries.set("cache_camel", {
+      id: "cache_camel",
+      name: "camelbert-ca.tar.zst",
+      mimeType: "application/zstd",
+      size: String(262_144_000), // 250 MB
+      modifiedTime: "2026-12-12T17:00:00Z",
+      webViewLink: "https://drive.google.com/file/d/cache_camel/view",
+      parents: [FOLDER_IDS.cache],
+      trashed: false,
+    });
+
+    const core = makeCore();
+    const res = await core.callMcpTool("prune_caches", {
+      targets: ["cache_qwen_emb", "camelbert-ca.tar.zst", "mod_whisper"],
+      dry_run: false,
+      confirm_delete: true,
+    });
+    expect(res.isError).toBe(false);
+    const data = res.data as {
+      dry_run: boolean;
+      models_folder_id: string;
+      cache_folder_id: string;
+      freed_mb: number;
+      items: Array<{ drive_id: string; action: string }>;
+    };
+    expect(data.dry_run).toBe(false);
+    expect(data.models_folder_id).toBe(FOLDER_IDS.models);
+    expect(data.cache_folder_id).toBe(FOLDER_IDS.cache);
+    expect(data.freed_mb).toBe(2250);
+    expect(data.items.map((i) => i.drive_id)).toEqual(["cache_qwen_emb", "cache_camel", "mod_whisper"]);
+    expect(driveEntries.get("cache_qwen_emb")?.trashed).toBe(true);
+    expect(driveEntries.get("cache_camel")?.trashed).toBe(true);
+    expect(driveEntries.get("mod_whisper")?.trashed).toBe(true);
   });
 
   it("cu_ledger daily_cu_alert_threshold is null (disabled) by default and sends 1 non-blocking Telegram info alert when enabled", async () => {

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from reporting import write_summary_markdown
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "lab_acoustic_phonetics",
@@ -419,7 +419,11 @@ def run(ctx: Any) -> None:
             encoding="utf-8",
         )
         ctx.report_progress(60, "Menjalankan ekstraksi F0, Formant F1/F2/F3, VOT, dan TextGrid...")
-        subprocess.run([str(py_bin), str(worker_py), str(cfg_json)], check=True)
+        run_worker_subprocess(
+            [str(py_bin), str(worker_py), str(cfg_json)],
+            label="lab_acoustic_phonetics worker",
+            stderr_tail_lines=40,
+        )
         # Checkpoint completed_files ONLY after acoustic extraction succeeds!
         for item in wav_items:
             completed.add(item["orig_name"])

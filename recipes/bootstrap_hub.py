@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from drive_io import HF_MODEL_MIN_BYTES, build_isolated_hf_env, measure_hf_payload_bytes
-from uv_env import ensure_recipe_venv
+from uv_env import ensure_recipe_venv, run_worker_subprocess
 
 RECIPE_META = {
     "name": "bootstrap_hub",
@@ -124,10 +124,11 @@ def _warm_hf_repos(
         "    snapshot_download(repo_id=rid, cache_dir=cache_root, token=tok)\n"
     )
     env = build_isolated_hf_env(target_dir, hf_token=hf_token)
-    subprocess.run(
+    run_worker_subprocess(
         [str(py_bin), "-c", script, str(target_dir / "hub"), *repo_ids],
         env=env,
-        check=True,
+        label=f"bootstrap_hub hf_repos ({cache_name})",
+        stderr_tail_lines=40,
     )
 
 
@@ -167,7 +168,12 @@ def _warm_surya_models(
     env.setdefault("TORCH_DEVICE", "cpu")
     if hf_token:
         env["HF_TOKEN"] = hf_token
-    subprocess.run([str(py_bin), "-c", script], env=env, check=True)
+    run_worker_subprocess(
+        [str(py_bin), "-c", script],
+        env=env,
+        label=f"bootstrap_hub surya ({cache_name})",
+        stderr_tail_lines=40,
+    )
 
 
 def _warm_uv_venv(
@@ -293,10 +299,11 @@ def _warm_ace_step(
         "snapshot_download(repo_id=repo_id, local_dir=local_dir, token=tok)\n"
     )
     env = build_isolated_hf_env(target_dir, hf_token=hf_token)
-    subprocess.run(
+    run_worker_subprocess(
         [str(py_bin), "-c", dl_script, repo_id, str(ckpt_dir)],
         env=env,
-        check=True,
+        label=f"bootstrap_hub ace_step ({cache_name})",
+        stderr_tail_lines=40,
     )
 
 
