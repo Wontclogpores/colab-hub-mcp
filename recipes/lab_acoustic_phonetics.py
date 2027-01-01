@@ -211,30 +211,65 @@ for item in cfg["wav_items"]:
                     break
 
     aligned_intervals = [(float(s) / sr, float(e) / sr, f"seg_{i+1}") for i, (s, e) in enumerate(voiced_intervals)]
+    phoneme_intervals = []
     transcript = ""
     if asr_pipe is not None:
         try:
             try:
-                asr_out = asr_pipe(str(wav_path), return_timestamps="word")
-            except Exception:
                 asr_out = asr_pipe(str(wav_path), return_timestamps="char")
-            transcript = str(asr_out.get("text") or "").strip()
+            except Exception:
+                asr_out = asr_pipe(str(wav_path), return_timestamps="word")
+            raw_text = str(asr_out.get("text") or "").strip()
             chunks = asr_out.get("chunks") or []
-            word_ints = []
+            sil_tokens = {"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>"}
+            phrase_ints = []
+            cur_toks = []
+            cur_start = None
+            cur_end = None
             for ch in chunks:
                 ts = ch.get("timestamp")
-                lbl = str(ch.get("text") or "").strip()
-                if ts and ts[0] is not None and ts[1] is not None and lbl:
-                    word_ints.append((float(ts[0]), float(ts[1]), lbl))
-            if word_ints:
-                aligned_intervals = word_ints
+                raw_lbl = str(ch.get("text") or "")
+                lbl = raw_lbl.strip()
+                if not ts or ts[0] is None or ts[1] is None:
+                    continue
+                t0, t1 = float(ts[0]), float(ts[1])
+                if t1 <= t0:
+                    continue
+                is_sep = (lbl.lower() in sil_tokens) or (raw_lbl != "" and raw_lbl.strip() == "")
+                if is_sep:
+                    if cur_toks and cur_start is not None and cur_end is not None:
+                        phrase_ints.append((cur_start, cur_end, "".join(cur_toks)))
+                        cur_toks, cur_start, cur_end = [], None, None
+                    continue
+                if cur_end is not None and (t0 - cur_end) >= 0.15 and cur_toks:
+                    phrase_ints.append((cur_start, cur_end, "".join(cur_toks)))
+                    cur_toks, cur_start, cur_end = [], None, None
+                if cur_start is None:
+                    cur_start = t0
+                cur_end = t1
+                cur_toks.append(lbl)
+                if phoneme_intervals and phoneme_intervals[-1][2] == lbl and (t0 - phoneme_intervals[-1][1]) < 0.02:
+                    prev_s, _, prev_l = phoneme_intervals[-1]
+                    phoneme_intervals[-1] = (prev_s, t1, prev_l)
+                else:
+                    phoneme_intervals.append((t0, t1, lbl))
+            if cur_toks and cur_start is not None and cur_end is not None:
+                phrase_ints.append((cur_start, cur_end, "".join(cur_toks)))
+            if phrase_ints:
+                aligned_intervals = phrase_ints
+                transcript = " | ".join(p[2] for p in phrase_ints)
+            else:
+                transcript = raw_text
         except Exception:
             pass
 
     if export_textgrid:
+        tg_tiers = {"segments": aligned_intervals}
+        if phoneme_intervals:
+            tg_tiers["phonemes"] = phoneme_intervals
         tg_text = format_textgrid(
             duration_sec=dur,
-            interval_tiers={"segments": aligned_intervals},
+            interval_tiers=tg_tiers,
             point_tiers={"vot_bursts": vot_points} if vot_points else None,
         )
         (output_dir / f"{Path(orig_name).stem}.TextGrid").write_text(tg_text, encoding="utf-8")

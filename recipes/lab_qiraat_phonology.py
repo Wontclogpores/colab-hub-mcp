@@ -1033,6 +1033,75 @@ def _detect_idgham_tashil_heuristics(
     return info
 
 
+_CTC_SIL_TOKENS = frozenset({"", "sil", "<sil>", "|", "[pad]", "<pad>", "<s>", "</s>", "<unk>"})
+_CTC_PHONEME_VOWEL_RE = re.compile(r"^(?:aa|ii|uu|AA|II|UU|ee|oo|a|i|u|A|I|U|e|o)$")
+
+
+def _parse_ctc_chunks(
+    chunks: Sequence[Dict[str, Any]],
+    raw_text: str = "",
+    gap_split_sec: float = 0.15,
+    min_vowel_sec: float = 0.025,
+) -> Tuple[List[Tuple[float, float, str]], List[Tuple[float, float, str]], str]:
+    """Parse CTC char/phoneme chunks into (analysis_segments, phrase_segments, clean_transcript).
+
+    Splits phrases on silence/delimiter tokens ('sil', '|', whitespace) and
+    inter-token silence gaps >= gap_split_sec. When phoneme-level vowel tokens
+    (a/i/u/aa/ii/uu/A/I/U/AA/II/UU) are present (e.g. w2v-bert-2.0-arabic-phoneme-asr),
+    returns merged vowel nuclei as analysis_segments so Praat formants, imalah,
+    and madd harakat ratios are measured on actual vowels rather than whole verses.
+    """
+    phrase_segments: List[Tuple[float, float, str]] = []
+    vowel_segments: List[Tuple[float, float, str]] = []
+    cur_toks: List[str] = []
+    cur_start: Optional[float] = None
+    cur_end: Optional[float] = None
+
+    for ch in chunks or []:
+        ts = ch.get("timestamp")
+        raw_lbl = str(ch.get("text") or "")
+        lbl = raw_lbl.strip()
+        if not ts or ts[0] is None or ts[1] is None:
+            continue
+        t0, t1 = float(ts[0]), float(ts[1])
+        if t1 <= t0:
+            continue
+        is_sep = (lbl.lower() in _CTC_SIL_TOKENS) or (raw_lbl != "" and raw_lbl.strip() == "")
+        if is_sep:
+            if cur_toks and cur_start is not None and cur_end is not None:
+                phrase_segments.append((cur_start, cur_end, "".join(cur_toks)))
+                cur_toks, cur_start, cur_end = [], None, None
+            continue
+        if cur_end is not None and (t0 - cur_end) >= gap_split_sec and cur_toks:
+            phrase_segments.append((cur_start, cur_end, "".join(cur_toks)))
+            cur_toks, cur_start, cur_end = [], None, None
+        if cur_start is None:
+            cur_start = t0
+        cur_end = t1
+        cur_toks.append(lbl)
+
+        if _CTC_PHONEME_VOWEL_RE.match(lbl):
+            if (
+                vowel_segments
+                and vowel_segments[-1][2].lower() == lbl.lower()
+                and (t0 - vowel_segments[-1][1]) < 0.04
+            ):
+                prev_s, _, prev_l = vowel_segments[-1]
+                merged_l = prev_l if len(prev_l) >= 2 else (lbl if len(lbl) >= 2 else prev_l * 2)
+                vowel_segments[-1] = (prev_s, t1, merged_l)
+            else:
+                vowel_segments.append((t0, t1, lbl))
+
+    if cur_toks and cur_start is not None and cur_end is not None:
+        phrase_segments.append((cur_start, cur_end, "".join(cur_toks)))
+
+    vowel_segments = [(s, e, l) for (s, e, l) in vowel_segments if (e - s) >= min_vowel_sec]
+    clean_transcript = " | ".join(p[2] for p in phrase_segments) if phrase_segments else raw_text.strip()
+    if len(vowel_segments) >= 3:
+        return vowel_segments, phrase_segments, clean_transcript
+    return phrase_segments, phrase_segments, clean_transcript
+
+
 def analyze_wav_acoustics(
     wav_path: Path,
     *,
@@ -1056,6 +1125,7 @@ def analyze_wav_acoustics(
     has_librosa = importlib.util.find_spec("librosa") is not None
 
     segments_raw: List[Tuple[float, float, str]] = []
+    phrase_segments: List[Tuple[float, float, str]] = []
     f0_vals: List[float] = []
     seg_records: List[Dict[str, Any]] = []
     backend = "numpy_lpc"
@@ -1077,17 +1147,17 @@ def analyze_wav_acoustics(
         if asr_pipe is not None:
             try:
                 try:
-                    asr_out = asr_pipe(str(wav_path), return_timestamps="word")
-                except Exception:
                     asr_out = asr_pipe(str(wav_path), return_timestamps="char")
-                transcript = str(asr_out.get("text") or "").strip()
-                for idx_c, ch in enumerate(asr_out.get("chunks") or []):
-                    ts = ch.get("timestamp")
-                    if ts and ts[0] is not None and ts[1] is not None and float(ts[1]) > float(ts[0]):
-                        lbl = str(ch.get("text") or f"seg_{idx_c + 1}").strip()
-                        segments_raw.append((float(ts[0]), float(ts[1]), lbl))
+                except Exception:
+                    asr_out = asr_pipe(str(wav_path), return_timestamps="word")
+                raw_text = str(asr_out.get("text") or "").strip()
+                segments_raw, phrase_segments, transcript = _parse_ctc_chunks(
+                    asr_out.get("chunks") or [],
+                    raw_text=raw_text,
+                )
             except Exception:
                 segments_raw = []
+                phrase_segments = []
 
         if not segments_raw:
             if has_librosa:
@@ -1260,16 +1330,19 @@ def analyze_wav_acoustics(
     }
 
     # Build TextGrid tiers
+    tg_tiers: Dict[str, List[Tuple[float, float, str]]] = {
+        "segments": [(s["start_sec"], s["end_sec"], s["label"]) for s in enriched_segments],
+        "imalah_class": [(s["start_sec"], s["end_sec"], s["imalah_class"]) for s in enriched_segments],
+        "madd_harakat": [
+            (s["start_sec"], s["end_sec"], f"{s['harakat_ratio']:.1f}h ({s['canonical_harakat']})")
+            for s in enriched_segments
+        ],
+    }
+    if phrase_segments:
+        tg_tiers["phrases"] = phrase_segments
     tg_text = format_textgrid(
         duration_sec=dur,
-        interval_tiers={
-            "segments": [(s["start_sec"], s["end_sec"], s["label"]) for s in enriched_segments],
-            "imalah_class": [(s["start_sec"], s["end_sec"], s["imalah_class"]) for s in enriched_segments],
-            "madd_harakat": [
-                (s["start_sec"], s["end_sec"], f"{s['harakat_ratio']:.1f}h ({s['canonical_harakat']})")
-                for s in enriched_segments
-            ],
-        },
+        interval_tiers=tg_tiers,
     )
 
     return {
