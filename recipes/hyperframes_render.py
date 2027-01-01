@@ -742,21 +742,39 @@ def _run_audio_stage(
     narration_wav = audio_out_dir / "narration.wav"
 
     if engine == "prebuilt_assets":
-        src_wav = stage_audio.get("narration.wav") or (project_dir / "assets" / "audio" / "narration.wav")
-        src_m4a = stage_audio.get("mixed_audio.m4a") or (project_dir / "assets" / "audio" / "mixed_audio.m4a")
-        if src_wav and src_wav.is_file() and src_wav.stat().st_size > 0:
-            shutil.copy2(src_wav, narration_wav)
-        elif src_m4a and src_m4a.is_file() and src_m4a.stat().st_size > 0:
+        prebuilt_candidates = [
+            stage_audio.get("narration.wav"),
+            project_dir / "assets" / "audio" / "narration.wav",
+            project_dir / "assets" / "narration.wav",
+            project_dir / "assets" / "vo.wav",
+            project_dir / "assets" / "audio" / "vo.wav",
+            stage_audio.get("mixed_audio.m4a"),
+            project_dir / "assets" / "audio" / "mixed_audio.m4a",
+            project_dir / "assets" / "vo.mp3",
+            project_dir / "assets" / "audio" / "vo.mp3",
+            project_dir / "assets" / "narration.mp3",
+            project_dir / "assets" / "audio" / "narration.mp3",
+            project_dir / "assets" / "vo.m4a",
+            project_dir / "assets" / "narration.m4a",
+        ]
+        matched_src = next(
+            (p for p in prebuilt_candidates if p is not None and p.is_file() and p.stat().st_size > 0),
+            None,
+        )
+        if matched_src is not None and matched_src.suffix.lower() == ".wav":
+            shutil.copy2(matched_src, narration_wav)
+        elif matched_src is not None:
             subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src_m4a), "-ac", "1", "-ar", "24000", str(narration_wav)],
+                ["ffmpeg", "-y", "-i", str(matched_src), "-ac", "1", "-ar", "24000", str(narration_wav)],
                 check=True,
                 capture_output=True,
             )
         else:
             raise FileNotFoundError(
-                "tts.engine='prebuilt_assets' tetapi narration.wav / mixed_audio.m4a tidak ditemukan."
+                "tts.engine='prebuilt_assets' tetapi narration.wav / mixed_audio.m4a / vo.mp3 tidak ditemukan."
             )
         tts_meta["source"] = "prebuilt_assets"
+        tts_meta["source_file"] = matched_src.name
     else:
         acts = _extract_narration_acts(project_dir, scenario_manifest)
         if not acts:
