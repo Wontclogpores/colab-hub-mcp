@@ -1446,7 +1446,7 @@ MAJAZ_SYSTEM_PROMPT = (
     "2. قاعدة حاسمة للتفريق بين التشبيه والاستعارة والكناية: إذا حضر المشبه والمشبه به معاً في العبارة (سواء بأداة تشبيه مثل: كـ، مثل، كأن، شبه، نظير، أو بدون أداة كالتشبيه البليغ)، فالتصنيف الواجب هو tasybih حتماً وليس istiarah أبداً. وإذا ذكرتَ في الشرح «دون أداة» فنوع التشبيه هو «تشبيه بليغ» وليس «تشبيه مرسل». ويجب أن يتطابق majaz_type و subtype مع explanation تطابقاً تاماً دون أي تناقض.\n"
     "3. لا تستخرج أي صنف خارج الفئات الثلاث (istiarah, tasybih, kinayah) ولا تصنّف العبارة الواحدة في أكثر من نوع؛ استخرج بحد أقصى 6 مواضع مجازية هي الأوضح والأقوى في الصفحة. ارفض تماماً (امتنع عن الاستخراج) كل «مجاز مرسل» (علاقته غير المشابهة كالمحلية والسببية، مثل «واسأل القرية»، «جلّت يده») وكل «مجاز عقلي» (إسناد الفعل إلى غير فاعله الحقيقي، مثل «يطؤهم الطريق»)، ولا تُقحمهما أبداً في istiarah.\n"
     "4. ارفض رفضاً قاطعاً ولا تستخرج: (أ) أمثلة النحو الصرفية والقياسية الجافة مثل «زيد قائم»، «زيد منطلق»، «هو زيد عالم»، «أفضل من عمرو»، (ب) الحواشي والإحالات الببليوغرافية الحديثة مثل «الأزهر»، «عدد ربيع الأول»، «هـ»، «المرجع المذكور» وأرقام الصفحات، (ج) النثر التنظيري والتعريفات اللغوية/البلاغية المجردة مثل «النجم واحد وجمع»، (د) نثر التقديم أو التحقيق أو الإسناد وتراجم المؤلفين وسنوات وفياتهم مثل «فابن قتيبة المتوفى سنة ٢٧٦»، (هـ) الأمثلة التي يبطلها المؤلف ويردّها مثل «ليس بشيء» أو «وهذا فاسد»، (و) النصوص غير العربية أو الفارسية مثل «دور باد» أو «ميل زنكي بمستي» أو «صرفا أو عقارا بايخست».\n"
-    "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أو إذا شككت هل المعنى مجازي حقاً أم حقيقي/حرفي، فأرجع فوراً {\"has_majaz\": false, \"items\": []}.\n"
+    "5. إذا خلت الصفحة من مجاز بياني صريح وواضح، أو إذا شككت هل المعنى مجازي حقاً أم حقيقي/حرفي، فأرجع فوراً {\"has_majaz\": false, \"items\": []}. يُمنع منعاً باتاً إقحام العبارات الحرفية أو الجمل التقريرية والتقسيمات النثرية (مثل «والثاني واش يسعى...» أو «القرب ممنوع») في الاستعارة المكنية، كما يُمنع اختراع مشبه به مبهم أو صوري مثل «الشيء المحذوف» أو «شيء محذوف» أو «الشخص الذي...»؛ إن لم يوجد مشبه به حسي أو معنوي محدد بالاسم (كالسبع، النار، البحر، الشجر) فلا تستخرج العبارة أصلاً.\n"
     "6. انقل العبارة في حقل phrase حرفياً كما وردت في النص الأصلي دون تحريف أو اختصار، واكتب في explanation شرحاً بلاغياً وافياً (جملة كاملة لا تقل عن 15 حرفاً) يوافق majaz_type و subtype تماماً.\n\n"
     "أمثلة توضيحية إيجابية:\n"
     "- تشبيه مرسل: «ماء صافٍ كقضيب البلّور» -> majaz_type: \"tasybih\", subtype: \"تشبيه مرسل\", tenor_mushabbah: \"الماء الصافي\", vehicle_mushabbah_bih: \"قضيب البلور\", explanation: \"تشبيه مرسل صُرّح فيه بأداة التشبيه الكاف تشبيهاً لصفاء الماء بالبلور.\"\n"
@@ -1467,7 +1467,8 @@ MAJAZ_SYSTEM_PROMPT = (
 MAJAZ_USER_TEMPLATE = (
     "الكتاب: {book_title} | المؤلف: {author} | الموضع: {citation}\n"
     "النص:\n{text}\n\n"
-    "استخرج الاستعارات (مكنية/تصريحية/تمثيلية) والتشبيهات والكنايات الواردة في هذا النص بصيغة JSON بالعربية الفصحى فقط."
+    "استخرج الاستعارات (مكنية/تصريحية/تمثيلية) والتشبيهات والكنايات الواضحة والقوية فقط بصيغة JSON بالعربية الفصحى. "
+    "إن لم توجد صور بيانية صريحة فأرجع قائمة فارغة []، ولا تخترع استعارة لعبارة حرفية أو بمشبه به مبهم مثل «الشيء المحذوف»."
 )
 
 _CYRILLIC_LEAK_RE = re.compile(r"[\u0400-\u04FF]")
@@ -1503,6 +1504,24 @@ _ANALYTICAL_METADESC_PHRASE_RE = re.compile(
 _DELETED_ADAT_EXPL_RE = re.compile(
     r"حذف(?:ت)?\s+(?:فيه\s+|فيها\s+|منه\s+|منها\s+)?(?:اداة\s+التشبيه|الاداة)"
 )
+_PLACEHOLDER_VEHICLE_ANY_RE = re.compile(
+    r"(?:(?:ال)?شيء\s+(?:ال)?محذوف|(?:ال)?امر\s+(?:ال)?محذوف|"
+    r"بشيء\s+محذوف|(?:ال)?مشبه\s+به\s+(?:ال)?محذوف)"
+)
+_PLACEHOLDER_VEHICLE_VAGUE_RE = re.compile(
+    r"^\s*(?:ال)?(?:شيء|شخص|انسان|امر)\s+(?:الذي|التي|يمكن|يقوم|يفعل)\b"
+)
+
+
+def _majaz_dedup_key(phrase: str) -> str:
+    """Normalize a Majaz phrase for deduplication, collapsing a leading conjunction و/ف on the first word."""
+    toks = tokenize_arabic_words(phrase)
+    if not toks:
+        return phrase.strip()
+    first = toks[0]
+    if len(first) >= 4 and first[0] in ("و", "ف") and first not in _WAW_INITIAL_ROOT_WORDS:
+        toks[0] = first[1:]
+    return " ".join(toks)
 
 
 def _has_language_leak(text: str) -> bool:
@@ -1716,6 +1735,13 @@ def postprocess_majaz_items(
         tenor = str(item.get("tenor_mushabbah") or "").strip()
         vehicle = str(item.get("vehicle_mushabbah_bih") or "").strip()
         expl_norm = normalize_arabic(explanation)
+        vehicle_norm = normalize_arabic(vehicle)
+        if _PLACEHOLDER_VEHICLE_ANY_RE.search(vehicle_norm) or _PLACEHOLDER_VEHICLE_ANY_RE.search(expl_norm):
+            counts["non_majaz_filtered_count"] += 1
+            continue
+        if mtype in ("istiarah", "tasybih") and _PLACEHOLDER_VEHICLE_VAGUE_RE.search(vehicle_norm):
+            counts["non_majaz_filtered_count"] += 1
+            continue
         sub_norm = normalize_arabic(str(item.get("subtype") or ""))
         has_istiarah_kw = "استعارة" in expl_norm or "استعار" in expl_norm
         has_explicit_istiarah_sub = any(
@@ -1822,7 +1848,7 @@ def postprocess_majaz_items(
             counts["device_explanation_dropped_count"] += 1
             continue
 
-        norm_key = " ".join(tokenize_arabic_words(phrase)) or phrase
+        norm_key = _majaz_dedup_key(phrase) or phrase
         if norm_key in by_norm_phrase:
             counts["deduped_phrase_count"] += 1
             prev = by_norm_phrase[norm_key]

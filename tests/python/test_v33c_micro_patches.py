@@ -328,5 +328,52 @@ class TestV33CVaultJarrDhamirStopwords(unittest.TestCase):
                 self.assertNotIn(tok, th.label.split(), msg=f"Stopword '{tok}' leaked into theme label: {th.label}")
 
 
+class TestV33CMajazPlaceholderAndWawDedup(unittest.TestCase):
+    def test_placeholder_vehicle_rejected_and_waw_prefix_deduped(self) -> None:
+        items = [
+            {
+                "majaz_type": "istiarah",
+                "subtype": "استعارة مكنية",
+                "phrase": "في الرَّجل قد آتاه الله الشَّرف والمال",
+                "tenor_mushabbah": "الشرف والمال",
+                "vehicle_mushabbah_bih": "الشيء المحذوف (محذوف)",
+                "explanation": "استعارة مكنية شُبّه فيها الشرف والمال بشيء محذوف ورُمز له بشيء من لوازمه.",
+                "confidence": 0.9,
+            },
+            {
+                "majaz_type": "istiarah",
+                "subtype": "استعارة مكنية",
+                "phrase": "والثاني واش يسعى للقطع بين المحبين",
+                "tenor_mushabbah": "الواشي الثاني",
+                "vehicle_mushabbah_bih": "الشخص الذي يقطع بين المحبين (محذوف)",
+                "explanation": "استعارة مكنية شُبّه فيه الواشي الثاني بمن يسعى للقطع بين المحبين.",
+                "confidence": 0.85,
+            },
+            {
+                "majaz_type": "istiarah",
+                "subtype": "استعارة مكنية",
+                "phrase": "تثمر من مودّة مولاي الشيخ الجليل",
+                "tenor_mushabbah": "مودة مولاي الشيخ الجليل",
+                "vehicle_mushabbah_bih": "الشجر (محذوف)",
+                "explanation": "استعارة مكنية شُبّهت فيها المودة بشجر يثمر وحُذف المشبه به ورُمز له بالتثمر.",
+                "confidence": 0.82,
+            },
+            {
+                "majaz_type": "istiarah",
+                "subtype": "استعارة مكنية",
+                "phrase": "وتثمر من مودّة مولاي الشيخ الجليل",
+                "tenor_mushabbah": "مودة مولاي الشيخ الجليل",
+                "vehicle_mushabbah_bih": "الشجر (محذوف)",
+                "explanation": "استعارة مكنية شُبّهت فيها المودة بشجر يثمر وحُذف المشبه به ورُمز له بالتثمر.",
+                "confidence": 0.95,
+            },
+        ]
+        kept, counts = lab_balaghah_rhetoric.postprocess_majaz_items(items)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["confidence"], 0.95)
+        self.assertEqual(counts["non_majaz_filtered_count"], 2)
+        self.assertEqual(counts["deduped_phrase_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
