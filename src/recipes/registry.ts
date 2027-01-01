@@ -369,7 +369,10 @@ export const RECIPES: readonly RecipeDefinition[] = [
     params_schema: {
       measure_vot: "boolean (default true)",
       export_textgrid: "boolean (default true)",
-      align_arabic: "boolean (default true, Wav2Vec2-XLSR-Arabic)",
+      align_arabic: "boolean (default true, Arabic word-level ASR alignment)",
+      asr_model: "string (default 'jonatasgrosman/wav2vec2-large-xlsr-53-arabic')",
+      phoneme_align: "boolean (default false; add phoneme-level TextGrid tier via w2v-bert-2.0)",
+      phoneme_model: "string (default 'MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr')",
       f0_min: "number (default 75)",
       f0_max: "number (default 500)",
       max_formant_hz: "number (default 5500)",
@@ -721,6 +724,12 @@ export const RECIPES: readonly RecipeDefinition[] = [
       max_formant_hz: "number (default 5500)",
       reference_harakah_ms:
         "number (optional; auto-computed from median short-vowel duration per qāriʾ for ḥadr/tadwīr/taḥqīq tempo normalization)",
+      asr_model:
+        "string (default 'jonatasgrosman/wav2vec2-large-xlsr-53-arabic'; e.g. 'rabah2026/wav2vec2-large-xlsr-53-arabic-quran-v_final')",
+      phoneme_align:
+        "boolean (default false; add phoneme-level TextGrid tier via MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr)",
+      phoneme_model:
+        "string (default 'MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr')",
       tribes_filter:
         "string[] (optional for text_lahajat; defaults to 28 classical tribes & dialect regions including حجاز, تميم, هذيل, عقيل, قريش, أهل العالية, أهل مكة, أهل المدينة, أهل الحرمين)",
       max_passages: "number (100-50000, default 5000)",

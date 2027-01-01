@@ -1044,6 +1044,7 @@ def analyze_wav_acoustics(
     reference_harakah_ms: Optional[float] = None,
     target_phenomena: Sequence[str] = DEFAULT_PHENOMENA,
     asr_pipe: Any = None,
+    phoneme_pipe: Any = None,
 ) -> Dict[str, Any]:
     """Analyze a single WAV audio file for F0, F1/F2/F3 formants, imālah, and madd ratios.
 
@@ -1233,6 +1234,23 @@ def analyze_wav_acoustics(
     extra_phenomena = _detect_idgham_tashil_heuristics(enriched_segments, dur, target_phenomena)
     file_imalah = classify_imalah_degree(f1_mean, f2_mean)
 
+    phoneme_intervals: List[Tuple[float, float, str]] = []
+    phoneme_transcript = ""
+    if phoneme_pipe is not None:
+        try:
+            try:
+                ph_out = phoneme_pipe(str(wav_path), return_timestamps="word")
+            except Exception:
+                ph_out = phoneme_pipe(str(wav_path), return_timestamps="char")
+            phoneme_transcript = str(ph_out.get("text") or "").strip()
+            for ch in (ph_out.get("chunks") or []):
+                ts = ch.get("timestamp")
+                lbl = str(ch.get("text") or "").strip()
+                if ts and ts[0] is not None and ts[1] is not None and lbl:
+                    phoneme_intervals.append((float(ts[0]), float(ts[1]), lbl))
+        except Exception:
+            pass
+
     file_summary = {
         "file": display_name,
         "riwayah": riw_label,
@@ -1253,20 +1271,25 @@ def analyze_wav_acoustics(
         "max_harakat_ratio": round(max_ratio, 2),
         "madd_counts": {str(k): int(madd_dist.get(k, 0)) for k in CANONICAL_MADD_HARAKAT},
         "transcript_preview": transcript[:160],
+        "phoneme_count": len(phoneme_intervals),
+        "phoneme_preview": phoneme_transcript[:160],
         **extra_phenomena,
     }
 
     # Build TextGrid tiers
+    tg_tiers: Dict[str, List[Tuple[float, float, str]]] = {
+        "segments": [(s["start_sec"], s["end_sec"], s["label"]) for s in enriched_segments],
+        "imalah_class": [(s["start_sec"], s["end_sec"], s["imalah_class"]) for s in enriched_segments],
+        "madd_harakat": [
+            (s["start_sec"], s["end_sec"], f"{s['harakat_ratio']:.1f}h ({s['canonical_harakat']})")
+            for s in enriched_segments
+        ],
+    }
+    if phoneme_intervals:
+        tg_tiers["phonemes"] = phoneme_intervals
     tg_text = format_textgrid(
         duration_sec=dur,
-        interval_tiers={
-            "segments": [(s["start_sec"], s["end_sec"], s["label"]) for s in enriched_segments],
-            "imalah_class": [(s["start_sec"], s["end_sec"], s["imalah_class"]) for s in enriched_segments],
-            "madd_harakat": [
-                (s["start_sec"], s["end_sec"], f"{s['harakat_ratio']:.1f}h ({s['canonical_harakat']})")
-                for s in enriched_segments
-            ],
-        },
+        interval_tiers=tg_tiers,
     )
 
     return {
@@ -1287,23 +1310,42 @@ def _analyze_audio_batch(
     reference_harakah_ms: Optional[float] = None,
     target_phenomena: Sequence[str] = DEFAULT_PHENOMENA,
     use_asr: bool = False,
+    asr_model: str = "jonatasgrosman/wav2vec2-large-xlsr-53-arabic",
+    phoneme_align: bool = False,
+    phoneme_model: str = "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr",
 ) -> Dict[str, Any]:
     """Run acoustic analysis across a batch of WAV files, write TextGrids & Parquet."""
     asr_pipe = None
-    if use_asr and importlib.util.find_spec("transformers") is not None:
+    phoneme_pipe = None
+    if (use_asr or phoneme_align) and importlib.util.find_spec("transformers") is not None:
         try:
             import torch  # type: ignore
             from transformers import pipeline  # type: ignore
 
             device = 0 if torch.cuda.is_available() else -1
-            asr_pipe = pipeline(
-                "automatic-speech-recognition",
-                model="jonatasgrosman/wav2vec2-large-xlsr-53-arabic",
-                device=device,
-                chunk_length_s=30,
-            )
+            if use_asr:
+                try:
+                    asr_pipe = pipeline(
+                        "automatic-speech-recognition",
+                        model=asr_model,
+                        device=device,
+                        chunk_length_s=30,
+                    )
+                except Exception:
+                    asr_pipe = None
+            if phoneme_align:
+                try:
+                    phoneme_pipe = pipeline(
+                        "automatic-speech-recognition",
+                        model=phoneme_model,
+                        device=device,
+                        chunk_length_s=30,
+                    )
+                except Exception:
+                    phoneme_pipe = None
         except Exception:
             asr_pipe = None
+            phoneme_pipe = None
 
     file_summaries: List[Dict[str, Any]] = []
     all_segments: List[Dict[str, Any]] = []
@@ -1323,6 +1365,7 @@ def _analyze_audio_batch(
             reference_harakah_ms=reference_harakah_ms,
             target_phenomena=target_phenomena,
             asr_pipe=asr_pipe,
+            phoneme_pipe=phoneme_pipe,
         )
         file_summaries.append(res["file_summary"])
         all_segments.extend(res["segments"])
@@ -1381,6 +1424,9 @@ def _run_audio_worker(cfg_path: str) -> None:  # pragma: no cover - invoked insi
         reference_harakah_ms=cfg.get("reference_harakah_ms"),
         target_phenomena=cfg.get("target_phenomena") or DEFAULT_PHENOMENA,
         use_asr=bool(cfg.get("use_asr", True)),
+        asr_model=str(cfg.get("asr_model") or "jonatasgrosman/wav2vec2-large-xlsr-53-arabic"),
+        phoneme_align=bool(cfg.get("phoneme_align", False)),
+        phoneme_model=str(cfg.get("phoneme_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr"),
     )
     Path(cfg["result_json"]).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
 
@@ -2183,6 +2229,9 @@ def run(ctx: Any) -> None:
     max_formant_hz = float(params.get("max_formant_hz", 5500.0))
     ref_harakah_raw = params.get("reference_harakah_ms")
     reference_harakah_ms = float(ref_harakah_raw) if ref_harakah_raw is not None else None
+    asr_model = str(params.get("asr_model") or "jonatasgrosman/wav2vec2-large-xlsr-53-arabic").strip()
+    phoneme_align = bool(params.get("phoneme_align", False))
+    phoneme_model = str(params.get("phoneme_model") or "MostafaMaroof/w2v-bert-2.0-arabic-phoneme-asr").strip()
 
     raw_tribes = params.get("tribes_filter")
     tribes_filter = [str(t).strip() for t in raw_tribes if str(t).strip()] if isinstance(raw_tribes, list) and raw_tribes else list(DEFAULT_TRIBES)
@@ -2273,6 +2322,9 @@ def run(ctx: Any) -> None:
                             "reference_harakah_ms": reference_harakah_ms,
                             "target_phenomena": target_phenomena,
                             "use_asr": True,
+                            "asr_model": asr_model,
+                            "phoneme_align": phoneme_align,
+                            "phoneme_model": phoneme_model,
                             "result_json": str(res_json),
                         },
                         ensure_ascii=False,
