@@ -169,6 +169,23 @@ def ensure_recipe_venv(
         if res.returncode != 0:
             detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-800:]
             raise RuntimeError(f"uv pip install gagal (exit {res.returncode}): {detail}")
+        if system_site_packages and not any(
+            str(p).strip().lower().split("[")[0].split("=")[0].split("<")[0].split(">")[0] == "torch"
+            for p in packages
+        ):
+            # Prevent venv-local PyPI torch (e.g. cu132) from shadowing Colab's matched system torch/torchaudio (cu130)
+            sys_torch_ok = subprocess.run(
+                [sys.executable, "-c", "import torch"],
+                capture_output=True,
+                check=False,
+            ).returncode == 0
+            if sys_torch_ok:
+                subprocess.run(
+                    [uv, "pip", "uninstall", "--python", str(python_bin), "torch"],
+                    env=uv_env,
+                    capture_output=True,
+                    check=False,
+                )
         try:
             marker_path.write_text(
                 json.dumps({"sig_hash": sig_hash, **sig_payload}, ensure_ascii=False),
