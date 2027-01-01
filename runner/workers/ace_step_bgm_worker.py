@@ -52,6 +52,12 @@ def _ensure_ace_step_assets(cache_dir: Path, repo_id: str, git_url: str, hf_toke
             local_dir=str(ckpt_dir),
             token=hf_token or None,
         )
+    repo_ckpt_link = repo_dir / "checkpoints"
+    if not repo_ckpt_link.exists() and not repo_ckpt_link.is_symlink():
+        try:
+            repo_ckpt_link.symlink_to(ckpt_dir, target_is_directory=True)
+        except OSError:
+            pass
     return repo_dir, ckpt_dir
 
 

@@ -1036,7 +1036,22 @@ def _run_audio_stage(
         ace_constraints = resolve_constraints_path("hyperframes_ace_step.txt")
         ace_py = ensure_recipe_venv(
             "hyperframes_ace_step",
-            packages=["huggingface_hub", "transformers", "accelerate", "soundfile", "einops", "numpy"],
+            packages=[
+                "huggingface_hub",
+                "transformers",
+                "diffusers",
+                "accelerate",
+                "soundfile",
+                "einops",
+                "numpy",
+                "loguru",
+                "scipy",
+                "vector-quantize-pytorch",
+                "toml",
+                "diskcache",
+                "peft",
+                "pywavelets",
+            ],
             constraints_path=ace_constraints if ace_constraints.exists() else None,
             system_site_packages=True,
         )

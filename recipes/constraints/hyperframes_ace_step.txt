@@ -1,7 +1,11 @@
 # Pinned isolated constraints for HyperFrames Stage 0 BGM synthesis (ACE-Music/Ace-Step1.5)
 huggingface_hub>=0.26.0,<1.0.0
-transformers>=4.51.0,<5.0.0
-accelerate>=1.0.0,<2.0.0
-soundfile>=0.12.1,<1.0.0
-einops>=0.8.0,<1.0.0
+transformers>=4.51.0,<4.58.0
+diffusers>=0.37.0,<1.0.0
+accelerate>=1.12.0,<2.0.0
+soundfile>=0.13.1,<1.0.0
+einops>=0.8.1,<1.0.0
+loguru>=0.7.3,<1.0.0
+scipy>=1.10.1,<2.0.0
+vector-quantize-pytorch>=1.27.15,<2.0.0
 numpy>=1.26.0,<3.0.0
