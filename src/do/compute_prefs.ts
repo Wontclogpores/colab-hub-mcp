@@ -64,7 +64,7 @@ export const HYPERFRAMES_RESOLUTIONS = ["portrait", "landscape", "square", "from
 export const HYPERFRAMES_QUALITIES = ["draft", "looks", "delivery"] as const;
 export const HYPERFRAMES_CHUNK_STRATEGIES = ["by_seconds", "by_composition", "single"] as const;
 export const HYPERFRAMES_TTS_ENGINES = ["fireredtts3", "prebuilt_assets", "edge_tts"] as const;
-export const HYPERFRAMES_BGM_SOURCES = ["prebuilt_assets", "musicgen", "drive_asset", "none"] as const;
+export const HYPERFRAMES_BGM_SOURCES = ["prebuilt_assets", "ace_step", "drive_asset", "none"] as const;
 
 export function resolveHyperFramesMode(params?: Record<string, unknown>): string {
   const raw = params?.mode;
@@ -83,6 +83,25 @@ export function resolveHyperFramesTtsEngine(params?: Record<string, unknown>): s
     }
   }
   return "fireredtts3";
+}
+
+export function resolveHyperFramesBgmSource(params?: Record<string, unknown>): string {
+  const bgm = params?.bgm;
+  if (bgm && typeof bgm === "object" && !Array.isArray(bgm)) {
+    const src = (bgm as Record<string, unknown>).source;
+    if (typeof src === "string" && src.trim()) {
+      return src.trim().toLowerCase();
+    }
+  }
+  return "none";
+}
+
+export function resolveOcrEngine(params?: Record<string, unknown>): string {
+  const raw = params?.engine;
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim().toLowerCase();
+  }
+  return "nuqta";
 }
 
 export function resolveVideoVisualMode(params?: Record<string, unknown>): string {
@@ -117,7 +136,11 @@ export function isCudaOnlyJob(recipe: string, params?: Record<string, unknown>):
   if (recipe === "hyperframes_render") {
     const mode = resolveHyperFramesMode(params);
     const engine = resolveHyperFramesTtsEngine(params);
-    return mode === "audio_only" && engine === "fireredtts3";
+    const bgmSource = resolveHyperFramesBgmSource(params);
+    return mode === "audio_only" && (engine === "fireredtts3" || bgmSource === "ace_step");
+  }
+  if (recipe === "ocr_pdf_to_drive") {
+    return resolveOcrEngine(params) === "nuqta";
   }
   if (recipe === "lab_tahqiq_stemma") {
     return params?.enable_llm_ocr_cleanup === true;
@@ -152,12 +175,19 @@ export function getFallbackExhaustedHint(
   if (recipe === "hyperframes_render") {
     const mode = resolveHyperFramesMode(params);
     const engine = resolveHyperFramesTtsEngine(params);
-    if (mode === "audio_only" && engine === "fireredtts3") {
+    const bgmSource = resolveHyperFramesBgmSource(params);
+    if (mode === "audio_only" && (engine === "fireredtts3" || bgmSource === "ace_step")) {
       return (
-        `Mode 'audio_only' dengan FireRedTTS3 pada hyperframes_render memerlukan GPU CUDA (L4 atau t4_highmem) ` +
-        `dan memblokir step-down ke CPU. Gunakan profil 'l4' / 't4_highmem', atau beralih ke tts.engine: 'edge_tts' / 'prebuilt_assets'.`
+        `Mode 'audio_only' dengan FireRedTTS3 / ACE-Step 1.5 pada hyperframes_render memerlukan GPU CUDA (L4 atau t4_highmem) ` +
+        `dan memblokir step-down ke CPU. Gunakan profil 'l4' / 't4_highmem', atau beralih ke tts.engine: 'edge_tts' / bgm.source: 'none'.`
       );
     }
+  }
+  if (recipe === "ocr_pdf_to_drive" && resolveOcrEngine(params) === "nuqta") {
+    return (
+      `Engine OCR 'nuqta' (Nuqta-Arabic-OCR-4B) memerlukan GPU CUDA (L4/T4/A100) ` +
+      `dan memblokir step-down ke CPU. Jika kuota GPU habis, gunakan engine: 'waraqa' (CPU ONNX).`
+    );
   }
   if (recipe === "lab_tahqiq_stemma" && params?.enable_llm_ocr_cleanup === true) {
     return (
@@ -256,7 +286,7 @@ export function isCpuProfile(profile: GpuProfile): boolean {
 export function isCpuFriendlyRecipe(recipe: string, params?: Record<string, unknown>): boolean {
   if (CUDA_ONLY_RECIPES.has(recipe)) return false;
   if (recipe === "ocr_pdf_to_drive") {
-    const engine = typeof params?.engine === "string" ? params.engine.trim().toLowerCase() : "surya";
+    const engine = resolveOcrEngine(params);
     return engine === "waraqa";
   }
   const def = getRecipe(recipe);

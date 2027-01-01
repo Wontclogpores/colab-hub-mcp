@@ -1,0 +1,8 @@
+# Pinned Zone 3 Turats query_semantic_index constraints (Qwen3-Embedding-4B + Qwen3-Reranker-4B + FAISS)
+transformers>=4.51.0,<5.0.0
+sentence-transformers>=3.2.0,<5.0.0
+accelerate>=1.0.0,<2.0.0
+faiss-cpu>=1.9.0,<2.0.0
+polars>=1.12.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+numpy>=1.26.0,<3.0.0

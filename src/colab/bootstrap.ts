@@ -161,8 +161,13 @@ export function buildBootstrapPython(
   lines.push("_dl('recipes/constraints/audio.txt', '/tmp/colab_hub/recipes/constraints/audio.txt', optional=True)");
   lines.push(`_dl('recipes/constraints/${safeRecipe}.txt', '/tmp/colab_hub/recipes/constraints/${safeRecipe}.txt', optional=True)`);
   if (safeRecipe === "ocr_pdf_to_drive" || safeRecipe === "bootstrap_hub") {
+    lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
+    lines.push("_dl('runner/workers/nuqta_ocr_worker.py', '/tmp/colab_hub/runner/workers/nuqta_ocr_worker.py')");
     lines.push(
       "_dl('recipes/constraints/ocr_waraqa.txt', '/tmp/colab_hub/recipes/constraints/ocr_waraqa.txt', optional=True)"
+    );
+    lines.push(
+      "_dl('recipes/constraints/ocr_nuqta.txt', '/tmp/colab_hub/recipes/constraints/ocr_nuqta.txt', optional=True)"
     );
   }
   if (safeRecipe === "audio_lecture_pipeline") {
@@ -209,6 +214,10 @@ export function buildBootstrapPython(
   if (safeRecipe === "hyperframes_render") {
     lines.push("os.makedirs('/tmp/colab_hub/runner/workers', exist_ok=True)");
     lines.push("_dl('runner/workers/fireredtts3_worker.py', '/tmp/colab_hub/runner/workers/fireredtts3_worker.py')");
+    lines.push("_dl('runner/workers/ace_step_bgm_worker.py', '/tmp/colab_hub/runner/workers/ace_step_bgm_worker.py')");
+    lines.push(
+      "_dl('recipes/constraints/hyperframes_ace_step.txt', '/tmp/colab_hub/recipes/constraints/hyperframes_ace_step.txt', optional=True)"
+    );
   }
 
   if (hasGh) {

@@ -1552,7 +1552,12 @@ cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 hf_cache = cfg.get("hf_cache_dir")
 if hf_cache:
     os.environ["HF_HOME"] = hf_cache
-    os.environ["TRANSFORMERS_CACHE"] = hf_cache
+    hub_dir = Path(hf_cache) / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = hf_cache
+    os.environ["HF_HUB_CACHE"] = str(hub_dir)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    os.environ.pop("TRANSFORMERS_CACHE", None)
 
 model_name = cfg["model_name"]
 occurrences = json.loads(Path(cfg["occ_path"]).read_text(encoding="utf-8"))
@@ -1671,7 +1676,14 @@ def _extract_contextual_embeddings_gpu(
             ),
             encoding="utf-8",
         )
-        res = subprocess.run([str(py_bin), str(worker_py), str(cfg_path)], capture_output=True, text=True, check=False)
+        worker_env = dict(os.environ)
+        hub_dir = Path(hf_cache_dir) / "hub"
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        worker_env["HF_HOME"] = str(hf_cache_dir)
+        worker_env["HF_HUB_CACHE"] = str(hub_dir)
+        worker_env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+        worker_env.pop("TRANSFORMERS_CACHE", None)
+        res = subprocess.run([str(py_bin), str(worker_py), str(cfg_path)], env=worker_env, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-3000:]
             raise RuntimeError(f"Meja E CAMeLBERT extraction gagal (exit {res.returncode}):\n{tail}")

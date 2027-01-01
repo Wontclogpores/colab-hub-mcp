@@ -194,7 +194,8 @@ class TestBootstrapHubHyperFramesSpecs(unittest.TestCase):
         self.assertEqual(bootstrap_hub.WARM_CACHE_SPECS["hyperframes_env"]["kind"], "node_env")
         self.assertIn("tts_fireredtts3", bootstrap_hub.WARM_CACHE_SPECS)
         self.assertEqual(bootstrap_hub.WARM_CACHE_SPECS["tts_fireredtts3"]["kind"], "fireredtts3")
-        self.assertIn("musicgen_small", bootstrap_hub.WARM_CACHE_SPECS)
+        self.assertIn("ace_step", bootstrap_hub.WARM_CACHE_SPECS)
+        self.assertEqual(bootstrap_hub.WARM_CACHE_SPECS["ace_step"]["repo_id"], "ACE-Music/Ace-Step1.5")
 
 
 class TestHyperFramesRenderRecipe(unittest.TestCase):

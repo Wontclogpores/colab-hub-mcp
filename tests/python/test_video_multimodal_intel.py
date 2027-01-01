@@ -428,7 +428,7 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertTrue(saved_cp.get("phase_align_done"))
         self.assertEqual(saved_cp["cache_status"]["audio_whisper_large_v3"], "drive")
         self.assertEqual(saved_cp["cache_status"]["vision_surya"], "drive")
-        self.assertEqual(saved_cp["cache_status"]["vision_qwen25_vl_4bit"], "miss")
+        self.assertEqual(saved_cp["cache_status"]["vision_qwen3_vl_8b"], "miss")
         self.assertGreaterEqual(len(progress), 6)
 
     def test_download_to_drive_h264_720p_defaults_and_yt_metadata_extraction(self):
@@ -575,19 +575,19 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         hf_root = self.tmp_path / "hf_mixed"
         (hf_root / "hub" / "models--vikp--surya_det3").mkdir(parents=True)
         (hf_root / "hub" / "models--vikp--surya_det3" / "surya.bin").write_bytes(b"surya")
-        (hf_root / "hub" / "models--unsloth--Qwen2.5-VL-7B-Instruct-bnb-4bit").mkdir(parents=True)
-        (hf_root / "hub" / "models--unsloth--Qwen2.5-VL-7B-Instruct-bnb-4bit" / "vl.bin").write_bytes(b"vl")
+        (hf_root / "hub" / "models--Qwen--Qwen3-VL-8B-Instruct").mkdir(parents=True)
+        (hf_root / "hub" / "models--Qwen--Qwen3-VL-8B-Instruct" / "vl.bin").write_bytes(b"vl")
         (hf_root / "hub" / "models--Qwen--Qwen2.5-Omni-7B").mkdir(parents=True)
         (hf_root / "hub" / "models--Qwen--Qwen2.5-Omni-7B" / "omni.bin").write_bytes(b"omni")
 
         staging = self.tmp_path / "staging"
         s_surya = vmi.stage_bundle_cache_dir("vision_surya", hf_root, staging)
-        s_vl = vmi.stage_bundle_cache_dir("vision_qwen25_vl_4bit", hf_root, staging)
+        s_vl = vmi.stage_bundle_cache_dir("vision_qwen3_vl_8b", hf_root, staging)
         s_omni = vmi.stage_bundle_cache_dir("vision_qwen25_omni_7b", hf_root, staging)
 
         self.assertIsNotNone(s_surya)
         self.assertEqual([p.name for p in (s_surya / "hub").iterdir()], ["models--vikp--surya_det3"])
-        self.assertEqual([p.name for p in (s_vl / "hub").iterdir()], ["models--unsloth--Qwen2.5-VL-7B-Instruct-bnb-4bit"])
+        self.assertEqual([p.name for p in (s_vl / "hub").iterdir()], ["models--Qwen--Qwen3-VL-8B-Instruct"])
         self.assertEqual([p.name for p in (s_omni / "hub").iterdir()], ["models--Qwen--Qwen2.5-Omni-7B"])
 
     def test_video_omni_worker_bypasses_audioread_librosa_and_decodes_16k_wav_safely(self):
@@ -696,12 +696,12 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 4.0)
 
-    def test_bootstrap_hub_warms_surya_and_qwen25_vl_4bit_tar_zst_caches(self):
+    def test_bootstrap_hub_warms_surya_and_qwen3_vl_8b_tar_zst_caches(self):
         ctx, _, _ = make_ctx(
             self.tmp_path,
-            params={"warm_caches": ["surya", "qwen25_vl_4bit", "qwen25_omni_7b"], "fetch_openiti_meta": False},
+            params={"warm_caches": ["surya", "qwen3_vl_8b", "nuqta"], "fetch_openiti_meta": False},
         )
-        # Simulate surya already cached on Drive, qwen25_vl_4bit & qwen25_omni_7b need warming + atomic upload
+        # Simulate surya already cached on Drive, qwen3_vl_8b & nuqta need warming + atomic upload
         ctx.drive_io.cache_hits.add("vision_surya")
         warmed_calls = []
 
@@ -714,16 +714,16 @@ class TestVideoMultimodalIntel(unittest.TestCase):
             bootstrap_hub.run(ctx)
 
         report = json.loads((ctx.output_dir / "bootstrap_report.json").read_text(encoding="utf-8"))
-        self.assertEqual(report["warmed_caches"], ["surya", "qwen25_vl_4bit", "qwen25_omni_7b"])
+        self.assertEqual(report["warmed_caches"], ["surya", "qwen3_vl_8b", "nuqta"])
         self.assertEqual(report["cache_details"]["surya"]["status"], "already_cached")
         self.assertEqual(report["cache_details"]["surya"]["bundle"], "vision_surya.tar.zst")
-        self.assertEqual(report["cache_details"]["qwen25_vl_4bit"]["status"], "warmed_and_uploaded")
-        self.assertEqual(report["cache_details"]["qwen25_vl_4bit"]["bundle"], "vision_qwen25_vl_4bit.tar.zst")
-        self.assertEqual(report["cache_details"]["qwen25_omni_7b"]["status"], "warmed_and_uploaded")
-        self.assertEqual(report["cache_details"]["qwen25_omni_7b"]["bundle"], "vision_qwen25_omni_7b.tar.zst")
+        self.assertEqual(report["cache_details"]["qwen3_vl_8b"]["status"], "warmed_and_uploaded")
+        self.assertEqual(report["cache_details"]["qwen3_vl_8b"]["bundle"], "vision_qwen3_vl_8b.tar.zst")
+        self.assertEqual(report["cache_details"]["nuqta"]["status"], "warmed_and_uploaded")
+        self.assertEqual(report["cache_details"]["nuqta"]["bundle"], "ocr_nuqta.tar.zst")
         self.assertEqual(len(warmed_calls), 2)
-        self.assertEqual([c[0] for c in warmed_calls], ["qwen25_vl_4bit", "qwen25_omni_7b"])
-        self.assertEqual([u[0] for u in ctx.drive_io.uploaded_caches], ["vision_qwen25_vl_4bit", "vision_qwen25_omni_7b"])
+        self.assertEqual([c[0] for c in warmed_calls], ["qwen3_vl_8b", "nuqta"])
+        self.assertEqual([u[0] for u in ctx.drive_io.uploaded_caches], ["vision_qwen3_vl_8b", "ocr_nuqta"])
 
     def test_a1_cross_vm_checkpoint_resume_skips_venv_and_cache_when_all_keyframes_done(self):
         ctx, saved_cp, progress = make_ctx(
@@ -877,8 +877,8 @@ class TestVideoMultimodalIntel(unittest.TestCase):
         self.assertTrue(any(str(cublas_lib) in e.get("LD_LIBRARY_PATH", "") for e in seen_audio_envs))
         self.assertEqual(audio_lecture_pipeline.ASR_MODEL_ID, "CohereLabs/cohere-transcribe-2.0")
 
-        # 3. Verify ocr_pdf_to_drive uses Surya FoundationPredictor + inspect.signature adaptor and sets MODEL_CACHE_DIR
-        ctx_o, _, _ = make_ctx(self.tmp_path / "ocr_case", params={"engine": "surya", "languages": ["ar", "en"]})
+        # 3. Verify ocr_pdf_to_drive uses Nuqta GPU worker by default and sets isolated HF_HUB_CACHE + LD_LIBRARY_PATH
+        ctx_o, _, _ = make_ctx(self.tmp_path / "ocr_case", params={"engine": "nuqta", "languages": ["ar", "en"]})
         (ctx_o.input_dir / "kitab.pdf").write_bytes(b"%PDF-1.4")
         seen_ocr_cmds = []
         seen_ocr_envs = []
@@ -895,12 +895,10 @@ class TestVideoMultimodalIntel(unittest.TestCase):
             ocr_pdf_to_drive.run(ctx_o)
 
         self.assertEqual(len(seen_ocr_cmds), 1)
-        self.assertNotIn("surya.scripts.ocr_text", seen_ocr_cmds[0])
-        self.assertIn("FoundationPredictor", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
-        self.assertIn("inspect.signature", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
-        self.assertIn("det_predictor", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
-        self.assertIn("pypdfium2", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT)
-        self.assertTrue(seen_ocr_envs[0].get("MODEL_CACHE_DIR", "").endswith("surya_models"))
+        self.assertTrue(str(seen_ocr_cmds[0][1]).endswith("nuqta_ocr_worker.py"))
+        self.assertIn("SalahALHaismawi/Nuqta-Arabic-OCR-4B", seen_ocr_cmds[0])
+        self.assertTrue(seen_ocr_envs[0].get("HF_HUB_CACHE", "").endswith("hub"))
+        self.assertIn(str(cublas_lib), seen_ocr_envs[0].get("LD_LIBRARY_PATH", ""))
 
     def test_a3_narrow_cuda_shared_lib_fallback_allows_cublas_and_blocks_oom(self):
         import uv_env

@@ -442,8 +442,8 @@ class TestPlotUtilsAndBottlenecks(unittest.TestCase):
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in corpus) + "\n",
                 encoding="utf-8",
             )
-            # Pre-populate local bge-m3 HF cache
-            snap = ctx.cache_dir / "hf" / "hub" / "models--BAAI--bge-m3" / "snapshots" / "main"
+            # Pre-populate local Qwen3-Embedding-4B HF cache
+            snap = ctx.cache_dir / "hf" / "hub" / "models--Qwen--Qwen3-Embedding-4B" / "snapshots" / "main"
             snap.mkdir(parents=True)
             (snap / "model.safetensors").write_bytes(b"weights")
 

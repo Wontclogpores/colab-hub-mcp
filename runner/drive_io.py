@@ -22,11 +22,80 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 HF_MODEL_BUNDLE_SLUGS: Dict[str, str] = {
-    "baai/bge-m3": "bge-m3",
+    "qwen/qwen3-embedding-4b": "qwen3-embedding-4b",
+    "qwen/qwen3-reranker-4b": "qwen3-reranker-4b",
     "camel-lab/bert-base-arabic-camelbert-ca": "camelbert-ca",
     "camel-lab/bert-base-arabic-camelbert-mix": "camelbert-mix",
-    "baai/bge-reranker-v2-m3": "bge-reranker-v2-m3",
+    "camel-lab/bert-base-arabic-camelbert-mix-ner": "camelbert-mix-ner",
+    "salahalhaismawi/nuqta-arabic-ocr-4b": "ocr_nuqta",
+    "qwen/qwen3-vl-8b-instruct": "vision_qwen3_vl_8b",
 }
+
+# Minimum expected unique payload size (bytes) per bundle to detect & self-heal empty/corrupt archives.
+HF_MODEL_MIN_BYTES: Dict[str, int] = {
+    "camelbert-ca": 200 * 1024 * 1024,          # ~436 MB real weights
+    "camelbert-mix": 200 * 1024 * 1024,
+    "camelbert-mix-ner": 200 * 1024 * 1024,
+    "qwen3-embedding-4b": 2 * 1024 * 1024 * 1024,
+    "qwen3-reranker-4b": 2 * 1024 * 1024 * 1024,
+    "ocr_nuqta": 2 * 1024 * 1024 * 1024,
+    "vision_qwen3_vl_8b": 4 * 1024 * 1024 * 1024,
+}
+
+
+def build_isolated_hf_env(
+    hf_cache_dir: Path,
+    hf_token: str = "",
+    base_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Return an isolated HF environment overriding HF_HUB_CACHE/HUGGINGFACE_HUB_CACHE and clearing stale TRANSFORMERS_CACHE."""
+    env = dict(os.environ if base_env is None else base_env)
+    hub_dir = Path(hf_cache_dir) / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    env["HF_HOME"] = str(hf_cache_dir)
+    env["HF_HUB_CACHE"] = str(hub_dir)
+    env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    env["SENTENCE_TRANSFORMERS_HOME"] = str(hf_cache_dir)
+    env.pop("TRANSFORMERS_CACHE", None)
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    return env
+
+
+def measure_hf_payload_bytes(root_dir: Path, rel_paths: Optional[Sequence[str]] = None) -> Tuple[int, bool]:
+    """Measure unique non-symlink payload bytes and whether real model weight files exist under root_dir."""
+    if not root_dir.exists():
+        return 0, False
+    targets = [root_dir / rel for rel in rel_paths] if rel_paths else [root_dir]
+    total_bytes = 0
+    has_weights = False
+    seen_inodes: set[Tuple[int, int]] = set()
+    weight_exts = (".safetensors", ".bin", ".pt", ".onnx", ".gguf", ".model")
+    for base in targets:
+        if not base.exists():
+            continue
+        it = [base] if base.is_file() else base.rglob("*")
+        for p in it:
+            name = p.name
+            if name.startswith(".colab_hub_cache_") or name.endswith(".lock"):
+                continue
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            ino_key = (int(st.st_dev), int(st.st_ino))
+            if st.st_ino and ino_key in seen_inodes:
+                continue
+            if st.st_ino:
+                seen_inodes.add(ino_key)
+            sz = int(st.st_size)
+            total_bytes += sz
+            # HF hub stores blobs without extension under blobs/; count large blobs (>= 10 MiB) or weight extensions
+            if name.lower().endswith(weight_exts) or ("blobs" in p.parts and sz >= 10 * 1024 * 1024):
+                has_weights = True
+    return total_bytes, has_weights
 
 
 def hf_model_bundle_name(model_id: str) -> str:
@@ -1243,21 +1312,61 @@ class DriveIO:
         self,
         model_id: str,
         hf_cache_dir: Path,
+        *,
+        min_bytes: Optional[int] = None,
         **kwargs: Any,
     ) -> bool:
-        """Sync an individual per-model HuggingFace cache archive (e.g. 'bge-m3', 'camelbert-ca')."""
+        """Sync an individual per-model HuggingFace cache archive with corrupt/undersized self-heal guard."""
         bundle = hf_model_bundle_name(model_id)
-        return self.sync_cache_bundle(bundle, hf_cache_dir, **kwargs)
+        hit = self.sync_cache_bundle(bundle, hf_cache_dir, **kwargs)
+        if not hit:
+            return False
+        threshold = HF_MODEL_MIN_BYTES.get(bundle, 0) if min_bytes is None else int(min_bytes)
+        if threshold > 0:
+            rel_paths = _find_hf_model_rel_paths(hf_cache_dir, model_id)
+            payload_bytes, has_weights = measure_hf_payload_bytes(hf_cache_dir, rel_paths or None)
+            if payload_bytes < threshold or not has_weights:
+                print(
+                    f"[cache_sync] WARNING: restored bundle '{bundle}' invalid/undersized "
+                    f"({payload_bytes / (1024 * 1024):.2f} MB < {threshold / (1024 * 1024):.0f} MB, "
+                    f"has_weights={has_weights}); purging local dir for clean rebuild.",
+                    file=sys.stderr,
+                )
+                for rel in rel_paths:
+                    shutil.rmtree(hf_cache_dir / rel, ignore_errors=True)
+                marker = hf_cache_dir / f".colab_hub_cache_{bundle}.json"
+                marker.unlink(missing_ok=True)
+                return False
+        return True
 
     def upload_hf_model_cache_atomic(
         self,
         model_id: str,
         hf_cache_dir: Path,
+        *,
+        min_bytes: Optional[int] = None,
         **kwargs: Any,
     ) -> str:
-        """Upload only the subpaths for `model_id` into an isolated per-model cache archive."""
+        """Upload only the subpaths for `model_id` into an isolated per-model cache archive (refuses empty/corrupt caches)."""
         bundle = hf_model_bundle_name(model_id)
         rel_paths = _find_hf_model_rel_paths(hf_cache_dir, model_id)
+        threshold = HF_MODEL_MIN_BYTES.get(bundle, 0) if min_bytes is None else int(min_bytes)
+        if threshold > 0:
+            if not rel_paths:
+                print(
+                    f"[cache_upload] SKIPPED '{bundle}': no matching model subpaths under {hf_cache_dir}.",
+                    file=sys.stderr,
+                )
+                return ""
+            payload_bytes, has_weights = measure_hf_payload_bytes(hf_cache_dir, rel_paths)
+            if payload_bytes < threshold or not has_weights:
+                print(
+                    f"[cache_upload] SKIPPED '{bundle}': payload too small/incomplete "
+                    f"({payload_bytes / (1024 * 1024):.2f} MB < {threshold / (1024 * 1024):.0f} MB, "
+                    f"has_weights={has_weights}).",
+                    file=sys.stderr,
+                )
+                return ""
         return self.upload_cache_bundle_atomic(
             bundle,
             hf_cache_dir,

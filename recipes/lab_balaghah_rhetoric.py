@@ -1910,6 +1910,7 @@ def _run_majaz_vllm_stage(
         "repetition_penalty": 1.1,
         "presence_penalty": 0.4,
         "max_retries": 1,
+        "enable_thinking": False,
         "reject_language_leak": True,
         "heartbeat_interval_sec": 45,
         "hf_home": str(ctx.cache_dir / "hf_vllm"),
@@ -1923,7 +1924,13 @@ def _run_majaz_vllm_stage(
     hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
     if hf_token:
         env["HF_TOKEN"] = hf_token
-    env["HF_HOME"] = worker_cfg["hf_home"]
+    hf_home = Path(worker_cfg["hf_home"])
+    hub_dir = hf_home / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    env["HF_HOME"] = str(hf_home)
+    env["HF_HUB_CACHE"] = str(hub_dir)
+    env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    env.pop("TRANSFORMERS_CACHE", None)
 
     stderr_lines: List[str] = []
     try:

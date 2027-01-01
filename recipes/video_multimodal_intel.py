@@ -8,8 +8,8 @@ Architecture (Sprint 1 — Sprint 2 Omni Drop-in Ready):
   global deduplication + max_keyframes cap (priority: deictic > scene > heartbeat) -> keyframes/ + keyframes_index.json
 - Phase 3 (Pluggable VisualBackend Subprocess, /tmp/venv_vision):
   * SlidesOcrBackend (Surya OCR full-res + optional Arabic CATT/CAMeLBERT-Tashkeel)
-  * SceneVlmBackend (Qwen2.5-VL-7B-Instruct: 4-bit bnb on T4/L4 with <=1024px downscale; BF16 optional on A100)
-  * HybridBackend (edge/text density + Arabic/slide heuristic router -> Surya OCR vs Qwen2.5-VL)
+  * SceneVlmBackend (Qwen3-VL-8B-Instruct: BF16 on L4/A100, 4-bit bnb on T4 with <=1024px downscale)
+  * HybridBackend (edge/text density + Arabic/slide heuristic router -> Surya OCR vs Qwen3-VL-8B-Instruct)
 - Phase 4 (Temporal Alignment, Reporting & UTF-8 Safe Summary):
   Stitches visual events t_v into enclosing audio segments -> multimodal_timeline.json, multimodal_full.md,
   preview_chart.png (contact sheet + timeline density), report.pdf, SUMMARY_FOR_GEMINI.md (<= 58 KB UTF-8).
@@ -51,7 +51,7 @@ MAX_GPU_AUTO_CACHE_UPLOAD_BYTES = 2_500_000_000  # ~2.5 GB safe threshold for sy
 BUNDLE_WARM_CACHE_NAME: Dict[str, str] = {
     "audio_whisper_large_v3": "whisper",
     "vision_surya": "surya",
-    "vision_qwen25_vl_4bit": "qwen25_vl_4bit",
+    "vision_qwen3_vl_8b": "qwen3_vl_8b",
     "vision_qwen25_omni_7b": "qwen25_omni_7b",
 }
 
@@ -519,7 +519,7 @@ def classify_keyframe_route_from_metrics(
 
     High uniform background + structured horizontal text bands + moderate/high edge density
     characterizes slides, boards, and text-heavy tables -> route to Surya OCR.
-    Natural scenes, maps, photographs, or complex visual diagrams -> route to Qwen2.5-VL.
+    Natural scenes, maps, photographs, or complex visual diagrams -> route to Qwen3-VL-8B-Instruct.
     """
     score = 0.0
     if uniform_bg_ratio >= 0.45:
@@ -971,7 +971,7 @@ class SceneVlmBackend(VisualBackend):
         return ["transformers", "accelerate", "bitsandbytes", "qwen-vl-utils", "pillow"]
 
     def get_cache_bundles(self) -> List[Tuple[str, str]]:
-        return [("vision_qwen25_vl_4bit", "qwen25_vl_4bit")]
+        return [("vision_qwen3_vl_8b", "qwen3_vl_8b")]
 
     def get_worker_script(self) -> str:
         return _resolve_worker_script_path(self.worker_script_filename).read_text(encoding="utf-8")
@@ -990,7 +990,7 @@ class HybridBackend(VisualBackend):
     def get_cache_bundles(self) -> List[Tuple[str, str]]:
         return [
             ("vision_surya", "surya"),
-            ("vision_qwen25_vl_4bit", "qwen25_vl_4bit"),
+            ("vision_qwen3_vl_8b", "qwen3_vl_8b"),
         ]
 
     def get_worker_script(self) -> str:
@@ -1458,7 +1458,7 @@ def _discover_inputs(input_dir: Path) -> Tuple[Path, Optional[Dict[str, Any]], O
 
 BUNDLE_REPO_PREFIXES: Dict[str, Tuple[str, ...]] = {
     "vision_surya": ("models--vikp--surya", "models--datalab-to--"),
-    "vision_qwen25_vl_4bit": ("models--unsloth--Qwen2.5-VL", "models--Qwen--Qwen2.5-VL"),
+    "vision_qwen3_vl_8b": ("models--Qwen--Qwen3-VL-8B-Instruct", "models--Qwen--Qwen3-VL"),
     "vision_qwen25_omni_7b": ("models--Qwen--Qwen2.5-Omni",),
 }
 
@@ -1672,7 +1672,7 @@ def _sync_bundle_with_local_check(
     """Check local cache first, then Drive .tar.zst cache; return 'local' | 'drive' | 'miss'.
 
     When merged_hf_dir is provided, merges extracted HF hub repos into merged_hf_dir
-    so multi-bundle backends (e.g. Hybrid: Surya + Qwen2.5-VL) share a single HF_HOME cleanly.
+    so multi-bundle backends (e.g. Hybrid: Surya + Qwen3-VL-8B-Instruct) share a single HF_HOME cleanly.
     """
     state = "miss"
     if local_subdir.exists() and any(local_subdir.iterdir()):

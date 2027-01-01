@@ -89,8 +89,8 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     expect(mejaH!.zone).toBe("turats");
     expect(mejaH!.wave).toBe(2);
     expect(mejaH!.runnable).toBe(true);
-    expect(mejaH!.default_gpu_profile).toBe("t4");
-    expect(mejaH!.recommended_profiles).toEqual(["t4", "t4_highmem", "l4", "l4_highmem", "g4", "cpu"]);
+    expect(mejaH!.default_gpu_profile).toBe("l4");
+    expect(mejaH!.recommended_profiles).toEqual(["l4", "l4_highmem", "t4", "t4_highmem", "g4", "cpu"]);
     expect(Object.keys(mejaH!.params_schema).sort()).toEqual([
       "embedding_model",
       "languages",

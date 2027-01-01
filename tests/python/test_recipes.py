@@ -269,11 +269,11 @@ class TestWave1Recipes(unittest.TestCase):
         ocr_constraints = (REPO_ROOT / "recipes" / "constraints" / "ocr.txt").read_text(encoding="utf-8")
         self.assertIn("transformers", ocr_constraints)
         self.assertIn("<5.0.0", ocr_constraints)
+        nuqta_constraints = (REPO_ROOT / "recipes" / "constraints" / "ocr_nuqta.txt").read_text(encoding="utf-8")
+        self.assertIn("transformers>=4.51.0,<5.0.0", nuqta_constraints)
 
-        # Surya AttributeError inside FoundationPredictor must NOT be masked as ModuleNotFoundError
+        # Surya AttributeError inside video_vision_worker FoundationPredictor must NOT be masked as ModuleNotFoundError
         fake_site = self.tmp_path / "broken_surya"
-        (fake_site / "PIL").mkdir(parents=True)
-        (fake_site / "PIL" / "__init__.py").write_text("class Image: pass\n", encoding="utf-8")
         (fake_site / "surya").mkdir(parents=True)
         (fake_site / "surya" / "__init__.py").write_text("", encoding="utf-8")
         (fake_site / "surya" / "foundation.py").write_text(
@@ -289,19 +289,18 @@ class TestWave1Recipes(unittest.TestCase):
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
-        worker_path = self.tmp_path / "check_surya_err.py"
-        worker_path.write_text(ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT, encoding="utf-8")
-        # Create dummy image if PIL exists, otherwise check load_surya directly via python -c
+        vision_worker_path = REPO_ROOT / "runner" / "workers" / "video_vision_worker.py"
         probe = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, inspect; sys.path.insert(0, sys.argv[1]); "
                 "txt = open(sys.argv[2], encoding='utf-8').read(); "
-                "fn_src = 'def load_surya():' + txt.split('def load_surya():', 1)[1].split('\\n\\ndef ', 1)[0]; "
-                "ns = {'inspect': inspect}; exec(fn_src, ns); ns['load_surya']()",
+                "block = txt.split('    def load_surya():', 1)[1].split('\\n    def ', 1)[0]; "
+                "fn_src = 'def load_surya():' + '\\n'.join(ln[4:] if ln.startswith('    ') else ln for ln in block.splitlines()); "
+                "ns = {'inspect': inspect, 'emit': lambda *a, **k: None}; exec(fn_src, ns); ns['load_surya']()",
                 str(fake_site),
-                str(worker_path),
+                str(vision_worker_path),
             ],
             env=env,
             capture_output=True,
@@ -313,8 +312,8 @@ class TestWave1Recipes(unittest.TestCase):
         self.assertIn("pad_token_id", probe.stderr)
         self.assertNotIn("surya.ocr", probe.stderr)
 
-        # ocr_pdf_to_drive.run writes .py file (not -c) and surfaces stderr tail on failure
-        ctx, _, _ = make_ctx(self.tmp_path / "ocr_run", params={"engine": "surya"})
+        # ocr_pdf_to_drive.run executes nuqta_ocr_worker.py (not -c) and surfaces stderr tail on failure
+        ctx, _, _ = make_ctx(self.tmp_path / "ocr_run", params={"engine": "nuqta"})
         (ctx.input_dir / "page1.png").write_bytes(b"PNG")
         seen_cmds = []
 
@@ -330,7 +329,7 @@ class TestWave1Recipes(unittest.TestCase):
                 ocr_pdf_to_drive.run(ctx)
 
         self.assertNotIn("-c", seen_cmds[0])
-        self.assertTrue(seen_cmds[0][1].endswith("run_surya_ocr.py"))
+        self.assertTrue(seen_cmds[0][1].endswith("nuqta_ocr_worker.py"))
         self.assertIn("pad_token_id", str(err_ctx.exception))
 
         # uv_env strips UV_SYSTEM_PYTHON before invoking uv

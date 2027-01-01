@@ -45,14 +45,15 @@ RECIPE_META = {
     "name": "lab_comparative_semitic",
     "zone": "turats",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
 
 VALID_MODES = ("cognate_alignment", "ishtiqaaq_akbar", "both")
 DEFAULT_MODE = "both"
 VALID_LANGUAGES = ("ar", "he", "syc", "gez", "akk", "uga")
 DEFAULT_LANGUAGES = ["ar", "he", "syc", "gez", "akk"]
-DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_N_PERMUTATIONS = 1000
 DEFAULT_MAX_CORPUS_ENTRIES = 5000
 
@@ -1860,6 +1861,7 @@ def _tfidf_fallback_embeddings(texts: List[str]) -> np.ndarray:
 
 
 _BGE_EMBED_WORKER = r'''
+import gc
 import json
 import os
 import sys
@@ -1870,23 +1872,32 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-os.environ["HF_HOME"] = cfg["hf_cache_dir"]
-os.environ["SENTENCE_TRANSFORMERS_HOME"] = cfg["hf_cache_dir"]
+hf_root = Path(cfg["hf_cache_dir"])
+hub_dir = hf_root / "hub"
+hub_dir.mkdir(parents=True, exist_ok=True)
+os.environ["HF_HOME"] = str(hf_root)
+os.environ["HF_HUB_CACHE"] = str(hub_dir)
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root)
+os.environ.pop("TRANSFORMERS_CACHE", None)
 
 t_load0 = time.perf_counter()
 device = "cuda" if torch.cuda.is_available() else "cpu"
-model = SentenceTransformer(cfg["model_name"], device=device)
+truncate_dim = int(cfg.get("truncate_dim") or 1024)
+st_kwargs = {
+    "device": device,
+    "truncate_dim": truncate_dim,
+    "tokenizer_kwargs": {"padding_side": "left"},
+}
 if device == "cuda":
-    try:
-        model.half()
-    except Exception:
-        pass
+    st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+model = SentenceTransformer(cfg["model_name"], **st_kwargs)
 t_model_load_s = time.perf_counter() - t_load0
 
 
 def _encode_batch(texts):
     if not texts:
-        return np.zeros((0, 1024), dtype=np.float32)
+        return np.zeros((0, truncate_dim), dtype=np.float32)
     for bs in (32, 16, 8, 4, 1):
         try:
             vecs = model.encode(
@@ -1902,16 +1913,22 @@ def _encode_batch(texts):
                 torch.cuda.empty_cache()
                 continue
             raise
-    return np.zeros((0, 1024), dtype=np.float32)
+    return np.zeros((0, truncate_dim), dtype=np.float32)
 
 
-t0 = time.perf_counter()
-e_target = _encode_batch(cfg["target_texts"])
-t_embed_target_s = time.perf_counter() - t0
+try:
+    t0 = time.perf_counter()
+    e_target = _encode_batch(cfg["target_texts"])
+    t_embed_target_s = time.perf_counter() - t0
 
-t1 = time.perf_counter()
-e_bg = _encode_batch(cfg["bg_texts"])
-t_embed_bg_s = time.perf_counter() - t1
+    t1 = time.perf_counter()
+    e_bg = _encode_batch(cfg["bg_texts"])
+    t_embed_bg_s = time.perf_counter() - t1
+finally:
+    del model
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
 if e_target.shape[0] > 0 and e_bg.shape[0] == 0:
     e_bg = np.zeros((0, e_target.shape[1]), dtype=np.float32)

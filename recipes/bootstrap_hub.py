@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
 
+from drive_io import HF_MODEL_MIN_BYTES, build_isolated_hf_env, measure_hf_payload_bytes
 from uv_env import ensure_recipe_venv
 
 RECIPE_META = {
@@ -20,6 +21,7 @@ RECIPE_META = {
 }
 
 # Registry of warmable .tar.zst cache bundles synced to Drive:/Colab-Hub/cache/
+# Single-choice modern stack (retired monolithic/legacy bundles removed).
 WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
     "cohere_transcribe": {
         "bundle": "audio_cohere_transcribe2",
@@ -27,16 +29,10 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "repo_id": "CohereLabs/cohere-transcribe-2.0",
         "packages": ["huggingface_hub"],
     },
-    "whisper": {
-        "bundle": "audio_whisper_large_v3",
-        "kind": "hf_repo",
-        "repo_id": "Systran/faster-whisper-large-v3",
-        "packages": ["huggingface_hub"],
-    },
     "surya": {
         "bundle": "vision_surya",
         "kind": "surya_datalab",
-        # surya-ocr>=0.14.0,<0.18.0 fetches checkpoints from Datalab S3 into MODEL_CACHE_DIR (surya_models/)
+        # surya-ocr>=0.14.0,<0.18.0 fetches checkpoints from Datalab S3 into MODEL_CACHE_DIR (for video_multimodal_intel slides_ocr)
         "model_cache_subdir": "surya_models",
         "constraints": "ocr.txt",
         "packages": ["surya-ocr", "pillow"],
@@ -47,16 +43,16 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "repo_id": "ieasybooks-org/waraqa",
         "packages": ["huggingface_hub"],
     },
-    "qwen25_vl_4bit": {
-        "bundle": "vision_qwen25_vl_4bit",
+    "nuqta": {
+        "bundle": "ocr_nuqta",
         "kind": "hf_repo",
-        "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-bnb-4bit",
+        "repo_id": "SalahALHaismawi/Nuqta-Arabic-OCR-4B",
         "packages": ["huggingface_hub"],
     },
-    "qwen25_omni_7b": {
-        "bundle": "vision_qwen25_omni_7b",
+    "qwen3_vl_8b": {
+        "bundle": "vision_qwen3_vl_8b",
         "kind": "hf_repo",
-        "repo_id": "Qwen/Qwen2.5-Omni-7B",
+        "repo_id": "Qwen/Qwen3-VL-8B-Instruct",
         "packages": ["huggingface_hub"],
     },
     "vllm_env": {
@@ -78,16 +74,23 @@ WARM_CACHE_SPECS: Dict[str, Dict[str, Any]] = {
         "fasttext_url": "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz",
         "packages": ["huggingface_hub"],
     },
-    "musicgen_small": {
-        "bundle": "audio_musicgen_small",
-        "kind": "hf_repo",
-        "repo_id": "facebook/musicgen-small",
+    "ace_step": {
+        "bundle": "audio_ace_step15",
+        "kind": "ace_step",
+        "repo_id": "ACE-Music/Ace-Step1.5",
+        "git_repo": "https://github.com/ACE-Music/ACE-Step-1.5.git",
         "packages": ["huggingface_hub"],
     },
-    "bge_m3": {
-        "bundle": "bge-m3",
+    "qwen3_embedding_4b": {
+        "bundle": "qwen3-embedding-4b",
         "kind": "hf_repo",
-        "repo_id": "BAAI/bge-m3",
+        "repo_id": "Qwen/Qwen3-Embedding-4B",
+        "packages": ["huggingface_hub"],
+    },
+    "qwen3_reranker_4b": {
+        "bundle": "qwen3-reranker-4b",
+        "kind": "hf_repo",
+        "repo_id": "Qwen/Qwen3-Reranker-4B",
         "packages": ["huggingface_hub"],
     },
     "camelbert_ca": {
@@ -105,7 +108,7 @@ def _warm_hf_repos(
     target_dir: Path,
     hf_token: str = "",
 ) -> None:
-    """Download one or more Hugging Face repos into an isolated HF_HOME directory."""
+    """Download one or more Hugging Face repos into an isolated HF_HUB_CACHE directory."""
     py_bin = ensure_recipe_venv(
         f"bootstrap_{cache_name}",
         packages=["huggingface_hub"],
@@ -120,10 +123,7 @@ def _warm_hf_repos(
         "for rid in repos:\n"
         "    snapshot_download(repo_id=rid, cache_dir=cache_root, token=tok)\n"
     )
-    env = dict(os.environ)
-    env["HF_HOME"] = str(target_dir)
-    if hf_token:
-        env["HF_TOKEN"] = hf_token
+    env = build_isolated_hf_env(target_dir, hf_token=hf_token)
     subprocess.run(
         [str(py_bin), "-c", script, str(target_dir / "hub"), *repo_ids],
         env=env,
@@ -264,6 +264,42 @@ def _warm_fireredtts3(
             ft_dst.write_bytes(resp.read())
 
 
+def _warm_ace_step(
+    cache_name: str,
+    spec: Dict[str, Any],
+    target_dir: Path,
+    hf_token: str = "",
+) -> None:
+    """Clone ACE-Step 1.5 source repo and download ACE-Music/Ace-Step1.5 checkpoints into target_dir."""
+    git_repo = str(spec.get("git_repo") or "https://github.com/ACE-Music/ACE-Step-1.5.git")
+    repo_dir = target_dir / "repo"
+    if not (repo_dir / "acestep").is_dir():
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "--depth", "1", git_repo, str(repo_dir)], check=True)
+
+    repo_id = str(spec.get("repo_id") or "ACE-Music/Ace-Step1.5")
+    ckpt_dir = target_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    py_bin = ensure_recipe_venv(
+        f"bootstrap_{cache_name}",
+        packages=["huggingface_hub"],
+        system_site_packages=True,
+    )
+    dl_script = (
+        "import os, sys\n"
+        "from huggingface_hub import snapshot_download\n"
+        "repo_id, local_dir = sys.argv[1], sys.argv[2]\n"
+        "tok = os.environ.get('HF_TOKEN') or None\n"
+        "snapshot_download(repo_id=repo_id, local_dir=local_dir, token=tok)\n"
+    )
+    env = build_isolated_hf_env(target_dir, hf_token=hf_token)
+    subprocess.run(
+        [str(py_bin), "-c", dl_script, repo_id, str(ckpt_dir)],
+        env=env,
+        check=True,
+    )
+
+
 def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     """Warm a single named cache into local cache_dir and upload atomic .tar.zst bundle to Drive when supported."""
     key = name.strip().lower()
@@ -280,11 +316,26 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
     archive_ext = getattr(drive_io, "archive_ext", ".tar.zst")
 
     if has_sync and drive_io.sync_cache_bundle(bundle, sub):
-        return {
-            "name": name,
-            "bundle": f"{bundle}{archive_ext}",
-            "status": "already_cached",
-        }
+        min_bytes = HF_MODEL_MIN_BYTES.get(bundle, 0)
+        if min_bytes > 0:
+            payload_bytes, has_weights = measure_hf_payload_bytes(sub)
+            if payload_bytes >= min_bytes and has_weights:
+                return {
+                    "name": name,
+                    "bundle": f"{bundle}{archive_ext}",
+                    "status": "already_cached",
+                }
+            # Corrupt/undersized Drive archive (e.g. legacy empty camelbert-ca): rebuild cleanly
+            import shutil
+
+            shutil.rmtree(sub, ignore_errors=True)
+            sub.mkdir(parents=True, exist_ok=True)
+        else:
+            return {
+                "name": name,
+                "bundle": f"{bundle}{archive_ext}",
+                "status": "already_cached",
+            }
 
     hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
     if spec.get("kind") == "surya_datalab":
@@ -295,6 +346,8 @@ def warm_named_cache(ctx: Any, name: str) -> Dict[str, Any]:
         _warm_node_env(spec, sub)
     elif spec.get("kind") == "fireredtts3":
         _warm_fireredtts3(key, spec, sub, hf_token=hf_token)
+    elif spec.get("kind") == "ace_step":
+        _warm_ace_step(key, spec, sub, hf_token=hf_token)
     else:
         repo_ids = list(spec.get("repo_ids") or ([spec["repo_id"]] if spec.get("repo_id") else []))
         _warm_hf_repos(key, repo_ids, sub, hf_token=hf_token)

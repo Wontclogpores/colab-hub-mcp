@@ -89,26 +89,26 @@ class TestIsolatedVllmVenvAndWorker(unittest.TestCase):
     def test_vram_tier_auto_selection(self):
         l4 = vllm_batch_worker.select_vllm_model_profile(24.0)
         self.assertEqual(l4["tier"], "l4_24gb")
-        self.assertEqual(l4["model_id"], "Qwen/Qwen2.5-14B-Instruct-AWQ")
+        self.assertEqual(l4["model_id"], "Qwen/Qwen3-14B-AWQ")
         self.assertEqual(l4["quantization"], "awq_marlin")
         self.assertEqual(l4["dtype"], "half")
 
         a100_40 = vllm_batch_worker.select_vllm_model_profile(40.0)
         self.assertEqual(a100_40["tier"], "a100_40gb")
-        self.assertEqual(a100_40["model_id"], "Qwen/Qwen2.5-32B-Instruct-AWQ")
+        self.assertEqual(a100_40["model_id"], "Qwen/Qwen3-32B-AWQ")
 
         a100_80 = vllm_batch_worker.select_vllm_model_profile(80.0)
         self.assertEqual(a100_80["tier"], "a100_80gb")
-        self.assertEqual(a100_80["model_id"], "Qwen/Qwen2.5-32B-Instruct-AWQ")
+        self.assertEqual(a100_80["model_id"], "Qwen/Qwen3-32B-AWQ")
         self.assertEqual(a100_80["max_model_len"], 8192)
 
         t4 = vllm_batch_worker.select_vllm_model_profile(15.0)
         self.assertEqual(t4["tier"], "t4_16gb")
-        self.assertEqual(t4["model_id"], "Qwen/Qwen2.5-7B-Instruct-AWQ")
+        self.assertEqual(t4["model_id"], "Qwen/Qwen3-8B-AWQ")
         self.assertEqual(t4["quantization"], "awq")
         self.assertEqual(t4["dtype"], "half")
 
-        fp8 = vllm_batch_worker.select_vllm_model_profile(24.0, requested_model_id="Qwen/Qwen2.5-14B-Instruct-FP8")
+        fp8 = vllm_batch_worker.select_vllm_model_profile(24.0, requested_model_id="Qwen/Qwen3-14B-FP8")
         self.assertEqual(fp8["quantization"], "fp8")
 
     def test_parse_and_validate_json_output(self):

@@ -122,7 +122,7 @@ Menyalakan dan mengunci satu runtime GPU Colab (`any`, `t4`, `t4_highmem`, `l4`,
 Membaca isi cache model, adapter fine-tune, dan index cache secara rekursif pada `Drive:/Colab-Hub/models/` dan subdirektori `Drive:/Colab-Hub/cache/` (serta `corpora/` bila diminta) via Drive API v3, mengembalikan daftar item (`name`, `drive_id`, `area`, `source_folder`, `path`, `kind`, `size_mb`, `modified_time`, `web_view_link`) beserta total penggunaan ruang dalam MB dan GB (`total_mb`, `total_gb`).
 - **Parameter:**
   - `area?: "models" | "corpora" | "all"` *(opsional, default `"models"`)* — area Drive yang dipindai.
-  - `pattern?: string` *(opsional)* — filter substring case-insensitive pada nama file/folder atau path relatif (mis. `".tar.zst"`, `"bge-m3"`, atau `"whisper"`).
+  - `pattern?: string` *(opsional)* — filter substring case-insensitive pada nama file/folder atau path relatif (mis. `".tar.zst"`, `"qwen3-embedding-4b"`, atau `"nuqta"`).
 
 ### 14. `prune_caches` *(Latensi: `<500 ms`)*
 Memindahkan file/folder cache target di dalam `Drive:/Colab-Hub/models/` ke **Google Drive Trash** (bukan *permanent delete*) atau hanya melaporkan pratinjau saat `dry_run: true`, lalu mengembalikan total ruang yang dibebaskan (`freed_mb`, `freed_gb`). Dilengkapi verifikasi ketat *parent folder ID* dan *fail-closed path-traversal guard* sehingga tidak pernah bisa menghapus file/folder di luar `Colab-Hub/models/`.

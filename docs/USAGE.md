@@ -14,18 +14,17 @@ Setelah setup selesai ([SETUP.md](SETUP.md)), alur kerja harian Anda sangat sede
   > "Unduh video YouTube ini ke Google Drive pakai `download_to_drive` di CPU (`mode: 'video'`, `max_height: 720`, `prefer_h264: true`, `extract_metadata: true`)."
 - **Transkripsi kajian Arab panjang + SRT + deck Anki:**
   > "Cek isi `inbox/` di Drive, lalu transkrip file `kajian_nahwu_01.mp3` pakai `audio_lecture_pipeline` di GPU T4 dengan `language: 'ar'`, `denoise: true`, `export_srt: true`, dan `export_anki: true`."
-- **Analisis Video Multimodal (Audio + Slide OCR / VLM Scene / Omni Audio-Visual):**
+- **Analisis Video Multimodal (Audio + Slide OCR / VLM Scene `Qwen3-VL-8B-Instruct`):**
   > "Jalankan `video_multimodal_intel` di GPU `l4` pada `inbox/kuliah_sharf.mp4` dengan `language: 'ar'`, `visual_mode: 'hybrid'`, `sampling_strategy: 'smart_hybrid'`, `max_keyframes: 90`, `tashkeel: true`, dan `analysis_focus: 'tabel wazan sharf dan papan tulis'`."
-  *(Untuk analisis serentak video + isyarat akustik/intonasi/musik/pacing dengan Qwen2.5-Omni-7B, gunakan `visual_mode: 'omni'` di GPU `l4` atau `a100`.)*
 - **Pipeline 2 Tahap Hemat Compute Units (CPU → GPU):**
   > "Jalankan pipeline 2 tahap: Tahap 1 pakai CPU untuk `download_to_drive` link YouTube kajian ini (`mode: 'video'`, `max_height: 720`, `extract_metadata: true`), lalu Tahap 2 otomatis pakai GPU `l4` untuk `video_multimodal_intel` (`visual_mode: 'hybrid'`) dari hasil Tahap 1 (`$PREV_OUTPUT`)."
-- **Pre-warm Cache `.tar.zst` Model Visi/VLM/Omni (Hemat CU di Profil CPU `0.08 CU/jam`):**
-  > "Jalankan `bootstrap_hub` di CPU dengan `warm_caches: ['surya', 'qwen25_vl_4bit', 'qwen25_omni_7b']` agar bobot Surya (`MODEL_CACHE_DIR`), Qwen2.5-VL 4-bit, dan Qwen2.5-Omni-7B tersimpan atomik di `Drive:/Colab-Hub/cache/`."
+- **Pre-warm Cache `.tar.zst` Model Visi/Embedding/OCR (Hemat CU di Profil CPU `0.08 CU/jam`):**
+  > "Jalankan `bootstrap_hub` di CPU dengan `warm_caches: ['nuqta', 'qwen3_vl_8b', 'qwen3_embedding_4b', 'qwen3_reranker_4b', 'camelbert_ca']` agar bobot Nuqta OCR, Qwen3-VL-8B-Instruct, Qwen3-Embedding-4B, Qwen3-Reranker-4B, dan CAMeLBERT-CA tersimpan atomik & terverifikasi di `Drive:/Colab-Hub/cache/`."
   *(Catatan: Pada job GPU `video_multimodal_intel`, auto-upload cache >2,5 GB otomatis dilewati agar tidak membuang CU — kecuali Anda menyetel `cache_upload_large: true` — dan akan mencetak rekomendasi warmup `bootstrap_hub` di `SUMMARY_FOR_GEMINI.md`. Resume checkpoint lintas-VM juga langsung melompati Fase 1/2/3 yang sudah selesai tanpa membangun ulang venv atau mengunduh ulang cache.)*
 
 ### Zona 2 — OCR Kitab Arab & Manuskrip
-- **OCR kitab cetak multi-kolom / RTL (Surya / Marker):**
-  > "Lihat daftar PDF di `inbox/`, lalu jalankan `ocr_pdf_to_drive` (engine `surya`, GPU `l4`) untuk `al-khashaish-j1.pdf`."
+- **OCR kitab cetak Arab/RTL (default GPU `Nuqta-Arabic-OCR-4B`, atau CPU hemat CU via `waraqa`):**
+  > "Lihat daftar PDF di `inbox/`, lalu jalankan `ocr_pdf_to_drive` (engine `nuqta`, GPU `l4`) untuk `al-khashaish-j1.pdf`." *(Untuk kitab cetak tanpa GPU, pilih `engine: 'waraqa'` yang otomatis berjalan di `cpu`.)*
 - **OCR manuskrip klasik (Kraken — Lab Meja D):**
   > "Jalankan `ocr_pdf_to_drive` dengan `engine: 'kraken'` di GPU `t4` pada folder gambar manuskrip `inbox/ms_nahwu_04`."
 - **Membaca hasil tanpa mengunduh file besar:**

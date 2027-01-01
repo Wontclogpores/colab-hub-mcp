@@ -18,19 +18,20 @@ from arabic_text import strip_tashkil
 from reporting import write_summary_markdown
 from uv_env import ensure_recipe_venv
 try:
-    from drive_io import hf_model_bundle_name
+    from drive_io import build_isolated_hf_env, hf_model_bundle_name
 except ImportError:
-    from runner.drive_io import hf_model_bundle_name
+    from runner.drive_io import build_isolated_hf_env, hf_model_bundle_name
 
 RECIPE_META = {
     "name": "query_semantic_index",
     "zone": "turats",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
 
-DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
-DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_RERANKER_MODEL = "Qwen/Qwen3-Reranker-4B"
+DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_TOP_K = 10
 MAX_QUERIES = 30
 MAX_TOP_K = 100
@@ -250,12 +251,30 @@ def _l2_normalize(arr: np.ndarray) -> np.ndarray:
     return (mat / norms).astype(np.float32)
 
 
-def _load_npz_vectors(npz_path: Path, records: List[Dict[str, Any]]) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
-    data = np.load(npz_path, allow_pickle=False)
-    keys = [str(k) for k in data["keys"]]
-    vecs = _l2_normalize(np.asarray(data["vectors"], dtype=np.float32))
-    key_to_vec = {k: v for k, v in zip(keys, vecs)}
+def _load_npz_vectors(
+    npz_path: Path,
+    records: List[Dict[str, Any]],
+    *,
+    expected_model: Optional[str] = None,
+    expected_dim: Optional[int] = None,
+) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]], str]:
+    """Load L2-normalized vectors from Obsidian embeddings.npz; return (None, records, reason) if model/dim mismatched."""
+    with np.load(npz_path, allow_pickle=False) as data:
+        if "embedding_model" in data.files:
+            cached_model = str(data["embedding_model"].item())
+        elif "model_name" in data.files:
+            cached_model = str(data["model_name"].item())
+        else:
+            cached_model = ""
+        if expected_model and cached_model != expected_model:
+            return None, records, f"model_mismatch(cached={cached_model or 'unknown'}!=expected={expected_model})"
 
+        keys = [str(k) for k in data["keys"]]
+        vecs = _l2_normalize(np.asarray(data["vectors"], dtype=np.float32))
+    if expected_dim is not None and vecs.ndim == 2 and vecs.shape[0] > 0 and int(vecs.shape[1]) != int(expected_dim):
+        return None, records, f"dim_mismatch(cached={vecs.shape[1]}!=expected={expected_dim})"
+
+    key_to_vec = {k: v for k, v in zip(keys, vecs)}
     aligned_vecs: List[np.ndarray] = []
     aligned_recs: List[Dict[str, Any]] = []
     for rec in records:
@@ -265,13 +284,13 @@ def _load_npz_vectors(npz_path: Path, records: List[Dict[str, Any]]) -> Tuple[np
             aligned_recs.append(rec)
 
     if aligned_vecs:
-        return np.stack(aligned_vecs, axis=0), aligned_recs
-    # Positional fallback when keys are section hashes vs raw passage hashes
+        return np.stack(aligned_vecs, axis=0), aligned_recs, "ok"
     n = min(len(records), len(vecs))
-    return vecs[:n], records[:n]
+    return vecs[:n], records[:n], "ok"
 
 
 _WORKER_SCRIPT = r'''
+import gc
 import json
 import os
 import sys
@@ -280,51 +299,130 @@ import numpy as np
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 mode = cfg["mode"]
-os.environ["HF_HOME"] = cfg["hf_cache_dir"]
-os.environ["SENTENCE_TRANSFORMERS_HOME"] = cfg["hf_cache_dir"]
+hf_root = Path(cfg["hf_cache_dir"])
+hub_dir = hf_root / "hub"
+hub_dir.mkdir(parents=True, exist_ok=True)
+os.environ["HF_HOME"] = str(hf_root)
+os.environ["HF_HUB_CACHE"] = str(hub_dir)
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root)
+os.environ.pop("TRANSFORMERS_CACHE", None)
 
 if mode == "embed":
     import torch
     from sentence_transformers import SentenceTransformer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SentenceTransformer(cfg["model_name"], device=device)
+    truncate_dim = int(cfg.get("truncate_dim") or 1024)
+    st_kwargs = {
+        "device": device,
+        "truncate_dim": truncate_dim,
+        "tokenizer_kwargs": {"padding_side": "left"},
+    }
     if device == "cuda":
-        try:
-            model.half()
-        except Exception:
-            pass
+        st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+    model = SentenceTransformer(cfg["model_name"], **st_kwargs)
     texts = cfg["texts"]
+    is_query = bool(cfg.get("is_query", False))
     vecs = None
-    for bs in (32, 16, 8, 4, 1):
-        try:
-            vecs = model.encode(
-                texts,
-                batch_size=bs,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
-            break
-        except RuntimeError as exc:
-            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
-                torch.cuda.empty_cache()
-                continue
-            raise
-    np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
+    try:
+        for bs in (32, 16, 8, 4, 1):
+            try:
+                enc_kwargs = {
+                    "batch_size": bs,
+                    "normalize_embeddings": True,
+                    "show_progress_bar": False,
+                    "convert_to_numpy": True,
+                }
+                if is_query:
+                    enc_kwargs["prompt_name"] = "query"
+                try:
+                    vecs = model.encode(texts, **enc_kwargs)
+                except (TypeError, ValueError):
+                    enc_kwargs.pop("prompt_name", None)
+                    vecs = model.encode(texts, **enc_kwargs)
+                break
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                    torch.cuda.empty_cache()
+                    continue
+                raise
+        np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
+    finally:
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
 elif mode == "rerank":
     import torch
-    from sentence_transformers import CrossEncoder
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = CrossEncoder(cfg["model_name"], device=device)
-    pairs = cfg["pairs"]
-    scores = model.predict(pairs, batch_size=16, show_progress_bar=False)
-    Path(cfg["out_json"]).write_text(
-        json.dumps([float(s) for s in scores]),
-        encoding="utf-8",
+    model_name = cfg["model_name"]
+    tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
+    if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype).to(device).eval()
+
+    token_false_id = tokenizer.convert_tokens_to_ids("no")
+    token_true_id = tokenizer.convert_tokens_to_ids("yes")
+    prefix = (
+        '<|im_start|>system\n'
+        'Judge whether the Document meets the requirements based on the Query and the Instruct provided. '
+        'Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n'
     )
+    suffix = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+    instruction = "Given a Classical Arabic research query, retrieve relevant passages that answer the query"
+    prefix_tokens = tokenizer.encode(prefix, add_special_tokens=False)
+    suffix_tokens = tokenizer.encode(suffix, add_special_tokens=False)
+    max_len = 2048
+
+    pairs = cfg["pairs"]
+    formatted = [
+        f"<Instruct>: {instruction}\n<Query>: {q}\n<Document>: {d}"
+        for q, d in pairs
+    ]
+
+    scores = []
+    try:
+        idx = 0
+        bs = 8 if device == "cuda" else 4
+        while idx < len(formatted):
+            batch_txt = formatted[idx : idx + bs]
+            try:
+                enc = tokenizer(
+                    batch_txt,
+                    padding=False,
+                    truncation="longest_first",
+                    return_attention_mask=False,
+                    max_length=max_len - len(prefix_tokens) - len(suffix_tokens),
+                )
+                for i in range(len(enc["input_ids"])):
+                    enc["input_ids"][i] = prefix_tokens + enc["input_ids"][i] + suffix_tokens
+                padded = tokenizer.pad(enc, padding=True, return_tensors="pt", max_length=max_len)
+                padded = {k: v.to(device) for k, v in padded.items()}
+                with torch.inference_mode():
+                    logits = model(**padded).logits[:, -1, :]
+                    true_vec = logits[:, token_true_id]
+                    false_vec = logits[:, token_false_id]
+                    stacked = torch.stack([false_vec, true_vec], dim=1).float()
+                    probs = torch.nn.functional.log_softmax(stacked, dim=1)[:, 1].exp()
+                    scores.extend([float(x) for x in probs.cpu().tolist()])
+                idx += len(batch_txt)
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                    torch.cuda.empty_cache()
+                    bs = max(1, bs // 2)
+                    continue
+                raise
+        Path(cfg["out_json"]).write_text(json.dumps(scores), encoding="utf-8")
+    finally:
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
 elif mode == "faiss_search":
     import faiss
@@ -339,6 +437,20 @@ elif mode == "faiss_search":
 '''
 
 
+def _release_cuda_memory() -> None:
+    """Force Python GC and CUDA cache flush between embedding and reranker phases (anti-OOM T4 guard)."""
+    import gc
+
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _run_isolated_worker(py_bin: Path, payload: Dict[str, Any]) -> None:
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -346,8 +458,10 @@ def _run_isolated_worker(py_bin: Path, payload: Dict[str, Any]) -> None:
         cfg_json = tdir / "cfg.json"
         worker_py.write_text(_WORKER_SCRIPT, encoding="utf-8")
         cfg_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        env = build_isolated_hf_env(Path(payload["hf_cache_dir"])) if payload.get("hf_cache_dir") else None
         res = subprocess.run(
             [str(py_bin), str(worker_py), str(cfg_json)],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -358,14 +472,25 @@ def _run_isolated_worker(py_bin: Path, payload: Dict[str, Any]) -> None:
 
 
 def _ensure_query_venv() -> Path:
+    constraints = Path("/tmp/colab_hub/recipes/constraints/query_semantic_index.txt")
+    if not constraints.exists():
+        constraints = Path(__file__).resolve().parent / "constraints" / "query_semantic_index.txt"
     return ensure_recipe_venv(
         "query_semantic_index",
-        packages=["sentence-transformers", "faiss-cpu", "polars", "pyarrow"],
+        packages=["transformers", "sentence-transformers", "accelerate", "faiss-cpu", "polars", "pyarrow"],
+        constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
     )
 
 
-def _embed_texts(texts: List[str], model_name: str, hf_cache_dir: Path) -> np.ndarray:
+def _embed_texts(
+    texts: List[str],
+    model_name: str,
+    hf_cache_dir: Path,
+    *,
+    is_query: bool = False,
+    truncate_dim: int = DEFAULT_EMBEDDING_DIM,
+) -> np.ndarray:
     py_bin = _ensure_query_venv()
     with tempfile.TemporaryDirectory() as td:
         out_npy = Path(td) / "vecs.npy"
@@ -376,6 +501,8 @@ def _embed_texts(texts: List[str], model_name: str, hf_cache_dir: Path) -> np.nd
                 "model_name": model_name,
                 "hf_cache_dir": str(hf_cache_dir),
                 "texts": texts,
+                "is_query": bool(is_query),
+                "truncate_dim": int(truncate_dim),
                 "out_npy": str(out_npy),
             },
         )
@@ -490,39 +617,67 @@ def run_semantic_queries(
     embed_fn: Optional[Callable[[List[str], str, Path], np.ndarray]] = None,
     rerank_fn: Optional[Callable[[List[Tuple[str, str]], str, Path], List[float]]] = None,
 ) -> Dict[str, Any]:
-    """Execute dense retrieval (FAISS / embeddings.npz / on-the-fly bge-m3) + optional cross-encoder rerank."""
+    """Execute dense retrieval (FAISS / embeddings.npz / on-the-fly Qwen3-Embedding-4B) + optional Qwen3-Reranker-4B."""
     cache_dir = hf_cache_dir or Path(tempfile.gettempdir()) / "hf_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     do_embed = embed_fn or _embed_texts
     do_rerank = rerank_fn or _rerank_pairs
 
-    query_vecs = _l2_normalize(do_embed(queries, embedding_model, cache_dir))
+    def _call_embed(texts_in: List[str], *, is_query: bool) -> np.ndarray:
+        import inspect
+
+        if "is_query" in inspect.signature(do_embed).parameters:
+            return _l2_normalize(do_embed(texts_in, embedding_model, cache_dir, is_query=is_query))
+        return _l2_normalize(do_embed(texts_in, embedding_model, cache_dir))
+
+    query_vecs = _call_embed(queries, is_query=True)
     fetch_k = min(max(top_k * 3 if use_reranker else top_k, top_k), max(1, len(records)))
 
     backend_used = "on_the_fly_numpy"
     raw_scores: List[List[float]] = []
     raw_indices: List[List[int]] = []
+    reembed_reason: Optional[str] = None
 
     if faiss_index_path is not None and faiss_index_path.exists():
         backend_used = "faiss_semantic_index"
         raw_scores, raw_indices = _search_faiss_index(faiss_index_path, query_vecs, fetch_k, cache_dir)
     elif npz_cache_path is not None and npz_cache_path.exists():
-        backend_used = "obsidian_embeddings_npz"
-        doc_vecs, aligned_records = _load_npz_vectors(npz_cache_path, records)
-        records = aligned_records
-        fetch_k = min(fetch_k, max(1, len(records)))
-        sims = query_vecs @ doc_vecs.T
-        for qi in range(len(queries)):
-            order = np.argsort(-sims[qi])[:fetch_k]
-            raw_indices.append([int(i) for i in order])
-            raw_scores.append([float(sims[qi, i]) for i in order])
+        doc_vecs, aligned_records, load_status = _load_npz_vectors(
+            npz_cache_path,
+            records,
+            expected_model=embedding_model,
+            expected_dim=int(query_vecs.shape[1]) if query_vecs.ndim == 2 else None,
+        )
+        if doc_vecs is not None:
+            backend_used = "obsidian_embeddings_npz"
+            records = aligned_records
+            fetch_k = min(fetch_k, max(1, len(records)))
+            sims = query_vecs @ doc_vecs.T
+            for qi in range(len(queries)):
+                order = np.argsort(-sims[qi])[:fetch_k]
+                raw_indices.append([int(i) for i in order])
+                raw_scores.append([float(sims[qi, i]) for i in order])
+        else:
+            # Stale vault cache (e.g. legacy BAAI/bge-m3): auto re-embed with active embedding_model
+            reembed_reason = load_status
+            backend_used = "on_the_fly_reembedded"
+            doc_vecs = _call_embed([r["text"][:2000] for r in records], is_query=False)
+            sims = query_vecs @ doc_vecs.T
+            for qi in range(len(queries)):
+                order = np.argsort(-sims[qi])[:fetch_k]
+                raw_indices.append([int(i) for i in order])
+                raw_scores.append([float(sims[qi, i]) for i in order])
     else:
-        doc_vecs = _l2_normalize(do_embed([r["text"][:2000] for r in records], embedding_model, cache_dir))
+        doc_vecs = _call_embed([r["text"][:2000] for r in records], is_query=False)
         sims = query_vecs @ doc_vecs.T
         for qi in range(len(queries)):
             order = np.argsort(-sims[qi])[:fetch_k]
             raw_indices.append([int(i) for i in order])
             raw_scores.append([float(sims[qi, i]) for i in order])
+
+    # Guard anti-OOM T4: ensure embedding VRAM is released before loading reranker
+    if use_reranker:
+        _release_cuda_memory()
 
     query_entries: List[Dict[str, Any]] = []
     for qi, q_text in enumerate(queries):
@@ -662,9 +817,13 @@ def run(ctx: Any) -> None:
     )
     (out_dir / "query_results.md").write_text(md_text, encoding="utf-8")
 
-    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None):
-        if use_reranker and hf_cache_dir.exists():
-            ctx.drive_io.upload_cache_bundle_atomic("bge_reranker_v2_m3_hf", hf_cache_dir)
+    if getattr(ctx, "cache_hf_to_drive", False) and getattr(ctx, "drive_io", None) and hf_cache_dir.exists():
+        if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+            ctx.drive_io.upload_hf_model_cache_atomic(embedding_model, hf_cache_dir)
+            if use_reranker:
+                ctx.drive_io.upload_hf_model_cache_atomic(reranker_model, hf_cache_dir)
+        elif use_reranker:
+            ctx.drive_io.upload_cache_bundle_atomic(hf_model_bundle_name(reranker_model), hf_cache_dir)
 
     highlights: List[str] = [
         f"Backend retrieval: `{result['backend']}` ({result['total_passages_indexed']} passages indexed).",

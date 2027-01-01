@@ -95,8 +95,9 @@ describe("Compute Preferences & Auto-Fallback Engine", () => {
     expect(getNextFallbackProfile("cpu_highram", "data_crunch", "smart_gpu")).toBe("cpu");
     expect(getNextFallbackProfile("cpu", "data_crunch", "smart_gpu")).toBeNull();
 
-    // step_down_cpu: allows T4 -> cpu_highram for OCR/audio, but NEVER for finetune_model (CUDA-only)
-    expect(getNextFallbackProfile("t4", "ocr_pdf_to_drive", "step_down_cpu")).toBe("cpu_highram");
+    // step_down_cpu: allows T4 -> cpu_highram for CPU-capable OCR (waraqa/kraken), but blocks CUDA-only nuqta & finetune_model
+    expect(getNextFallbackProfile("t4", "ocr_pdf_to_drive", "step_down_cpu", undefined, { engine: "waraqa" })).toBe("cpu_highram");
+    expect(getNextFallbackProfile("t4", "ocr_pdf_to_drive", "step_down_cpu")).toBeNull();
     expect(getNextFallbackProfile("t4", "finetune_model", "step_down_cpu")).toBeNull();
     expect(getNextFallbackProfile("a100", "finetune_model", "step_down_cpu")).toBe("l4");
 

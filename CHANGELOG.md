@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.14.0] — 2027-01-01 (Single-Choice Model Stack Migration: Qwen3, Nuqta OCR, ACE-Step 1.5 & Cache Integrity)
+
+### Changed (Single-Choice Model Upgrades — Retired Legacy Weights Removed)
+- **Slot 1 — vLLM Structured-JSON Backbone (Meja F, K, I):**
+  - Replaced `Qwen/Qwen2.5-14B-Instruct-AWQ` / `Qwen/Qwen2.5-32B-Instruct-AWQ` / `Qwen/Qwen2.5-7B-Instruct-AWQ` with **`Qwen/Qwen3-14B-AWQ`** (`l4`), **`Qwen/Qwen3-32B-AWQ`** (`a100`), and **`Qwen/Qwen3-8B-AWQ`** (`t4` fallback) across `runner/workers/vllm_batch_worker.py`, `recipes/lab_balaghah_rhetoric.py`, `recipes/lab_vllm_linguistic_miner.py`, `recipes/lab_tahqiq_stemma.py`, and `src/recipes/registry.ts`.
+  - Pinned `vllm>=0.8.5,<0.12.0` in `recipes/constraints/vllm.txt`.
+  - Enforced `enable_thinking=False` in tokenizer chat-template rendering (`try/except TypeError` fallback) and deterministic `<think>...</think>` stripping (`strip_qwen3_think_blocks()`) whenever `json_schema` is active, preserving 100% of V3.1–V3.3C and BAL-001..010 calibration prompts and post-processors.
+- **Slot 2 — Embedding & Reranker Stack (5 Recipes):**
+  - Replaced `BAAI/bge-m3` and `BAAI/bge-reranker-v2-m3` with **`Qwen/Qwen3-Embedding-4B`** and **`Qwen/Qwen3-Reranker-4B`** across `runner/obsidian_semantics.py`, `recipes/obsidian_vault_builder.py`, `recipes/query_semantic_index.py`, `recipes/lab_morphology_semantics.py`, `recipes/lab_text_alignment.py`, `recipes/lab_comparative_semitic.py`, `src/recipes/registry.ts`, and `src/do/compute_prefs.ts`.
+  - Implemented 3 mandatory anti-error / anti-OOM guards:
+    1. Sequential VRAM lifecycle: explicit embedding model unload + `gc.collect()` + `torch.cuda.empty_cache()` before loading `Qwen3-Reranker-4B`, with `default_gpu_profile: "l4"` on the 4B-embedding/reranker recipes.
+    2. Precision & MRL contract: `torch.bfloat16` (no `model.half()`), `padding_side="left"`, `prompt_name="query"` on query encoding, MRL `truncate_dim=1024`, official CausalLM `yes`/`no` log-softmax reranking for `Qwen3-Reranker-4B`, and `embedding_model` + `embedding_dim` metadata in `embeddings.npz` to trigger automatic re-embedding when encountering legacy `bge-m3` vaults.
+    3. Dependency constraints: pinned `transformers>=4.51.0,<5.0.0` and `sentence-transformers>=3.2.0,<5.0.0` across all 5 constraints files (including new `recipes/constraints/query_semantic_index.txt` and `recipes/constraints/lab_text_alignment.txt`).
+- **Slot 3 — Multimodal Vision VLM (`video_multimodal_intel`):**
+  - Replaced `Qwen2.5-VL-7B` with **`Qwen/Qwen3-VL-8B-Instruct`** (`Qwen3VLForConditionalGeneration` + `AutoProcessor`, Drive bundle `vision_qwen3_vl_8b`) in `runner/workers/video_vision_worker.py`, `recipes/video_multimodal_intel.py`, and `recipes/constraints/video_multimodal_intel.txt` (`transformers>=4.57.0,<5.0.0`, preserving `surya-ocr>=0.14.0,<0.18.0`).
+- **Slot 4 — HyperFrames BGM (`hyperframes_render`):**
+  - Replaced `musicgen_small` (`facebook/musicgen-small`) with **`ACE-Music/Ace-Step1.5`** (`bgm_model: "ace_step"`, Drive bundle `audio_ace_step15`) via new isolated worker `runner/workers/ace_step_bgm_worker.py` and `recipes/constraints/hyperframes_ace_step.txt`.
+- **Slot 5 — Default Arabic Book OCR (`ocr_pdf_to_drive`):**
+  - Made **`nuqta`** (`SalahALHaismawi/Nuqta-Arabic-OCR-4B`, `default_gpu_profile: "l4"`, Drive bundle `ocr_nuqta`) the default GPU engine via new isolated worker `runner/workers/nuqta_ocr_worker.py` and `recipes/constraints/ocr_nuqta.txt`, while preserving `waraqa` (CPU ONNX auto-routing) and `kraken` (manuscripts).
+- **Slot 6 — Turats Specialists, Self-Healing Cache & Bootstrap Cleanup:**
+  - Preserved all classical Arabic specialists (`CAMeLBERT-CA`, `CAMeLBERT-mix-NER`, `Stanza PADT`, `Wav2Vec2-XLSR-Arabic`, `CohereLabs/cohere-transcribe-2.0`, `Pyannote`).
+  - Added shared `build_isolated_hf_env()`, `HF_MODEL_MIN_BYTES`, and `measure_hf_payload_bytes()` in `runner/drive_io.py` so `camelbert-ca` and all Hugging Face cache bundles isolate `HF_HUB_CACHE`/`HUGGINGFACE_HUB_CACHE`, strip inherited `TRANSFORMERS_CACHE`, self-heal corrupt/empty Drive archives on sync, and skip empty cache uploads.
+  - Updated `WARM_CACHE_SPECS` in `recipes/bootstrap_hub.py` (removing retired `whisper`, `qwen25_vl_4bit`, `qwen25_omni_7b`, `musicgen_small`, `bge_m3` bundles and adding `nuqta`, `qwen3_vl_8b`, `ace_step`, `qwen3_embedding_4b`, `qwen3_reranker_4b`, `camelbert_ca`) and synced new workers/constraints into `src/colab/bootstrap.ts`.
+- **Tests:** Added `tests/python/test_single_choice_model_migration.py` and updated TS/Python regression suites (`npm test`: 159/159, `tsc --noEmit`: 0 errors, Python `unittest`: 416/416 passing with zero calibration assertions loosened).
+
+---
+
 ## [1.13.18] — 2026-12-14 (Micro-Patch V3.3C: Meja E, Meja F, Meja H & Obsidian Vault Edge-Case Closure)
 
 ### Fixed & Improved

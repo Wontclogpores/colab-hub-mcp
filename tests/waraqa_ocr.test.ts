@@ -6,19 +6,20 @@ import { buildBootstrapPython, type BootstrapConfig } from "../src/colab/bootstr
 import { MCP_TOOLS } from "../src/mcp/handler";
 
 describe("Waraqa Arabic OCR Integration (Zero-Reconnect)", () => {
-  it("exposes waraqa in registry while preserving default_gpu_profile 't4' and cpu recommendations", () => {
+  it("exposes waraqa and nuqta in registry with default_gpu_profile 'l4' and cpu recommendations", () => {
     const ocr = getRecipe("ocr_pdf_to_drive");
     expect(ocr).toBeDefined();
-    expect(ocr!.default_gpu_profile).toBe("t4");
+    expect(ocr!.default_gpu_profile).toBe("l4");
     expect(ocr!.recommended_profiles).toEqual([
-      "cpu",
-      "cpu_highram",
-      "t4",
-      "t4_highmem",
       "l4",
       "l4_highmem",
+      "t4",
+      "t4_highmem",
+      "cpu",
+      "cpu_highram",
       "g4",
     ]);
+    expect(ocr!.params_schema.engine).toContain("nuqta");
     expect(ocr!.params_schema.engine).toContain("waraqa");
     expect(ocr!.params_schema.workers).toBeDefined();
     expect(ocr!.params_schema.page_breaks).toBeDefined();
@@ -104,18 +105,18 @@ describe("Waraqa Arabic OCR Integration (Zero-Reconnect)", () => {
       expect(prefT4.stages[0]!.gpu_profile).toBe("t4");
     }
 
-    // Default engine / surya stays on 't4' (no regression)
-    const suryaDefault = validateAndNormalizeSubmission(
+    // Default engine / nuqta routes to 'l4' GPU
+    const nuqtaDefault = validateAndNormalizeSubmission(
       {
-        name: "Surya OCR",
+        name: "Nuqta OCR",
         recipe: "ocr_pdf_to_drive",
-        recipe_params: { engine: "surya" },
+        recipe_params: { engine: "nuqta" },
       },
       opts
     );
-    expect(suryaDefault.ok).toBe(true);
-    if (suryaDefault.ok) {
-      expect(suryaDefault.stages[0]!.gpu_profile).toBe("t4");
+    expect(nuqtaDefault.ok).toBe(true);
+    if (nuqtaDefault.ok) {
+      expect(nuqtaDefault.stages[0]!.gpu_profile).toBe("l4");
     }
   });
 

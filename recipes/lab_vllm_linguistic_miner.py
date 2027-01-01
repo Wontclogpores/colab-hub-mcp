@@ -1007,6 +1007,7 @@ def run(ctx: Any) -> None:
         "max_tokens": 1024,
         "repetition_penalty": 1.1,
         "presence_penalty": 0.4,
+        "enable_thinking": False,
         "hf_home": str(ctx.cache_dir / "hf_vllm"),
     }
 

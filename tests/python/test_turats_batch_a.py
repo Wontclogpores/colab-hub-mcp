@@ -162,7 +162,8 @@ class TestQuerySemanticIndex(unittest.TestCase):
             )
             np.savez_compressed(
                 npz_dir / "embeddings.npz",
-                model_name=np.array("BAAI/bge-m3", dtype=str),
+                embedding_model=np.array("Qwen/Qwen3-Embedding-4B", dtype=str),
+                model_name=np.array("Qwen/Qwen3-Embedding-4B", dtype=str),
                 keys=np.array(keys, dtype=str),
                 vectors=doc_vecs,
             )
@@ -209,7 +210,7 @@ class TestQuerySemanticIndex(unittest.TestCase):
             self.assertIn("[البيان والتبيين، ج 1 / ص 88]", res_md)
             self.assertIn("[نقد الشعر، ج 2 / ص 12]", res_md)
             self.assertIn("Semantic Index Query Results", summary_md)
-            self.assertIn("bge-reranker-v2-m3", dio.synced_bundles)
+            self.assertIn("qwen3-reranker-4b", dio.synced_bundles)
 
 
 class TestLabTashkilPipeline(unittest.TestCase):

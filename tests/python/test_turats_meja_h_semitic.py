@@ -247,7 +247,7 @@ class TestMejaHComparativeSemitic(unittest.TestCase):
 
             lab_comparative_semitic.run(ctx, embed_fn=fake_embed)
 
-            self.assertIn("bge-m3", dio.synced_bundles)
+            self.assertIn("qwen3-embedding-4b", dio.synced_bundles)
             for fname in (
                 "cognate_matrix.parquet",
                 "semitic_analysis.json",

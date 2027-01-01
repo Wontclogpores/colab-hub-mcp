@@ -1,4 +1,4 @@
-"""Wave 2 Recipe (Zone 3 — Meja A): Arabic Morphology (CAMeLBERT-CA / MLE), Stanza UD, and Diachronic Semantics (bge-m3 + FAISS)."""
+"""Wave 2 Recipe (Zone 3 — Meja A): Arabic Morphology (CAMeLBERT-CA / MLE), Stanza UD, and Diachronic Semantics (Qwen3-Embedding-4B + FAISS)."""
 
 from __future__ import annotations
 
@@ -22,8 +22,11 @@ RECIPE_META = {
     "name": "lab_morphology_semantics",
     "zone": "turats",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
+
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_EMBEDDING_DIM = 1024
 
 CORPUS_EXTS = (".jsonl", ".txt", ".md", ".markdown", ".ara1")
 IGNORED_CAMEL_ROOTS = frozenset({"NTWS", "PUNC", "O", "DIGIT", "FOREIGN", "NA", "UNK", "NOAN"})
@@ -462,6 +465,8 @@ if stage == "morphology":
 elif stage == "semantics":
     import faiss
     import matplotlib
+    import gc
+    import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
@@ -469,26 +474,62 @@ elif stage == "semantics":
     import torch
     from sentence_transformers import SentenceTransformer
 
+    hf_root = Path(cfg.get("hf_cache_dir") or os.environ.get("HF_HOME") or "/tmp/hf_cache")
+    hub_dir = hf_root / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(hf_root)
+    os.environ["HF_HUB_CACHE"] = str(hub_dir)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root)
+    os.environ.pop("TRANSFORMERS_CACHE", None)
+
     morph_data = json.loads(Path(cfg["morph_out"]).read_text(encoding="utf-8"))
     matched = morph_data.get("matched") or []
     c_start, c_end = cfg.get("century_range") or [2, 9]
-    emb_model = cfg.get("embedding_model") or "BAAI/bge-m3"
+    emb_model = cfg.get("embedding_model") or "Qwen/Qwen3-Embedding-4B"
+    truncate_dim = int(cfg.get("truncate_dim") or 1024)
     target_root = cfg.get("target_root") or "Corpus"
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SentenceTransformer(emb_model, device=device)
+    st_kwargs = {
+        "device": device,
+        "truncate_dim": truncate_dim,
+        "tokenizer_kwargs": {"padding_side": "left"},
+    }
     if device == "cuda":
-        model.half()
+        st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+    model = SentenceTransformer(emb_model, **st_kwargs)
 
     texts = [m["text"] for m in matched]
-    if texts:
-        embs = model.encode(texts, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
-        embs = np.asarray(embs, dtype="float32")
-        index = faiss.IndexFlatIP(embs.shape[1])
-        index.add(embs)
-        faiss.write_index(index, str(output_dir / "semantic.index"))
-    else:
-        embs = np.zeros((0, 1), dtype="float32")
+    try:
+        if texts:
+            embs = None
+            for bs in (32, 16, 8, 4, 1):
+                try:
+                    embs = model.encode(
+                        texts,
+                        normalize_embeddings=True,
+                        batch_size=bs,
+                        show_progress_bar=False,
+                        convert_to_numpy=True,
+                    )
+                    break
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                        torch.cuda.empty_cache()
+                        continue
+                    raise
+            embs = np.asarray(embs, dtype="float32")
+            index = faiss.IndexFlatIP(embs.shape[1])
+            index.add(embs)
+            faiss.write_index(index, str(output_dir / "semantic.index"))
+        else:
+            embs = np.zeros((0, 1), dtype="float32")
+    finally:
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
     by_cent = defaultdict(list)
     for idx, m in enumerate(matched):
@@ -630,7 +671,7 @@ def run(ctx: Any) -> None:
     target_root = str(ctx.params.get("target_root") or "").strip()
     century_range = list(ctx.params.get("century_range") or [2, 9])
     enable_stanza = bool(ctx.params.get("enable_stanza", False))
-    embedding_model = str(ctx.params.get("embedding_model") or "BAAI/bge-m3")
+    embedding_model = str(ctx.params.get("embedding_model") or DEFAULT_EMBEDDING_MODEL)
     max_passages = max(1, min(10_000, int(ctx.params.get("max_passages") or 2000)))
 
     passages = load_corpus_passages(ctx.input_dir, max_passages=max_passages)
@@ -735,6 +776,8 @@ def run(ctx: Any) -> None:
                         "target_root": target_root,
                         "century_range": century_range,
                         "embedding_model": embedding_model,
+                        "truncate_dim": DEFAULT_EMBEDDING_DIM,
+                        "hf_cache_dir": str(ctx.cache_dir / "hf"),
                     },
                     ensure_ascii=False,
                 ),

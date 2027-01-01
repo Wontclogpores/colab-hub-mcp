@@ -22,6 +22,8 @@ except ImportError:
 from obsidian_ingest import SectionRecord, sanitize_obsidian_slug, sanitize_turats_title
 
 DEFAULT_MIN_LINK_SIM = 0.65
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_EMBEDDING_DIM = 1024
 
 _GENERIC_SECTION_TITLE_RE = re.compile(
     r"^(?:Bagian|Halaman|Page|Section|Chunk|Part)\s*\d*|\s*\[ج\s*\d+\s*/\s*ص\s*\d+\]|"
@@ -105,34 +107,49 @@ def _l2_normalize(arr: np.ndarray) -> np.ndarray:
     return (arr / norms).astype(np.float32)
 
 
-def _default_embed_texts(texts: List[str], model_name: str) -> np.ndarray:
+def _default_embed_texts(
+    texts: List[str],
+    model_name: str,
+    *,
+    truncate_dim: int = DEFAULT_EMBEDDING_DIM,
+) -> np.ndarray:
+    import gc
     import torch  # type: ignore[import-not-found]
     from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SentenceTransformer(model_name, device=device)
+    st_kwargs: Dict[str, Any] = {
+        "device": device,
+        "tokenizer_kwargs": {"padding_side": "left"},
+    }
+    if truncate_dim and truncate_dim > 0:
+        st_kwargs["truncate_dim"] = int(truncate_dim)
     if device == "cuda":
-        try:
-            model.half()
-        except Exception:
-            pass
+        st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+    model = SentenceTransformer(model_name, **st_kwargs)
 
-    for bs in (32, 16, 8, 4, 1):
-        try:
-            vecs = model.encode(
-                texts,
-                batch_size=bs,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
-            return np.asarray(vecs, dtype=np.float32)
-        except RuntimeError as exc:
-            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
-                torch.cuda.empty_cache()
-                continue
-            raise
-    raise RuntimeError("Embedding gagal setelah OOM backoff.")
+    try:
+        for bs in (32, 16, 8, 4, 1):
+            try:
+                vecs = model.encode(
+                    texts,
+                    batch_size=bs,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                )
+                return np.asarray(vecs, dtype=np.float32)
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                    torch.cuda.empty_cache()
+                    continue
+                raise
+        raise RuntimeError("Embedding gagal setelah OOM backoff.")
+    finally:
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
 
 def _prepare_embed_input(sec: SectionRecord) -> str:
@@ -150,24 +167,33 @@ def _prepare_embed_input(sec: SectionRecord) -> str:
 
 def compute_or_load_embeddings(
     sections: List[SectionRecord],
-    model_name: str = "BAAI/bge-m3",
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
     cache_npz_path: Optional[Path] = None,
     embed_fn: Optional[Callable[[List[str]], np.ndarray]] = None,
+    expected_dim: Optional[int] = None,
 ) -> np.ndarray:
-    """Compute L2-normalized embeddings for sections, reusing cached vectors keyed by content_sha256."""
+    """Compute L2-normalized embeddings for sections, reusing cached vectors only when embedding_model & dim match."""
     if not sections:
         return np.zeros((0, 0), dtype=np.float32)
 
     cached: Dict[str, np.ndarray] = {}
     if cache_npz_path and cache_npz_path.exists():
         try:
-            data = np.load(cache_npz_path, allow_pickle=False)
-            cached_model = str(data["model_name"].item()) if "model_name" in data.files else ""
-            if cached_model == model_name:
-                keys = data["keys"]
-                vecs = data["vectors"]
-                for k, v in zip(keys, vecs):
-                    cached[str(k)] = np.asarray(v, dtype=np.float32)
+            with np.load(cache_npz_path, allow_pickle=False) as data:
+                if "embedding_model" in data.files:
+                    cached_model = str(data["embedding_model"].item())
+                elif "model_name" in data.files:
+                    cached_model = str(data["model_name"].item())
+                else:
+                    cached_model = ""
+                vecs = np.asarray(data["vectors"], dtype=np.float32)
+                dim_ok = True
+                if expected_dim is not None and vecs.ndim == 2 and vecs.shape[0] > 0:
+                    dim_ok = int(vecs.shape[1]) == int(expected_dim)
+                if cached_model == model_name and dim_ok:
+                    keys = data["keys"]
+                    for k, v in zip(keys, vecs):
+                        cached[str(k)] = np.asarray(v, dtype=np.float32)
         except Exception:
             cached = {}
 
@@ -190,9 +216,12 @@ def compute_or_load_embeddings(
         cache_npz_path.parent.mkdir(parents=True, exist_ok=True)
         unique_keys = list(cached.keys())
         unique_vecs = np.stack([cached[k] for k in unique_keys], axis=0).astype(np.float32)
+        emb_dim = int(unique_vecs.shape[1]) if unique_vecs.ndim == 2 else 0
         np.savez_compressed(
             cache_npz_path,
+            embedding_model=np.array(model_name, dtype=str),
             model_name=np.array(model_name, dtype=str),
+            embedding_dim=np.array(emb_dim, dtype=np.int32),
             keys=np.array(unique_keys, dtype=str),
             vectors=unique_vecs,
         )

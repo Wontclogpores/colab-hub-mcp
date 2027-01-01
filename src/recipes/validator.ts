@@ -425,7 +425,7 @@ export function validateAndNormalizeSubmission(
 
     if (recipeName === "ocr_pdf_to_drive") {
       if (params.engine !== undefined && params.engine !== null) {
-        const validEngines = ["surya", "marker", "kraken", "waraqa"];
+        const validEngines = ["nuqta", "waraqa", "kraken"];
         if (
           typeof params.engine !== "string" ||
           !validEngines.includes(params.engine.trim().toLowerCase())

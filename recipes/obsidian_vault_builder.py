@@ -1,4 +1,4 @@
-"""Wave 2 Recipe (Zone 2): Multi-source Obsidian Vault Builder with GPU semantic mapping (bge-m3)."""
+"""Wave 2 Recipe (Zone 2): Multi-source Obsidian Vault Builder with GPU semantic mapping (Qwen3-Embedding-4B)."""
 
 from __future__ import annotations
 
@@ -23,12 +23,18 @@ except ImportError:
 from obsidian_ingest import BookDocument, SectionRecord, _truncate_slug_on_word_boundary, ingest_sources, sanitize_obsidian_slug
 from obsidian_render import load_existing_vault_for_update, render_vault, resolve_vault_root
 from obsidian_semantics import (
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
     DEFAULT_MIN_LINK_SIM,
     ThemeCluster,
     build_cross_book_links,
     cluster_sections_into_themes,
     compute_or_load_embeddings,
 )
+try:
+    from drive_io import build_isolated_hf_env, hf_model_bundle_name
+except ImportError:
+    from runner.drive_io import build_isolated_hf_env, hf_model_bundle_name
 try:
     from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 except ImportError:
@@ -40,47 +46,62 @@ RECIPE_META = {
     "name": "obsidian_vault_builder",
     "zone": "docs",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
 
 MAX_SUMMARY_BYTES = 65_536
 
 
 _EMBED_SUBPROCESS_SCRIPT = r"""
-import json, sys
+import gc, json, sys
 import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
 model_name, texts_path, out_npy = sys.argv[1], sys.argv[2], sys.argv[3]
+truncate_dim = int(sys.argv[4]) if len(sys.argv) > 4 else 1024
 texts = json.loads(open(texts_path, "r", encoding="utf-8").read())
 device = "cuda" if torch.cuda.is_available() else "cpu"
-model = SentenceTransformer(model_name, device=device)
+st_kwargs = {
+    "device": device,
+    "truncate_dim": truncate_dim,
+    "tokenizer_kwargs": {"padding_side": "left"},
+}
 if device == "cuda":
-    try:
-        model.half()
-    except Exception:
-        pass
-for bs in (32, 16, 8, 4, 1):
-    try:
-        vecs = model.encode(texts, batch_size=bs, normalize_embeddings=True, show_progress_bar=False, convert_to_numpy=True)
-        np.save(out_npy, np.asarray(vecs, dtype=np.float32))
-        sys.exit(0)
-    except RuntimeError as exc:
-        if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
-            torch.cuda.empty_cache()
-            continue
-        raise
-sys.exit(1)
+    st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+model = SentenceTransformer(model_name, **st_kwargs)
+try:
+    for bs in (32, 16, 8, 4, 1):
+        try:
+            vecs = model.encode(texts, batch_size=bs, normalize_embeddings=True, show_progress_bar=False, convert_to_numpy=True)
+            np.save(out_npy, np.asarray(vecs, dtype=np.float32))
+            sys.exit(0)
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                torch.cuda.empty_cache()
+                continue
+            raise
+    sys.exit(1)
+finally:
+    del model
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 """
 
 
-def _build_embed_fn(model_name: str) -> Optional[Callable[[List[str]], np.ndarray]]:
+def _build_embed_fn(
+    model_name: str,
+    hf_cache_dir: Optional[Path] = None,
+    hf_token: str = "",
+) -> Optional[Callable[[List[str]], np.ndarray]]:
     """Provision isolated uv venv with pinned constraints and return a subprocess embedder callable."""
     constraints = Path("/tmp/colab_hub/recipes/constraints/obsidian_vault_builder.txt")
+    if not constraints.exists():
+        constraints = Path(__file__).resolve().parent / "constraints" / "obsidian_vault_builder.txt"
     py_bin = ensure_recipe_venv(
         "obsidian_vault_builder",
-        packages=["sentence-transformers", "scikit-learn", "numpy", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "PyYAML"],
+        packages=["transformers", "sentence-transformers", "scikit-learn", "numpy", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "PyYAML"],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
     )
@@ -93,7 +114,12 @@ def _build_embed_fn(model_name: str) -> Optional[Callable[[List[str]], np.ndarra
             out_npy = tdir / "vecs.npy"
             worker.write_text(_EMBED_SUBPROCESS_SCRIPT, encoding="utf-8")
             texts_json.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
-            subprocess.run([str(py_bin), str(worker), model_name, str(texts_json), str(out_npy)], check=True)
+            env = build_isolated_hf_env(hf_cache_dir, hf_token=hf_token) if hf_cache_dir else None
+            subprocess.run(
+                [str(py_bin), str(worker), model_name, str(texts_json), str(out_npy), str(DEFAULT_EMBEDDING_DIM)],
+                env=env,
+                check=True,
+            )
             return np.load(out_npy).astype(np.float32)
 
     return _embed_in_venv
@@ -247,24 +273,32 @@ def run(ctx: Any) -> None:
     if raw_min_link is None:
         raw_min_link = ctx.params.get("min_similarity")
     min_similarity = float(raw_min_link if raw_min_link is not None else DEFAULT_MIN_LINK_SIM)
-    embedding_model = str(ctx.params.get("embedding_model", "BAAI/bge-m3") or "BAAI/bge-m3").strip()
+    embedding_model = str(ctx.params.get("embedding_model", DEFAULT_EMBEDDING_MODEL) or DEFAULT_EMBEDDING_MODEL).strip()
     export_zip = bool(ctx.params.get("export_zip", True))
     rtl = bool(ctx.params.get("rtl", True))
 
     if mode not in ("new", "update"):
         raise ValueError(f"Mode tidak valid: '{mode}'. Gunakan 'new' atau 'update'.")
 
-    if ctx.tokens.get("hf_token"):
-        os.environ["HF_TOKEN"] = str(ctx.tokens["hf_token"])
+    hf_token = str(ctx.tokens.get("hf_token") or "") if getattr(ctx, "tokens", None) else ""
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
 
+    hf_cache_dir = ctx.cache_dir / "hf"
+    hf_synced = False
     if getattr(ctx, "cache_hf_to_drive", False) and ctx.drive_io:
-        hf_cache_dir = ctx.cache_dir / "hf"
         hf_cache_dir.mkdir(parents=True, exist_ok=True)
-        os.environ["HF_HOME"] = str(hf_cache_dir)
-        os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_cache_dir)
+        for k, v in build_isolated_hf_env(hf_cache_dir, hf_token=hf_token).items():
+            os.environ[k] = v
+        os.environ.pop("TRANSFORMERS_CACHE", None)
         local_cached = find_local_hf_model_cache(embedding_model, [hf_cache_dir, ctx.cache_dir])
         if local_cached is None:
-            ctx.drive_io.sync_cache_bundle("obsidian_bge_m3_hf", hf_cache_dir)
+            if hasattr(ctx.drive_io, "sync_hf_model_cache"):
+                hf_synced = bool(ctx.drive_io.sync_hf_model_cache(embedding_model, hf_cache_dir))
+            else:
+                hf_synced = bool(ctx.drive_io.sync_cache_bundle(hf_model_bundle_name(embedding_model), hf_cache_dir))
+        else:
+            hf_synced = True
 
     work_tmp = Path(tempfile.mkdtemp(prefix="colab_hub_obsidian_"))
     try:
@@ -333,13 +367,17 @@ def run(ctx: Any) -> None:
             cache_npz_out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(existing_npz, cache_npz_out)
 
-        embed_fn = _build_embed_fn(embedding_model)
+        embed_fn = _build_embed_fn(embedding_model, hf_cache_dir=hf_cache_dir, hf_token=hf_token)
         embeddings = compute_or_load_embeddings(
             sections=all_sections,
             model_name=embedding_model,
             cache_npz_path=cache_npz_out,
             embed_fn=embed_fn,
+            expected_dim=DEFAULT_EMBEDDING_DIM,
         )
+        if getattr(ctx, "cache_hf_to_drive", False) and ctx.drive_io and not hf_synced and hf_cache_dir.exists():
+            if hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+                ctx.drive_io.upload_hf_model_cache_atomic(embedding_model, hf_cache_dir)
 
         ctx.report_progress(75, "Membangun tautan lintas-buku dan pengelompokan peta tema...")
         related_links = build_cross_book_links(

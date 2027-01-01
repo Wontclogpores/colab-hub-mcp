@@ -1,9 +1,8 @@
-"""Wave 1 Recipe: Arabic/RTL PDF & Manuscript OCR (Waraqa CPU ONNX, Surya/Marker + Kraken) + optional Tashkeel."""
+"""Wave 1 Recipe: Arabic/RTL PDF & Manuscript OCR (Nuqta-Arabic-OCR-4B GPU default, Waraqa CPU ONNX, Kraken manuscripts)."""
 
 from __future__ import annotations
 
 import inspect
-import json
 import os
 import shutil
 import subprocess
@@ -11,274 +10,34 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from uv_env import build_cuda_ld_library_path, ensure_recipe_venv
+try:
+    from drive_io import build_isolated_hf_env
+except ImportError:
+    from runner.drive_io import build_isolated_hf_env
+from uv_env import build_cuda_ld_library_path, ensure_recipe_venv, resolve_worker_script_path
 
 RECIPE_META = {
     "name": "ocr_pdf_to_drive",
     "zone": "docs",
     "wave": 1,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
 
-_SURYA_OCR_WORKER_SCRIPT = r'''
-import gc
-import inspect
-import json
-import os
-import sys
-from pathlib import Path
-from PIL import Image
-
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-
-def _select_vram_profile():
-    try:
-        import torch
-        if torch.cuda.is_available():
-            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            if total_gb <= 16.5:
-                return 4, 8, 8
-            return 8, 16, 16
-    except Exception:
-        pass
-    return 4, 8, 8
-
-
-PDF_BATCH_SIZE, DEFAULT_DET_BATCH, DEFAULT_REC_BATCH = _select_vram_profile()
-os.environ.setdefault("DETECTOR_BATCH_SIZE", str(DEFAULT_DET_BATCH))
-os.environ.setdefault("RECOGNITION_BATCH_SIZE", str(DEFAULT_REC_BATCH))
-
-src_path = Path(sys.argv[1])
-langs = [x.strip() for x in sys.argv[2].split(",") if x.strip()] or ["ar", "en"]
-out_md_path = Path(sys.argv[3])
-out_json_path = Path(sys.argv[4])
-
-
-def _is_cuda_oom(exc: BaseException) -> bool:
-    msg = str(exc).lower()
-    return "out of memory" in msg or type(exc).__name__ == "OutOfMemoryError"
-
-
-def _clear_cuda_cache() -> None:
-    gc.collect()
-    try:
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
-
-
-def _render_pdf_page_range(path: Path, start_idx: int, end_idx: int, scale: float = 2.0):
-    import pypdfium2 as pdfium
-
-    pdf = pdfium.PdfDocument(str(path))
-    imgs = []
-    try:
-        for idx in range(start_idx, end_idx):
-            page = pdf[idx]
-            try:
-                bitmap = page.render(scale=scale)
-                imgs.append(bitmap.to_pil().convert("RGB"))
-            finally:
-                page.close()
-        return imgs
-    except Exception:
-        for img in imgs:
-            try:
-                img.close()
-            except Exception:
-                pass
-        raise
-    finally:
-        pdf.close()
-
-
-def iter_page_batches(path: Path, batch_size: int = PDF_BATCH_SIZE):
-    if path.suffix.lower() == ".pdf":
-        import pypdfium2 as pdfium
-
-        pdf = pdfium.PdfDocument(str(path))
-        try:
-            total = len(pdf)
-        finally:
-            pdf.close()
-        step = max(1, int(batch_size))
-        for start_idx in range(0, total, step):
-            end_idx = min(total, start_idx + step)
-            batch_imgs = _render_pdf_page_range(path, start_idx, end_idx, scale=2.0)
-            try:
-                yield (start_idx + 1, batch_imgs)
-            finally:
-                for img in batch_imgs:
-                    try:
-                        img.close()
-                    except Exception:
-                        pass
-        return
-
-    with Image.open(path) as opened:
-        img = opened.convert("RGB")
-        try:
-            yield (1, [img])
-        finally:
-            try:
-                img.close()
-            except Exception:
-                pass
-
-
-def load_surya():
-    try:
-        from surya.recognition import RecognitionPredictor
-        from surya.detection import DetectionPredictor
-        rec_sig = inspect.signature(RecognitionPredictor.__init__)
-        if "foundation_predictor" in rec_sig.parameters:
-            from surya.foundation import FoundationPredictor
-        else:
-            FoundationPredictor = None
-        api_version = "v2"
-    except ImportError:
-        from surya.ocr import run_ocr
-        from surya.model.detection.model import load_model as load_det_model, load_processor as load_det_proc
-        from surya.model.recognition.model import load_model as load_rec_model
-        from surya.model.recognition.processor import load_processor as load_rec_proc
-        api_version = "v1"
-
-    if api_version == "v2":
-        if FoundationPredictor is not None:
-            rec = RecognitionPredictor(FoundationPredictor())
-        else:
-            rec = RecognitionPredictor()
-        return ("v2", DetectionPredictor(), rec)
-    return ("v1", run_ocr, load_det_model(), load_det_proc(), load_rec_model(), load_rec_proc())
-
-
-def _arabic_char_ratio(txt: str) -> float:
-    non_ws = sum(1 for c in (txt or "") if not c.isspace())
-    if non_ws == 0:
-        return 0.0
-    ar = sum(1 for c in (txt or "") if "\u0600" <= c <= "\u06ff")
-    return round(ar / float(non_ws), 4)
-
-
-def run_surya_pages(ocr_ctx, images, target_langs, start_page: int = 1):
-    if ocr_ctx[0] == "v2":
-        det_pred, rec_pred = ocr_ctx[1], ocr_ctx[2]
-        call_params = list(inspect.signature(rec_pred.__call__).parameters.keys())
-        if "det_predictor" in call_params and "langs" in call_params:
-            preds = rec_pred(images, langs=[target_langs] * len(images), det_predictor=det_pred)
-        elif "det_predictor" in call_params:
-            preds = rec_pred(images, det_predictor=det_pred)
-        else:
-            preds = rec_pred(images, [target_langs] * len(images), det_pred)
-    else:
-        _, run_ocr_fn, det_m, det_p, rec_m, rec_p = ocr_ctx
-        preds = run_ocr_fn(images, [target_langs] * len(images), det_m, det_p, rec_m, rec_p)
-
-    results = []
-    for offset, pred in enumerate(preds):
-        page_idx = start_page + offset
-        lines = [ln.text for ln in getattr(pred, "text_lines", []) if getattr(ln, "text", "").strip()]
-        joined = "\n".join(lines).strip()
-        results.append(
-            {
-                "page": page_idx,
-                "text": joined,
-                "lines": lines,
-                "arabic_char_ratio": _arabic_char_ratio(joined),
-            }
-        )
-    return results
-
-
-def run_surya_pages_with_oom_fallback(ocr_ctx, path: Path, images, target_langs, start_page: int = 1):
-    for det_bs in (None, 4, 2):
-        if det_bs is not None:
-            os.environ["DETECTOR_BATCH_SIZE"] = str(det_bs)
-        try:
-            return run_surya_pages(ocr_ctx, images, target_langs, start_page=start_page)
-        except Exception as exc:
-            if not _is_cuda_oom(exc):
-                raise
-            _clear_cuda_cache()
-
-    results = []
-    for offset, img in enumerate(images):
-        page_idx = start_page + offset
-        try:
-            results.extend(run_surya_pages(ocr_ctx, [img], target_langs, start_page=page_idx))
-            _clear_cuda_cache()
-            continue
-        except Exception as single_exc:
-            if not _is_cuda_oom(single_exc):
-                raise
-            _clear_cuda_cache()
-
-        if path.suffix.lower() != ".pdf":
-            raise RuntimeError(f"CUDA OOM pada halaman {page_idx}")
-        last_exc = None
-        for fallback_scale in (1.5, 1.25):
-            scaled_imgs = _render_pdf_page_range(path, page_idx - 1, page_idx, scale=fallback_scale)
-            try:
-                results.extend(run_surya_pages(ocr_ctx, scaled_imgs, target_langs, start_page=page_idx))
-                last_exc = None
-                break
-            except Exception as scale_exc:
-                if not _is_cuda_oom(scale_exc):
-                    raise
-                last_exc = scale_exc
-                _clear_cuda_cache()
-            finally:
-                for simg in scaled_imgs:
-                    try:
-                        simg.close()
-                    except Exception:
-                        pass
-        if last_exc is not None:
-            raise last_exc
-        _clear_cuda_cache()
-    return results
-
-
-ocr_ctx = load_surya()
-page_results = []
-for start_page, batch_imgs in iter_page_batches(src_path, batch_size=PDF_BATCH_SIZE):
-    if batch_imgs:
-        page_results.extend(
-            run_surya_pages_with_oom_fallback(
-                ocr_ctx, src_path, batch_imgs, langs, start_page=start_page
-            )
-        )
-        _clear_cuda_cache()
-
-out_json_path.write_text(json.dumps(page_results, ensure_ascii=False, indent=2), encoding="utf-8")
-if len(page_results) == 1:
-    md_text = page_results[0]["text"]
-else:
-    md_text = "\n\n".join(f"## Page {p['page']}\n\n{p['text']}" for p in page_results)
-out_md_path.write_text(md_text + ("\n" if md_text else ""), encoding="utf-8")
-'''
+DEFAULT_OCR_ENGINE = "nuqta"
+NUQTA_MODEL_ID = "SalahALHaismawi/Nuqta-Arabic-OCR-4B"
+VALID_OCR_ENGINES = ("nuqta", "waraqa", "kraken")
 
 
 def _build_ocr_env(
     py_bin: Path,
     cache_hf_dir: Path,
     hf_token: str = "",
-    engine: str = "surya",
+    engine: str = DEFAULT_OCR_ENGINE,
 ) -> Dict[str, str]:
-    env = dict(os.environ)
-    env["HF_HOME"] = str(cache_hf_dir)
-    env["HF_HUB_CACHE"] = str(cache_hf_dir / "hub")
-    if hf_token:
-        env["HF_TOKEN"] = hf_token
+    env = build_isolated_hf_env(cache_hf_dir, hf_token=hf_token)
     if engine == "waraqa":
         return env
-    # surya-ocr >=0.14,<0.18 downloads Datalab checkpoints into MODEL_CACHE_DIR
-    env["MODEL_CACHE_DIR"] = str(cache_hf_dir / "surya_models")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    env.setdefault("DETECTOR_BATCH_SIZE", "8")
     ld_path = build_cuda_ld_library_path(py_bin, env)
     if ld_path:
         env["LD_LIBRARY_PATH"] = ld_path
@@ -371,7 +130,11 @@ def _collect_waraqa_outputs(
 
 
 def run(ctx: Any) -> None:
-    engine = str(ctx.params.get("engine") or "surya").strip().lower()
+    engine = str(ctx.params.get("engine") or DEFAULT_OCR_ENGINE).strip().lower()
+    if engine not in VALID_OCR_ENGINES:
+        raise ValueError(
+            f"Engine OCR '{engine}' tidak didukung. Pilihan valid: {', '.join(VALID_OCR_ENGINES)}."
+        )
     languages: List[str] = list(ctx.params.get("languages") or ["ar", "en"])
     tashkeel = bool(ctx.params.get("tashkeel", False))
     outputs = [
@@ -380,6 +143,7 @@ def run(ctx: Any) -> None:
     ]
     workers = max(1, min(8, int(ctx.params.get("workers") or 4)))
     page_breaks = bool(ctx.params.get("page_breaks", True))
+    model_id = str(ctx.params.get("model_id") or NUQTA_MODEL_ID).strip()
 
     inputs = sorted(
         p for p in ctx.input_dir.rglob("*")
@@ -388,22 +152,26 @@ def run(ctx: Any) -> None:
     if not inputs:
         raise FileNotFoundError("Tidak ada file PDF/gambar ditemukan pada drive_input.")
 
+    hf_cache_dir = ctx.cache_dir / "hf"
+    hf_cache_dir.mkdir(parents=True, exist_ok=True)
     if ctx.cache_hf_to_drive:
-        ctx.report_progress(12, "Menyinkronkan cache model OCR dari Google Drive...")
-        ctx.drive_io.sync_cache_bundle(f"ocr_{engine}", ctx.cache_dir / "hf")
+        ctx.report_progress(12, f"Menyinkronkan cache model OCR ({engine}) dari Google Drive...")
+        if engine == "nuqta" and hasattr(ctx.drive_io, "sync_hf_model_cache"):
+            ctx.drive_io.sync_hf_model_cache(model_id, hf_cache_dir)
+        else:
+            ctx.drive_io.sync_cache_bundle(f"ocr_{engine}", hf_cache_dir)
 
-    constraints = _resolve_ocr_constraints(
-        "ocr_waraqa.txt" if engine == "waraqa" else "ocr.txt"
-    )
-    ctx.report_progress(20, f"Menyiapkan environment uv untuk engine OCR '{engine}'...")
     if engine == "waraqa":
+        constraints = _resolve_ocr_constraints("ocr_waraqa.txt")
         packages = ["waraqa"]
     elif engine == "kraken":
+        constraints = _resolve_ocr_constraints("ocr.txt")
         packages = ["kraken"]
-    elif engine == "marker":
-        packages = ["marker-pdf", "transformers"]
     else:
-        packages = ["surya-ocr", "transformers", "pillow", "pypdfium2"]
+        constraints = _resolve_ocr_constraints("ocr_nuqta.txt")
+        packages = ["transformers", "accelerate", "bitsandbytes", "pillow", "pypdfium2"]
+
+    ctx.report_progress(20, f"Menyiapkan environment uv untuk engine OCR '{engine}'...")
     py_bin = ensure_recipe_venv(
         f"ocr_{engine}",
         packages=packages,
@@ -412,7 +180,7 @@ def run(ctx: Any) -> None:
     )
     worker_env = _build_ocr_env(
         py_bin,
-        ctx.cache_dir / "hf",
+        hf_cache_dir,
         hf_token=str((ctx.tokens or {}).get("hf_token") or ""),
         engine=engine,
     )
@@ -421,11 +189,11 @@ def run(ctx: Any) -> None:
     processed_names: List[str] = []
     waraqa_mapped_outputs: List[str] = []
 
-    with tempfile.TemporaryDirectory() as td:
-        worker_py = Path(td) / "run_surya_ocr.py"
-        if engine not in ("marker", "kraken", "waraqa"):
-            worker_py.write_text(_SURYA_OCR_WORKER_SCRIPT, encoding="utf-8")
+    nuqta_worker_script: Optional[Path] = None
+    if engine == "nuqta":
+        nuqta_worker_script = resolve_worker_script_path("nuqta_ocr_worker.py")
 
+    with tempfile.TemporaryDirectory() as td:
         for idx, src in enumerate(inputs):
             if src.name in completed_files:
                 continue
@@ -444,20 +212,19 @@ def run(ctx: Any) -> None:
                 cmd.extend(["-o", str(work_out), "--workers", str(workers)])
                 if page_breaks:
                     cmd.append("--page-breaks")
-            elif engine == "marker":
-                cmd = [str(py_bin), "-m", "marker.scripts.convert_single", str(src), "--output_dir", str(ctx.output_dir)]
             elif engine == "kraken":
                 kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
                 cmd = [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"]
             else:
-                out_json = ctx.output_dir / f"{src.stem}.surya.json"
+                assert nuqta_worker_script is not None
+                out_json = ctx.output_dir / f"{src.stem}.nuqta.json"
                 cmd = [
                     str(py_bin),
-                    str(worker_py),
+                    str(nuqta_worker_script),
                     str(src),
-                    ",".join(languages),
                     str(out_md),
                     str(out_json),
+                    model_id,
                 ]
 
             res = subprocess.run(
@@ -487,20 +254,31 @@ def run(ctx: Any) -> None:
             processed_names.append(src.name)
             ctx.save_checkpoint({"completed_files": sorted(completed_files)})
 
-    if ctx.cache_hf_to_drive and (ctx.cache_dir / "hf").exists():
+    if ctx.cache_hf_to_drive and hf_cache_dir.exists():
         ctx.report_progress(88, "Menyimpan cache OCR atomik ke Google Drive 5 TB...")
-        upload_fn = ctx.drive_io.upload_cache_bundle_atomic
-        if "on_heartbeat" in inspect.signature(upload_fn).parameters:
-            upload_fn(
-                f"ocr_{engine}",
-                ctx.cache_dir / "hf",
+        if engine == "nuqta" and hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
+            ctx.drive_io.upload_hf_model_cache_atomic(
+                model_id,
+                hf_cache_dir,
                 on_heartbeat=lambda msg: ctx.report_progress(88, msg, "info"),
             )
         else:
-            upload_fn(f"ocr_{engine}", ctx.cache_dir / "hf")
+            upload_fn = ctx.drive_io.upload_cache_bundle_atomic
+            if "on_heartbeat" in inspect.signature(upload_fn).parameters:
+                upload_fn(
+                    f"ocr_{engine}",
+                    hf_cache_dir,
+                    on_heartbeat=lambda msg: ctx.report_progress(88, msg, "info"),
+                )
+            else:
+                upload_fn(f"ocr_{engine}", hf_cache_dir)
 
     notes = []
-    if engine == "waraqa":
+    if engine == "nuqta":
+        notes.append(f"Nuqta GPU Arabic OCR model: `{model_id}` (faithful printed tashkil transcription).")
+        if tashkeel:
+            notes.append("Note: Nuqta reads printed Arabic tashkil natively; post-OCR auto-tashkeel stage was skipped.")
+    elif engine == "waraqa":
         notes.append(
             f"Waraqa CPU ONNX config: workers={workers}, page_breaks={page_breaks}, "
             f"requested_outputs=[{', '.join(outputs)}]."
@@ -515,7 +293,7 @@ def run(ctx: Any) -> None:
             )
         notes.append(
             "Note: Waraqa is specialized for printed Arabic/turath books on CPU (ONNX). "
-            "Use engine='kraken' for handwritten manuscripts and engine='surya'/'marker' for complex bilingual tables."
+            "Use engine='nuqta' for GPU Arabic VLM OCR and engine='kraken' for handwritten manuscripts."
         )
     else:
         if tashkeel:

@@ -1007,6 +1007,69 @@ def _run_audio_stage(
             cand = bgm_dir / asset_name
             if cand.is_file():
                 bgm_wav = cand
+    elif bgm_source == "ace_step":
+        ctx.report_progress(74, "Mensintesis BGM instrumental dengan ACE-Music/Ace-Step1.5...")
+        ace_cache_dir = Path(ctx.cache_dir) / "ace_step"
+        ace_cache_dir.mkdir(parents=True, exist_ok=True)
+        ace_synced = False
+        if getattr(ctx, "cache_hf_to_drive", False) and hasattr(ctx.drive_io, "sync_cache_bundle"):
+            ace_synced = bool(ctx.drive_io.sync_cache_bundle("audio_ace_step15", ace_cache_dir))
+
+        ace_constraints = resolve_constraints_path("hyperframes_ace_step.txt")
+        ace_py = ensure_recipe_venv(
+            "hyperframes_ace_step",
+            packages=["huggingface_hub", "transformers", "accelerate", "soundfile", "einops", "numpy"],
+            constraints_path=ace_constraints if ace_constraints.exists() else None,
+            system_site_packages=True,
+        )
+        ace_worker = resolve_worker_script_path("ace_step_bgm_worker.py")
+        probe_vo_dur = _ffprobe_media(narration_wav)
+        target_bgm_dur = max(10.0, min(240.0, float(probe_vo_dur["duration_sec"]) + 3.0))
+        ace_out_wav = audio_out_dir / "bgm.wav"
+        ace_cfg_path = work_root / "_ace_step_cfg.json"
+        ace_cfg_path.write_text(
+            json.dumps(
+                {
+                    "out_wav": str(ace_out_wav),
+                    "cache_dir": str(ace_cache_dir),
+                    "prompt": str(bgm_cfg.get("prompt") or "ambient cinematic instrumental background music, no vocals"),
+                    "model": str(bgm_cfg.get("model") or "ACE-Music/Ace-Step1.5"),
+                    "duration_sec": target_bgm_dur,
+                    "bpm": bgm_cfg.get("bpm"),
+                    "seed": bgm_cfg.get("seed"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        ace_env = dict(os.environ)
+        ace_hub = ace_cache_dir / "hub"
+        ace_hub.mkdir(parents=True, exist_ok=True)
+        ace_env["HF_HOME"] = str(ace_cache_dir)
+        ace_env["HF_HUB_CACHE"] = str(ace_hub)
+        ace_env["HUGGINGFACE_HUB_CACHE"] = str(ace_hub)
+        ace_env.pop("TRANSFORMERS_CACHE", None)
+        hf_tok = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
+        if hf_tok:
+            ace_env["HF_TOKEN"] = hf_tok
+        ace_res = subprocess.run(
+            [str(ace_py), str(ace_worker), str(ace_cfg_path)],
+            env=ace_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ace_res.returncode != 0 or not ace_out_wav.is_file():
+            tail = ((ace_res.stderr or "") + "\n" + (ace_res.stdout or "")).strip()[-2500:]
+            raise RuntimeError(f"ACE-Step 1.5 BGM synthesis gagal (exit {ace_res.returncode}):\n{tail}")
+        bgm_wav = ace_out_wav
+        if (
+            getattr(ctx, "cache_hf_to_drive", False)
+            and not ace_synced
+            and hasattr(ctx.drive_io, "upload_cache_bundle_atomic")
+        ):
+            ctx.drive_io.upload_cache_bundle_atomic("audio_ace_step15", ace_cache_dir)
 
     if bgm_wav is not None and bgm_wav.is_file():
         ctx.report_progress(80, "Melakukan mixing narasi + BGM dengan FFmpeg auto-ducking...")

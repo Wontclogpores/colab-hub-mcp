@@ -1,0 +1,10 @@
+# Pinned Zone 3 Turats lab_text_alignment constraints (Qwen3-Embedding-4B + MinHash/LSH + Matplotlib)
+transformers>=4.51.0,<5.0.0
+sentence-transformers>=3.2.0,<5.0.0
+polars>=1.12.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+numpy>=1.26.0,<3.0.0
+matplotlib>=3.9.0,<4.0.0
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0
+adjustText>=1.2.0,<2.0.0

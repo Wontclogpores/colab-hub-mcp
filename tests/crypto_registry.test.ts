@@ -60,10 +60,10 @@ describe("4-Zone recipe registry", () => {
     expect(getRecipe("lab_comparative_semitic")?.runnable).toBe(true);
     expect(getRecipe("lab_comparative_semitic")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_comparative_semitic")?.recommended_profiles).toEqual([
-      "t4",
-      "t4_highmem",
       "l4",
       "l4_highmem",
+      "t4",
+      "t4_highmem",
       "g4",
       "cpu",
     ]);
@@ -135,7 +135,7 @@ describe("4-Zone recipe registry", () => {
       "shamela_bulk_export",
     ]);
     expect(listCapabilities("turats").recipes.length).toBe(16);
-    expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("t4");
+    expect(getRecipe("ocr_pdf_to_drive")?.default_gpu_profile).toBe("l4");
   });
 
   it("infers recipe and GPU profile from Inbox filenames and folder mimeTypes", () => {

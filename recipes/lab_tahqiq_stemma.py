@@ -2234,7 +2234,7 @@ def _run_optional_llm_ocr_cleanup(
     raw_jsonl = out_dir / "_tahqiq_ocr_cleaned.jsonl"
     pages_path.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
 
-    model_id = str((ctx.params or {}).get("model_id") or "Qwen/Qwen2.5-7B-Instruct")
+    model_id = str((ctx.params or {}).get("model_id") or "Qwen/Qwen3-14B-AWQ")
     worker_cfg = {
         "pages_path": str(pages_path),
         "output_jsonl": str(raw_jsonl),
@@ -2247,6 +2247,7 @@ def _run_optional_llm_ocr_cleanup(
         "temperature": 0.0,
         "max_tokens": 1024,
         "max_retries": 1,
+        "enable_thinking": False,
         "reject_language_leak": True,
         "hf_home": str(Path(ctx.cache_dir) / "hf_vllm"),
     }
@@ -2258,7 +2259,13 @@ def _run_optional_llm_ocr_cleanup(
     hf_token = str((getattr(ctx, "tokens", None) or {}).get("hf_token") or "")
     if hf_token:
         env["HF_TOKEN"] = hf_token
-    env["HF_HOME"] = worker_cfg["hf_home"]
+    hf_home = Path(worker_cfg["hf_home"])
+    hub_dir = hf_home / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    env["HF_HOME"] = str(hf_home)
+    env["HF_HUB_CACHE"] = str(hub_dir)
+    env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    env.pop("TRANSFORMERS_CACHE", None)
 
     try:
         proc = subprocess.run(

@@ -1,4 +1,4 @@
-"""Zone 3 Recipe (Turats): Intertextuality (Tanassus & Muqabalah) via MinHash/LSH shingling + bge-m3 semantic similarity."""
+"""Zone 3 Recipe (Turats): Intertextuality (Tanassus & Muqabalah) via MinHash/LSH shingling + Qwen3-Embedding-4B semantic similarity."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ RECIPE_META = {
     "name": "lab_text_alignment",
     "zone": "turats",
     "wave": 2,
-    "default_gpu_profile": "t4",
+    "default_gpu_profile": "l4",
 }
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
@@ -53,7 +53,8 @@ DEFAULT_PASSAGE_WINDOW_WORDS = 120
 DEFAULT_PASSAGE_OVERLAP_WORDS = 30
 DEFAULT_MAX_PAIRS = 500
 DEFAULT_MAX_PASSAGES = 3000
-DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_SKIP_TOC = True
 DEFAULT_STRIP_EDITORIAL_NOTES = True
 DEFAULT_DEDUPLICATE_OVERLAPPING_PAIRS = True
@@ -650,6 +651,7 @@ def load_multibook_corpus(
 
 
 _EMBED_WORKER = r'''
+import gc
 import json
 import os
 import sys
@@ -660,44 +662,60 @@ from sentence_transformers import SentenceTransformer
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 hf_root = Path(cfg["hf_cache_dir"])
+hub_dir = hf_root / "hub"
+hub_dir.mkdir(parents=True, exist_ok=True)
 os.environ["HF_HOME"] = str(hf_root)
-os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_root / "hub")
-os.environ["TRANSFORMERS_CACHE"] = str(hf_root / "hub")
-os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root / "sentence_transformers")
+os.environ["HF_HUB_CACHE"] = str(hub_dir)
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(hf_root)
+os.environ.pop("TRANSFORMERS_CACHE", None)
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-model = SentenceTransformer(cfg["model_name"], device=device)
+truncate_dim = int(cfg.get("truncate_dim") or 1024)
+st_kwargs = {
+    "device": device,
+    "truncate_dim": truncate_dim,
+    "tokenizer_kwargs": {"padding_side": "left"},
+}
 if device == "cuda":
-    try:
-        model.half()
-    except Exception:
-        pass
+    st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+model = SentenceTransformer(cfg["model_name"], **st_kwargs)
 
 texts = cfg["texts"]
 vecs = None
-for bs in (32, 16, 8, 4, 1):
-    try:
-        vecs = model.encode(
-            texts,
-            batch_size=bs,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        )
-        break
-    except RuntimeError as exc:
-        if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
-            torch.cuda.empty_cache()
-            continue
-        raise
-np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
+try:
+    for bs in (32, 16, 8, 4, 1):
+        try:
+            vecs = model.encode(
+                texts,
+                batch_size=bs,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            break
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower() and bs > 1 and device == "cuda":
+                torch.cuda.empty_cache()
+                continue
+            raise
+    np.save(cfg["out_npy"], np.asarray(vecs, dtype=np.float32))
+finally:
+    del model
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 '''
 
 
 def _embed_passages(texts: List[str], model_name: str, hf_cache_dir: Path) -> np.ndarray:
+    constraints = Path("/tmp/colab_hub/recipes/constraints/lab_text_alignment.txt")
+    if not constraints.exists():
+        constraints = Path(__file__).resolve().parent / "constraints" / "lab_text_alignment.txt"
     py_bin = ensure_recipe_venv(
         "lab_text_alignment",
-        packages=["sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText"],
+        packages=["transformers", "sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText"],
+        constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
     )
     with tempfile.TemporaryDirectory() as td:

@@ -1,12 +1,17 @@
-"""Isolated Phase 3 vision worker (Surya OCR / Qwen2.5-VL / Hybrid) for video_multimodal_intel (/tmp/venv_vision)."""
+"""Isolated Phase 3 vision worker (Surya OCR / Qwen3-VL-8B-Instruct / Hybrid) for video_multimodal_intel (/tmp/venv_vision)."""
 
 from __future__ import annotations
 
 import inspect
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict
+
+QWEN3_VL_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
 
 
 def emit(obj: Dict[str, Any]) -> None:
@@ -14,14 +19,15 @@ def emit(obj: Dict[str, Any]) -> None:
 
 
 def parse_vlm_json_response(raw_out: str) -> Dict[str, Any]:
-    parsed: Dict[str, Any] = {"scene_summary": raw_out, "visible_text": "", "visual_elements": []}
-    s_idx = raw_out.find("{")
-    e_idx = raw_out.rfind("}")
+    cleaned = _THINK_BLOCK_RE.sub("", raw_out or "").strip()
+    parsed: Dict[str, Any] = {"scene_summary": cleaned, "visible_text": "", "visual_elements": []}
+    s_idx = cleaned.find("{")
+    e_idx = cleaned.rfind("}")
     if s_idx != -1 and e_idx > s_idx:
         try:
-            obj = json.loads(raw_out[s_idx : e_idx + 1])
+            obj = json.loads(cleaned[s_idx : e_idx + 1])
             if isinstance(obj, dict):
-                parsed["scene_summary"] = str(obj.get("scene_summary") or raw_out)
+                parsed["scene_summary"] = str(obj.get("scene_summary") or cleaned)
                 parsed["visible_text"] = str(obj.get("visible_text") or "")
                 els = obj.get("visual_elements")
                 parsed["visual_elements"] = [str(x) for x in els] if isinstance(els, list) else []
@@ -190,10 +196,15 @@ def main(cfg_path: str) -> None:
                 "Mode 'scene_vlm'/'hybrid' memerlukan GPU CUDA (T4/L4/A100). "
                 "Beralihlah ke 'audio_lecture_pipeline' atau visual_mode='slides_ocr'."
             )
-        from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+        from transformers import AutoProcessor, BitsAndBytesConfig
 
-        use_bf16 = has_cuda and vram_gb >= 32.0
-        model_id = "Qwen/Qwen2.5-VL-7B-Instruct" if use_bf16 else "unsloth/Qwen2.5-VL-7B-Instruct-bnb-4bit"
+        try:
+            from transformers import Qwen3VLForConditionalGeneration as VlmModelCls
+        except ImportError:
+            from transformers import AutoModelForImageTextToText as VlmModelCls
+
+        use_bf16 = has_cuda and vram_gb >= 20.0
+        model_id = QWEN3_VL_MODEL_ID
         emit(
             {
                 "progress_pct": 60,
@@ -202,27 +213,28 @@ def main(cfg_path: str) -> None:
         )
         try:
             if use_bf16:
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                    model_id, torch_dtype=torch.bfloat16, device_map="auto"
+                model = VlmModelCls.from_pretrained(
+                    model_id,
+                    torch_dtype=torch.bfloat16,
+                    attn_implementation="sdpa",
+                    device_map="auto",
                 )
             else:
                 bnb_cfg = BitsAndBytesConfig(
                     load_in_4bit=True,
                     bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
                     bnb_4bit_use_double_quant=True,
                 )
-                try:
-                    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, device_map="auto")
-                except Exception:
-                    model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
-                    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                        model_id, quantization_config=bnb_cfg, device_map="auto"
-                    )
+                model = VlmModelCls.from_pretrained(
+                    model_id,
+                    quantization_config=bnb_cfg,
+                    device_map="auto",
+                )
             processor = AutoProcessor.from_pretrained(model_id, max_pixels=1024 * 1024)
             return (model, processor, model_id)
         except Exception as exc:
-            raise RuntimeError(f"Gagal memuat Qwen2.5-VL-7B ({model_id}): {exc}") from exc
+            raise RuntimeError(f"Gagal memuat Qwen3-VL-8B-Instruct ({model_id}): {exc}") from exc
 
     def downscale_for_vlm(img_path: Path, max_side: int = 1024) -> Image.Image:
         img = Image.open(img_path).convert("RGB")

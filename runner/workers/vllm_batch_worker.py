@@ -24,9 +24,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 CHECKPOINT_EVERY_PAGES = 50
-DEFAULT_L4_MODEL_ID = "Qwen/Qwen2.5-14B-Instruct-AWQ"
-DEFAULT_A100_MODEL_ID = "Qwen/Qwen2.5-32B-Instruct-AWQ"
-DEFAULT_T4_MODEL_ID = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+DEFAULT_L4_MODEL_ID = "Qwen/Qwen3-14B-AWQ"
+DEFAULT_A100_MODEL_ID = "Qwen/Qwen3-32B-AWQ"
+DEFAULT_T4_MODEL_ID = "Qwen/Qwen3-8B-AWQ"
 
 VLLM_VENV_PACKAGES: Tuple[str, ...] = (
     "vllm",
@@ -120,14 +120,14 @@ def select_vllm_model_profile(
     vram_gb: float,
     requested_model_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Select VRAM-appropriate model ID and vLLM engine settings.
+    """Select VRAM-appropriate Qwen3 model ID and vLLM engine settings.
 
     Tier policy:
-    - A100 80GB (>= 70 GiB): Qwen2.5-32B-Instruct-AWQ, max_model_len=8192, bfloat16
-    - A100 40GB (>= 38 GiB): Qwen2.5-32B-Instruct-AWQ, max_model_len=4096, bfloat16
-    - L4 24GB   (>= 20 GiB): Qwen2.5-14B-Instruct-AWQ, max_model_len=4096, bfloat16
-    - T4 16GB   (>= 12 GiB): Qwen2.5-7B-Instruct-AWQ,  max_model_len=3072, float16 (Turing sm_75)
-    - Low/CPU   (< 12 GiB):  Qwen2.5-7B-Instruct-AWQ,  max_model_len=2048, float16
+    - A100 80GB (>= 70 GiB): Qwen3-32B-AWQ, max_model_len=8192, half (AWQ)
+    - A100 40GB (>= 38 GiB): Qwen3-32B-AWQ, max_model_len=4096, half (AWQ)
+    - L4 24GB   (>= 20 GiB): Qwen3-14B-AWQ, max_model_len=4096, half (AWQ)
+    - T4 16GB   (>= 12 GiB): Qwen3-8B-AWQ,  max_model_len=3072, half (Turing sm_75)
+    - Low/CPU   (< 12 GiB):  Qwen3-8B-AWQ,  max_model_len=2048, half
     """
     req = (requested_model_id or "").strip()
     if vram_gb >= 70.0:
@@ -229,6 +229,7 @@ def truncate_text_for_prompt_budget(
     max_tokens: int,
     tokenizer: Any = None,
     safety_margin: int = 64,
+    enable_thinking: bool = False,
 ) -> Tuple[str, str, bool]:
     """Build chat prompt guaranteed to fit within `max_model_len - max_tokens - safety_margin`.
 
@@ -245,7 +246,12 @@ def truncate_text_for_prompt_budget(
             citation=str(page.get("citation") or ""),
             page_id=str(page.get("page_id") or ""),
         )
-        return build_chat_prompt(system_prompt, user_msg, tokenizer=tokenizer)
+        return build_chat_prompt(
+            system_prompt,
+            user_msg,
+            tokenizer=tokenizer,
+            enable_thinking=enable_thinking,
+        )
 
     prompt = _render(raw_text)
     if _count_prompt_tokens(prompt, tokenizer=tokenizer) <= budget:
@@ -272,8 +278,10 @@ def build_chat_prompt(
     system_prompt: str,
     user_content: str,
     tokenizer: Any = None,
+    *,
+    enable_thinking: bool = False,
 ) -> str:
-    """Format system + user messages with tokenizer chat template when available."""
+    """Format system + user messages with tokenizer chat template (Qwen3 enable_thinking=False by default)."""
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
@@ -285,14 +293,27 @@ def build_chat_prompt(
                     messages,
                     tokenize=False,
                     add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
                 )
             )
+        except TypeError:
+            try:
+                return str(
+                    tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+            except Exception:
+                pass
         except Exception:
             pass
+    think_stub = "" if enable_thinking else "<think>\n\n</think>\n\n"
     return (
         f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
         f"<|im_start|>user\n{user_content}<|im_end|>\n"
-        f"<|im_start|>assistant\n"
+        f"<|im_start|>assistant\n{think_stub}"
     )
 
 
@@ -417,12 +438,23 @@ def _try_repair_json(candidate: str) -> Optional[Any]:
     return None
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>[\s\S]*?(?=\{)", re.IGNORECASE)
+
+
+def strip_thinking_blocks(raw_text: str) -> str:
+    """Strip Qwen3 <think>...</think> (and any stray unclosed <think> preamble before JSON) from LLM output."""
+    s = _THINK_BLOCK_RE.sub("", raw_text or "")
+    s = _UNCLOSED_THINK_RE.sub("", s)
+    return s.strip()
+
+
 def parse_and_validate_json_output(
     raw_text: str,
     json_schema: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Extract JSON object from LLM response, applying json repair fallback, and optionally validate against JSON Schema."""
-    text = (raw_text or "").strip()
+    """Extract JSON object from LLM response, stripping Qwen3 <think> blocks and applying repair/schema validation."""
+    text = strip_thinking_blocks(raw_text)
     if not text:
         return None, "empty_output"
 
@@ -591,9 +623,17 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
         return summary
 
     if cfg.get("hf_home"):
-        os.environ["HF_HOME"] = str(cfg["hf_home"])
+        hf_home = Path(str(cfg["hf_home"]))
+        hub_dir = hf_home / "hub"
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = str(hf_home)
+        os.environ["HF_HUB_CACHE"] = str(hub_dir)
+        os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+        os.environ.pop("TRANSFORMERS_CACHE", None)
     if cfg.get("hf_token"):
         os.environ["HF_TOKEN"] = str(cfg["hf_token"])
+    # Enforce enable_thinking=False whenever json_schema is active (Qwen3 structured JSON guard)
+    enable_thinking = False if json_schema else bool(cfg.get("enable_thinking", False))
 
     from vllm import LLM  # type: ignore[import-not-found]
 
@@ -654,6 +694,7 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 max_model_len=profile["max_model_len"],
                 max_tokens=max_tokens,
                 tokenizer=tokenizer,
+                enable_thinking=enable_thinking,
             )
             prompts.append(chat_prompt)
 
@@ -684,6 +725,7 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     max_model_len=profile["max_model_len"],
                     max_tokens=max_tokens,
                     tokenizer=tokenizer,
+                    enable_thinking=enable_thinking,
                 )
                 retry_prompts.append(r_prompt)
             retry_outputs = llm.generate(retry_prompts, retry_sampling_params)

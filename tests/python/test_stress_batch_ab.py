@@ -233,49 +233,74 @@ class TestBatchABLogicStress(unittest.TestCase):
             wf.writeframes(b"\x00\x00\x00\x00" * 20)
         self.assertEqual(video_audio_worker.load_wav_16k_float32(str(wav_stereo)), str(wav_stereo))
 
-        # 3. Execute ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT in real subprocess against fake Surya 0.17 (FoundationPredictor)
-        fake_site = self.tmp_path / "fake_surya_pkg"
-        (fake_site / "surya").mkdir(parents=True)
-        (fake_site / "surya" / "__init__.py").write_text("", encoding="utf-8")
-        (fake_site / "surya" / "foundation.py").write_text(
-            "class FoundationPredictor:\n    pass\n", encoding="utf-8"
-        )
-        (fake_site / "surya" / "detection.py").write_text(
-            "class DetectionPredictor:\n    pass\n", encoding="utf-8"
-        )
-        (fake_site / "surya" / "recognition.py").write_text(
-            "from types import SimpleNamespace\n"
-            "class RecognitionPredictor:\n"
-            "    def __init__(self, foundation_predictor):\n"
-            "        assert foundation_predictor is not None\n"
-            "    def __call__(self, images, det_predictor=None):\n"
-            "        assert det_predictor is not None\n"
-            "        return [SimpleNamespace(text_lines=[SimpleNamespace(text='بسم الله الرحمن الرحيم')]) for _ in images]\n",
+        # 3. Execute runner/workers/nuqta_ocr_worker.py in real subprocess against fake torch/transformers
+        fake_site = self.tmp_path / "fake_nuqta_pkg"
+        fake_site.mkdir(parents=True)
+        (fake_site / "PIL").mkdir(parents=True)
+        (fake_site / "PIL" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "PIL" / "Image.py").write_text(
+            "class _FakeImg:\n"
+            "    def convert(self, m): return self\n"
+            "    def close(self): pass\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): pass\n"
+            "def open(p): return _FakeImg()\n",
             encoding="utf-8",
         )
-        # Also provide minimal PIL fallback if Pillow is absent, or use real Pillow
+        (fake_site / "torch.py").write_text(
+            "from types import SimpleNamespace\n"
+            "bfloat16 = 'bf16'\n"
+            "class _NoGrad:\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): pass\n"
+            "def inference_mode(): return _NoGrad()\n"
+            "class cuda:\n"
+            "    @staticmethod\n"
+            "    def is_available(): return True\n"
+            "    @staticmethod\n"
+            "    def get_device_properties(i): return SimpleNamespace(total_memory=24 * 1024**3)\n"
+            "    @staticmethod\n"
+            "    def empty_cache(): pass\n",
+            encoding="utf-8",
+        )
+        (fake_site / "transformers.py").write_text(
+            "class _FakeTensor:\n"
+            "    def __init__(self, n=3): self.shape = (1, n)\n"
+            "class _FakeInputs(dict):\n"
+            "    def to(self, dev): return self\n"
+            "class BitsAndBytesConfig:\n"
+            "    def __init__(self, **kw): pass\n"
+            "class AutoProcessor:\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, mid): return cls()\n"
+            "    def apply_chat_template(self, msgs, **kw): return _FakeInputs(input_ids=_FakeTensor(3))\n"
+            "    def decode(self, ids, **kw): return 'بسم الله الرحمن الرحيم'\n"
+            "class AutoModelForMultimodalLM:\n"
+            "    device = 'cuda'\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, mid, **kw): return cls()\n"
+            "    def eval(self): return self\n"
+            "    def generate(self, **kw): return [[1, 2, 3, 4, 5]]\n",
+            encoding="utf-8",
+        )
         img_file = self.tmp_path / "page1.png"
-        try:
-            from PIL import Image
-
-            Image.new("RGB", (32, 32), color=(255, 255, 255)).save(img_file)
-            out_md = self.tmp_path / "page1.md"
-            out_json = self.tmp_path / "page1.surya.json"
-            env = dict(os.environ)
-            env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
-            res = subprocess.run(
-                [sys.executable, "-c", ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT, str(img_file), "ar,en", str(out_md), str(out_json)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertIn("بسم الله الرحمن الرحيم", out_md.read_text(encoding="utf-8"))
-            parsed_j = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(parsed_j[0]["page"], 1)
-        except ImportError:
-            pass
+        img_file.write_bytes(b"PNG")
+        out_md = self.tmp_path / "page1.md"
+        out_json = self.tmp_path / "page1.nuqta.json"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        nuqta_worker = REPO_ROOT / "runner" / "workers" / "nuqta_ocr_worker.py"
+        res = subprocess.run(
+            [sys.executable, str(nuqta_worker), str(img_file), str(out_md), str(out_json)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("بسم الله الرحمن الرحيم", out_md.read_text(encoding="utf-8"))
+        parsed_j = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_j[0]["page"], 1)
 
     def test_stress_a4_hardlink_inode_dedup_override_and_heartbeat_revocation(self) -> None:
         # 1. Hardlinks inside staged directory must NOT double-count size
@@ -582,85 +607,79 @@ class TestBatchABLogicStress(unittest.TestCase):
 
     def test_stress_ocr_worker_batched_pdf_page_numbering(self) -> None:
         fake_site = self.tmp_path / "fake_ocr_batch_site"
-        (fake_site / "surya").mkdir(parents=True)
-        try:
-            from PIL import Image  # noqa: F401
-        except ImportError:
-            # Stdlib-only Python CI fallback: provide minimal PIL.Image stub inside fake_site
-            (fake_site / "PIL").mkdir(parents=True)
-            (fake_site / "PIL" / "__init__.py").write_text("", encoding="utf-8")
-            (fake_site / "PIL" / "Image.py").write_text(
-                "class _FakeImg:\n"
-                "    def convert(self, mode):\n"
-                "        return self\n"
-                "    def close(self):\n"
-                "        pass\n"
-                "    def __enter__(self):\n"
-                "        return self\n"
-                "    def __exit__(self, *a):\n"
-                "        pass\n"
-                "def open(path):\n"
-                "    return _FakeImg()\n"
-                "def new(mode, size, color=None):\n"
-                "    return _FakeImg()\n",
-                encoding="utf-8",
-            )
-        (fake_site / "surya" / "__init__.py").write_text("", encoding="utf-8")
-        (fake_site / "surya" / "foundation.py").write_text(
-            "class FoundationPredictor:\n    pass\n", encoding="utf-8"
+        fake_site.mkdir(parents=True)
+        (fake_site / "PIL").mkdir(parents=True)
+        (fake_site / "PIL" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "PIL" / "Image.py").write_text(
+            "class _FakeImg:\n"
+            "    def convert(self, mode): return self\n"
+            "    def close(self): pass\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): pass\n"
+            "def open(path): return _FakeImg()\n"
+            "def new(mode, size, color=None): return _FakeImg()\n",
+            encoding="utf-8",
         )
-        (fake_site / "surya" / "detection.py").write_text(
-            "class DetectionPredictor:\n    pass\n", encoding="utf-8"
-        )
-        (fake_site / "surya" / "recognition.py").write_text(
+        (fake_site / "torch.py").write_text(
             "from types import SimpleNamespace\n"
-            "class RecognitionPredictor:\n"
-            "    def __init__(self, foundation_predictor):\n"
-            "        assert foundation_predictor is not None\n"
-            "    def __call__(self, images, det_predictor=None):\n"
-            "        assert det_predictor is not None\n"
-            "        assert len(images) <= 16, f'Expected <=16 images per batch, got {len(images)}'\n"
-            "        return [SimpleNamespace(text_lines=[SimpleNamespace(text=f'Text batch len {len(images)}')]) for _ in images]\n",
+            "bfloat16 = 'bf16'\n"
+            "class _NoGrad:\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): pass\n"
+            "def inference_mode(): return _NoGrad()\n"
+            "class cuda:\n"
+            "    @staticmethod\n"
+            "    def is_available(): return True\n"
+            "    @staticmethod\n"
+            "    def get_device_properties(i): return SimpleNamespace(total_memory=24 * 1024**3)\n"
+            "    @staticmethod\n"
+            "    def empty_cache(): pass\n",
+            encoding="utf-8",
+        )
+        (fake_site / "transformers.py").write_text(
+            "class _FakeTensor:\n"
+            "    def __init__(self, n=3): self.shape = (1, n)\n"
+            "class _FakeInputs(dict):\n"
+            "    def to(self, dev): return self\n"
+            "class BitsAndBytesConfig:\n"
+            "    def __init__(self, **kw): pass\n"
+            "class AutoProcessor:\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, mid): return cls()\n"
+            "    def apply_chat_template(self, msgs, **kw): return _FakeInputs(input_ids=_FakeTensor(3))\n"
+            "    def decode(self, ids, **kw): return 'نص عربي مشكول'\n"
+            "class AutoModelForMultimodalLM:\n"
+            "    device = 'cuda'\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, mid, **kw): return cls()\n"
+            "    def eval(self): return self\n"
+            "    def generate(self, **kw): return [[1, 2, 3, 4]]\n",
             encoding="utf-8",
         )
         (fake_site / "pypdfium2.py").write_text(
             "from PIL import Image\n"
             "class _FakeBitmap:\n"
-            "    def to_pil(self):\n"
-            "        return Image.new('RGB', (16, 16), color=(255, 255, 255))\n"
+            "    def to_pil(self): return Image.new('RGB', (16, 16), color=(255, 255, 255))\n"
             "class _FakePage:\n"
-            "    def render(self, scale=2.0):\n"
-            "        return _FakeBitmap()\n"
-            "    def close(self):\n"
-            "        pass\n"
+            "    def render(self, scale=2.0): return _FakeBitmap()\n"
+            "    def close(self): pass\n"
             "class PdfDocument:\n"
-            "    def __init__(self, path):\n"
-            "        self._pages = [_FakePage() for _ in range(20)]\n"
-            "    def __len__(self):\n"
-            "        return len(self._pages)\n"
-            "    def __getitem__(self, idx):\n"
-            "        return self._pages[idx]\n"
-            "    def close(self):\n"
-            "        pass\n",
+            "    def __init__(self, path): self._pages = [_FakePage() for _ in range(20)]\n"
+            "    def __len__(self): return len(self._pages)\n"
+            "    def __getitem__(self, idx): return self._pages[idx]\n"
+            "    def close(self): pass\n",
             encoding="utf-8",
         )
 
         pdf_file = self.tmp_path / "kitab_20p.pdf"
         pdf_file.write_bytes(b"%PDF-1.4\n%fake\n")
         out_md = self.tmp_path / "kitab_20p.md"
-        out_json = self.tmp_path / "kitab_20p.surya.json"
+        out_json = self.tmp_path / "kitab_20p.nuqta.json"
         env = dict(os.environ)
         env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        nuqta_worker = REPO_ROOT / "runner" / "workers" / "nuqta_ocr_worker.py"
         res = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                ocr_pdf_to_drive._SURYA_OCR_WORKER_SCRIPT,
-                str(pdf_file),
-                "ar,en",
-                str(out_md),
-                str(out_json),
-            ],
+            [sys.executable, str(nuqta_worker), str(pdf_file), str(out_md), str(out_json)],
             env=env,
             capture_output=True,
             text=True,
