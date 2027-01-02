@@ -104,7 +104,25 @@ def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
 
 _ARABIC_CHARS = r"\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
 _ARABIC_RUN_RE = re.compile(rf"[{_ARABIC_CHARS}]+(?:[ \t]+[{_ARABIC_CHARS}]+)*")
+_LTR_META_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s*\[|Term\s+|Figure\s+\d+|\[[A-Za-z0-9_/\-]+\])")
+_LTR_STRUCTURAL_OP_RE = re.compile(r"(?:->|<-|=>|\|)")
 _PDF_RENDER_PIP_SPECS: Tuple[str, ...] = ("fpdf2>=2.7.9,<3.0.0", "uharfbuzz>=0.39.0,<1.0.0")
+
+
+def _needs_ltr_base(line: str) -> bool:
+    """True when a line carries LTR metadata/operators so brackets, colons, and arrows must not flip."""
+    if not line:
+        return False
+    if _LTR_META_PREFIX_RE.search(line) or _LTR_STRUCTURAL_OP_RE.search(line):
+        return True
+    lat_cnt = len(_LATIN_CHAR_RE.findall(line))
+    if lat_cnt >= 2:
+        return True
+    if lat_cnt > 0:
+        first_strong = re.search(rf"[A-Za-z{_ARABIC_CHARS}]", line)
+        if first_strong and first_strong.group(0).isascii():
+            return True
+    return False
 
 
 def _matplotlib_has_native_bidi() -> bool:
@@ -127,30 +145,62 @@ def _bidi_display(reshaped: str, get_display: Any, base_dir: Optional[str] = Non
 
 
 def _shape_bidi_line(line: str, reshaper: Any, get_display: Any) -> str:
-    """Shape one logical line into visual order without flipping Latin tokens or brackets.
+    """Shape one logical line into visual order without flipping Latin tokens, brackets, or arrows.
 
-    - Pure Arabic lines: reshape + BiDi with an RTL base.
-    - Mixed lines led by Latin (or dominated by Latin): keep an LTR base and isolate each contiguous
-      Arabic run, so Latin words, digits, ``=``/``:`` and ``[...]`` keep their logical order.
-    - Mixed lines dominated by Arabic: single BiDi pass with an RTL base (UBA mirrors brackets).
+    - Pure Arabic lines without LTR metadata/operators: reshape + BiDi with an RTL base.
+    - Mixed Arabic-Latin lines, ASCII metadata lines (`- [...]`, `Term ...`, `Figure ...`), or lines
+      containing ASCII structural arrows (`->`, `<-`): keep an LTR base and isolate each contiguous
+      Arabic run so Latin words, digits, `=`, `:`, `->`, and `[...]` stay in logical LTR order.
     """
     if not _HAS_ARABIC_RE.search(line):
         return line
-    ar_cnt = len(_HAS_ARABIC_RE.findall(line))
-    lat_cnt = len(_LATIN_CHAR_RE.findall(line))
-    if lat_cnt == 0:
-        return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
-    first_strong = re.search(rf"[A-Za-z{_ARABIC_CHARS}]", line)
-    latin_led = bool(first_strong and first_strong.group(0).isascii())
-    # Any mixed Arabic-Latin line containing Latin tokens/metadata (e.g. "- شعر [Sense 0, n=28] Awwal Isti'mal: ...")
-    # must stay in LTR base order with each contiguous Arabic run isolated so Latin words & brackets never flip.
-    if latin_led or lat_cnt >= 2:
+    if _needs_ltr_base(line):
 
         def _isolate(match: "re.Match[str]") -> str:
             return _bidi_display(reshaper.reshape(match.group(0)), get_display, base_dir="R")
 
         return _ARABIC_RUN_RE.sub(_isolate, line)
     return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
+
+
+def wrap_and_shape_bidi_lines(
+    text: str,
+    width: int = 85,
+    *,
+    rtl: bool = True,
+    native_bidi: bool = False,
+) -> List[str]:
+    """Wrap logical text FIRST, then apply Arabic reshaping + BiDi per wrapped line.
+
+    Wrapping in logical order before BiDi guarantees natural line order (line 1 -> line 2 -> line 3)
+    so the beginning of an Arabic sentence never falls onto a later line.
+    """
+    if not text:
+        return [""]
+    logical_lines: List[str] = []
+    safe_width = max(12, int(width))
+    for para in str(text).split("\n"):
+        if not para.strip():
+            logical_lines.append("")
+        else:
+            wrapped = textwrap.wrap(
+                para,
+                width=safe_width,
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            logical_lines.extend(wrapped or [para])
+
+    out: List[str] = []
+    for ln in logical_lines:
+        if not rtl or not _HAS_ARABIC_RE.search(ln):
+            out.append(ln)
+        elif native_bidi:
+            # Matplotlib >= 3.11 runs native HarfBuzz/FriBidi: keep logical text, prepend LRM for LTR-led metadata.
+            out.append(("\u200E" + ln) if _needs_ltr_base(ln) else ln)
+        else:
+            out.append(shape_arabic_text(ln))
+    return out
 
 
 def shape_arabic_text(text: str) -> str:
@@ -760,13 +810,12 @@ def _render_pdf_fpdf2(
         pdf.set_font("ArabicFont", size=font_size)
         safe_txt = sanitize_pdf_ipa_text(text, font_path)
         if rtl and has_ar:
-            has_lat = bool(_LATIN_CHAR_RE.search(safe_txt))
-            if has_harfbuzz and not has_lat:
-                # Pure Arabic: HarfBuzz RTL shaping handles ordering natively.
+            if has_harfbuzz and not _needs_ltr_base(safe_txt):
+                # Pure Arabic without LTR metadata/operators: HarfBuzz RTL shaping handles ordering natively.
                 pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
                 return safe_txt
-            # Mixed Arabic-Latin (or no HarfBuzz): disable the shaping engine and emit explicit visual order
-            # with isolated Arabic runs so Latin tokens / brackets are never reversed.
+            # Mixed Arabic-Latin / LTR-metadata / arrow lines (or no HarfBuzz): disable the shaping engine
+            # and emit explicit visual order with isolated Arabic runs so Latin tokens & brackets never flip.
             if has_harfbuzz:
                 pdf.set_text_shaping(use_shaping_engine=False)
             return shape_arabic_text(safe_txt)
@@ -779,27 +828,65 @@ def _render_pdf_fpdf2(
         if pdf.get_y() + min_h > pdf.page_break_trigger:
             pdf.add_page()
 
+    def _wrap_logical_for_width(text: str, max_mm: float, font_size: float) -> List[str]:
+        """Wrap logical text BEFORE BiDi/shaping so line 1 -> 2 -> 3 stay in natural reading order."""
+        est_chars = max(18, int(max_mm / max(1.2, font_size * 0.215)))
+        lines: List[str] = []
+        for para in str(text).split("\n"):
+            if not para.strip():
+                lines.append("")
+                continue
+            wrapped = textwrap.wrap(
+                para,
+                width=est_chars,
+                break_long_words=False,
+                break_on_hyphens=False,
+            ) or [para]
+            # Tighten wrap width if a shaped line still exceeds `max_mm` so multi_cell never re-wraps BiDi text.
+            for chunk in wrapped:
+                shaped_probe = _select_font_and_prepare(chunk, font_size)
+                try:
+                    w_mm = float(pdf.get_string_width(shaped_probe))
+                except Exception:
+                    w_mm = 0.0
+                if w_mm > max_mm * 0.98 and len(chunk) > 20:
+                    narrower = max(14, int(len(chunk) * (max_mm * 0.92 / max(w_mm, 1.0))))
+                    lines.extend(
+                        textwrap.wrap(
+                            chunk,
+                            width=narrower,
+                            break_long_words=False,
+                            break_on_hyphens=False,
+                        )
+                        or [chunk]
+                    )
+                else:
+                    lines.append(chunk)
+        return lines
+
     def _write_line(line: str, line_h: float, font_size: float, *, keep_with_next: float = 0.0) -> None:
         clean_line = _strip_inline_markdown(line)
         if not clean_line.strip():
             pdf.ln(line_h * 0.6)
             return
-        rendered = _select_font_and_prepare(clean_line, font_size)
-        try:
-            n_lines = len(pdf.multi_cell(pdf.epw, line_h, rendered, dry_run=True, output="LINES") or [1])
-        except Exception:
-            n_lines = 1
+        logical_chunks = _wrap_logical_for_width(clean_line, float(pdf.epw), font_size)
+        n_lines = max(1, len(logical_chunks))
         avail_lines = int(max(0.0, pdf.page_break_trigger - pdf.get_y()) // line_h)
         if n_lines > avail_lines and (n_lines <= 4 or avail_lines < 2):
             # Short paragraphs stay together; never leave a lone 1-line orphan at the page bottom.
             pdf.add_page()
-        else:
+        elif keep_with_next > 0.0:
             _ensure_space(n_lines * line_h + keep_with_next)
-        rendered = _select_font_and_prepare(clean_line, font_size)
-        pdf.set_x(pdf.l_margin)
-        pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
-        if has_harfbuzz:
-            pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+        for chunk in logical_chunks:
+            if not chunk.strip():
+                pdf.ln(line_h * 0.5)
+                continue
+            _ensure_space(line_h)
+            rendered = _select_font_and_prepare(chunk, font_size)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
+            if has_harfbuzz:
+                pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
 
     def _render_table(tbl: Dict[str, Any]) -> None:
         headers: List[str] = tbl["headers"]
@@ -1064,7 +1151,9 @@ def render_report_pdf(
                             y -= 0.010
                         else:
                             clean_txt = _strip_inline_markdown(str(payload))
-                            wrapped_chunks = textwrap.wrap(clean_txt, width=90) or [""]
+                            wrapped_chunks = wrap_and_shape_bidi_lines(
+                                clean_txt, width=90, rtl=rtl, native_bidi=native_bidi
+                            )
                             if len(wrapped_chunks) <= 3 and y - 0.022 * len(wrapped_chunks) < 0.08:
                                 # Keep short paragraphs together; avoid orphaned 1-2 line pages.
                                 pdf.savefig(fig)
@@ -1077,7 +1166,7 @@ def render_report_pdf(
                                     plt.close(fig)
                                     fig = plt.figure(figsize=(8.27, 11.69))
                                     y = 0.94
-                                fig.text(0.09, y, fmt(chunk), fontsize=9.5, va="top", **fp_kw)
+                                fig.text(0.09, y, chunk, fontsize=9.5, va="top", **fp_kw)
                                 y -= 0.022
                     y -= 0.018
                 pdf.savefig(fig)

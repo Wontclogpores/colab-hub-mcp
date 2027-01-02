@@ -997,38 +997,60 @@ def _cosine_silhouette(normed: np.ndarray, labels: np.ndarray) -> float:
     return float(np.mean(scores))
 
 
+def _center_and_normalize(embs: np.ndarray) -> np.ndarray:
+    """Mean-center and L2-normalize contextual embeddings (isotropy correction for BERT cones)."""
+    arr = np.asarray(embs, dtype=np.float64)
+    if arr.shape[0] <= 1:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        return arr / np.where(norms > 1e-8, norms, 1.0)
+    centered = arr - arr.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(centered, axis=1, keepdims=True)
+    if float(np.max(norms)) <= 1e-8:
+        raw_norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        return arr / np.where(raw_norms > 1e-8, raw_norms, 1.0)
+    return centered / np.where(norms > 1e-8, norms, 1.0)
+
+
 def _calibrated_cosine_kmeans(
     embs: np.ndarray,
     eff_min: int,
     min_silhouette: float = CALIBRATED_KMEANS_MIN_SILHOUETTE,
 ) -> Tuple[Optional[Tuple[float, int, np.ndarray]], float]:
-    """Calibrated cosine K-means (k=2..5) used when HDBSCAN (eom + leaf) still collapses to <= 1 sense.
+    """Calibrated cosine K-means (k=2..4) used when HDBSCAN (eom + leaf) still collapses to <= 1 sense.
 
-    Accepts a split only when, after the standard centroid-similarity merge, >= 2 senses survive with
-    adequate size and the cosine silhouette reaches `min_silhouette`. Returns `(best, best_seen_silhouette)`.
+    Mean-centers embeddings first to correct BERT anisotropy so distinct senses in a narrow cone
+    remain separable, while uniform/single-sense blobs still fail `min_silhouette`.
+    Always returns `(best, best_seen_silhouette)` with numeric `best_seen_silhouette` whenever
+    any valid k-way partition is evaluated.
     """
     n = int(embs.shape[0])
-    norms = np.linalg.norm(embs, axis=1, keepdims=True)
-    normed = (embs / np.where(norms > 1e-8, norms, 1.0)).astype(np.float64)
+    centered_normed = _center_and_normalize(embs)
     min_size = max(2, min(eff_min, n // 10))
-    max_k = max(2, min(5, n // max(3, min(eff_min, 5))))
+    max_k = max(2, min(4, n // max(3, min(eff_min, 5))))
     best: Optional[Tuple[float, int, np.ndarray]] = None
-    best_seen = -1.0
+    best_seen: Optional[float] = None
     for k in range(2, max_k + 1):
-        cand = _kmeans_fallback(normed, k=k, init="farthest")
+        cand = _kmeans_fallback(centered_normed, k=k, init="farthest")
         if len({int(c) for c in cand}) < 2:
             continue
-        merged = _merge_similar_sense_clusters(embs, cand, cos_threshold=0.90)
+        raw_sil = _cosine_silhouette(centered_normed, cand)
+        if best_seen is None or raw_sil > best_seen:
+            best_seen = raw_sil
+        # Guard against splitting a tight single-sense blob (raw cosine > 0.985), while preserving
+        # genuinely distinct senses inside an anisotropic BERT cone (raw cosine ~0.80..0.98).
+        merged = _merge_similar_sense_clusters(embs, cand, cos_threshold=0.985)
+        merged = _merge_similar_sense_clusters(centered_normed.astype(np.float32), merged, cos_threshold=0.90)
         ids = sorted({int(c) for c in merged if int(c) >= 0})
         if len(ids) < 2:
             continue
         if min(int(np.sum(merged == cid)) for cid in ids) < min_size:
             continue
-        sil = _cosine_silhouette(normed, merged)
-        best_seen = max(best_seen, sil)
+        sil = _cosine_silhouette(centered_normed, merged)
+        if best_seen is None or sil > best_seen:
+            best_seen = sil
         if sil >= min_silhouette and (best is None or sil > best[0]):
             best = (sil, k, merged)
-    return best, best_seen
+    return best, (0.0 if best_seen is None else float(best_seen))
 
 
 def reduce_and_cluster_senses(
@@ -1245,11 +1267,16 @@ def reduce_and_cluster_senses(
 
     labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.90)
 
-    calibrated_meta: Dict[str, Any] = {}
+    calibrated_meta: Dict[str, Any] = {
+        "calibrated_fallback": bool(
+            clusterer_used == "cosine_kmeans_silhouette"
+            and len({int(x) for x in labels if int(x) >= 0}) >= 2
+        )
+    }
     if (
         req_method == "auto"
         and n >= CALIBRATED_KMEANS_MIN_OCCURRENCES
-        and clusterer_used in ("hdbscan", "sklearn_hdbscan")
+        and clusterer_used in ("hdbscan", "sklearn_hdbscan", "single_cluster_fallback", "cosine_kmeans_silhouette")
         and len({int(x) for x in labels if int(x) >= 0}) <= 1
     ):
         best_cal, best_seen_sil = _calibrated_cosine_kmeans(embs, eff_min)
@@ -1262,13 +1289,22 @@ def reduce_and_cluster_senses(
                 if hdbscan_method_used == "leaf_fallback"
                 else "hdbscan_eom_collapse_kmeans_fallback"
             )
-            calibrated_meta = {"calibrated_fallback": True, "silhouette_score": round(cal_sil, 4), "kmeans_k": cal_k}
+            calibrated_meta = {"calibrated_fallback": True, "silhouette_score": round(float(cal_sil), 4), "kmeans_k": cal_k}
         else:
             fallback_reason = fallback_reason or "hdbscan_single_cluster_low_silhouette"
             calibrated_meta = {
                 "calibrated_fallback": False,
-                "silhouette_score": round(best_seen_sil, 4) if best_seen_sil > -1.0 else None,
+                "silhouette_score": round(float(best_seen_sil), 4),
             }
+
+    if "silhouette_score" not in calibrated_meta or calibrated_meta["silhouette_score"] is None:
+        valid_ids = {int(x) for x in labels if int(x) >= 0}
+        if len(valid_ids) >= 2:
+            centered_normed = _center_and_normalize(embs)
+            sil_val = _cosine_silhouette(centered_normed, labels)
+            calibrated_meta["silhouette_score"] = round(float(sil_val), 4)
+        else:
+            calibrated_meta["silhouette_score"] = 0.0
 
     return coords, labels, {
         "reducer": reducer_used,
@@ -2149,6 +2185,7 @@ def run(
         metrics["hdbscan_method_used"] = cluster_meta.get("hdbscan_method_used")
         metrics["fallback_reason"] = cluster_meta.get("fallback_reason")
         metrics["clusterer"] = cluster_meta.get("clusterer")
+        metrics["calibrated_fallback"] = bool(cluster_meta.get("calibrated_fallback", False))
         metrics["silhouette_score"] = cluster_meta.get("silhouette_score")
         all_cluster_rows.extend(rows)
         term_metrics.append(metrics)

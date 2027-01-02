@@ -75,7 +75,18 @@ CLASSICAL_TURATS_LOCATIONS: Tuple[str, ...] = (
     "الحجاز",
     "العراق",
     "بلخ",
-    "بغداد",
+    "فارس",
+    "واسط",
+    "الأهواز",
+    "مرو",
+    "طوس",
+    "جرجان",
+    "سجستان",
+    "اليمامة",
+    "نجد",
+    "تهامة",
+    "عمان",
+    "البحرين",
 )
 _CANONICAL_LOC_SET = frozenset(CLASSICAL_TURATS_LOCATIONS)
 
@@ -90,10 +101,25 @@ NASAB_LEFT_BLOCKLIST = frozenset(
         "أنشدني",
         "قال",
         "قالت",
+        "وقال",
+        "فقال",
         "قول",
         "روى",
+        "وروى",
+        "فروى",
+        "رواه",
         "يروي",
         "سمعت",
+        "سمع",
+        "ذكر",
+        "وذكر",
+        "فذكر",
+        "ترجمته",
+        "وترجمته",
+        "وأما",
+        "فأما",
+        "أما",
+        "اما",
         "غير",
         "يا",
         "لأبي",
@@ -155,7 +181,7 @@ ISNAD_VERBS: Tuple[str, ...] = (
 )
 
 _ISNAD_VERB_PATTERN = "|".join(re.escape(v) for v in ISNAD_VERBS)
-_AR_NAME_TOKEN = r"(?:أبو|أبي|أبا|ابن|بن|بنت|أم|ذو|عبد|[\u0621-\u064A]{2,})"
+_AR_NAME_TOKEN = r"(?!(?:عن|قال|أنشدني|حدثني|أخبرني|في|من|إلى|على)(?:\s|$|[،.؛:؟!]))(?:أبو|أبي|أبا|ابن|بن|بنت|أم|ذو|عبد|[\u0621-\u064A]{2,})"
 _ISNAD_RE = re.compile(
     rf"(?P<verb>{_ISNAD_VERB_PATTERN})\s+"
     rf"(?P<target>{_AR_NAME_TOKEN}(?:\s+{_AR_NAME_TOKEN}){{0,3}})"
@@ -178,10 +204,31 @@ _STOP_NAME_WORDS = frozenset(
         "بأن", "له", "لها", "لهم", "لنا", "لك", "لكم", "لي", "منه", "منها", "منهم", "منا", "عنه", "عنها",
         "إليه", "إليها", "عليه", "عليها", "فيه", "فيها", "به", "بها", "بهم", "معه", "هنا", "هناك",
         "إذا", "إذ", "لو", "لولا", "حتى", "كي", "مثل", "غير", "كل", "بعض", "أي", "أين", "كيف", "متى",
-        "قال", "قالت", "يقول", "أقول", "تريد", "يريد", "هات", "فبادر", "فناجاني", "فأجاب", "فقلت", "فلما",
+        "قال", "قالت", "وقال", "فقال", "يقول", "أقول", "تريد", "يريد", "هات", "فبادر", "فناجاني", "فأجاب", "فقلت", "فلما",
         "الخطب", "إبرة", "تماثلها", "طم",
+        "رواه", "روى", "وروى", "لاسبيل", "سبيل", "أيضا", "ايضا", "يعمل", "تعمل", "عمل",
+        "ذكر", "وذكر", "ترجمته", "وترجمته", "وأما", "فأما", "أما", "اما",
+        "انجمت", "السماء", "المطر", "الكتاب", "الباب", "الفصل", "الحديث", "الشعر", "البيت",
     }
 )
+_PROTECTED_PERSON_INITIALS = frozenset(
+    {
+        "بشر", "بكر", "بلال", "بشار", "بدر", "بندار", "بشير",
+        "وليد", "واصل", "وهب", "ورقة", "وكيع", "وداع",
+        "فراس", "فضيل", "فرزدق", "فضل", "فارس", "فرقد",
+        "لبيد", "ليث", "لقمان", "لقيط",
+    }
+)
+_COMMON_CLASSICAL_PERSON_STEMS = frozenset(
+    {
+        "محمد", "أحمد", "احمد", "علي", "عمر", "عثمان", "حسن", "حسين", "إبراهيم", "ابراهيم",
+        "زيد", "عمرو", "خالد", "سعيد", "سعد", "مالك", "يوسف", "موسى", "عيسى", "داود", "سليمان",
+        "ثعلب", "سيبويه", "جني", "جنى", "الطبري", "الطبرى", "الجاحظ", "المبرد", "الأصمعي", "الكسائي",
+        "الفراء", "الخليل", "سفيان", "شعبة", "قتادة", "الزهري", "مجاهد", "عكرمة", "طاووس", "نافع",
+        "أنس", "جابر", "عائشة", "معاوية", "هريرة", "عباس", "مسعود", "يعقوب", "إسحاق", "اسحاق",
+    }
+)
+_ISNAD_NON_PERSON_VERB_RE = re.compile(r"^(?:ان|است|يت|تت|ين|تن)[\u0621-\u064A]{3,}$")
 _PERSON_PROCLITIC_PREFIXES = ("ولل", "فلل", "وبال", "فبال", "فأبو", "وأبو", "لأبو", "فأبي", "وأبي", "لأبي", "فأبا", "وأبا", "لأبا")
 _PRONOMINAL_SUFFIXES = ("نا", "هم", "كم", "هن", "كن")
 DEFAULT_MIN_NER_SCORE = 0.72
@@ -191,14 +238,42 @@ def strip_diacritics(text: str) -> str:
     return _HARAKAT_TATWIL_RE.sub("", text or "")
 
 
-def _strip_person_proclitic(tok: str) -> str:
-    """Strip leading proclitics (و/ف/ل/ب) from Arabic person/kunyah tokens (e.g. فأبو -> أبو, ولأبي -> أبي)."""
+def canonical_entity_key(name: str) -> str:
+    """Orthographic merge key collapsing hamzah (أ/إ/آ/ٱ->ا), alif maqsurah (ى->ي), and ta marbutah (ة->ه)."""
+    s = strip_diacritics(name)
+    s = re.sub(r"[إأآٱ]", "ا", s)
+    s = s.replace("ى", "ي").replace("ة", "ه")
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def _orthography_preference_score(name: str) -> Tuple[int, int, int]:
+    """Prefer standard orthography when merging duplicates (ة > ه, أ/إ > bare ا, ي > ى)."""
+    ta_marbuta = name.count("ة")
+    hamza = sum(name.count(ch) for ch in ("أ", "إ", "آ"))
+    ya_over_maqsurah = name.count("ي") - name.count("ى")
+    return (ta_marbuta, hamza, ya_over_maqsurah)
+
+
+def _strip_person_proclitic(
+    tok: str,
+    corpus_person_counts: Optional[Counter[str]] = None,
+) -> str:
+    """Strip leading proclitics (و/ف/ل/ب) from Arabic person/kunyah tokens (e.g. لثعلب -> ثعلب, ومحمد -> محمد)."""
+    if tok in _PROTECTED_PERSON_INITIALS or tok in _COMMON_CLASSICAL_PERSON_STEMS:
+        return tok
     for pref in ("ول", "فل", "وب", "فب", "و", "ف", "ل", "ب"):
         if tok.startswith(pref):
             rest = tok[len(pref) :]
             if rest in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "ابن", "عبد", "عبيد"):
                 return rest
             if rest.startswith("ال") and len(rest) >= 5 and pref in ("و", "ف", "ل", "ب"):
+                return rest
+            if len(rest) >= 3 and (
+                rest in _COMMON_CLASSICAL_PERSON_STEMS
+                or canonical_entity_key(rest) in {canonical_entity_key(s) for s in _COMMON_CLASSICAL_PERSON_STEMS}
+                or (corpus_person_counts is not None and corpus_person_counts.get(rest, 0) >= 1)
+            ):
                 return rest
     if tok.startswith("لل") and len(tok) >= 5:
         return "ال" + tok[2:]
@@ -277,6 +352,7 @@ def normalize_arabic_entity(
     name: str,
     entity_type: str = "PERSON",
     corpus_loc_counts: Optional[Counter[str]] = None,
+    corpus_person_counts: Optional[Counter[str]] = None,
 ) -> str:
     """Normalize Arabic kunyah/nasab PERSON & corpus-backed LOC entities for canonical graph nodes."""
     s = strip_diacritics(name)
@@ -289,6 +365,9 @@ def normalize_arabic_entity(
     # Reject full clauses mistakenly tagged by NER (e.g. 6+ word sentences)
     if len(tokens) > 5:
         return ""
+    # Drop truncated nasab fragments ending with dangling 'بن' or 'ابن' (e.g. "أبو بكر محمد بن")
+    if entity_type == "PERSON" and tokens and tokens[-1] in ("بن", "ابن"):
+        return ""
     # Trim trailing stop words accidentally captured by regex/NER
     while tokens and (tokens[-1] in _STOP_NAME_WORDS or tokens[-1] in _DANGLING_PERSON_TOKENS):
         tokens.pop()
@@ -298,16 +377,22 @@ def normalize_arabic_entity(
         return ""
 
     if entity_type == "PERSON":
-        tokens[0] = _strip_person_proclitic(tokens[0])
-        tokens[-1] = _strip_person_pronominal_suffix(tokens[-1])
-        # Strip leading isnad verbs/particles accidentally attached to nasab patterns
+        # Strip leading isnad/narrative verbs & particles before proclitic stripping (e.g. "وقال ثعلب", "ترجمته ...")
         while tokens and (tokens[0] in NASAB_LEFT_BLOCKLIST or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
         if not tokens:
             return ""
-        # Reject kunyah/nasab followed by stop word/particle (e.g. "أبو إذا", "أبو لك")
+        tokens[0] = _strip_person_proclitic(tokens[0], corpus_person_counts=corpus_person_counts)
+        tokens[-1] = _strip_person_pronominal_suffix(tokens[-1])
+        while tokens and (tokens[0] in NASAB_LEFT_BLOCKLIST or tokens[0] in _STOP_NAME_WORDS):
+            tokens.pop(0)
+        if not tokens:
+            return ""
+        # Reject kunyah/nasab followed by stop word/particle or non-theophoric verb (e.g. "أبو إذا", "عبد يعمل")
         if len(tokens) >= 2 and tokens[0] in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد"):
             if tokens[1] in _STOP_NAME_WORDS or len(tokens[1]) < 2:
+                return ""
+            if tokens[0] == "عبد" and tokens[1] not in _THEOPHORIC_SECOND_PARTS and tokens[1].startswith(("ي", "ت", "ن")) and len(tokens[1]) >= 4:
                 return ""
         # Reject dangling single kunyah/nasab/theophoric tokens (e.g. standalone "أبو", "بن", "عبد")
         if len(tokens) == 1 and (
@@ -433,19 +518,115 @@ def snap_ner_spans_to_word_boundaries(
     return snapped + fallback
 
 
-def extract_isnad_chains(text: str) -> List[Dict[str, str]]:
-    """Extract classical Arabic isnad transmission pairs using أنشدني / حدثني / أخبرني / قال patterns."""
+def _is_plausible_isnad_person(name: str) -> bool:
+    if not name:
+        return False
+    toks = name.split()
+    if not (1 <= len(toks) <= 5):
+        return False
+    for tok in toks:
+        if tok in _STOP_NAME_WORDS or _ISNAD_NON_PERSON_VERB_RE.match(tok):
+            return False
+    return True
+
+
+def extract_isnad_chains(
+    text: str,
+    valid_persons: Optional[Set[str]] = None,
+) -> List[Dict[str, str]]:
+    """Extract classical Arabic isnad transmission pairs using أنشدني / حدثني / أخبرني / قال patterns.
+
+    When `valid_persons` is supplied, both `from` and `to` endpoints MUST match verified PERSON
+    entities (by orthographic canonical key) so free prose clauses (e.g. 'انجمت السماء -> المطر')
+    never leak into `isnad_chains`.
+    """
     clean = strip_diacritics(text)
+    valid_key_map: Optional[Dict[str, str]] = None
+    if valid_persons is not None:
+        valid_key_map = {}
+        for vp in valid_persons:
+            k = canonical_entity_key(vp)
+            if k and k not in valid_key_map:
+                valid_key_map[k] = vp
+
     chains: List[Dict[str, str]] = []
     for m in _ISNAD_RE.finditer(clean):
         verb = m.group("verb")
         target = normalize_arabic_entity(m.group("target") or "", "PERSON")
         source = normalize_arabic_entity(m.group("source") or "", "PERSON")
+        if not _is_plausible_isnad_person(target):
+            target = ""
+        if not _is_plausible_isnad_person(source):
+            source = ""
+        if valid_key_map is not None:
+            t_canon = valid_key_map.get(canonical_entity_key(target)) if target else None
+            s_canon = valid_key_map.get(canonical_entity_key(source)) if source else None
+            if t_canon and s_canon and t_canon != s_canon:
+                chains.append({"from": t_canon, "to": s_canon, "verb": verb})
+            continue
         if target and source and target != source:
             chains.append({"from": target, "to": source, "verb": verb})
         elif target:
             chains.append({"from": target, "to": "", "verb": verb})
     return chains
+
+
+def merge_orthographic_entity_variants(
+    nodes_meta: Dict[str, Dict[str, Any]],
+    edge_weights: Dict[Tuple[str, str], Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[Tuple[str, str], Dict[str, Any]]]:
+    """Merge orthographic entity duplicates (أ/إ/آ, ى/ي, ة/ه) into one canonical node per (type, key)."""
+    groups: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    for name, meta in nodes_meta.items():
+        etype = str(meta.get("entity_type") or "PERSON")
+        groups[(etype, canonical_entity_key(name))].append(name)
+
+    remap: Dict[str, str] = {}
+    merged_nodes: Dict[str, Dict[str, Any]] = {}
+    for (etype, _ckey), variants in groups.items():
+        canon = max(
+            variants,
+            key=lambda v: (
+                int(nodes_meta[v].get("mentions", 0)),
+                _orthography_preference_score(v),
+                v,
+            ),
+        )
+        for v in variants:
+            remap[v] = canon
+        agg = {
+            "entity_type": etype,
+            "mentions": sum(int(nodes_meta[v].get("mentions", 0)) for v in variants),
+            "books": set().union(*(set(nodes_meta[v].get("books") or set()) for v in variants)),
+            "citations": [],
+        }
+        seen_cits: Set[Tuple[str, str]] = set()
+        for v in variants:
+            for pair in nodes_meta[v].get("citations") or []:
+                if pair not in seen_cits and len(agg["citations"]) < 10:
+                    seen_cits.add(pair)
+                    agg["citations"].append(pair)
+        merged_nodes[canon] = agg
+
+    merged_edges: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for (u, v), meta in edge_weights.items():
+        cu = remap.get(u, u)
+        cv = remap.get(v, v)
+        if not cu or not cv or cu == cv:
+            continue
+        key = (cu, cv)
+        if key not in merged_edges:
+            merged_edges[key] = {
+                "weight": int(meta.get("weight", 0)),
+                "edge_kind": str(meta.get("edge_kind") or "cooccurrence"),
+                "verbs": set(meta.get("verbs") or set()),
+            }
+        else:
+            merged_edges[key]["weight"] += int(meta.get("weight", 0))
+            if meta.get("edge_kind") == "isnad":
+                merged_edges[key]["edge_kind"] = "isnad"
+            merged_edges[key]["verbs"].update(meta.get("verbs") or set())
+    return merged_nodes, merged_edges
 
 
 def extract_rule_based_entities(text: str, include_locations: bool = True) -> List[Dict[str, str]]:
@@ -934,7 +1115,11 @@ def _render_network_chart(
 
         configure_matplotlib_arabic_font()
         top_persons = [r for r in entity_rows if r["entity_type"] == "PERSON"][:10]
-        top_locs = [r for r in entity_rows if r["entity_type"] == "LOC"][:10]
+        top_locs = sorted(
+            [r for r in entity_rows if r["entity_type"] == "LOC"],
+            key=lambda r: (int(r.get("mentions", 0)), float(r.get("pagerank", 0.0))),
+            reverse=True,
+        )[:10]
 
         fig, axes = plt.subplots(1, 2, figsize=(11, 4.8))
         if top_persons:
@@ -1029,17 +1214,22 @@ def run(
         if verb:
             edge_weights[key]["verbs"].add(verb)
 
-    # Pre-pass: count standalone LOC occurrences across snapped NER + rule-based hits for conditional proclitic stripping
+    # Pre-pass: count standalone LOC & PERSON occurrences across snapped NER + rule-based hits for conditional proclitic stripping
     corpus_loc_counts: Counter[str] = Counter()
+    corpus_person_counts: Counter[str] = Counter()
     snapped_batches: List[List[Dict[str, str]]] = []
     for passage, ner_ents in zip(passages, ner_batches):
         snapped = snap_ner_spans_to_word_boundaries(passage["text"], ner_ents)
         snapped_batches.append(snapped)
         for ent in snapped:
-            if str(ent.get("type") or "").upper() == "LOC":
-                tok = strip_diacritics(str(ent.get("text") or "")).strip()
-                if tok:
-                    corpus_loc_counts[tok] += 1
+            et = str(ent.get("type") or "").upper()
+            tok = strip_diacritics(str(ent.get("text") or "")).strip()
+            if not tok:
+                continue
+            if et == "LOC":
+                corpus_loc_counts[tok] += 1
+            elif et == "PERSON":
+                corpus_person_counts[tok] += 1
 
     total_isnad_chains = 0
     for passage, ner_ents in zip(passages, snapped_batches):
@@ -1059,6 +1249,7 @@ def run(
                 str(ent.get("text") or ""),
                 etype,
                 corpus_loc_counts=corpus_loc_counts,
+                corpus_person_counts=corpus_person_counts,
             )
             if not canon or len(canon) < 2:
                 continue
@@ -1068,22 +1259,22 @@ def run(
 
         # Span-merge sub-names (e.g. drop زيد when أبو زيد is present in same passage)
         passage_entities = resolve_passage_entities(raw_passage_entities)
+        passage_verified_persons: Set[str] = set()
         for canon, etype in passage_entities:
             kwic = _extract_kwic_excerpt(text, canon)
             _register_node(canon, etype, book, cit, kwic)
+            if etype == "PERSON":
+                passage_verified_persons.add(canon)
 
-        # Isnad directed transmission edges
-        for chain in extract_isnad_chains(text):
-            src = chain["from"]
-            tgt = chain["to"]
-            verb = chain["verb"]
-            if src:
-                _register_node(src, "PERSON", book, cit, _extract_kwic_excerpt(text, src))
-            if tgt:
-                _register_node(tgt, "PERSON", book, cit, _extract_kwic_excerpt(text, tgt))
-            if src and tgt and src != tgt:
-                _add_edge(src, tgt, "isnad", verb=verb)
-                total_isnad_chains += 1
+        # Isnad directed transmission edges: require BOTH endpoints to be verified PERSON entities
+        if len(passage_verified_persons) >= 2:
+            for chain in extract_isnad_chains(text, valid_persons=passage_verified_persons):
+                src = chain["from"]
+                tgt = chain["to"]
+                verb = chain["verb"]
+                if src and tgt and src != tgt:
+                    _add_edge(src, tgt, "isnad", verb=verb)
+                    total_isnad_chains += 1
 
         # Co-occurrence edges within passage (capped to avoid dense noise)
         capped = passage_entities[:15]
@@ -1092,6 +1283,9 @@ def run(
                 u, _ = capped[i]
                 v, _ = capped[j]
                 _add_edge(u, v, "cooccurrence")
+
+    # Merge orthographic variants (أ/إ/آ, ى/ي, ة/ه) into single canonical nodes before metrics & export
+    nodes_meta, edge_weights = merge_orthographic_entity_variants(nodes_meta, edge_weights)
 
     min_mentions = max(1, int(ctx.params.get("min_mentions") or 1))
     drop_singletons = bool(ctx.params.get("drop_singletons", False))

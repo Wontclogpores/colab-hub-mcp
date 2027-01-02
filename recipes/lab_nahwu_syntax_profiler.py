@@ -70,7 +70,14 @@ _ISTITHNA_GHAIR_NON_EXCEPTION_NEXT = frozenset({
     "يسير", "يسيرة", "قريب", "قريبة", "واحد", "واحدة", "موضع", "مكان",
     "وجه", "جهة", "شك", "ريب", "خلاف", "نزاع", "خاف", "خفي",
     "صحيح", "جائز", "ممكن", "معلوم", "معروف", "مقصود", "مراد", "معتبر", "لازم", "موجود",
+    "شيء", "الشيء", "شي", "الشي",
 })
+_ISTITHNA_SAWA_VERB_RAW = frozenset({"وسوى", "فسوى", "وسوي", "فسوي"})
+_ISTITHNA_SAWA_VERB_NEXT = frozenset({
+    "بين", "بينهم", "بينهما", "بيننا", "بينكم", "في", "فيها", "فيه", "فيهم",
+    "علي", "من", "الي", "له", "لها", "لهم", "به", "بها",
+})
+_HAL_SYARAH_OPENER_VERBS = frozenset({"يقول", "تقول", "اقول", "نقول", "قال", "قالت", "افاد", "يفيد"})
 _HAL_MARKERS = frozenset({"و", "قد", "وقد", "بينما", "اذ", "اذما"})
 _HAL_NAQISAH_MUQARABAH_SHURU = frozenset({
     # كان وأخواتها (21 lemmas + inflections + masdar كون)
@@ -114,7 +121,10 @@ _HAL_SHILAH_MARKERS = frozenset({
     "فيما", "كما", "مما", "عما", "بما",
     "الذي", "التي", "الذين", "اللذان", "اللتان", "اللذين", "اللتين", "اللاتي", "اللواتي", "اللائي",
 })
-_TAQDIM_EXCLUDED_HEAD_VERBS = frozenset({"ليس", "ليست", "ليسوا", "لست", "لسنا"})
+_TAQDIM_EXCLUDED_HEAD_VERBS = frozenset({
+    "ليس", "ليست", "ليسوا", "لست", "لسنا",
+    "يقول", "تقول", "اقول", "نقول", "افاد", "يفيد",
+})
 _TAQDIM_EXCLUDED_DEPENDENTS = frozenset({
     "الذي", "التي", "الذين", "اللذين", "اللتين", "اللاتي", "اللواتي", "من", "ما", "ماذا", "اين", "متي", "كيف",
 })
@@ -343,8 +353,9 @@ def split_arabic_sentences(text: str, max_clause_chars: int = 160) -> List[str]:
             raw_parts.extend(_SENT_SPLIT_RE.split(hemi))
     out: List[str] = []
     for part in raw_parts:
-        s = re.sub(r"\s+", " ", part).strip()
-        if len(s) < 6:
+        s = re.sub(r"^\s*[»«]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[-\u2013\u2014]\s*", "", part)
+        s = re.sub(r"\s+", " ", s).strip()
+        if len(s) < 6 or re.match(r"^\[[^\]]+\]$", s):
             continue
         # Harmonize long classical prose stretches by splitting on Arabic comma/colon when > max_clause_chars
         sub_clauses = _CLAUSE_SPLIT_RE.split(s) if len(s) > max_clause_chars else [s]
@@ -1361,6 +1372,18 @@ def detect_constructions(
                 # khabar mubtada' / nominal predicate head: never a hal
                 if not head_is_verb:
                     continue
+                # Commentary/syarah opener verbs (يقول، أفاد...) without waw al-hal are not circumstantial clauses
+                if w_tok_norm in _HAL_SYARAH_OPENER_VERBS or w_lemma_norm in _HAL_SYARAH_OPENER_VERBS:
+                    continue
+                # Sequential فـ-clauses (e.g. فنحر لهم ناقته) are never hal
+                if w_text_clean.startswith("ف") and len(w_text_clean) >= 4 and upos == "VERB" and not w_lemma_norm.startswith("ف"):
+                    continue
+                # Possessed concrete nouns acting as direct objects (e.g. ناقته in فنحر لهم ناقته) are not hal
+                if dep == "xcomp" and upos != "VERB" and (
+                    w_text_clean.endswith(("ته", "تها", "تهم", "تهن"))
+                    or (any(w_text_clean.endswith(suf) for suf in ("ه", "ها", "هم", "هن")) and "Definite=" not in feats and "VerbForm=Part" not in feats)
+                ):
+                    continue
                 # hal is mansub; a marfu' word here is a khabar/na'at, not a hal
                 if "Case=Nom" in feats and upos in ("ADJ", "NOUN", "PROPN"):
                     continue
@@ -1474,6 +1497,16 @@ def detect_constructions(
             ):
                 if upos == "VERB" or _ISTITHNA_GHAIR_VERB_RE.match(raw_no_harakat):
                     continue
+                # Reject homograph verb وسوى / فسوى ("and he leveled/equalized"), especially before بين/في
+                if raw_no_harakat in _ISTITHNA_SAWA_VERB_RAW:
+                    continue
+                if norm in ("سوي", "سوى") or unclitic_norm in ("سوي", "سوى"):
+                    next_sawa = words[idx_w + 1] if idx_w + 1 < len(words) else None
+                    prev_sawa = words[idx_w - 1] if idx_w > 0 else None
+                    ns_norm = normalize_arabic_token(str(next_sawa.get("text") or "")) if next_sawa else ""
+                    ps_norm = normalize_arabic_token(str(prev_sawa.get("text") or "")) if prev_sawa else ""
+                    if ns_norm in _ISTITHNA_SAWA_VERB_NEXT or (ps_norm in ("و", "ف") and (ns_norm in _ISTITHNA_SAWA_VERB_NEXT or (next_sawa and str(next_sawa.get("upos") or "").upper() == "ADP"))):
+                        continue
                 if _ISTITHNA_GHAIR_ENCLITIC_RE.match(raw_no_harakat):
                     continue
                 if wid <= 2 or content_len < 4:
@@ -1577,7 +1610,7 @@ def detect_constructions(
             head_norm = normalize_arabic_token(str(head.get("lemma") or head.get("text") or ""))
             head_raw_norm = normalize_arabic_token(str(head.get("text") or ""))
             dep_norm = normalize_arabic_token(str(w.get("text") or ""))
-            if head_norm in _TAQDIM_EXCLUDED_HEAD_VERBS or dep_norm in _TAQDIM_EXCLUDED_DEPENDENTS:
+            if head_norm in _TAQDIM_EXCLUDED_HEAD_VERBS or head_raw_norm in _TAQDIM_EXCLUDED_HEAD_VERBS or dep_norm in _TAQDIM_EXCLUDED_DEPENDENTS:
                 continue
 
             # Precision guards (Bug #12): head must be the MAIN verb; reject mubtada', ism inna/layta,
@@ -1603,8 +1636,16 @@ def detect_constructions(
                 for c in children_of.get(hid, [])
             ):
                 continue
-            if len(dep_norm) <= 1 and w_upos != "PRON":
+            if len(dep_norm) <= 1:
                 continue
+            # Reject truncated 1-letter word fragments at sentence start (e.g. "بُ الجدِّ")
+            if words:
+                w0_raw_tq = str(words[0].get("text") or "").strip()
+                w0_bare_tq = _HARAKAT_TATWIL_RE.sub("", w0_raw_tq).strip()
+                if len(w0_bare_tq) == 1 and w_idx_tq is not None and w_idx_tq <= 1 and (
+                    w0_raw_tq != w0_bare_tq or w0_bare_tq not in ("و", "ف", "ب", "ل", "ك")
+                ):
+                    continue
             if w_idx_tq is not None:
                 if _has_near_inna_before(words, w_idx_tq):
                     continue

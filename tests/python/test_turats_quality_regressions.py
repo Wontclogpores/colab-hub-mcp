@@ -845,5 +845,216 @@ class TestWave2AuditBug9To15Regressions(unittest.TestCase):
                 self.assertIn("[[link]]", zf.read("obsidian_entity_notes/entity_0.md").decode("utf-8"))
 
 
+class TestWave2PolishRegressions(unittest.TestCase):
+    """Wave 2 re-test polish regressions (Bug #11, #9, #10, #12, and #16)."""
+
+    def test_bug11_wrap_before_bidi_and_ltr_metadata_base(self):
+        class _FakeReshaper:
+            @staticmethod
+            def reshape(s: str) -> str:
+                return s
+
+        def _fake_get_display(s: str, base_dir=None) -> str:
+            return s[::-1]
+
+        # 1. Mixed LTR metadata & arrow lines keep brackets, colons, and arrows unflipped
+        s1 = reporting._shape_bidi_line("Term لفظ: 59 occ", _FakeReshaper, _fake_get_display)
+        self.assertTrue(s1.startswith("Term "))
+        self.assertIn(": 59 occ", s1)
+        self.assertIn("ظفل", s1)
+
+        s2 = reporting._shape_bidi_line("- [syart/syart_adawat] إذا جاء نصر الله", _FakeReshaper, _fake_get_display)
+        self.assertTrue(s2.startswith("- [syart/syart_adawat] "))
+        self.assertNotIn("[-", s2)
+
+        s3 = reporting._shape_bidi_line("(يوما -> نمى)", _FakeReshaper, _fake_get_display)
+        self.assertIn(" -> ", s3)
+        self.assertTrue(s3.startswith("(") and s3.endswith(")"))
+        self.assertNotIn("<-", s3)
+
+        # 2. Wrap-before-BiDi preserves logical line order (start of sentence on line 1, end on line 2)
+        long_mixed = (
+            "- [syart/syart_adawat] بداية الجملة العربية الأولى في التقرير "
+            "ثم نهاية الجملة العربية الثانية المتأخرة"
+        )
+        with mock.patch.object(
+            reporting,
+            "shape_arabic_text",
+            side_effect=lambda s: reporting._shape_bidi_line(s, _FakeReshaper, _fake_get_display),
+        ):
+            lines = reporting.wrap_and_shape_bidi_lines(long_mixed, width=52, rtl=True, native_bidi=False)
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("- [syart/syart_adawat] "))
+        # "بداية" (reversed: "ةيادب") must stay on line 1; "المتأخرة" (reversed: "ةرخأتملا") on the last line
+        self.assertIn("ةيادب", lines[0])
+        self.assertIn("ةرخأتملا", lines[-1])
+
+    def test_bug9_abjad_frontmatter_and_inline_apparatus_cleanup(self):
+        pages = [
+            {"book_id": "b1", "page": "أ", "text": "- أ -\nدراسة تمهيدية للمحقق حول النسخ الخطية."},
+            {"book_id": "b1", "page": "ب", "text": "- هـ -\nتوفى سنة ٤٧١ هـ، أو سنة ٤٧٤ هـ في بغداد."},
+            {"book_id": "b1", "page": 1, "text": "بسم الله الرحمن الرحيم. قال المؤلف في باب البيان: هذا فصل نافع."},
+        ]
+        self.assertTrue(corpus_utils.is_modern_frontmatter_page(pages[0]))
+        self.assertTrue(corpus_utils.is_modern_frontmatter_page(pages[1]))
+        self.assertFalse(corpus_utils.is_modern_frontmatter_page(pages[2]))
+        kept = corpus_utils.filter_frontmatter_pages(pages, group_key="book_id")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["page"], 1)
+
+        noisy = (
+            "قال الجاحظ في البيان [المغني: ١٦: ١٩٧] وهو قول مشهور [انظر ما مضى].\n"
+            "وقد أورده الشارح بلفظه»٤ - في المطبوعة غير منسوب.\n"
+            "١ «أحشد» في الأصل بالحاء المهملة.\n"
+            "(١) أ: كذا في المخطوطة.\n"
+        )
+        cleaned = corpus_utils.strip_muhaqqiq_footnotes(noisy)
+        self.assertIn("قال الجاحظ في البيان", cleaned)
+        self.assertNotIn("المغني", cleaned)
+        self.assertNotIn("انظر ما مضى", cleaned)
+        self.assertNotIn("في المطبوعة غير منسوب", cleaned)
+        self.assertNotIn("أحشد", cleaned)
+        self.assertNotIn("كذا في المخطوطة", cleaned)
+        self.assertNotIn("٤ -", cleaned)
+
+    def test_bug10_anisotropic_hdbscan_collapse_escalates_kmeans_and_numeric_silhouette(self):
+        rng = np.random.default_rng(123)
+        # Anisotropic BERT-like cone: shared mean vector + two distinct sense offsets (raw cosine > 0.90)
+        base = np.zeros(16, dtype=np.float32)
+        base[0] = 1.0
+        c1 = base + 0.25 * np.eye(16, dtype=np.float32)[1] + rng.normal(0, 0.02, (24, 16)).astype(np.float32)
+        c2 = base + 0.25 * np.eye(16, dtype=np.float32)[2] + rng.normal(0, 0.02, (24, 16)).astype(np.float32)
+        embs = np.vstack([c1, c2])
+
+        class _SingleClusterHDBSCAN:
+            def __init__(self, **kwargs):
+                pass
+
+            def fit_predict(self, X):
+                return np.zeros(len(X), dtype=np.int32)
+
+        import types
+
+        fake_mod = types.SimpleNamespace(HDBSCAN=_SingleClusterHDBSCAN)
+        with mock.patch.dict(sys.modules, {"hdbscan": fake_mod}):
+            _, labels, meta = lab_diachronic_lexicon.reduce_and_cluster_senses(
+                embs, min_cluster_size=5, use_umap=False, use_hdbscan=True, cluster_selection_method="auto"
+            )
+        self.assertEqual(meta["clusterer"], "cosine_kmeans_silhouette")
+        self.assertTrue(meta["calibrated_fallback"])
+        self.assertGreaterEqual(len({int(x) for x in labels if int(x) >= 0}), 2)
+        self.assertIsInstance(meta["silhouette_score"], float)
+        self.assertGreater(meta["silhouette_score"], 0.1)
+
+        # Identical vectors: single sense, calibrated_fallback=False, silhouette_score still numeric (not None)
+        flat_embs = np.tile(base, (24, 1))
+        with mock.patch.dict(sys.modules, {"hdbscan": fake_mod}):
+            _, _, meta_flat = lab_diachronic_lexicon.reduce_and_cluster_senses(
+                flat_embs, min_cluster_size=5, use_umap=False, use_hdbscan=True, cluster_selection_method="auto"
+            )
+        self.assertFalse(meta_flat["calibrated_fallback"])
+        self.assertIsInstance(meta_flat["silhouette_score"], float)
+
+    def test_bug12_nahwu_polish_guards_taqdim_hal_istithna_and_editorial_strip(self):
+        # 1. Editorial brackets & dangling footnotes stripped before Stanza
+        sents = lab_nahwu_syntax_profiler.split_arabic_sentences(
+            "»٤ - قال النحوي كلاما بليغا [المغني: ١٦: ١٩٧] [انظر ما مضى].\n(١) أ: في المطبوعة غير منسوب."
+        )
+        self.assertTrue(all("المغني" not in s and "انظر ما مضى" not in s and "٤ -" not in s for s in sents))
+
+        # 2. Taqdim: reject commentary openers (يقول / أفاد) and truncated 1-letter fragment (بُ الجدِّ)
+        taqdim_yaqul = [
+            {"id": 1, "text": "الجملة", "lemma": "جملة", "upos": "NOUN", "feats": "Case=Acc", "head": 2, "deprel": "obj"},
+            {"id": 2, "text": "يقول", "lemma": "قال", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+        ]
+        self.assertFalse(any(h["type"] == "taqdim" for h in lab_nahwu_syntax_profiler.detect_constructions(taqdim_yaqul)))
+
+        taqdim_trunc = [
+            {"id": 1, "text": "بُ", "lemma": "ب", "upos": "NOUN", "feats": "Case=Acc", "head": 3, "deprel": "obl"},
+            {"id": 2, "text": "الجدِّ", "lemma": "جد", "upos": "NOUN", "feats": "Case=Gen", "head": 3, "deprel": "obl"},
+            {"id": 3, "text": "ذهب", "lemma": "ذهب", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+        ]
+        self.assertFalse(any(h["type"] == "taqdim" for h in lab_nahwu_syntax_profiler.detect_constructions(taqdim_trunc)))
+
+        # 3. Hal: reject direct object (فنحر لهم ناقته) and syarah opener (يقول)
+        hal_naqa = [
+            {"id": 1, "text": "جاء", "lemma": "جاء", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "فنحر", "lemma": "نحر", "upos": "VERB", "feats": "", "head": 1, "deprel": "xcomp"},
+            {"id": 3, "text": "لهم", "lemma": "ل", "upos": "ADP", "feats": "", "head": 2, "deprel": "obl"},
+            {"id": 4, "text": "ناقته", "lemma": "ناقة", "upos": "ADJ", "feats": "Case=Acc", "head": 2, "deprel": "xcomp"},
+        ]
+        self.assertFalse(any(h["type"] == "hal" for h in lab_nahwu_syntax_profiler.detect_constructions(hal_naqa)))
+
+        hal_yaqul = [
+            {"id": 1, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "الشارح", "lemma": "شارح", "upos": "NOUN", "feats": "Case=Nom", "head": 1, "deprel": "nsubj"},
+            {"id": 3, "text": "يقول", "lemma": "قال", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertFalse(any(h["type"] == "hal" for h in lab_nahwu_syntax_profiler.detect_constructions(hal_yaqul)))
+
+        # 4. Istithna: reject غير شيء / وغير الشيء and homograph verb وسوى بين
+        ist_ghayr_shay = [
+            {"id": 1, "text": "ما", "lemma": "ما", "upos": "PART", "feats": "", "head": 2, "deprel": "advmod"},
+            {"id": 2, "text": "قال", "lemma": "قال", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 3, "text": "غير", "lemma": "غير", "upos": "NOUN", "feats": "", "head": 2, "deprel": "obj"},
+            {"id": 4, "text": "شيء", "lemma": "شيء", "upos": "NOUN", "feats": "", "head": 3, "deprel": "nmod"},
+        ]
+        self.assertFalse(any(h["type"] == "istithna" for h in lab_nahwu_syntax_profiler.detect_constructions(ist_ghayr_shay)))
+
+        ist_sawa_verb = [
+            {"id": 1, "text": "جمع", "lemma": "جمع", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "الكلام", "lemma": "كلام", "upos": "NOUN", "feats": "", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "وسوى", "lemma": "سوى", "upos": "ADP", "feats": "", "head": 1, "deprel": "conj"},
+            {"id": 4, "text": "بين", "lemma": "بين", "upos": "ADP", "feats": "", "head": 3, "deprel": "obl"},
+            {"id": 5, "text": "القولين", "lemma": "قول", "upos": "NOUN", "feats": "", "head": 4, "deprel": "nmod"},
+        ]
+        self.assertFalse(any(h["type"] == "istithna" for h in lab_nahwu_syntax_profiler.detect_constructions(ist_sawa_verb)))
+
+    def test_bug16_isnad_verified_persons_ner_canonicalization_and_loc_sort(self):
+        # 1. Isnad chains must reject prose clauses and require verified PERSON endpoints
+        bad_prose = "قال انجمت السماء عن المطر الغزير في الصباح."
+        self.assertEqual(
+            lab_turats_network.extract_isnad_chains(bad_prose, valid_persons={"أبو بكر", "سفيان بن عيينة"}),
+            [],
+        )
+        good_isnad = "حدثنا أبو بكر عن سفيان بن عيينة في المسجد."
+        chains = lab_turats_network.extract_isnad_chains(
+            good_isnad, valid_persons={"أبو بكر", "سفيان بن عيينة"}
+        )
+        self.assertEqual(len(chains), 1)
+        self.assertEqual((chains[0]["from"], chains[0]["to"]), ("أبو بكر", "سفيان بن عيينة"))
+
+        # 2. NER cleanup: narrative prefixes, proclitics, dangling بن, and non-entity stopwords
+        self.assertEqual(lab_turats_network.normalize_arabic_entity("وقال ثعلب", "PERSON"), "ثعلب")
+        self.assertEqual(lab_turats_network.normalize_arabic_entity("لثعلب", "PERSON"), "ثعلب")
+        self.assertEqual(lab_turats_network.normalize_arabic_entity("ومحمد", "PERSON"), "محمد")
+        self.assertEqual(lab_turats_network.normalize_arabic_entity("بفارس", "LOC"), "فارس")
+        self.assertEqual(lab_turats_network.normalize_arabic_entity("أبو بكر محمد بن", "PERSON"), "")
+        for stop in ("رواه", "لاسبيل", "أيضا", "ايضا", "عبد يعمل"):
+            self.assertEqual(lab_turats_network.normalize_arabic_entity(stop, "PERSON"), "")
+
+        # 3. Orthographic canonical merging (أ/إ/آ, ى/ي, ة/ه)
+        nodes = {
+            "الطبري": {"entity_type": "PERSON", "mentions": 4, "books": {"b1"}, "citations": []},
+            "الطبرى": {"entity_type": "PERSON", "mentions": 2, "books": {"b2"}, "citations": []},
+            "إبراهيم": {"entity_type": "PERSON", "mentions": 3, "books": {"b1"}, "citations": []},
+            "ابراهيم": {"entity_type": "PERSON", "mentions": 3, "books": {"b2"}, "citations": []},
+            "سفيان بن عيينة": {"entity_type": "PERSON", "mentions": 2, "books": {"b1"}, "citations": []},
+            "سفيان بن عيينه": {"entity_type": "PERSON", "mentions": 1, "books": {"b2"}, "citations": []},
+            "جني": {"entity_type": "PERSON", "mentions": 2, "books": {"b1"}, "citations": []},
+            "جنى": {"entity_type": "PERSON", "mentions": 1, "books": {"b2"}, "citations": []},
+        }
+        edges = {("الطبرى", "ابراهيم"): {"weight": 2, "edge_kind": "isnad", "verbs": {"عن"}}}
+        m_nodes, m_edges = lab_turats_network.merge_orthographic_entity_variants(nodes, edges)
+        self.assertEqual(len(m_nodes), 4)
+        self.assertIn("الطبري", m_nodes)
+        self.assertEqual(m_nodes["الطبري"]["mentions"], 6)
+        self.assertIn("إبراهيم", m_nodes)
+        self.assertEqual(m_nodes["إبراهيم"]["mentions"], 6)
+        self.assertIn("سفيان بن عيينة", m_nodes)
+        self.assertIn("جني", m_nodes)
+        self.assertIn(("الطبري", "إبراهيم"), m_edges)
+
+
 if __name__ == "__main__":
     unittest.main()

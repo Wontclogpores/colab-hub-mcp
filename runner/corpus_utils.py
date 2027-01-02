@@ -78,11 +78,11 @@ def clean_shamela_text(text: str) -> str:
 
 _DIGITS_CLASS = r"0-9\u0660-\u0669\u06F0-\u06F9"
 _FOOTNOTE_DIVIDER_RE = re.compile(r"(?m)^[ \t]*[_\u0640\u2500\u2501=\-]{4,}[ \t]*$")
-# Footnote-numbered line: "١ ...", "١- ...", "(١) ...", "[١] ...", "1: ..." (not dates such as "٣٠٠ هـ").
+# Footnote-numbered line: "١ ...", "١ «أحشد»...", "١- ...", "(١) أ: ...", "[١] ...", "1: ..." (not dates such as "٣٠٠ هـ").
 _NUMBERED_FOOTNOTE_LINE_RE = re.compile(
     rf"^\s*(?:[\(\[\uFF08]\s*)?[{_DIGITS_CLASS}]{{1,3}}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s+"
     rf"(?!\s*(?:\u0647\u0640|\u0647\u0020|\u0645\u0020|\u0633\u0646\u0629|\u0639\u0627\u0645))"
-    r"[\u0600-\u06FF]"
+    r"[«\"“'\(\[\u0600-\u06FF]"
 )
 _VARIANT_NOTE_LINE_RE = re.compile(
     r"^\s*(?:(?:[\(\[\uFF08]\s*)?[" + _DIGITS_CLASS + r"]{1,3}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s*)?"
@@ -97,7 +97,18 @@ _VARIANT_NOTE_LINE_RE = re.compile(
     r")"
 )
 _BRACKET_REFERENCE_RE = re.compile(
-    rf"\s*\[[^\[\]\n]{{2,60}}[:\uFF1A]\s*[{_DIGITS_CLASS}][{_DIGITS_CLASS}/\u060C,\-\s]*\]"
+    rf"\s*\[[^\[\]\n]{{2,70}}[:\uFF1A]\s*[{_DIGITS_CLASS}][{_DIGITS_CLASS}:\uFF1A/\u060C,\-\s]*\]"
+)
+_EDITORIAL_BRACKET_RE = re.compile(
+    r"\s*\[\s*(?:انظر|راجع|ينظر|سبق|تقدم|سيأتي|كذا\s+في|بياض\s+في|سقط\s+من|زيادة\s+من|تصحيح|في\s+الأصل|في\s+المطبوعة)[^\[\]\n]{0,80}\]"
+)
+_DANGLING_FOOTNOTE_MARKER_RE = re.compile(
+    rf"(?:(?<=[»\"”\.؟!])\s*[{_DIGITS_CLASS}]{{1,3}}\s*[-\u2013\u2014]\s*|^\s*[»«]\s*[{_DIGITS_CLASS}]{{1,3}}\s*[-\u2013\u2014]\s*)"
+)
+_INLINE_APPARATUS_RE = re.compile(
+    rf"(?:[\(\[\uFF08]\s*[{_DIGITS_CLASS}]{{1,3}}\s*[\)\]\uFF09]\s*[\u0621-\u064A]{{1,2}}\s*[:\uFF1A][^\n]{{0,120}}"
+    r"|(?:^|(?<=[\s،.؛\-]))في\s+المطبوعة\s+غير\s+منسوب(?:\s*[.\u060C؛])?"
+    rf"|(?:^|(?<=[\s،.؛]))[{_DIGITS_CLASS}]{{1,3}}\s+«[^»\n]{{1,40}}»[^\n]{{0,120}})"
 )
 
 
@@ -105,8 +116,9 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
     """Remove modern muhaqqiq footnotes / manuscript-variant apparatus from Turats page text.
 
     Drops (1) everything below a Shamela footnote divider, (2) numbered footnote lines such as
-    ``١ الخبر والشعر في الأغاني ...``, (3) variant/apparatus lines (``في ج:``, ``في المطبوعة``,
-    ``في الأصل``, ``نسب الرجز`` ...), and (4) inline bracket references like ``[الأغاني: ١٩٨]``.
+    ``١ الخبر والشعر في الأغاني ...`` or ``١ «أحشد»...``, (3) variant/apparatus lines (``في ج:``,
+    ``في المطبوعة``, ``في الأصل``, ``نسب الرجز`` ...), (4) inline bracket references like
+    ``[المغني: ١٦: ١٩٧]`` and ``[انظر ما مضى]``, and (5) dangling footnote markers like ``»٤ -``.
     Author matn lines are never touched.
     """
     if not text:
@@ -125,7 +137,13 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
             continue
         if _NUMBERED_FOOTNOTE_LINE_RE.match(stripped) or _VARIANT_NOTE_LINE_RE.match(stripped):
             continue
-        kept.append(_BRACKET_REFERENCE_RE.sub("", line))
+        cleaned_line = _BRACKET_REFERENCE_RE.sub("", line)
+        cleaned_line = _EDITORIAL_BRACKET_RE.sub("", cleaned_line)
+        cleaned_line = _INLINE_APPARATUS_RE.sub("", cleaned_line)
+        cleaned_line = _DANGLING_FOOTNOTE_MARKER_RE.sub("", cleaned_line)
+        cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).strip()
+        if cleaned_line:
+            kept.append(cleaned_line)
     cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept))
     return cleaned.strip()
 
@@ -162,17 +180,29 @@ _EDITOR_PUBLISHER_RE = re.compile(
 _MODERN_YEAR_RE = re.compile(
     rf"(?:(?:19|20)\d{{2}}|[1\u0661][9\u0669\u0660\u06F9][{_DIGITS_CLASS}]{{2}}|[2\u0662][0\u0660][{_DIGITS_CLASS}]{{2}})\s*\u0645"
 )
+# Abjad pagination markers used exclusively in modern editor muqaddimah: "- أ -", "- ب -", "- هـ -", "- ز -", etc.
+_ABJAD_PAGE_MARKER_RE = re.compile(
+    r"(?:^|\n)\s*[-\u2013\u2014]\s*(?:[أابجدهوزحطيكلمنسعفصقرشتثخذضظغ]|هـ)\s*[-\u2013\u2014]\s*(?:\n|$)"
+)
+_ABJAD_PAGE_LABEL_RE = re.compile(r"^\s*[-\u2013\u2014]?\s*(?:[أابجدهوزحطيكلمنسعفصقرشتثخذضظغ]|هـ)\s*[-\u2013\u2014]?\s*$")
+_EDITOR_BIO_UNCERTAIN_DATE_RE = re.compile(
+    rf"(?:توف[ىي]|ولد|المتوف[ىي])\s+سنة\s*[{_DIGITS_CLASS}]{{2,4}}\s*هـ?\s*[،,]\s*أو\s+سنة\s*[{_DIGITS_CLASS}]{{2,4}}"
+)
+_EDITOR_BIO_DATE_RE = re.compile(
+    rf"(?:توف[ىي]|ولد|المتوف[ىي])\s+سنة\s*[{_DIGITS_CLASS}]{{2,4}}\s*هـ"
+)
 _CLASSICAL_OPENING_RE = re.compile(
     r"^(?:\s*(?:بسم\s+الله|الحمد\s+لله|أما\s+بعد|اما\s+بعد|قال\s+المؤلف|قال\s+الم\u0635\u0646\u0641|باب\s|كتاب\s|فصل\s|قال\s+أبو|قال\s+ابن))"
 )
 
 
 def _editor_signal_count(head: str) -> int:
-    """Count distinct modern-editor signal categories (role, publisher/city, modern CE year)."""
+    """Count distinct modern-editor signal categories (role, publisher/city, modern CE year, bio date)."""
     return (
         int(bool(_EDITOR_ROLE_RE.search(head)))
         + int(bool(_EDITOR_PUBLISHER_RE.search(head)))
         + int(bool(_MODERN_YEAR_RE.search(head)))
+        + int(bool(_EDITOR_BIO_DATE_RE.search(head)))
     )
 
 
@@ -191,13 +221,19 @@ def _normalize_for_frontmatter_match(text: str) -> str:
 
 
 def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
-    """Return True if a page/record opens with modern editor paratext or cover/copyright metadata."""
+    """Return True if a page/record opens with modern editor paratext, abjad pagination, or cover/copyright metadata."""
     if isinstance(record, str):
         chapter = ""
         text = record
+        page_label = ""
     else:
         chapter = str(record.get("chapter") or "")
         text = str(record.get("text") or record.get("content") or "")
+        page_label = str(record.get("page_label") or record.get("page") or "")
+
+    # Modern Arabic editions paginate editor introductions with abjad letters (- أ -, - ب -, - هـ -, ...).
+    if _ABJAD_PAGE_MARKER_RE.search(text or "") or (page_label and _ABJAD_PAGE_LABEL_RE.match(page_label)):
+        return True
 
     snippet = _normalize_for_frontmatter_match(f"{chapter}\n{text[:350]}")
     if not snippet:
@@ -208,9 +244,13 @@ def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
     if any(marker in heading_head for marker in _EDITOR_HEADING_MARKERS):
         return True
     editor_head = f"{chapter}\n{text[:700]}"
+    if _EDITOR_BIO_UNCERTAIN_DATE_RE.search(editor_head) and not _CLASSICAL_OPENING_RE.match(
+        _normalize_for_frontmatter_match(text[:80])
+    ):
+        return True
     if (
         _editor_signal_count(editor_head) >= 2
-        and (_EDITOR_ROLE_RE.search(editor_head) or _MODERN_YEAR_RE.search(editor_head))
+        and (_EDITOR_ROLE_RE.search(editor_head) or _MODERN_YEAR_RE.search(editor_head) or _EDITOR_BIO_DATE_RE.search(editor_head))
         and not _CLASSICAL_OPENING_RE.match(_normalize_for_frontmatter_match(text[:80]))
     ):
         return True
@@ -222,11 +262,17 @@ def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
 def is_editor_continuation_page(record: Dict[str, Any] | str) -> bool:
     """True for a follow-up page of a multi-page modern editor introduction (not the author's matn)."""
     text = record if isinstance(record, str) else str(record.get("text") or record.get("content") or "")
+    if _ABJAD_PAGE_MARKER_RE.search(text or ""):
+        return True
     head = _normalize_for_frontmatter_match(text[:80])
     if not head or _CLASSICAL_OPENING_RE.match(head):
         return False
+    if _EDITOR_BIO_UNCERTAIN_DATE_RE.search(text[:900]):
+        return True
     return _editor_signal_count(text[:900]) >= 1 and (
-        bool(_EDITOR_ROLE_RE.search(text[:900])) or _footnote_line_density(text) >= 2
+        bool(_EDITOR_ROLE_RE.search(text[:900]))
+        or bool(_EDITOR_BIO_DATE_RE.search(text[:900]))
+        or _footnote_line_density(text) >= 2
     )
 
 
