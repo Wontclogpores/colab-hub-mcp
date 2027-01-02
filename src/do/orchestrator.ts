@@ -29,6 +29,7 @@ import {
   getComputePrefs,
   getFallbackExhaustedHint,
   getNextFallbackProfile,
+  isCpuOnlyJob,
   isValidFallbackPolicy,
 } from "./compute_prefs";
 import { estimateRuntimeCu } from "./cu_ledger";
@@ -1354,6 +1355,7 @@ export class OrchestratorCore {
       const firstStage = validated.stages[0]!;
       const firstPool = profileToPool(firstStage.gpu_profile);
       const isExplicitProfile = firstStage.params?._explicit_gpu_profile === true;
+      const isCpuOnly = isCpuOnlyJob(firstStage.recipe, firstStage.params);
       const hasAnyLockedCpu =
         this.sql
           .exec<{ c: number }>(
@@ -1362,13 +1364,13 @@ export class OrchestratorCore {
           .one().c > 0;
       // Pool resolution for only_existing_locked:
       // - GPU-pool stage -> strictly 'gpu' (never leaks to locked CPU)
-      // - Explicit CPU-pool stage -> strictly 'cpu' (never leaks to locked GPU)
+      // - CPU-only recipe (e.g. rust_build) or explicit CPU-pool stage -> strictly 'cpu' (never leaks to locked GPU)
       // - Implicit CPU-default recipe (e.g. custom_script without gpu_profile):
       //   use 'cpu' when a locked CPU exists; otherwise check 'gpu' for backward compatibility
       const targetPool: "cpu" | "gpu" =
         firstPool === "gpu"
           ? "gpu"
-          : isExplicitProfile || hasAnyLockedCpu
+          : isCpuOnly || isExplicitProfile || hasAnyLockedCpu
             ? "cpu"
             : "gpu";
       const isCpuStage = targetPool === "cpu";
@@ -3771,35 +3773,37 @@ export class OrchestratorCore {
     const retentionMode = extractJobRetentionMode(
       job.params_json,
       job.gpu_profile,
-      prefs.retention_mode
+      prefs.retention_mode,
+      job.recipe
     );
     const reusable = pickReusableRuntime(this.sql, job, fallbackPolicy, now);
 
-    const onlyExistingLocked = (() => {
+    const parsedJobParams = (() => {
       try {
-        const p = JSON.parse(job.params_json) as Record<string, unknown>;
-        return p._only_existing_locked === true;
+        return JSON.parse(job.params_json) as Record<string, unknown>;
       } catch {
-        return false;
+        return {} as Record<string, unknown>;
       }
     })();
+    const onlyExistingLocked = parsedJobParams._only_existing_locked === true;
+    const isCpuOnly = isCpuOnlyJob(job.recipe, parsedJobParams);
 
     const onlyExistingLockedPoolMismatch = (() => {
       if (!reusable || reusable.locked !== 1) return true;
       if (job.pool === "gpu") return reusable.pool !== "gpu";
-      let isExplicit = false;
-      try {
-        const p = JSON.parse(job.params_json) as Record<string, unknown>;
-        isExplicit = p._explicit_gpu_profile === true;
-      } catch {
-        isExplicit = false;
+      if (isCpuOnly || parsedJobParams._explicit_gpu_profile === true) {
+        return reusable.pool !== "cpu";
       }
-      if (isExplicit) return reusable.pool !== "cpu";
       return false;
     })();
 
     if (onlyExistingLocked && onlyExistingLockedPoolMismatch) {
-      const poolLbl = job.pool === "cpu" && liveLockedCpu ? "CPU" : job.pool === "gpu" ? "GPU" : "CPU/GPU";
+      const poolLbl =
+        isCpuOnly || (job.pool === "cpu" && liveLockedCpu)
+          ? "CPU"
+          : job.pool === "gpu"
+            ? "GPU"
+            : "CPU/GPU";
       this.tx(() => {
         this.sql.exec(
           `UPDATE jobs

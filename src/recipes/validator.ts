@@ -16,6 +16,7 @@ import {
   HYPERFRAMES_RESOLUTIONS,
   HYPERFRAMES_SOURCES,
   HYPERFRAMES_TTS_ENGINES,
+  isCpuOnlyJob,
   isCpuProfile,
   isCudaOnlyJob,
   isHighVramOnlyJob,
@@ -182,10 +183,11 @@ export function validateAndNormalizeSubmission(
     const isWaraqaOcr =
       recipeName === "ocr_pdf_to_drive" &&
       String(rawStageParams?.engine ?? "").trim().toLowerCase() === "waraqa";
+    const isCpuOnly = isCpuOnlyJob(recipeName, rawStageParams);
     const autoDefaultGpu: GpuProfile = isWaraqaOcr ? "cpu" : def.default_gpu_profile;
     const rawGpu =
       explicitGpu ??
-      (opts.defaultGpuPref && opts.defaultGpuPref !== "auto"
+      (!isCpuOnly && opts.defaultGpuPref && opts.defaultGpuPref !== "auto"
         ? opts.defaultGpuPref
         : autoDefaultGpu);
     if (!isValidGpuProfile(rawGpu)) {
@@ -193,6 +195,13 @@ export function validateAndNormalizeSubmission(
         ok: false,
         isError: true,
         error: `Stage ${i}: gpu_profile '${rawGpu}' tidak valid. Pilihan: ${GPU_PROFILES.join(", ")}.`,
+      };
+    }
+    if (isCpuOnly && !isCpuProfile(rawGpu)) {
+      return {
+        ok: false,
+        isError: true,
+        error: `Stage ${i}: recipe '${recipeName}' hanya mendukung pool CPU ('cpu_highram' atau 'cpu') dan tidak boleh lintas pool ke GPU '${rawGpu}'.`,
       };
     }
     let effectiveGpu: GpuProfile = rawGpu;
@@ -1866,6 +1875,107 @@ export function validateAndNormalizeSubmission(
             ok: false,
             isError: true,
             error: `Stage ${i}: max_passages harus bilangan bulat antara 100 dan 50000.`,
+          };
+        }
+      }
+    }
+
+    if (recipeName === "rust_build") {
+      const isSafeRelativePath = (p: string): boolean => {
+        const trimmed = p.trim();
+        if (!trimmed || trimmed.includes("\0")) return false;
+        if (trimmed.startsWith("/") || trimmed.startsWith("\\")) return false;
+        if (/^[a-zA-Z]:/.test(trimmed)) return false;
+        const segments = trimmed.split(/[\\/]+/);
+        if (segments.some((seg) => seg === "..")) return false;
+        return true;
+      };
+
+      if (params.build_cmd !== undefined && params.build_cmd !== null) {
+        if (
+          typeof params.build_cmd !== "string" ||
+          !params.build_cmd.trim() ||
+          params.build_cmd.includes("\0")
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: build_cmd harus berupa string non-kosong yang valid.`,
+          };
+        }
+        if (byteLen(params.build_cmd) > 16_384) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: ukuran build_cmd melebihi batas 16 KB.`,
+          };
+        }
+      }
+
+      if (params.binary_paths !== undefined && params.binary_paths !== null) {
+        if (
+          !Array.isArray(params.binary_paths) ||
+          params.binary_paths.length > 50 ||
+          params.binary_paths.some((p) => typeof p !== "string" || !isSafeRelativePath(p))
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: binary_paths harus berupa array berisi 0-50 path relatif aman (tanpa '/' awal atau '..').`,
+          };
+        }
+      }
+
+      if (params.source_subdir !== undefined && params.source_subdir !== null) {
+        if (typeof params.source_subdir !== "string" || !isSafeRelativePath(params.source_subdir)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: source_subdir harus berupa path relatif aman (tanpa '/' awal atau '..').`,
+          };
+        }
+      }
+
+      if (params.auto_update !== undefined && params.auto_update !== null) {
+        if (typeof params.auto_update !== "string") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: auto_update harus berupa string ('smart', 'force', atau 'off').`,
+          };
+        }
+        const normUpdate = params.auto_update.trim().toLowerCase();
+        if (!["smart", "force", "off"].includes(normUpdate)) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: auto_update '${String(params.auto_update)}' tidak valid. Pilihan: smart, force, off.`,
+          };
+        }
+        params.auto_update = normUpdate;
+      }
+
+      if (params.update_cooldown_hours !== undefined && params.update_cooldown_hours !== null) {
+        if (
+          typeof params.update_cooldown_hours !== "number" ||
+          !Number.isFinite(params.update_cooldown_hours) ||
+          params.update_cooldown_hours < 0 ||
+          params.update_cooldown_hours > 8760
+        ) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: update_cooldown_hours harus angka antara 0 dan 8760 jam.`,
+          };
+        }
+      }
+
+      if (params.save_warm_cache !== undefined && params.save_warm_cache !== null) {
+        if (typeof params.save_warm_cache !== "boolean") {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: save_warm_cache harus berupa boolean.`,
           };
         }
       }

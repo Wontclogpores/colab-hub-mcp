@@ -42,10 +42,10 @@ describe("crypto utilities", () => {
 });
 
 describe("4-Zone recipe registry", () => {
-  it("lists all 28 recipes across 4 zones with all 28/28 recipes runnable", () => {
+  it("lists all 29 recipes across 4 zones with all 29/29 recipes runnable", () => {
     const all = listCapabilities();
-    expect(all.recipes).toHaveLength(28);
-    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(28);
+    expect(all.recipes).toHaveLength(29);
+    expect(all.recipes.filter((r) => r.runnable)).toHaveLength(29);
     expect(getRecipe("query_semantic_index")?.runnable).toBe(true);
     expect(getRecipe("query_semantic_index")?.quick_runnable).toBe(false);
     expect(getRecipe("lab_tashkil_pipeline")?.runnable).toBe(true);
@@ -114,6 +114,13 @@ describe("4-Zone recipe registry", () => {
       "cpu_highram",
     ]);
     expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has("hyperframes_render")).toBe(true);
+    expect(OPPORTUNISTIC_HF_TOKEN_RECIPES.has("rust_build")).toBe(false);
+    expect(getRecipe("rust_build")?.runnable).toBe(true);
+    expect(getRecipe("rust_build")?.zone).toBe("ai");
+    expect(getRecipe("rust_build")?.wave).toBe(2);
+    expect(getRecipe("rust_build")?.quick_runnable).toBe(false);
+    expect(getRecipe("rust_build")?.default_gpu_profile).toBe("cpu_highram");
+    expect(getRecipe("rust_build")?.recommended_profiles).toEqual(["cpu_highram", "cpu"]);
     expect(getRecipe("finetune_model")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.runnable).toBe(true);
     expect(getRecipe("video_multimodal_intel")?.default_gpu_profile).toBe("l4");
@@ -188,6 +195,7 @@ describe("4-Zone recipe registry", () => {
       "lab_diachronic_lexicon",
       "lab_comparative_semitic",
       "lab_tahqiq_stemma",
+      "rust_build",
     ]) {
       expect(getRecipe(name)?.quick_runnable).toBe(false);
     }

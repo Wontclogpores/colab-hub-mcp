@@ -779,6 +779,35 @@ export const RECIPES: readonly RecipeDefinition[] = [
     requires_hf_token_when: "needs_hf_token === true",
   },
   {
+    name: "rust_build",
+    zone: "ai",
+    zone_label: "AI Training & Open Experimentation",
+    wave: 2,
+    runnable: true,
+    quick_runnable: false,
+    default_gpu_profile: "cpu_highram",
+    recommended_profiles: ["cpu_highram", "cpu"],
+    description:
+      "Strict CPU-pool Rust build/test/gate offloading (Ubuntu 24.04 / GLIBC 2.39, 8 vCPU, 51 GB RAM) with 2-layer Drive .tar.zst caching (rust_env_colab.tar.zst + rust_warm_cache_colab.tar.zst), dirty-flag cooldown auto-update, sccache + mold, binary + .sha256 export, and SUMMARY_FOR_GEMINI.md.",
+    params_schema: {
+      build_cmd:
+        "string (default 'cargo build --release'; bash command executed after sourcing /opt/rust-colab/env.sh)",
+      binary_paths:
+        "string[] (optional relative paths inside build workspace to copy into $JOB_OUTPUT_DIR with .sha256, e.g. ['target/release/vmfree-mcp'])",
+      source_subdir:
+        "string (optional relative working subfolder inside extracted $JOB_INPUT_DIR)",
+      auto_update: "'smart' | 'force' | 'off' (default 'smart')",
+      update_cooldown_hours:
+        "number (default 168; hours between smart toolchain/CLI update checks)",
+      save_warm_cache:
+        "boolean (default true; saves Layer 2 rust_warm_cache_colab.tar.zst on exit 0 when crates or sccache objects changed)",
+    },
+    outputs: [
+      "copied binaries + *.sha256 (from binary_paths)",
+      "SUMMARY_FOR_GEMINI.md",
+    ],
+  },
+  {
     name: "finetune_model",
     zone: "ai",
     zone_label: "AI Training & Open Experimentation",

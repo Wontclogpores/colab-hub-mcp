@@ -48,6 +48,22 @@ export function normalizeDailyCuAlertThreshold(value: unknown): number | null {
  */
 const CUDA_ONLY_RECIPES: ReadonlySet<string> = new Set(["finetune_model"]);
 
+/**
+ * Recipes that strictly run on the CPU pool (cpu_highram / cpu) and must NEVER
+ * cross into the GPU pool under any default preference, lock fallback, or pipeline sharing.
+ */
+const CPU_ONLY_RECIPES: ReadonlySet<string> = new Set(["rust_build"]);
+
+/**
+ * CPU recipes whose warm persistent runtime should default to `persistent` retention
+ * when `retention_mode` is not explicitly specified (explicit values still win).
+ */
+const PERSISTENT_DEFAULT_CPU_RECIPES: ReadonlySet<string> = new Set(["rust_build"]);
+
+export function isCpuOnlyJob(recipe: string, _params?: Record<string, unknown>): boolean {
+  return CPU_ONLY_RECIPES.has(recipe);
+}
+
 export const VIDEO_VISUAL_MODES = ["slides_ocr", "scene_vlm", "hybrid", "omni"] as const;
 export type VideoVisualMode = (typeof VIDEO_VISUAL_MODES)[number];
 
@@ -363,10 +379,14 @@ export function setComputePrefs(
 export function resolveJobRetentionMode(
   jobGpuProfile: GpuProfile,
   explicitParam?: unknown,
-  globalPref?: RuntimeRetentionMode
+  globalPref?: RuntimeRetentionMode,
+  recipe?: string
 ): RuntimeRetentionMode {
   if (isValidRetentionMode(explicitParam)) {
     return explicitParam;
+  }
+  if (recipe && PERSISTENT_DEFAULT_CPU_RECIPES.has(recipe)) {
+    return "persistent";
   }
   if (isCpuProfile(jobGpuProfile)) {
     return "ephemeral";
@@ -377,13 +397,14 @@ export function resolveJobRetentionMode(
 export function extractJobRetentionMode(
   paramsJson: string,
   jobGpuProfile: GpuProfile,
-  globalPref: RuntimeRetentionMode
+  globalPref: RuntimeRetentionMode,
+  recipe?: string
 ): RuntimeRetentionMode {
   try {
     const parsed = JSON.parse(paramsJson) as Record<string, unknown>;
-    return resolveJobRetentionMode(jobGpuProfile, parsed._retention_mode, globalPref);
+    return resolveJobRetentionMode(jobGpuProfile, parsed._retention_mode, globalPref, recipe);
   } catch {
-    return resolveJobRetentionMode(jobGpuProfile, undefined, globalPref);
+    return resolveJobRetentionMode(jobGpuProfile, undefined, globalPref, recipe);
   }
 }
 

@@ -161,6 +161,25 @@ describe("Cross-Layer Recipe & MCP Schema Contract Tests", () => {
     expect(constraintTxt).toContain("transformers");
   });
 
+  it("enforces rust_build contract (strict CPU-only profiles & 6-param schema)", () => {
+    const rustBuild = RECIPES.find((r) => r.name === "rust_build");
+    expect(rustBuild).toBeDefined();
+    expect(rustBuild!.zone).toBe("ai");
+    expect(rustBuild!.wave).toBe(2);
+    expect(rustBuild!.runnable).toBe(true);
+    expect(rustBuild!.quick_runnable).toBe(false);
+    expect(rustBuild!.default_gpu_profile).toBe("cpu_highram");
+    expect(rustBuild!.recommended_profiles).toEqual(["cpu_highram", "cpu"]);
+    expect(Object.keys(rustBuild!.params_schema).sort()).toEqual([
+      "auto_update",
+      "binary_paths",
+      "build_cmd",
+      "save_warm_cache",
+      "source_subdir",
+      "update_cooldown_hours",
+    ]);
+  });
+
   it("keeps MCP_TOOLS submit_colab_job schema aligned with GPU_PROFILES and OrchestratorCore tools", () => {
     const toolNames = MCP_TOOLS.map((t) => t.name).sort();
     expect(toolNames).toEqual([

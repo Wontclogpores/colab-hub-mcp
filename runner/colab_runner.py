@@ -945,9 +945,34 @@ def run_job(
             secrets,
         )
 
-        # Best-effort upload redacted ERROR_LOG.txt (full traceback + /tmp job log tail) before teardown
+        # Best-effort upload redacted ERROR_LOG.txt (full traceback + /tmp job log tail)
+        # and SUMMARY_FOR_GEMINI.md (if recipe wrote one before raising) before teardown
         out_folder_id = folder_ids.get("job_output")
+        failed_summary_file_id: Optional[str] = None
         if out_folder_id:
+            try:
+                summary_path = output_dir / "SUMMARY_FOR_GEMINI.md"
+                if summary_path.exists() and summary_path.is_file():
+                    _cap_summary_file(output_dir, job_id, recipe)
+                    summary_text = summary_path.read_text(encoding="utf-8", errors="replace")
+                    summary_path.write_text(redact_secrets(summary_text, secrets), encoding="utf-8")
+                    uploaded_summary = dio.upload_file_resumable(
+                        summary_path,
+                        parent_id=out_folder_id,
+                        name="SUMMARY_FOR_GEMINI.md",
+                        mime_type="text/markdown",
+                    )
+                    failed_summary_file_id = str(uploaded_summary.get("id") or "") or None
+            except Exception as sum_upload_exc:
+                if sentry_mod is not None:
+                    try:
+                        sentry_mod.add_breadcrumb(
+                            category="error_summary_upload",
+                            message=redact_secrets(f"SUMMARY_FOR_GEMINI.md upload on failure failed: {sum_upload_exc}", secrets),
+                            level="warning",
+                        )
+                    except Exception:
+                        pass
             try:
                 log_tail = _read_job_log_tail(work, safe_job_id, max_lines=200)
                 err_log_body = (
@@ -986,6 +1011,8 @@ def run_job(
             "retryable": not is_user_script_error,
             "auto_resume": False,
         }
+        if failed_summary_file_id:
+            failed_payload["summary_file_id"] = failed_summary_file_id
         if exit_code is not None:
             failed_payload["exit_code"] = exit_code
 

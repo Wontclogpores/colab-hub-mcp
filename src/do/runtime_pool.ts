@@ -20,6 +20,7 @@ import {
   type TxRunner,
 } from "../types";
 import {
+  isCpuOnlyJob,
   isCudaOnlyJob,
   isHighVramOnlyJob,
   type FallbackPolicy,
@@ -410,6 +411,9 @@ export function isRuntimeCompatibleForJob(
   }
   if (isCudaOnlyJob(job.recipe, params)) {
     if (rt.pool !== "gpu") return false;
+  }
+  if (isCpuOnlyJob(job.recipe, params)) {
+    if (rt.pool !== "cpu") return false;
   }
 
   // Hard pool isolation: a CPU runtime (locked or unlocked) can NEVER run a GPU-pool job.
