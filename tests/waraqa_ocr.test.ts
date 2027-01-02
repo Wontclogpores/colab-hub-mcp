@@ -153,6 +153,18 @@ describe("Waraqa Arabic OCR Integration (Zero-Reconnect)", () => {
       opts
     );
     expect(badOutputs.ok).toBe(false);
+
+    const badKrakenModel = validateAndNormalizeSubmission(
+      { recipe: "ocr_pdf_to_drive", recipe_params: { engine: "kraken", kraken_model: "   " } },
+      opts
+    );
+    expect(badKrakenModel.ok).toBe(false);
+
+    const okKrakenModel = validateAndNormalizeSubmission(
+      { recipe: "ocr_pdf_to_drive", recipe_params: { engine: "kraken", kraken_model: "10.5281/zenodo.10592716" } },
+      opts
+    );
+    expect(okKrakenModel.ok).toBe(true);
   });
 
   it("keeps smart_gpu fallback engine-aware for ocr_pdf_to_drive", () => {

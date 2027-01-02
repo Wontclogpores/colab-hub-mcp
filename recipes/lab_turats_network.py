@@ -497,7 +497,14 @@ def _split_coordinated_entity(raw_text: str, etype: str) -> List[str]:
             if rest in _COORDINATED_KUNYAH_NASAB_HEADS or (ti.startswith("وال") and len(ti) >= 5):
                 left_part = " ".join(tokens[:i]).strip()
                 right_part = " ".join([rest] + tokens[i + 1 :]).strip()
-                return [p for p in (left_part, right_part) if p]
+                out: List[str] = []
+                if left_part:
+                    out.append(left_part)
+                if right_part and right_part != raw_text:
+                    out.extend(_split_coordinated_entity(right_part, etype))
+                elif right_part:
+                    out.append(right_part)
+                return out
             if rest in _COORDINATED_NARRATIVE_VERBS:
                 left_part = " ".join(tokens[:i]).strip()
                 return [left_part] if left_part else []

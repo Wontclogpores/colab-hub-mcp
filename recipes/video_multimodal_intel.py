@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from drive_io import JobRevokedError
-from reporting import render_report_pdf, save_preview_chart, shape_arabic_text, truncate_utf8_bytes
+from reporting import format_arabic_label, render_report_pdf, save_preview_chart, truncate_utf8_bytes
 from uv_env import build_cuda_ld_library_path, ensure_recipe_venv, is_cuda_shared_lib_error
 
 RECIPE_META = {
@@ -1405,7 +1405,7 @@ def generate_preview_chart(
     ax_bar.set_ylabel("Density")
     chart_title = "Multimodal Timeline Distribution (Audio Segments vs Smart Keyframes)"
     if language == "ar":
-        chart_title = shape_arabic_text(chart_title)
+        chart_title = format_arabic_label(chart_title)
     ax_bar.set_title(chart_title, fontsize=10, fontweight="bold")
     ax_bar.legend(loc="upper right", fontsize=8)
     ax_bar.grid(axis="y", linestyle="--", alpha=0.35)

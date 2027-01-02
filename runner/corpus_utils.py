@@ -84,30 +84,49 @@ _NUMBERED_FOOTNOTE_LINE_RE = re.compile(
     rf"(?!\s*(?:\u0647\u0640|\u0647\u0020|\u0645\u0020|\u0633\u0646\u0629|\u0639\u0627\u0645))"
     r"[«\"“'\(\[\u0600-\u06FF]"
 )
+_MANUSCRIPT_SIGLA_CLASS = r"أابجدهرشطكلسصعفقمنتثخذضظغ"
+_MS_VARIANT_CLAUSE = (
+    rf"(?:و)?في\s+(?:[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}}(?:\s*[و،,]\s*[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}})*\s*[:\uFF1A]|"
+    r"المطبوعة|المخطوطة|الأصل|الاصل|النسخة|نسخة\b|هامش|ط\s*[:\uFF1A])"
+)
+_EDITORIAL_CUE_BODY = (
+    _MS_VARIANT_CLAUSE
+    + r"|كذا\s+في|سقط\s+من|ساقط(?:\s+من|\s+في|\s*[:\uFF1A])?|زيادة(?:\s+من|\s+في|\s+[أابجدهرشطكل])?|"
+    r"تخريج(?:ه|ها)?\s+(?:في|عند)|"
+    r"الديوان\s+المطبوع|الفوات\s*[:\uFF1A]|أبو\s+فهر|ابو\s+فهر|رشيد\s+رضا|"
+    r"انظر\s+الفقرة|وقد\s+تبعت\s+في\s+هذا\s+الرسم|"
+    r"الخبر\s+والشعر\s+في|نسب\s+الرجز|البيتا?ن?\s+في|الأبيات\s+في|الشعر\s+في\s|"
+    r"(?:انظر|راجع|ينظر|قارن)\s*(?:[:\uFF1A]|الهامش|الحاشية|الفقرة|ص\s*[" + _DIGITS_CLASS + r"]|ما\s+(?:مضى|سبق|تقدم))|"
+    r"المرجع\s+(?:السابق|المذكور)|المصدر\s+(?:السابق|نفسه)|نفس\s+المصدر"
+)
 _VARIANT_NOTE_LINE_RE = re.compile(
-    r"^\s*(?:(?:[\(\[\uFF08]\s*)?[" + _DIGITS_CLASS + r"]{1,3}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s*)?"
-    r"(?:"
-    r"\u0641\u064A\s+(?:[\u0621-\u064A]{1,2}\s*[:\uFF1A]|\u0627\u0644\u0645\u0637\u0628\u0648\u0639\u0629|\u0627\u0644\u0645\u062E\u0637\u0648\u0637\u0629|"
-    r"\u0627\u0644\u0623\u0635\u0644|\u0627\u0644\u0627\u0635\u0644|\u0627\u0644\u0646\u0633\u062E\u0629|\u0647\u0627\u0645\u0634|\u0637\s*[:\uFF1A])|"
-    r"\u0643\u0630\u0627\s+\u0641\u064A|\u0633\u0642\u0637\s+\u0645\u0646|\u0632\u064A\u0627\u062F\u0629\s+\u0645\u0646|"
-    r"\u0627\u0644\u062E\u0628\u0631\s+\u0648\u0627\u0644\u0634\u0639\u0631\s+\u0641\u064A|\u0646\u0633\u0628\s+\u0627\u0644\u0631\u062C\u0632|"
-    r"\u0627\u0644\u0628\u064A\u062A\u0627?\u0646?\s+\u0641\u064A|\u0627\u0644\u0623\u0628\u064A\u0627\u062A\s+\u0641\u064A|\u0627\u0644\u0634\u0639\u0631\s+\u0641\u064A\s|"
-    r"\u0627\u0646\u0638\u0631\s*[:\uFF1A]|\u0631\u0627\u062C\u0639\s*[:\uFF1A]|\u064A\u0646\u0638\u0631\s*[:\uFF1A]|"
-    r"\u0627\u0644\u0645\u0631\u062C\u0639\s+\u0627\u0644\u0633\u0627\u0628\u0642|\u0627\u0644\u0645\u0635\u062F\u0631\s+\u0627\u0644\u0633\u0627\u0628\u0642"
-    r")"
+    rf"^\s*(?:(?:[\(\[\uFF08]\s*)?[{_DIGITS_CLASS}]{{1,3}}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s*)?"
+    rf"(?:{_EDITORIAL_CUE_BODY})"
+)
+_MUHAQQIQ_ANYWHERE_CUE_RE = re.compile(
+    r"(?:في\s+المطبوعة|في\s+المخطوطة|في\s+الأصل|في\s+الاصل|في\s+نسخة|في\s+النسخة|"
+    r"تخريج(?:ه|ها)?\s+في|زيادة\s+(?:من|في|[" + _MANUSCRIPT_SIGLA_CLASS + r"]\b)|"
+    r"ساقط(?:\s+من|\s+في)|سقط\s+من|كذا\s+في|أبو\s+فهر|ابو\s+فهر|رشيد\s+رضا|"
+    r"الديوان\s+المطبوع|الفوات\s*[:\uFF1A]|انظر\s+الفقرة|وقد\s+تبعت\s+في\s+هذا\s+الرسم|"
+    r"المرجع\s+(?:السابق|المذكور)|المصدر\s+(?:السابق|نفسه)|نفس\s+المصدر|"
+    rf"(?:^|[\s،؛.])(?:و)?في\s+[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}}(?:\s*[و،,]\s*[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}})*\s*[:\uFF1A])"
 )
 _BRACKET_REFERENCE_RE = re.compile(
     rf"\s*\[[^\[\]\n]{{2,70}}[:\uFF1A]\s*[{_DIGITS_CLASS}][^\[\]\n]{{0,45}}\]"
 )
 _EDITORIAL_BRACKET_RE = re.compile(
-    r"\s*\[\s*(?:انظر|راجع|ينظر|سبق|تقدم|سيأتي|كذا\s+في|بياض\s+في|سقط\s+من|زيادة\s+من|تصحيح|في\s+الأصل|في\s+المطبوعة)[^\[\]\n]{0,80}\]"
+    r"\s*[\[\(]\s*(?:انظر|راجع|ينظر|قارن|سبق|تقدم|سيأتي|كذا\s+في|بياض\s+في|سقط\s+من|ساقط|زيادة(?:\s+من|\s+في)?|"
+    r"تصحيح|تخريج(?:ه)?|الهامش|الحاشية|في\s+الأصل|في\s+المطبوعة|في\s+المخطوطة)[^\[\]\(\)\n]{0,120}[\]\)]"
 )
 _DANGLING_FOOTNOTE_MARKER_RE = re.compile(
     rf"(?:(?<=[»\"”\.؟!])\s*[{_DIGITS_CLASS}]{{1,3}}\s*[-\u2013\u2014]\s*|^\s*[»«]\s*[{_DIGITS_CLASS}]{{1,3}}\s*[-\u2013\u2014]\s*)"
 )
 _INLINE_APPARATUS_RE = re.compile(
-    rf"(?:[\(\[\uFF08]\s*[{_DIGITS_CLASS}]{{1,3}}\s*[\)\]\uFF09]\s*[\u0621-\u064A]{{1,2}}\s*[:\uFF1A][^\n]{{0,120}}"
+    rf"(?:[\(\[\uFF08]\s*[{_DIGITS_CLASS}]{{1,3}}\s*[\)\]\uFF09]\s*(?:[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}}\s*[:\uFF1A]|"
+    r"الفوات\s*[:\uFF1A]|في\s+المطبوعة|في\s+المخطوطة|في\s+الأصل|زيادة|سقط\s+من|ساقط|تخريج(?:ه)?|انظر|راجع)[^\n]{0,160}"
     r"|(?:^|(?<=[\s،.؛\-]))في\s+المطبوعة\s+غير\s+منسوب(?:\s*[.\u060C؛])?"
+    rf"|(?:^|(?<=[\s،.؛\-]))(?:و)?في\s+[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}}(?:\s*[و،,]\s*[{_MANUSCRIPT_SIGLA_CLASS}]{{1,2}})*\s*[:\uFF1A]\s*«[^»\n]{{1,80}}»(?:\s*[.\u060C؛])?"
+    r"|(?:^|(?<=[\s،.؛\-]))وقد\s+تبعت\s+في\s+هذا\s+الرسم[^\n]{0,160}"
     rf"|(?:^|(?<=[\s،.؛]))[{_DIGITS_CLASS}]{{1,3}}\s+«[^»\n]{{1,40}}»[^\n]{{0,120}})"
 )
 _ARABIC_INDIC_DIGITS = r"\u0660-\u0669\u06F0-\u06F9"
@@ -171,31 +190,54 @@ def _strip_inline_arabic_indic_footnotes(line: str) -> str:
     return out
 
 
-def strip_muhaqqiq_footnotes(text: str) -> str:
-    """Remove modern muhaqqiq footnotes / manuscript-variant apparatus from Turats page text.
+def strip_turats_editorial_apparatus(text: str) -> Tuple[str, int, int]:
+    """Canonical Shamela/Turats editorial-apparatus and muhaqqiq-footnote stripper.
 
-    Drops (1) everything below a Shamela footnote divider, (2) numbered footnote lines such as
-    ``١ الخبر والشعر في الأغاني ...`` or ``١ «أحشد»...``, (3) variant/apparatus lines (``في ج:``,
-    ``في المطبوعة``, ``في الأصل``, ``نسب الرجز`` ...), (4) inline bracket references like
-    ``[المغني: ١٦: ١٩٧ - ١٩٩ وما بعدها]`` and ``[انظر ما مضى]``, (5) dangling footnote markers like
-    ``»٤ -``, and (6) inline 1-2 digit footnote markers such as ``(١)`` or ``عجيبًا»٢.``.
-    Author matn lines are never touched.
+    Drops:
+    1. Everything below a Shamela horizontal footnote divider (`____`, `────`, `====`, `----`).
+    2. Numbered footnote lines with or without parentheses (`١ ...`, `٣ ...`, `(١) ...`, `[١] ...`),
+       while preserving dates (`سنة ٣٠٠ هـ`).
+    3. Manuscript-variant and muhaqqiq-apparatus lines (`في المطبوعة`, `في المخطوطة`, `في الأصل`,
+       `تخريجه`, `زيادة`, `ساقط`, `سقط من`, `كذا في`, `أبو فهر`, `رشيد رضا`, `الديوان المطبوع`,
+       `الفوات:`, `انظر الفقرة`, `وفي ش وأ:`, `وقد تبعت في هذا الرسم`).
+    4. Inline bracketed references, inline manuscript-variant notes, and inline 1-2 digit footnote markers.
+
+    Returns ``(cleaned_text, removed_chars, removed_blocks)``.
     """
     if not text:
-        return ""
-    working = text.replace("\r\n", "\n").replace("\r", "\n")
+        return "", 0, 0
+    orig = text.replace("\r\n", "\n").replace("\r", "\n")
+    orig_stripped = orig.strip()
+    if not orig_stripped:
+        return "", 0, 0
+
+    working = orig
+    removed_blocks = 0
+
     m_div = _FOOTNOTE_DIVIDER_RE.search(working)
     if m_div is not None:
         above = working[: m_div.start()].rstrip()
-        if above:
+        below = working[m_div.start() :].strip()
+        if above and below:
             working = above
+            removed_blocks += 1
+
     kept: List[str] = []
     for line in working.split("\n"):
         stripped = line.strip()
         if not stripped:
             kept.append("")
             continue
-        if _NUMBERED_FOOTNOTE_LINE_RE.match(stripped) or _VARIANT_NOTE_LINE_RE.match(stripped):
+        if (
+            _NUMBERED_FOOTNOTE_LINE_RE.match(stripped)
+            or _VARIANT_NOTE_LINE_RE.match(stripped)
+            or (
+                len(stripped) <= 260
+                and _MUHAQQIQ_ANYWHERE_CUE_RE.search(stripped)
+                and not _CLASSICAL_OPENING_RE.match(_normalize_for_frontmatter_match(stripped[:80]))
+            )
+        ):
+            removed_blocks += 1
             continue
         cleaned_line = _BRACKET_REFERENCE_RE.sub("", line)
         cleaned_line = _EDITORIAL_BRACKET_RE.sub("", cleaned_line)
@@ -205,10 +247,21 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
         cleaned_line = _UNBRACKETED_REF_CIT_RE.sub("", cleaned_line)
         cleaned_line = _strip_inline_arabic_indic_footnotes(cleaned_line)
         cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).strip()
+        if cleaned_line != stripped and not cleaned_line:
+            removed_blocks += 1
+        elif cleaned_line != stripped:
+            removed_blocks += 1
         if cleaned_line:
             kept.append(cleaned_line)
-    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept))
-    return cleaned.strip()
+    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept)).strip()
+    removed_chars = max(0, len(orig_stripped) - len(cleaned))
+    return cleaned, removed_chars, removed_blocks
+
+
+def strip_muhaqqiq_footnotes(text: str) -> str:
+    """Backward-compatible wrapper returning cleaned text from ``strip_turats_editorial_apparatus``."""
+    cleaned, _, _ = strip_turats_editorial_apparatus(text)
+    return cleaned
 
 
 _EDITOR_HEADING_MARKERS: Tuple[str, ...] = tuple(

@@ -286,7 +286,7 @@ class TestMejaEV33Fixes(unittest.TestCase):
 
 class TestTextAlignmentV33Fixes(unittest.TestCase):
     def test_default_min_semantic_sim_calibrated_to_060(self) -> None:
-        self.assertAlmostEqual(lab_text_alignment.DEFAULT_MIN_SEMANTIC_SIM, 0.60, places=4)
+        self.assertAlmostEqual(lab_text_alignment.DEFAULT_MIN_SEMANTIC_SIM, 0.78, places=4)
 
     def test_deduplicate_overlapping_pairs(self) -> None:
         # 9 overlapping windows of one long fragment (pages 135..137 <-> 77..79) + 1 separate pair (210 <-> 150)
@@ -395,7 +395,7 @@ class TestTextAlignmentV33Fixes(unittest.TestCase):
             payload = json.loads((ctx.output_dir / "alignments.json").read_text(encoding="utf-8"))
             summary_md = (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").read_text(encoding="utf-8")
 
-            self.assertEqual(payload["min_semantic_sim"], 0.60)
+            self.assertEqual(payload["min_semantic_sim"], 0.78)
             self.assertTrue(payload["strip_editorial_notes"])
             self.assertGreaterEqual(payload["editorial_notes_blocks_removed"], 3)
             self.assertGreater(payload["editorial_notes_chars_removed"], 50)

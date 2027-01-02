@@ -392,6 +392,8 @@ def shape_arabic_for_chart(text: str, *, force: bool = False) -> str:
     s = unicodedata.normalize("NFC", str(text))
     if not _HAS_ARABIC_ANY_RE.search(s):
         return s
+    if re.search(r"[\uFB50-\uFDFF\uFE70-\uFEFF]", s):
+        return s
     if not force and _matplotlib_has_native_bidi():
         return s
 

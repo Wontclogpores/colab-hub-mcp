@@ -1540,8 +1540,8 @@ def detect_constructions(
                 # na'at (adjective) or jumlah na'tiyyah right after a nakirah noun: لسانا عربيا مبينا / روح تذهب
                 if _hal_is_nat_after_nakirah(words, idx_w, children_of):
                     continue
-                # Al-jumal ba'da an-nakirat shifat: advcl VERB preceded within 1-3 tokens by an explicit nakirah noun/adj/num (e.g. شخصا واحدًا يلقى الورى)
-                if dep == "advcl" and upos == "VERB":
+                # Al-jumal ba'da an-nakirat shifat: advcl/xcomp VERB preceded within 1-3 tokens by an explicit nakirah noun/adj/num (e.g. شخصا واحدًا يلقى الورى)
+                if dep in ("advcl", "xcomp") and upos == "VERB":
                     is_sifah_after_nakirah = False
                     for back_off in (1, 2, 3):
                         p_idx = idx_w - back_off

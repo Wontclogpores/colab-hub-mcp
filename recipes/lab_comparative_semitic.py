@@ -1925,7 +1925,8 @@ try:
     e_bg = _encode_batch(cfg["bg_texts"])
     t_embed_bg_s = time.perf_counter() - t1
 finally:
-    del model
+    if "model" in locals() and model is not None:
+        del model
     gc.collect()
     if device == "cuda":
         torch.cuda.empty_cache()
@@ -1948,10 +1949,6 @@ Path(cfg["meta_json"]).write_text(
     ),
     encoding="utf-8",
 )
-
-del model
-if device == "cuda":
-    torch.cuda.empty_cache()
 '''
 
 

@@ -33,6 +33,13 @@ export const START_WATCHDOG_MS = 90_000;
 export const STARTUP_GRACE_MS = 180_000;
 export const HEARTBEAT_WATCHDOG_MS = 600_000;
 export const CACHE_SYNC_STALL_WATCHDOG_MS = 180_000;
+export const NON_DOWNLOAD_CACHE_SYNC_STAGES: ReadonlySet<string> = new Set([
+  "verifying",
+  "extracting",
+  "compressing",
+  "hashing",
+  "finalizing",
+]);
 export const DAY_6_MS = 6 * 86_400_000;
 
 export function isDay6ReminderEnabled(
@@ -577,9 +584,10 @@ export function computeNextAlarmAt(
       max_runtime_sec: number;
       created_at: number;
       phase: string | null;
+      cache_sync_stage: string | null;
       cache_sync_last_progress_at: number | null;
     }>(
-      `SELECT started_at, last_heartbeat_at, max_runtime_sec, created_at, phase, cache_sync_last_progress_at
+      `SELECT started_at, last_heartbeat_at, max_runtime_sec, created_at, phase, cache_sync_stage, cache_sync_last_progress_at
        FROM jobs WHERE status = 'running'`
     )
     .toArray();
@@ -587,8 +595,13 @@ export function computeNextAlarmAt(
     const start = r.started_at ?? r.created_at;
     if (r.phase === "cache_sync") {
       if (authValid) {
-        const lastProgress = r.cache_sync_last_progress_at ?? r.last_heartbeat_at ?? start;
-        push(lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS);
+        const stageNorm = typeof r.cache_sync_stage === "string" ? r.cache_sync_stage.trim().toLowerCase() : "";
+        if (NON_DOWNLOAD_CACHE_SYNC_STAGES.has(stageNorm)) {
+          push((r.last_heartbeat_at ?? start) + HEARTBEAT_WATCHDOG_MS);
+        } else {
+          const lastProgress = r.cache_sync_last_progress_at ?? r.last_heartbeat_at ?? start;
+          push(lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS);
+        }
       }
       continue;
     }

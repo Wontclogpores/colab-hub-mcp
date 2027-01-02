@@ -2715,14 +2715,34 @@ def _run_optional_llm_ocr_cleanup(
     env["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
     env.pop("TRANSFORMERS_CACHE", None)
 
+    import signal
+
+    proc: Optional[subprocess.Popen[str]] = None
     try:
-        proc = subprocess.run(
-            [str(venv_python), str(worker_script), "--config", str(cfg_path)],
+        proc = subprocess.Popen(
+            [str(venv_python), str(worker_script), str(cfg_path)],
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=3600,
+            start_new_session=(os.name == "posix"),
         )
+        try:
+            proc.communicate(timeout=3600)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix" and hasattr(os, "killpg"):
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    pass
+            else:
+                proc.terminate()
+            return {
+                "enabled": True,
+                "applied": False,
+                "model_id": model_id,
+                "reason": "worker_timeout",
+            }
         if proc.returncode != 0 or not raw_jsonl.exists():
             return {
                 "enabled": True,
@@ -2766,6 +2786,27 @@ def _run_optional_llm_ocr_cleanup(
     except Exception as exc:
         return {"enabled": True, "applied": False, "model_id": model_id, "reason": str(exc)}
     finally:
+        if proc is not None and os.name == "posix" and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+        elif proc is not None and hasattr(proc, "poll") and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         cfg_path.unlink(missing_ok=True)
 
 

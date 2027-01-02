@@ -174,6 +174,29 @@ def _wrap_ar_label(raw: str, width: int = 22, max_lines: int = 2) -> str:
     return "\n".join(ar(ln) for ln in lines)
 
 
+def _format_theme_bar_label(theme_id: int, label: str, width: int = 18, max_lines: int = 2) -> str:
+    """Keep the LTR `T{i}: ` prefix separated from Arabic BiDi shaping so words never invert or flip."""
+    prefix = f"T{theme_id}: "
+    clean_lbl = normalize_nfc(str(label or "")).strip()
+    if not clean_lbl:
+        return prefix.strip()
+    wrapped = textwrap.wrap(clean_lbl, width=width, break_long_words=False, break_on_hyphens=False) or [clean_lbl]
+    if len(wrapped) > max_lines:
+        wrapped = wrapped[:max_lines]
+        wrapped[-1] = wrapped[-1].rstrip() + "…"
+    shaped_lines = [ar(ln) for ln in wrapped]
+    try:
+        from plot_utils import _matplotlib_has_native_bidi
+        native_bidi = _matplotlib_has_native_bidi()
+    except Exception:
+        native_bidi = False
+    if native_bidi:
+        shaped_lines[0] = f"\u200E{prefix}\u2067{shaped_lines[0]}\u2069"
+    else:
+        shaped_lines[0] = f"{prefix}{shaped_lines[0]}"
+    return "\n".join(shaped_lines)
+
+
 def _generate_preview_chart(
     out_path: Path,
     vault_name: str,
@@ -235,7 +258,7 @@ def _generate_preview_chart(
                 ax1.tick_params(axis="both", labelsize=9.5)
 
         theme_labels = [
-            _wrap_ar_label(f"T{t.theme_id}: {t.label}", width=22)
+            _format_theme_bar_label(t.theme_id, t.label, width=18)
             for t in themes[:10]
         ]
         theme_counts = [len(t.member_uids) for t in themes[:10]]

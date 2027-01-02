@@ -21,6 +21,7 @@ from corpus_utils import (
     find_local_hf_model_cache,
     is_toc_page,
     strip_html_and_mathml,
+    strip_turats_editorial_apparatus,
 )
 from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
@@ -44,7 +45,8 @@ RECIPE_META = {
 
 DEFAULT_MIN_NGRAM_JACCARD = 0.35
 DEFAULT_MIN_NGRAM_CONTAINMENT = 0.45
-DEFAULT_MIN_SEMANTIC_SIM = 0.60
+DEFAULT_MIN_SEMANTIC_SIM = 0.78
+DEFAULT_MIN_PARAPHRASE_LEXICAL_FLOOR = 0.08
 DEFAULT_MATCH_MODE = "or"
 DEFAULT_MAX_PAIRS_PER_PASSAGE = 5
 DEFAULT_WINDOW_WORDS = 60
@@ -83,46 +85,53 @@ _CITATION_PAGE_RE = re.compile(r"(?:ص\s*|#)(\d+)")
 _SUBWINDOW_SUFFIX_RE = re.compile(r"^(.*)#s(\d+)$")
 
 
+_KHUTBAH_FORMULA_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"بسم\s+الله\s+الرحمن\s+الرحيم"),
+    re.compile(r"الحمد\s+لله\s+رب\s+العالمين"),
+    re.compile(r"الحمد\s+لله\s+(?:الذي|وحده|حمدا)"),
+    re.compile(r"(?:وصلي|صلي|والصلاة\s+والسلام)\s+(?:الله\s+)?علي\s+(?:سيدنا\s+)?(?:محمد|نبينا|نبيه|خير\s+خلقه)"),
+    re.compile(r"وعلي\s+اله\s+وصحبه(?:\s+اجمعين|\s+وسلم)?"),
+    re.compile(r"(?:اما|فاما)\s+بعد"),
+)
+
+
+def is_formulaic_khutbah_opening(text: str) -> bool:
+    """Return True if a passage is dominated by classical book-opening doxology (basmalah, hamdalah, salawat)."""
+    norm = normalize_for_lexical_matching(text or "")
+    if not norm:
+        return False
+    hits = sum(1 for pat in _KHUTBAH_FORMULA_PATTERNS if pat.search(norm))
+    if hits >= 2:
+        stripped = norm
+        for pat in _KHUTBAH_FORMULA_PATTERNS:
+            stripped = pat.sub(" ", stripped)
+        # If opening doxology occupies a major share or passage is short opening khutbah, mark formulaic
+        rem_words = [w for w in stripped.split() if len(w) >= 2]
+        orig_words = [w for w in norm.split() if len(w) >= 2]
+        if len(orig_words) <= 65 or (len(rem_words) / max(1, len(orig_words))) < 0.72:
+            return True
+    return False
+
+
+def _has_shared_content_4gram(text_a: str, text_b: str) -> bool:
+    """Return True if two normalized Arabic passages share at least one contiguous 4-word n-gram."""
+    wa = [w for w in normalize_for_lexical_matching(text_a or "").split() if len(w) >= 2]
+    wb = [w for w in normalize_for_lexical_matching(text_b or "").split() if len(w) >= 2]
+    if len(wa) < 4 or len(wb) < 4:
+        return False
+    grams_a = {tuple(wa[i : i + 4]) for i in range(len(wa) - 3)}
+    for i in range(len(wb) - 3):
+        if tuple(wb[i : i + 4]) in grams_a:
+            return True
+    return False
+
+
 def strip_editorial_notes(text: str) -> Tuple[str, int, int]:
-    """Strip Shamela footnote blocks below `_____` dividers and modern muhaqqiq reference lines.
+    """Strip Shamela footnote blocks and modern muhaqqiq editorial apparatus via canonical corpus_utils helper.
 
     Returns `(cleaned_text, removed_chars, removed_blocks)`.
     """
-    orig = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    if not orig.strip():
-        return orig.strip(), 0, 0
-
-    removed_blocks = 0
-    working = orig
-
-    # 1. Strip everything below Shamela horizontal footnote divider (e.g. ________ / _____)
-    m_div = _SHAMELA_FOOTNOTE_DIVIDER_RE.search(working)
-    if m_div is not None:
-        above = working[: m_div.start()].rstrip()
-        below = working[m_div.start() :].strip()
-        if above and below:
-            working = above
-            removed_blocks += 1
-
-    # 2. Filter standalone modern editorial / muhaqqiq reference lines
-    kept_lines: List[str] = []
-    for line in working.split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            kept_lines.append("")
-            continue
-        is_modern_ref = bool(_MODERN_REF_PHRASE_RE.search(stripped))
-        is_numbered_taaliq = bool(
-            _FOOTNOTE_LINE_PREFIX_RE.match(stripped) and _MODERN_EDITORIAL_CUE_RE.search(stripped)
-        )
-        if is_modern_ref or is_numbered_taaliq:
-            removed_blocks += 1
-            continue
-        kept_lines.append(line)
-
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
-    removed_chars = max(0, len(orig.strip()) - len(cleaned))
-    return cleaned, removed_chars, removed_blocks
+    return strip_turats_editorial_apparatus(text or "")
 
 
 def _parse_page_and_window(
@@ -908,7 +917,7 @@ def _render_alignment_matrix_chart(
         ax_mat.set_title(ar("Inter-Book Alignment Matrix"), fontsize=11, fontweight="bold", **fp_kw)
         fig.colorbar(im, ax=ax_mat, label=ar("Aligned Pairs"), fraction=0.046, pad=0.04)
 
-        scores = [max(0.0, float(a.get("combined_score") or 0.0)) for a in alignments]
+        scores = [max(0.0, float(a.get("semantic_sim") or 0.0)) for a in alignments]
         ax_hist.hist(scores, bins=min(20, max(5, len(scores))), color="#2563eb", alpha=0.85, edgecolor="white")
         ax_hist.axvline(
             max(0.0, float(min_semantic_sim)),
@@ -919,9 +928,9 @@ def _render_alignment_matrix_chart(
         )
         max_x = max([1.0, max(scores) + 0.05] if scores else [1.0])
         ax_hist.set_xlim(left=0.0, right=max_x)
-        ax_hist.set_xlabel(ar("Combined Alignment Score (>= 0.0)"), fontsize=10)
+        ax_hist.set_xlabel(ar("Semantic Similarity (Cosine >= 0.0)"), fontsize=10)
         ax_hist.set_ylabel(ar("Pairs"), fontsize=10)
-        ax_hist.set_title(ar("Alignment Score Distribution"), fontsize=11, fontweight="bold")
+        ax_hist.set_title(ar("Semantic Similarity Distribution"), fontsize=11, fontweight="bold")
         ax_hist.legend(fontsize=10, loc="upper left")
 
         fig.tight_layout()
@@ -1049,6 +1058,9 @@ def run(
     alignments: List[Dict[str, Any]] = []
     for i, j in all_pairs:
         p1, p2 = passages[i], passages[j]
+        # Filter formulaic classical opening doxologies (basmalah/hamdalah/salawat) from cross-book pairs
+        if is_formulaic_khutbah_opening(p1["text"]) and is_formulaic_khutbah_opening(p2["text"]):
+            continue
         # Mandatory lexical re-scoring on every Stage 1 & Stage 2 candidate (prevents 0.0 verbatim bug)
         jac, cont = compute_best_lexical_overlap(p1["text"], p2["text"])
         if (i, j) in lexical_hits and lexical_hits[(i, j)] > jac:
@@ -1068,6 +1080,13 @@ def run(
         elif is_lexical:
             kind = "verbatim_lexical"
         else:
+            # Guard match_mode="or" semantic_paraphrase against 0%-lexical false positives (except ultra-high >=0.95 synonym matches)
+            if (
+                sem < 0.95
+                and cont < DEFAULT_MIN_PARAPHRASE_LEXICAL_FLOOR
+                and not _has_shared_content_4gram(p1["text"], p2["text"])
+            ):
+                continue
             kind = "semantic_paraphrase"
         lex_signal = max(jac, cont)
         sem_pos = max(0.0, sem)

@@ -317,7 +317,7 @@ if primary_plot_data is not None:
     fig, axes = plt.subplots(3, 1, figsize=(10.5, 9.0))
     t_axis = np.linspace(0, dur, num=len(y))
     axes[0].plot(t_axis, y, linewidth=0.6, color="#1d4ed8")
-    axes[0].set_title(reporting.shape_arabic_text(f"Waveform — {orig_name}"))
+    axes[0].set_title(reporting.format_arabic_label(f"Waveform — {orig_name}"))
     axes[0].set_ylabel("Amplitude")
 
     D = librosa.amplitude_to_db(np.abs(librosa.stft(y, n_fft=512, hop_length=128)), ref=np.max)

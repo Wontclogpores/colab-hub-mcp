@@ -216,6 +216,7 @@ export interface JobRow {
   last_heartbeat_at: number | null;
   finished_at: number | null;
   phase?: string | null;
+  cache_sync_stage?: string | null;
   cache_sync_bytes?: number | null;
   cache_sync_total_bytes?: number | null;
   cache_sync_throughput_mbps?: number | null;

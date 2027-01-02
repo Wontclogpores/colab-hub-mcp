@@ -27,6 +27,7 @@ RECIPE_META = {
 
 DEFAULT_OCR_ENGINE = "nuqta"
 NUQTA_MODEL_ID = "SalahALHaismawi/Nuqta-Arabic-OCR-4B"
+DEFAULT_KRAKEN_MODEL = "10.5281/zenodo.10592716"
 VALID_OCR_ENGINES = ("nuqta", "waraqa", "kraken")
 
 _ANY_DIGIT_RE = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
@@ -621,6 +622,153 @@ def _collect_waraqa_outputs(
     return mapped, jsonl_stats
 
 
+def _find_kraken_model_file(search_dirs: List[Path], preferred_name: str = "") -> Optional[Path]:
+    """Find an existing Kraken model file (.safetensors / .mlmodel) in local cache directories."""
+    pref = Path(preferred_name).name.lower() if preferred_name else ""
+    candidates: List[Path] = []
+    for root in search_dirs:
+        if not root or not root.exists():
+            continue
+        for ext in ("*.safetensors", "*.mlmodel"):
+            for p in sorted(root.rglob(ext)):
+                if p.is_file() and p.stat().st_size > 1024:
+                    if pref and p.name.lower() == pref:
+                        return p
+                    candidates.append(p)
+    return candidates[0] if candidates else None
+
+
+def _ensure_kraken_model(
+    kraken_bin: Path,
+    kraken_model: str,
+    kraken_cache_dir: Path,
+    worker_env: Dict[str, str],
+    report_progress: Optional[Any] = None,
+) -> Path:
+    """Resolve local Kraken model or download via `kraken get <model_id>` into cache with periodic heartbeat."""
+    import threading
+    import time
+
+    kraken_cache_dir.mkdir(parents=True, exist_ok=True)
+    raw_spec = (kraken_model or DEFAULT_KRAKEN_MODEL).strip()
+    explicit_path = Path(raw_spec)
+    if explicit_path.is_file():
+        return explicit_path
+
+    xdg_data_dir = kraken_cache_dir / "xdg_data"
+    xdg_data_dir.mkdir(parents=True, exist_ok=True)
+    search_dirs = [kraken_cache_dir, xdg_data_dir]
+    existing = _find_kraken_model_file(search_dirs, preferred_name=raw_spec)
+    if existing is not None:
+        return existing
+
+    dl_env = dict(worker_env)
+    dl_env["XDG_DATA_HOME"] = str(xdg_data_dir)
+    if callable(report_progress):
+        report_progress(22, f"Mengunduh model Kraken '{raw_spec}' ke cache Drive...")
+
+    stop_hb = threading.Event()
+    t0 = time.monotonic()
+
+    def _hb_worker() -> None:
+        while not stop_hb.wait(30.0):
+            if callable(report_progress):
+                try:
+                    report_progress(
+                        23,
+                        f"Mengunduh model Kraken '{raw_spec}' ({int(time.monotonic() - t0)}s)...",
+                        "info",
+                    )
+                except Exception:
+                    pass
+
+    hb_t = threading.Thread(target=_hb_worker, daemon=True)
+    hb_t.start()
+    try:
+        res = subprocess.run(
+            [str(kraken_bin), "get", raw_spec],
+            cwd=str(kraken_cache_dir),
+            env=dl_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        stop_hb.set()
+        hb_t.join(timeout=1.0)
+
+    if res.returncode != 0:
+        tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-2000:]
+        raise RuntimeError(
+            f"Preflight `kraken get {raw_spec}` gagal (exit {res.returncode}):\n{tail}"
+        )
+
+    # Check stdout for saved path or scan cache/XDG directories
+    found = _find_kraken_model_file(search_dirs, preferred_name=raw_spec)
+    if found is None:
+        for home_cand in (
+            Path.home() / ".local" / "share" / "htrmopo",
+            Path.home() / ".local" / "share" / "kraken",
+        ):
+            found = _find_kraken_model_file([home_cand], preferred_name=raw_spec)
+            if found is not None:
+                dst = kraken_cache_dir / found.name
+                if not dst.exists():
+                    shutil.copy2(found, dst)
+                found = dst
+                break
+    if found is None:
+        raise FileNotFoundError(
+            f"Model Kraken '{raw_spec}' tidak ditemukan di {kraken_cache_dir} setelah `kraken get`."
+        )
+    return found
+
+
+def _write_nuqta_jsonl(
+    nuqta_rows: List[Dict[str, Any]],
+    out_jsonl: Path,
+    *,
+    clean_source_name: str,
+    eff_start: int = 1,
+    was_pre_sliced: bool = False,
+) -> Dict[str, Any]:
+    """Write Nuqta OCR page records to standard per-page JSONL with noise assessment."""
+    jsonl_rows: List[Dict[str, Any]] = []
+    noisy_pages: List[int] = []
+    for idx, row in enumerate(nuqta_rows, start=1):
+        if not isinstance(row, dict):
+            continue
+        raw_page = row.get("page")
+        page_num = int(raw_page) if isinstance(raw_page, int) and raw_page >= 1 else idx
+        if was_pre_sliced and eff_start > 1:
+            page_num = page_num + (eff_start - 1)
+        page_text = str(row.get("text") or "")
+        lines = row.get("lines")
+        if not isinstance(lines, list):
+            lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+        noise = assess_ocr_page_noise(page_text)
+        rec: Dict[str, Any] = {
+            "source_file": sanitize_source_path(clean_source_name, fallback_name=clean_source_name),
+            "page": page_num,
+            "page_number": page_num,
+            "text": page_text,
+            "lines": lines,
+            "arabic_char_ratio": float(row.get("arabic_char_ratio") or noise["arabic_char_ratio"]),
+            "is_noisy_page": noise["is_noisy_page"],
+            "noise_ratio": noise["noise_ratio"],
+            "model_id": str(row.get("model_id") or NUQTA_MODEL_ID),
+        }
+        if noise["is_noisy_page"]:
+            rec["noise_reason"] = noise["noise_reason"]
+            noisy_pages.append(page_num)
+        jsonl_rows.append(rec)
+    out_jsonl.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in jsonl_rows) + ("\n" if jsonl_rows else ""),
+        encoding="utf-8",
+    )
+    return {"records_count": len(jsonl_rows), "noisy_pages": noisy_pages}
+
+
 def run(ctx: Any) -> None:
     engine = str(ctx.params.get("engine") or DEFAULT_OCR_ENGINE).strip().lower()
     if engine not in VALID_OCR_ENGINES:
@@ -636,6 +784,7 @@ def run(ctx: Any) -> None:
     workers = max(1, min(8, int(ctx.params.get("workers") or 4)))
     page_breaks = bool(ctx.params.get("page_breaks", True))
     model_id = str(ctx.params.get("model_id") or NUQTA_MODEL_ID).strip()
+    kraken_model = str(ctx.params.get("kraken_model") or DEFAULT_KRAKEN_MODEL).strip()
     try:
         max_pages = max(0, int(ctx.params.get("max_pages") or 0))
     except (TypeError, ValueError):
@@ -652,10 +801,15 @@ def run(ctx: Any) -> None:
 
     hf_cache_dir = ctx.cache_dir / "hf"
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
+    kraken_cache_dir = ctx.cache_dir / "kraken"
+    if engine == "kraken":
+        kraken_cache_dir.mkdir(parents=True, exist_ok=True)
     if ctx.cache_hf_to_drive:
         ctx.report_progress(12, f"Menyinkronkan cache model OCR ({engine}) dari Google Drive...")
         if engine == "nuqta" and hasattr(ctx.drive_io, "sync_hf_model_cache"):
             ctx.drive_io.sync_hf_model_cache(model_id, hf_cache_dir)
+        elif engine == "kraken":
+            ctx.drive_io.sync_cache_bundle("ocr_kraken", kraken_cache_dir)
         else:
             ctx.drive_io.sync_cache_bundle(f"ocr_{engine}", hf_cache_dir)
 
@@ -693,8 +847,23 @@ def run(ctx: Any) -> None:
     per_file_page_reports: List[str] = []
 
     nuqta_worker_script: Optional[Path] = None
+    nuqta_mapped_outputs: List[str] = []
+    nuqta_unsupported_outputs: List[str] = []
+    resolved_kraken_model: Optional[Path] = None
     if engine == "nuqta":
         nuqta_worker_script = resolve_worker_script_path("nuqta_ocr_worker.py")
+        for req_out in outputs:
+            if req_out not in ("markdown", "jsonl") and req_out not in nuqta_unsupported_outputs:
+                nuqta_unsupported_outputs.append(req_out)
+    elif engine == "kraken":
+        kraken_bin_preflight = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
+        resolved_kraken_model = _ensure_kraken_model(
+            kraken_bin_preflight,
+            kraken_model,
+            kraken_cache_dir,
+            worker_env,
+            report_progress=ctx.report_progress,
+        )
 
     with tempfile.TemporaryDirectory() as td:
         for idx, src in enumerate(inputs):
@@ -750,7 +919,18 @@ def run(ctx: Any) -> None:
                     cmd.append("--page-breaks")
             elif engine == "kraken":
                 kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
-                cmd = [str(kraken_bin), "-i", str(ocr_input_path), str(out_md), "binarize", "segment", "ocr"]
+                assert resolved_kraken_model is not None
+                cmd = [
+                    str(kraken_bin),
+                    "-i",
+                    str(ocr_input_path),
+                    str(out_md),
+                    "binarize",
+                    "segment",
+                    "ocr",
+                    "-m",
+                    str(resolved_kraken_model),
+                ]
             else:
                 assert nuqta_worker_script is not None
                 out_json = ctx.output_dir / f"{src.stem}.nuqta.json"
@@ -799,12 +979,30 @@ def run(ctx: Any) -> None:
                         f"{src.name}: pages {', '.join(str(p) for p in jsonl_stats['noisy_pages'][:15])}"
                     )
             elif engine == "nuqta":
+                if "markdown" in outputs and out_md.is_file():
+                    nuqta_mapped_outputs.append(out_md.name)
+                elif "markdown" not in outputs and out_md.is_file():
+                    out_md.unlink(missing_ok=True)
                 out_json = ctx.output_dir / f"{src.stem}.nuqta.json"
                 if out_json.is_file():
                     try:
                         nuqta_rows = json.loads(out_json.read_text(encoding="utf-8"))
                         if isinstance(nuqta_rows, list):
                             file_processed_pages = len(nuqta_rows)
+                            if "jsonl" in outputs:
+                                out_jsonl = ctx.output_dir / f"{src.stem}.jsonl"
+                                n_stats = _write_nuqta_jsonl(
+                                    nuqta_rows,
+                                    out_jsonl,
+                                    clean_source_name=src.name,
+                                    eff_start=eff_start,
+                                    was_pre_sliced=was_pre_sliced,
+                                )
+                                nuqta_mapped_outputs.append(out_jsonl.name)
+                                if n_stats.get("noisy_pages"):
+                                    noisy_pages_summary.append(
+                                        f"{src.name}: pages {', '.join(str(p) for p in n_stats['noisy_pages'][:15])}"
+                                    )
                     except Exception:
                         pass
 
@@ -828,7 +1026,8 @@ def run(ctx: Any) -> None:
             processed_names.append(src.name)
             ctx.save_checkpoint({"completed_files": sorted(completed_files)})
 
-    if ctx.cache_hf_to_drive and hf_cache_dir.exists():
+    cache_upload_dir = kraken_cache_dir if engine == "kraken" else hf_cache_dir
+    if ctx.cache_hf_to_drive and cache_upload_dir.exists():
         ctx.report_progress(88, "Menyimpan cache OCR atomik ke Google Drive 5 TB...")
         if engine == "nuqta" and hasattr(ctx.drive_io, "upload_hf_model_cache_atomic"):
             ctx.drive_io.upload_hf_model_cache_atomic(
@@ -841,15 +1040,25 @@ def run(ctx: Any) -> None:
             if "on_heartbeat" in inspect.signature(upload_fn).parameters:
                 upload_fn(
                     f"ocr_{engine}",
-                    hf_cache_dir,
+                    cache_upload_dir,
                     on_heartbeat=lambda msg: ctx.report_progress(88, msg, "info"),
                 )
             else:
-                upload_fn(f"ocr_{engine}", hf_cache_dir)
+                upload_fn(f"ocr_{engine}", cache_upload_dir)
 
     notes = []
     if engine == "nuqta":
         notes.append(f"Nuqta GPU Arabic OCR model: `{model_id}` (faithful printed tashkil transcription).")
+        if nuqta_mapped_outputs:
+            notes.append(
+                f"Generated Nuqta output artifacts ({len(nuqta_mapped_outputs)}): {', '.join(nuqta_mapped_outputs[:30])}"
+            )
+        if nuqta_unsupported_outputs:
+            notes.append(
+                f"WARNING: Requested output format(s) [{', '.join(nuqta_unsupported_outputs)}] are not natively "
+                "supported by Nuqta VLM OCR (Nuqta outputs Unicode text without word bounding boxes for searchable_pdf overlays; "
+                "use engine='waraqa' for searchable_pdf/epub/docx/html)."
+            )
         if tashkeel:
             notes.append("Note: Nuqta reads printed Arabic tashkil natively; post-OCR auto-tashkeel stage was skipped.")
     elif engine == "waraqa":

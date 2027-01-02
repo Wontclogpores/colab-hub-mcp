@@ -489,6 +489,16 @@ export function validateAndNormalizeSubmission(
         }
         params.outputs = params.outputs.map((o) => String(o).trim().toLowerCase());
       }
+      if (params.kraken_model !== undefined && params.kraken_model !== null) {
+        if (typeof params.kraken_model !== "string" || !params.kraken_model.trim()) {
+          return {
+            ok: false,
+            isError: true,
+            error: `Stage ${i}: kraken_model harus berupa string non-kosong (DOI Zenodo atau path file model).`,
+          };
+        }
+        params.kraken_model = params.kraken_model.trim();
+      }
     }
 
     if (recipeName === "download_to_drive") {

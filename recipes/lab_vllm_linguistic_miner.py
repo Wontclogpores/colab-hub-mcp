@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,9 +22,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
 try:
-    from corpus_utils import stratified_sample_pages
+    from corpus_utils import stratified_sample_pages, strip_turats_editorial_apparatus
 except ImportError:
-    from runner.corpus_utils import stratified_sample_pages
+    from runner.corpus_utils import stratified_sample_pages, strip_turats_editorial_apparatus
 from reporting import render_report_pdf, write_summary_markdown
 from uv_env import (
     ensure_vllm_venv,
@@ -44,6 +45,7 @@ from vllm_batch_worker import (  # noqa: E402
     DEFAULT_A100_MODEL_ID,
     DEFAULT_L4_MODEL_ID,
     detect_gpu_vram_gb,
+    has_language_leak_in_parsed,
     select_vllm_model_profile,
 )
 
@@ -118,9 +120,18 @@ PRESET_SPECS: Dict[str, Dict[str, Any]] = {
             "- other: تعليل نحوي صريح لا يندرج تحت الأنواع الستة السابقة.\n\n"
             "محظورات صارمة (أمثلة سلبية يجب تجاهلها وإعادة {\"has_ilal\": false, \"items\": []} إذا خلا النص من علل حقيقية):\n"
             "1. لا تستخرج شروح الغريب والغُلوس المعجمية المجردة (مثل: «الهِزَبْر: الأسد» أو تفسير معنى لفظة دون علة نحوية).\n"
-            "2. لا تستخرج أبيات الشعر الخام أو الشواهد المذكورة للتمثيل الأدبي دون شرح تعليل نحوي صريح فيها.\n"
-            "3. لا تستخرج مجرد تقرير القاعدة أو الحكم (مثل: «الفاعل مرفوع») إذا لم يذكر النص سبب ذلك الحكم.\n"
-            "4. املأ حقل confidence بقيمة رقمية دقيقة بين 0.0 و 1.0.\n"
+            "2. لا تستخرج أبيات الشعر الخام أو شروح الدواوين الأدبية أو تراجم الأعلام والسير التي لا تتضمن تعليلاً نحوياً صريحاً.\n"
+            "3. لا تستخرج مجرد تقرير القاعدة أو الحكم (مثل: «الفاعل مرفوع») إذا لم يذكر النص سبب ذلك الحكم، ولا تستخرج جملاً مبتورة تنتهي بنقطتين أو أداة تعليل ناقصة مثل «؛ لأنه».\n"
+            "4. اكتب حقل rule_topic باللغة العربية الفصحى حصراً (مثل «منع الصرف»، «حذف النون») ويُمنع كتابة أسماء إنجليزية فيه مثل qiyas أو istihsan أو other.\n"
+            "5. املأ حقل confidence بقيمة رقمية دقيقة بين 0.0 و 1.0، ولا تستخرج أي عنصر يقل يقينه عن 0.70.\n\n"
+            "أمثلة إيجابية (JSON):\n"
+            "- نص: «ومُنع أحمدُ من الصرف للعلمية ووزن الفعل، ولأنه أشبه الفعل المضارع في أوله» -> "
+            "{\"has_ilal\": true, \"items\": [{\"rule_topic\": \"منع الصرف للعلمية ووزن الفعل\", \"illah_type\": \"qiyas\", \"illah_text\": \"مُنع أحمد من الصرف للعلمية ووزن الفعل؛ لأنه أشبه الفعل المضارع في أوله\", \"cited_grammarian\": \"\", \"example_quote\": \"أحمدُ\", \"confidence\": 0.95}]}\n"
+            "- نص: «وحُذفت النون من لم يكُ تخفيفاً لكثرة الاستعمال واستثقال اجتماع المثلين» -> "
+            "{\"has_ilal\": true, \"items\": [{\"rule_topic\": \"حذف نون يكن المجزومة\", \"illah_type\": \"takhfif\", \"illah_text\": \"حُذفت النون من لم يكُ تخفيفاً لكثرة الاستعمال واستثقال اجتماع المثلين\", \"cited_grammarian\": \"\", \"example_quote\": \"لم يكُ\", \"confidence\": 0.94}]}\n\n"
+            "أمثلة سلبية (واجب إرجاع قائمة فارغة):\n"
+            "- شرح ديوان شعر (شرح ديوان المتنبي): «يقول الشاعر مادحاً سيف الدولة: على قدر أهل العزم تأتي العزائم، يريد أن الهمم تعلو بقدر أصحابها.» -> {\"has_ilal\": false, \"items\": []}\n"
+            "- ترجمة علم (وفيات الأعيان): «أبو الفتح عثمان بن جني الموصلي، ولد بالموصل قبل سنة ثلاثين وثلاثمائة، وتوفي ببغداد سنة اثنتين وتسعين وثلاثمائة.» -> {\"has_ilal\": false, \"items\": []}\n\n"
             "أعد النتيجة بصيغة JSON مطابقة تماماً للمخطط المطلوب دون أي نص إضافي أو تكرار."
         ),
         "user_prompt_template": (
@@ -389,11 +400,73 @@ def _split_long_page_text(text: str, max_chars: int = 2400) -> List[str]:
     return chunks or [text[:max_chars]]
 
 
-def load_corpus_pages(input_dir: Path, max_pages: int = DEFAULT_MAX_PAGES) -> List[Dict[str, Any]]:
-    """Load pages via shared corpus_loader with proportional stratified sampling and canonical v{vol}p{page} IDs."""
+_NAHWU_GRAMMAR_SIGNAL_RE = re.compile(
+    r"(?:الفاعل|المفعول|المبتد[أا]|الخبر|المضاف|الإعراب|الاعراب|النصب|الرفع|الجر|الجزم|البناء|"
+    r"التنوين|الصرف|التصريف|الهمزة|الإعلال|الاعلال|الإدغام|الادغام|الإبدال|الابدال|الحذف|"
+    r"التقدير|القياس|السماع|النحوي|النحاة|سيبويه|الأخفش|الاخفش|المبرد|الفراء|ابن\s+جني|"
+    r"مرفوع|منصوب|مجرور|مجزوم|مبني|معرب|مضارع|ماض|مصدر|حرف\s+جر|جملة|شرط|استفهام|نفي|"
+    r"تأنيث|تذكير|تثنية|جمع|التكسير|النعت|الحال|التمييز|البدل|العطف|التوكيد)"
+)
+_ILAL_CAUSALITY_MARKER_RE = re.compile(
+    r"(?:ل[أا]ن|ف[إا]ن|علة|علت[هها]|سبب[هها]?|استثقال|تخفيف|تخفيفا|للخفة|للتخفيف|للتمييز|للفرق|"
+    r"للدلالة|لبيان|لمناسبة|للاتساع|لمشاكلة|لئلا|لكي|ل[أا]جل|من\s+[أا]جل|بسبب|"
+    r"قياسا?|بالقياس|حملا|حمل\s+علي|خوف\s+اللبس|لبس|كراهة|كراهية|طلبا|فرارا|دفعا|منعا|تجنبا|حذرا|"
+    r"[أا]صل[هها]?|تشبيها|[إا]لحاقا|توالي\s+ال[أا]مثال|اجتماع\s+الساكنين|اجتماع\s+المثلين|"
+    r"ثقل|خفة|[أا]ولي|[أا]رجح|[أا]حق|لذلك|ولذلك|فلذلك|لكون[هها]?|لكثرة\s+الاستعمال|\b[إا]ذ\b)"
+)
+_DANGLING_FRAGMENT_END_RE = re.compile(
+    r"(?:[:\uFF1A]\s*$|[؛;]\s*ل[أا]ن[هها]?\s*$|\b(?:ل[أا]ن[هها]?|قوله|قال|انشدنا|أنشدنا|في\s+ذلك|إذ|اذ|حيث|وذلك)\s*[:\uFF1A؛،]?\s*$)"
+)
+_NON_ARABIC_LATIN_TOPIC_RE = re.compile(r"^[A-Za-z0-9_\-\s/]+$")
+_HAS_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
+
+
+def has_grammatical_talil_signal(text: str) -> bool:
+    """Return True if a page carries both Arabic grammatical terminology and causal/ta'lil markers."""
+    norm = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", str(text or ""))
+    norm = re.sub(r"[إأآٱ]", "ا", norm).replace("ى", "ي")
+    if len(norm) < 40:
+        return False
+    return bool(_NAHWU_GRAMMAR_SIGNAL_RE.search(norm) and _ILAL_CAUSALITY_MARKER_RE.search(norm))
+
+
+def load_corpus_pages(
+    input_dir: Path,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    *,
+    task_preset: Optional[str] = None,
+    skip_non_grammatical_pages: bool = True,
+    stats_out: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Load pages via shared corpus_loader with apparatus stripping, optional ilal genre pre-filter, and stratified sampling."""
     limit = max(1, int(max_pages))
     records = load_corpus_records(input_dir, max_pages=None, min_chars=10)
-    records = stratified_sample_pages(records, limit, group_key="book_id")
+    cleaned_records: List[Dict[str, Any]] = []
+    apparatus_chars_removed = 0
+    apparatus_blocks_removed = 0
+    for rec in records:
+        clean_txt, r_chars, r_blocks = strip_turats_editorial_apparatus(str(rec.get("text") or ""))
+        apparatus_chars_removed += r_chars
+        apparatus_blocks_removed += r_blocks
+        if len(clean_txt.strip()) < 10:
+            continue
+        out_r = dict(rec)
+        out_r["text"] = clean_txt
+        cleaned_records.append(out_r)
+
+    skipped_non_grammatical = 0
+    if task_preset == "ilal_nahwiyyah" and skip_non_grammatical_pages and cleaned_records:
+        gram_records = [r for r in cleaned_records if has_grammatical_talil_signal(str(r.get("text") or ""))]
+        if gram_records:
+            skipped_non_grammatical = len(cleaned_records) - len(gram_records)
+            cleaned_records = gram_records
+
+    if stats_out is not None:
+        stats_out["apparatus_chars_removed"] = apparatus_chars_removed
+        stats_out["apparatus_blocks_removed"] = apparatus_blocks_removed
+        stats_out["skipped_non_grammatical_pages"] = skipped_non_grammatical
+
+    records = stratified_sample_pages(cleaned_records, limit, group_key="book_id")
     pages: List[Dict[str, Any]] = []
     per_book_seq: Counter[str] = Counter()
     seen_base_pids: Counter[str] = Counter()
@@ -578,6 +651,7 @@ def run_vllm_worker_subprocess(
 
     last_summary: Dict[str, Any] = {}
     stderr_lines: List[str] = []
+    proc: Optional[subprocess.Popen[str]] = None
     try:
         proc = subprocess.Popen(
             [str(venv_python), str(worker_script), str(cfg_path)],
@@ -587,6 +661,7 @@ def run_vllm_worker_subprocess(
             encoding="utf-8",
             errors="replace",
             env=env,
+            start_new_session=(os.name == "posix"),
         )
         assert proc.stdout is not None
         for raw_line in proc.stdout:
@@ -610,6 +685,27 @@ def run_vllm_worker_subprocess(
             tail = "\n".join(stderr_lines[-20:])
             raise RuntimeError(f"vllm_batch_worker gagal (exit {rc}): {tail}")
     finally:
+        if proc is not None and os.name == "posix" and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+        elif proc is not None and hasattr(proc, "poll") and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         try:
             cfg_path.unlink(missing_ok=True)
         except Exception:
@@ -700,8 +796,13 @@ def _norm_ilal_compare_text(text: Any) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+DEFAULT_MIN_ILAL_CONFIDENCE = 0.70
+
+
 def postprocess_ilal_items(
     items: Sequence[Dict[str, Any]],
+    *,
+    min_confidence: float = DEFAULT_MIN_ILAL_CONFIDENCE,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Deterministically deduplicate and quality-filter extracted 'Ilal Nahwiyyah items per page."""
     cleaned: List[Dict[str, Any]] = []
@@ -709,6 +810,11 @@ def postprocess_ilal_items(
     counts = {
         "rejected_short_illah": 0,
         "rejected_identical_quote": 0,
+        "rejected_missing_causality": 0,
+        "rejected_low_confidence": 0,
+        "rejected_dangling_fragment": 0,
+        "rejected_invalid_topic": 0,
+        "rejected_language_leak": 0,
         "deduped_items": 0,
     }
 
@@ -716,15 +822,71 @@ def postprocess_ilal_items(
         if not isinstance(raw, dict):
             continue
         item = dict(raw)
-        norm_illah = _norm_ilal_compare_text(item.get("illah_text"))
-        norm_quote = _norm_ilal_compare_text(item.get("example_quote"))
+        if has_language_leak_in_parsed({"items": [item]}):
+            counts["rejected_language_leak"] += 1
+            continue
+
+        raw_illah = str(item.get("illah_text") or "").strip()
+        raw_quote = str(item.get("example_quote") or "").strip()
+        raw_topic = str(item.get("rule_topic") or "").strip()
+        norm_illah = _norm_ilal_compare_text(raw_illah)
+        norm_quote = _norm_ilal_compare_text(raw_quote)
 
         if len(norm_illah) < 15:
             counts["rejected_short_illah"] += 1
             continue
+
         if norm_quote and norm_illah == norm_quote:
             counts["rejected_identical_quote"] += 1
             continue
+
+        # Enforce Arabic rule_topic (reject bare English enum strings like 'qiyas', 'istihsan', 'other')
+        if not raw_topic or _NON_ARABIC_LATIN_TOPIC_RE.match(raw_topic) or not _HAS_ARABIC_LETTER_RE.search(raw_topic):
+            counts["rejected_invalid_topic"] += 1
+            continue
+
+        # Reject dangling/truncated fragments ending in ':' or unfinished causal conjunction ('؛ لأنه')
+        if _DANGLING_FRAGMENT_END_RE.search(raw_illah) or _DANGLING_FRAGMENT_END_RE.search(raw_quote):
+            counts["rejected_dangling_fragment"] += 1
+            continue
+
+        # Enforce explicit Arabic grammatical causality / ta'lil marker
+        has_causality = bool(_ILAL_CAUSALITY_MARKER_RE.search(norm_illah))
+        if not has_causality:
+            counts["rejected_missing_causality"] += 1
+            continue
+
+        # Identical or near-identical quote-vs-illah check:
+        # allow valid causal illah that contains a short quoted example AND adds >= 12 chars of causal explanation,
+        # while rejecting exact copies or redundant substring overlaps (>= 85% token overlap without added causality).
+        if norm_quote:
+            if norm_illah == norm_quote:
+                counts["rejected_identical_quote"] += 1
+                continue
+            illah_toks = set(norm_illah.split())
+            quote_toks = set(norm_quote.split())
+            overlap_ratio = len(illah_toks & quote_toks) / float(max(1, min(len(illah_toks), len(quote_toks))))
+            is_sub = (norm_illah in norm_quote) or (norm_quote in norm_illah)
+            if is_sub and overlap_ratio >= 0.85:
+                extra_outside_quote = norm_illah.replace(norm_quote, " ").strip() if norm_quote in norm_illah else ""
+                has_external_causality = (
+                    len(extra_outside_quote) >= 12
+                    and bool(_ILAL_CAUSALITY_MARKER_RE.search(extra_outside_quote))
+                )
+                if not has_external_causality:
+                    counts["rejected_identical_quote"] += 1
+                    continue
+
+        raw_conf = item.get("confidence")
+        try:
+            conf_val = float(raw_conf) if raw_conf is not None and not isinstance(raw_conf, bool) else 0.5
+        except (TypeError, ValueError):
+            conf_val = 0.5
+        conf_val = round(max(0.0, min(1.0, conf_val)), 4)
+        if conf_val < float(min_confidence):
+            counts["rejected_low_confidence"] += 1
+            continue
+        item["confidence"] = conf_val
 
         dedup_key = (norm_illah, norm_quote)
         if dedup_key in seen_keys:
@@ -732,12 +894,6 @@ def postprocess_ilal_items(
             continue
         seen_keys.add(dedup_key)
 
-        raw_conf = item.get("confidence")
-        try:
-            conf_val = float(raw_conf) if raw_conf is not None and not isinstance(raw_conf, bool) else 0.5
-        except (TypeError, ValueError):
-            conf_val = 0.5
-        item["confidence"] = round(max(0.0, min(1.0, conf_val)), 4)
         cleaned.append(item)
 
     return cleaned, counts
@@ -800,6 +956,9 @@ def aggregate_extractions(
     output_jsonl: Path,
     task_spec: Dict[str, Any],
     profile: Dict[str, Any],
+    *,
+    worker_summary: Optional[Dict[str, Any]] = None,
+    corpus_filter_stats: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Read extractions.jsonl, flatten extracted items for Parquet, and compute miner_stats."""
     rows: List[Dict[str, Any]] = []
@@ -807,6 +966,7 @@ def aggregate_extractions(
     valid_pages = 0
     invalid_pages = 0
     pages_with_hits = 0
+    raw_items_count = 0
     category_counts: Counter[str] = Counter()
     book_counts: Counter[str] = Counter()
     postprocess_stats: Counter[str] = Counter()
@@ -834,6 +994,7 @@ def aggregate_extractions(
 
                 items = parsed.get("items") if isinstance(parsed, dict) and isinstance(parsed.get("items"), list) else None
                 if items is not None:
+                    raw_items_count += len(items)
                     if task_spec.get("preset") == "ilal_nahwiyyah":
                         items, pp_counts = postprocess_ilal_items(items)
                         for k, v in pp_counts.items():
@@ -866,6 +1027,7 @@ def aggregate_extractions(
                         rows.append(flat)
                 elif isinstance(parsed, dict):
                     # custom_schema without top-level 'items' list -> one row per page
+                    raw_items_count += 1
                     pages_with_hits += 1
                     book_counts[book_title or "unknown"] += 1
                     rows.append(
@@ -882,6 +1044,7 @@ def aggregate_extractions(
                         }
                     )
 
+    ws = worker_summary or {}
     stats: Dict[str, Any] = {
         "task_preset": task_spec["preset"],
         "task_title": task_spec["title"],
@@ -893,7 +1056,14 @@ def aggregate_extractions(
         "invalid_json_pages": invalid_pages,
         "json_validity_rate": round(valid_pages / max(1, total_pages), 4),
         "pages_with_extractions": pages_with_hits,
+        "raw_items_count": raw_items_count,
+        "kept_items_count": len(rows),
         "total_items_extracted": len(rows),
+        "elapsed_sec": ws.get("elapsed_sec"),
+        "pages_per_min": ws.get("pages_per_min"),
+        "total_tokens": ws.get("total_tokens"),
+        "tok_per_sec": ws.get("tok_per_sec"),
+        "corpus_filter_stats": dict(corpus_filter_stats or {}),
         "category_distribution": dict(category_counts.most_common(20)),
         "items_by_book": dict(book_counts.most_common(20)),
         "postprocess_stats": dict(postprocess_stats),
@@ -968,7 +1138,15 @@ def run(ctx: Any) -> None:
     )
 
     ctx.report_progress(5, f"Memuat korpus untuk Meja K ({task_spec['title']})...")
-    pages = load_corpus_pages(ctx.input_dir, max_pages=max_pages)
+    corpus_filter_stats: Dict[str, int] = {}
+    skip_non_grammatical = bool(ctx.params.get("skip_non_grammatical_pages", True))
+    pages = load_corpus_pages(
+        ctx.input_dir,
+        max_pages=max_pages,
+        task_preset=task_preset,
+        skip_non_grammatical_pages=skip_non_grammatical,
+        stats_out=corpus_filter_stats,
+    )
     if not pages:
         raise ValueError(
             "Tidak ditemukan halaman/teks Arab yang valid di input_dir "
@@ -1008,6 +1186,7 @@ def run(ctx: Any) -> None:
         "repetition_penalty": 1.1,
         "presence_penalty": 0.4,
         "enable_thinking": False,
+        "reject_language_leak": True,
         "hf_home": str(ctx.cache_dir / "hf_vllm"),
     }
 
@@ -1035,9 +1214,20 @@ def run(ctx: Any) -> None:
         profile = worker_summary["profile"]
 
     ctx.report_progress(88, "Mengagregasi hasil ekstraksi ke Parquet, JSON, PDF, dan ringkasan...")
-    rows, stats = aggregate_extractions(output_jsonl, task_spec=task_spec, profile=profile)
+    rows, stats = aggregate_extractions(
+        output_jsonl,
+        task_spec=task_spec,
+        profile=profile,
+        worker_summary=worker_summary,
+        corpus_filter_stats=corpus_filter_stats,
+    )
 
     write_extractions_parquet(rows, ctx.output_dir / "extractions.parquet")
+    filtered_jsonl = ctx.output_dir / "extractions_filtered.jsonl"
+    filtered_jsonl.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""),
+        encoding="utf-8",
+    )
     (ctx.output_dir / "miner_stats.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -1057,10 +1247,10 @@ def run(ctx: Any) -> None:
             "Ringkasan Eksekusi vLLM",
             "\n".join(
                 [
-                    f"Preset Tugas: {stats['task_preset']} ({stats['task_title']})",
+                    f"Preset Tugas: {stats['task_preset']} — {stats['task_title']}",
                     f"Model vLLM: {stats['model_id']} (tier={stats['gpu_tier']}, VRAM={stats['vram_gb']} GiB)",
                     f"Total Halaman Diproses: {stats['total_pages_processed']} (Valid JSON: {stats['valid_json_pages']} / {stats['json_validity_rate']*100:.1f}%)",
-                    f"Total Entri Terekstrak: {stats['total_items_extracted']} dari {stats['pages_with_extractions']} halaman",
+                    f"Total Entri Terekstrak: {stats['kept_items_count']} tersaring dari {stats['raw_items_count']} mentah ({stats['pages_with_extractions']} halaman)",
                 ]
             ),
         ),

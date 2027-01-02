@@ -303,4 +303,88 @@ describe("Long-running heartbeat & checkpoint_yield auto-continuation", () => {
     expect(stalledJob.error_msg).toContain("stagnan >180 detik");
     store.close();
   });
+
+  it("exempts non-download cache_sync stages (verifying/extracting/compressing/hashing) from 180s byte-stall watchdog", async () => {
+    const store = createMockSqlStorage();
+    initSchema(store.sql);
+    let now = BASE_NOW;
+    seedValidOAuth(store, now);
+
+    const orch = new OrchestratorCore(
+      makeEnv(),
+      store.sql,
+      store.tx,
+      { setAlarm: () => {}, deleteAlarm: () => {} },
+      "https://hub.example.workers.dev",
+      async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("list_runtimes") || url.includes("colaboratory")) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(["rt-non-dl"]) }] } }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      },
+      () => now
+    );
+
+    const { jobs } = enqueueSubmission(
+      store.sql,
+      store.tx,
+      {
+        name: "Big Bundle Verify/Extract/Compress",
+        recipe: "query_semantic_index",
+        gpu_profile: "l4",
+        params: { queries: ["النظم"] },
+      },
+      now
+    );
+    const jobId = jobs[0]!.id;
+    registerActiveRuntime(store.sql, {
+      runtime_name: "rt-non-dl",
+      gpu_profile: "l4",
+      pool: "gpu",
+      state: "busy",
+      current_job_id: jobId,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+    });
+    store.sql.exec(
+      `UPDATE jobs SET status = 'running', runtime_name = 'rt-non-dl', started_at = ?, last_heartbeat_at = ?, tg_notify_pending = 0 WHERE id = ?`,
+      now,
+      now,
+      jobId
+    );
+
+    for (const stage of ["verifying", "extracting", "compressing", "hashing"] as const) {
+      applyColabWebhook(
+        store.sql,
+        store.tx,
+        jobId,
+        {
+          event: "heartbeat",
+          status: "running",
+          phase: "cache_sync",
+          cache_sync: {
+            bundle: "qwen3-reranker-4b",
+            stage,
+            bytes_downloaded: 6_170_000_000,
+            total_bytes: 6_170_000_000,
+            throughput_mbps: 0,
+          },
+        },
+        now
+      );
+      // Advance >180s (240s) with zero byte movement while still within 600s heartbeat window
+      now += CACHE_SYNC_STALL_WATCHDOG_MS + 60_000;
+      await orch.runAlarmTick();
+      const row = store.sql.exec<JobRow>(`SELECT status, cache_sync_stage FROM jobs WHERE id = ?`, jobId).one();
+      expect(row.status).toBe("running");
+      expect(row.cache_sync_stage).toBe(stage);
+    }
+
+    store.close();
+  });
 });

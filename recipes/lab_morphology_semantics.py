@@ -159,10 +159,18 @@ def normalize_target_root_variants(raw_root: str, disambig: Any = None) -> Tuple
 
 
 def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict[str, Any]]:
-    """Load Arabic corpus passages via shared runner/corpus_loader.py with strict format precedence."""
+    """Load Arabic corpus passages via shared runner/corpus_loader.py with strict format precedence & dedup."""
+    import hashlib
+
     records = load_corpus_records(input_dir, max_pages=max_passages, min_chars=10)
     passages: List[Dict[str, Any]] = []
+    seen_hashes: set[str] = set()
     for rec in records:
+        txt = str(rec["text"])[:2000]
+        norm_key = hashlib.sha256(re.sub(r"\s+", " ", txt).strip().encode("utf-8")).hexdigest()
+        if norm_key in seen_hashes:
+            continue
+        seen_hashes.add(norm_key)
         passages.append(
             {
                 "page_id": rec["page_id"],
@@ -181,7 +189,7 @@ def load_corpus_passages(input_dir: Path, max_passages: int = 2000) -> List[Dict
                     rec["page_id"],
                 ),
                 "century_h": rec["century_h"],
-                "text": str(rec["text"])[:2000],
+                "text": txt,
             }
         )
     return passages
@@ -207,7 +215,8 @@ output_dir.mkdir(parents=True, exist_ok=True)
 
 def _norm_ar(s: str) -> str:
     s = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", s or "")
-    s = re.sub(r"[إأآا]", "ا", s)
+    s = re.sub(r"[إأآٱا]", "ا", s)
+    s = s.replace("ى", "ي")
     return s.strip()
 
 
@@ -239,72 +248,162 @@ def _is_valid_root(r: str) -> bool:
 
 
 if stage == "morphology":
+    import hashlib
     import shutil
+    import traceback
+    import corpus_utils
+
     passages = json.loads(Path(cfg["passages_path"]).read_text(encoding="utf-8"))
     parquet_files = cfg.get("parquet_files") or []
     max_passages = int(cfg.get("max_passages") or 2000)
-    if parquet_files and len(passages) < max_passages:
+    # Only read raw parquet_files when load_corpus_passages() returned empty (never duplicate corpus_loader output
+    # or bypass filter_frontmatter_pages).
+    if not passages and parquet_files:
         import polars as pl
+        raw_pq_rows = []
         for pf in parquet_files:
-            if len(passages) >= max_passages:
+            if len(raw_pq_rows) >= max_passages:
                 break
             df_p = pl.read_parquet(pf)
             text_col = next((c for c in ("text", "body", "content") if c in df_p.columns), None)
             if not text_col:
                 continue
-            for idx, row in enumerate(df_p.head(max_passages - len(passages)).iter_rows(named=True)):
+            for idx, row in enumerate(df_p.head(max_passages - len(raw_pq_rows)).iter_rows(named=True)):
                 txt = str(row.get(text_col) or "").strip()
                 if not txt:
                     continue
                 ch = row.get("century_h") or row.get("author_century_h")
-                passages.append(
+                raw_pq_rows.append(
                     {
                         "doc_id": str(row.get("book_id") or Path(pf).stem),
+                        "book_id": str(row.get("book_id") or Path(pf).stem),
+                        "book_title": str(row.get("book_title") or row.get("title") or Path(pf).stem),
+                        "author": str(row.get("author") or ""),
+                        "death_ah": row.get("death_ah"),
+                        "juz": row.get("juz", row.get("volume")),
+                        "page": row.get("page"),
+                        "chapter": str(row.get("chapter") or ""),
+                        "is_frontmatter": bool(row.get("is_frontmatter", False)),
                         "source_file": Path(pf).name,
                         "citation": str(row.get("citation") or f"{Path(pf).stem}:{idx + 1}"),
                         "century_h": int(ch) if isinstance(ch, (int, float)) and ch > 0 else None,
                         "text": txt[:2000],
                     }
                 )
+        passages = corpus_utils.filter_frontmatter_pages(raw_pq_rows)
+
+    # Deduplicate normalized passage texts defensively
+    deduped_passages = []
+    seen_text_hashes = set()
+    for p in passages:
+        h = hashlib.sha256(re.sub(r"\s+", " ", str(p.get("text") or "")).strip().encode("utf-8")).hexdigest()
+        if h in seen_text_hashes:
+            continue
+        seen_text_hashes.add(h)
+        deduped_passages.append(p)
+    passages = deduped_passages
+
     disambig_mode = cfg.get("disambiguator", "bert")
     raw_target_root = str(cfg.get("target_root") or "").strip()
+
+    # Explicitly bind CAMEL_TOOLS_DATA from cfg before importing camel_tools
+    camel_data_dir = Path(cfg.get("camel_data_dir") or os.environ.get("CAMEL_TOOLS_DATA", "/tmp/lab_cache/camel"))
+    camel_data_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["CAMEL_TOOLS_DATA"] = str(camel_data_dir)
 
     # Resolve camel_data inside the active uv venv bin directory (not bare PATH)
     venv_camel_data = Path(sys.executable).parent / ("camel_data.exe" if os.name == "nt" else "camel_data")
     camel_data_bin = str(venv_camel_data) if venv_camel_data.exists() else shutil.which("camel_data")
-    camel_data_dir = Path(os.environ.get("CAMEL_TOOLS_DATA", "/tmp/lab_cache/camel"))
-    if camel_data_bin and (not camel_data_dir.exists() or not any(camel_data_dir.rglob("*"))):
-        try:
-            # Always install publicly available MSA r13 DB + MLE fallback; add BERT MSA if requested
-            subprocess.run([camel_data_bin, "-i", "morphology-db-msa-r13"], check=False)
-            subprocess.run([camel_data_bin, "-i", "disambig-mle-calima-msa-r13"], check=False)
-            if disambig_mode == "bert":
-                subprocess.run([camel_data_bin, "-i", "disambig-bert-unfactored-msa"], check=False)
-        except Exception:
-            pass
+
+    def _has_camel_pkg(root: Path, pkg_name: str) -> bool:
+        for cand in (
+            root / "data" / pkg_name,
+            root / pkg_name,
+        ):
+            if cand.exists() and any(cand.rglob("*")):
+                return True
+        if pkg_name == "morphology-db-msa-r13":
+            return any(root.rglob("*calima-msa-r13*"))
+        if pkg_name == "disambig-mle-calima-msa-r13":
+            return any(root.rglob("*mle*calima-msa-r13*")) or any(root.rglob("*disambig*mle*"))
+        if pkg_name == "disambig-bert-unfactored-msa":
+            return any(root.rglob("*bert*unfactored*msa*")) or any(root.rglob("*disambig_bert*"))
+        return False
+
+    if camel_data_bin:
+        required_pkgs = ["morphology-db-msa-r13", "disambig-mle-calima-msa-r13"]
+        if disambig_mode == "bert":
+            required_pkgs.append("disambig-bert-unfactored-msa")
+        for pkg in required_pkgs:
+            if not _has_camel_pkg(camel_data_dir, pkg):
+                try:
+                    dl_res = subprocess.run(
+                        [camel_data_bin, "-i", pkg],
+                        env={**os.environ, "CAMEL_TOOLS_DATA": str(camel_data_dir)},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if dl_res.returncode != 0:
+                        print(
+                            f"[lab_morphology_semantics] WARNING: camel_data -i {pkg} failed (exit {dl_res.returncode}): "
+                            f"{(dl_res.stderr or dl_res.stdout or '')[-400:]}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                except Exception as dl_exc:
+                    print(
+                        f"[lab_morphology_semantics] WARNING: camel_data -i {pkg} exception: {dl_exc!r}\n{traceback.format_exc()}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     import torch as _torch
     use_gpu = bool(_torch.cuda.is_available())
     disambig_device = "cuda" if use_gpu else "cpu"
     disambig = None
+    actual_disambiguator = "surface_fallback"
+    disambig_errors = []
     try:
         if disambig_mode == "bert":
             from camel_tools.disambig.bert import BERTUnfactoredDisambiguator
             disambig = BERTUnfactoredDisambiguator.pretrained("msa", use_gpu=use_gpu)
+            actual_disambiguator = "bert"
         else:
             from camel_tools.disambig.mle import MLEDisambiguator
             disambig = MLEDisambiguator.pretrained("calima-msa-r13")
             disambig_device = "cpu"
-    except Exception:
+            actual_disambiguator = "mle"
+    except Exception as exc_primary:
+        err_msg = f"Primary disambiguator '{disambig_mode}' failed: {exc_primary!r}"
+        disambig_errors.append(err_msg)
+        print(
+            f"[lab_morphology_semantics] ERROR: {err_msg}\n{traceback.format_exc()}",
+            file=sys.stderr,
+            flush=True,
+        )
         try:
             from camel_tools.disambig.mle import MLEDisambiguator
             disambig = MLEDisambiguator.pretrained("calima-msa-r13")
             disambig_device = "cpu"
-        except Exception:
+            actual_disambiguator = "mle_fallback" if disambig_mode == "bert" else "mle"
+        except Exception as exc_mle:
+            err_mle = f"MLE fallback failed: {exc_mle!r}"
+            disambig_errors.append(err_mle)
+            print(
+                f"[lab_morphology_semantics] ERROR: {err_mle}\n{traceback.format_exc()}",
+                file=sys.stderr,
+                flush=True,
+            )
             disambig = None
             disambig_device = "none"
+            actual_disambiguator = "surface_fallback"
 
-    print(f"[lab_morphology_semantics] disambiguator={disambig_mode} device={disambig_device} use_gpu={use_gpu}", flush=True)
+    print(
+        f"[lab_morphology_semantics] requested={disambig_mode} actual_disambiguator={actual_disambiguator} "
+        f"device={disambig_device} use_gpu={use_gpu} camel_data={camel_data_dir}",
+        flush=True,
+    )
 
     # Normalize target_root (supports 'ب.ي.ن', 'بين', or masdar 'بيان' -> canonical triliteral 'بين')
     target_root = _norm_camel_root(raw_target_root)
@@ -332,6 +431,7 @@ if stage == "morphology":
     _FUNCTION_STOP_ROOTS = frozenset({
         "من", "انن", "فو", "لو", "الو", "في", "علي", "الي", "عن", "كون", "كان", "ليس",
         "هذا", "ذلك", "التي", "الذي", "قد", "لم", "لن", "ما", "لا", "ان", "او", "ثم",
+        "اذا", "اذ", "حتي", "كما", "غير", "قبل", "بعد", "بين", "عند", "مع", "كل",
     })
     _FUNCTION_POS = frozenset({"prep", "conj", "conj_sub", "part", "part_neg", "part_verb", "part_fut", "part_interrog", "pron", "pron_dem", "pron_rel", "pron_interrog", "punc"})
 
@@ -398,20 +498,28 @@ if stage == "morphology":
             )
 
     display_roots = content_root_freq.most_common(25) or root_freq.most_common(25)
+    is_degraded = actual_disambiguator != disambig_mode
     highlights = [
         f"Analyzed {len(passages)} passages ({len(matched)} matched target root `{target_root or 'ALL'}` from input `{raw_target_root or 'ALL'}`).",
-        f"Disambiguator: `{disambig_mode if disambig is not None else 'surface_fallback'}` on `{disambig_device}`.",
+        f"Disambiguator: requested=`{disambig_mode}`, actual=`{actual_disambiguator}` on `{disambig_device}`.",
         f"Top content roots: {', '.join(f'{r} ({c})' for r, c in display_roots[:6]) or 'n/a'}.",
     ]
-    if disambig is None:
-        highlights.append("WARNING: CAMeL Tools disambiguator unavailable — fell back to surface_fallback.")
+    if is_degraded:
+        highlights.append(
+            f"DEGRADED WARNING: requested disambiguator `{disambig_mode}` fell back to `{actual_disambiguator}`"
+            + (f" ({'; '.join(disambig_errors[:2])})" if disambig_errors else ".")
+        )
 
     out_obj = {
         "total_passages": len(passages),
         "matched_count": len(matched),
         "target_root_input": raw_target_root,
         "target_root_canonical": target_root,
-        "disambiguator_used": disambig_mode if disambig is not None else "surface_fallback",
+        "disambiguator_requested": disambig_mode,
+        "actual_disambiguator": actual_disambiguator,
+        "disambiguator_used": actual_disambiguator,
+        "degraded": is_degraded,
+        "disambig_errors": disambig_errors,
         "disambiguator_device": disambig_device,
         "top_roots": display_roots,
         "top_content_roots": content_root_freq.most_common(25),
@@ -595,7 +703,7 @@ elif stage == "semantics":
 
     if drift:
         axes[1].plot([f"{d['from_h']}H->{d['to_h']}H" for d in drift], [d["cosine_shift"] for d in drift], marker="o", color="#dc2626")
-        axes[1].set_title(reporting.shape_arabic_text(f"Diachronic Semantic Shift ({target_root})"))
+        axes[1].set_title(reporting.format_arabic_label(f"Diachronic Semantic Shift ({target_root})"))
         axes[1].set_ylabel("1 - Cosine Similarity")
     else:
         pos_d = morph_data.get("pos_distribution") or {"passages": len(matched)}
@@ -636,7 +744,8 @@ elif stage == "stanza":
     out_file = output_dir / "syntax_trees.jsonl"
     with out_file.open("w", encoding="utf-8") as fh:
         for m in matched:
-            doc = nlp(m["text"][:400])
+            clean_stanza_text = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", str(m["text"] or ""))[:400]
+            doc = nlp(clean_stanza_text)
             deps = [
                 {"text": w.text, "upos": w.upos, "head": w.head, "deprel": w.deprel}
                 for s in doc.sentences
@@ -646,11 +755,21 @@ elif stage == "stanza":
 '''
 
 
-def _run_worker_stage(py_bin: Path, worker_py: Path, cfg_path: Path, stage_name: str) -> None:
+def _run_worker_stage(
+    py_bin: Path,
+    worker_py: Path,
+    cfg_path: Path,
+    stage_name: str,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> None:
+    run_env = dict(os.environ)
+    if extra_env:
+        run_env.update(extra_env)
     res = subprocess.run(
         [str(py_bin), str(worker_py), str(cfg_path)],
         capture_output=True,
         text=True,
+        env=run_env,
         check=False,
     )
     if res.returncode != 0:
@@ -675,7 +794,8 @@ def run(ctx: Any) -> None:
     max_passages = max(1, min(10_000, int(ctx.params.get("max_passages") or 2000)))
 
     passages = load_corpus_passages(ctx.input_dir, max_passages=max_passages)
-    parquet_files = [str(p) for p in discover_parquet_files(ctx.input_dir)]
+    # Never duplicate corpus_loader output with raw parquet_files; use raw parquet only as empty fallback.
+    parquet_files = [] if passages else [str(p) for p in discover_parquet_files(ctx.input_dir)]
     if not passages and not parquet_files:
         raise FileNotFoundError("Tidak ada korpus teks (.jsonl/.parquet/.mARkdown/.txt/.md) ditemukan pada drive_input.")
 
@@ -722,7 +842,15 @@ def run(ctx: Any) -> None:
     )
 
     runner_dir = str(Path(__file__).resolve().parents[1] / "runner")
+    camel_cache_dir = ctx.cache_dir / "camel"
+    camel_cache_dir.mkdir(parents=True, exist_ok=True)
+    worker_extra_env = {
+        "CAMEL_TOOLS_DATA": str(camel_cache_dir),
+        "HF_HOME": str(ctx.cache_dir / "hf"),
+    }
     highlights: List[str] = []
+    actual_disambiguator = disambiguator if mode in ("full", "morphology") else "none"
+    morph_degraded = False
 
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -749,17 +877,20 @@ def run(ctx: Any) -> None:
                         "morph_out": str(morph_out),
                         "target_root": target_root,
                         "disambiguator": disambiguator,
+                        "camel_data_dir": str(camel_cache_dir),
                         "mode": mode,
                     },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
-            _run_worker_stage(py_bin, worker_py, cfg1, "morphology")
+            _run_worker_stage(py_bin, worker_py, cfg1, "morphology", extra_env=worker_extra_env)
             ctx.save_checkpoint({"stage": "morphology_done", "target_root": target_root})
             if morph_out.exists():
                 m_res = json.loads(morph_out.read_text(encoding="utf-8"))
                 highlights.extend(m_res.get("highlights") or [])
+                actual_disambiguator = str(m_res.get("actual_disambiguator") or m_res.get("disambiguator_used") or actual_disambiguator)
+                morph_degraded = bool(m_res.get("degraded", False))
         else:
             morph_out.write_text(json.dumps({"matched": passages, "highlights": []}), encoding="utf-8")
 
@@ -785,7 +916,7 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            _run_worker_stage(py_bin, worker_py, cfg2, "semantics")
+            _run_worker_stage(py_bin, worker_py, cfg2, "semantics", extra_env=worker_extra_env)
             if sem_out.exists():
                 s_res = json.loads(sem_out.read_text(encoding="utf-8"))
                 highlights = list(s_res.get("highlights") or highlights)
@@ -806,7 +937,7 @@ def run(ctx: Any) -> None:
                 ),
                 encoding="utf-8",
             )
-            _run_worker_stage(py_bin, worker_py, cfg3, "stanza")
+            _run_worker_stage(py_bin, worker_py, cfg3, "stanza", extra_env=worker_extra_env)
 
     if ctx.cache_hf_to_drive and ctx.drive_io:
         if (ctx.cache_dir / "camel").exists():
@@ -821,8 +952,10 @@ def run(ctx: Any) -> None:
         ctx.output_dir,
         title=f"Meja A — Morphology & Diachronic Semantics ({target_root or 'Full Corpus'})",
         metadata={
+            "status": "DEGRADED" if morph_degraded else "OK",
             "mode": mode,
             "disambiguator": disambiguator,
+            "actual_disambiguator": actual_disambiguator,
             "target_root": target_root or "(all)",
             "century_range": century_range,
             "embedding_model": embedding_model if mode in ("full", "semantics") else "none",

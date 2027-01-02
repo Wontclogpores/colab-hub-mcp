@@ -179,6 +179,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     params_schema: {
       engine: "'nuqta' | 'waraqa' | 'kraken' (default 'nuqta'; use 'waraqa' for CPU ONNX or 'kraken' for manuscripts)",
       model_id: "string (optional HF model ID for nuqta engine; default 'SalahALHaismawi/Nuqta-Arabic-OCR-4B')",
+      kraken_model: "string (optional Zenodo DOI or local .safetensors/.mlmodel path for kraken engine; default '10.5281/zenodo.10592716')",
       languages: "string[] (default ['ar', 'en']; ignored by nuqta/waraqa which are Arabic-specialized)",
       tashkeel: "boolean (default false; unnecessary for nuqta/waraqa which read printed tashkil natively)",
       outputs: "('markdown' | 'searchable_pdf' | 'epub' | 'docx' | 'jsonl' | 'html')[] (default ['markdown', 'searchable_pdf'])",
@@ -467,7 +468,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       "Intertextuality (Tanassus & Muqabalah) detector across multi-book corpora via 2-stage MinHash/LSH n-gram shingling + GPU Qwen3-Embedding-4B (MRL 1024-d) dense cosine similarity with RTL matrix chart & PDF report.",
     params_schema: {
       min_ngram_jaccard: "number (0.0-1.0, default 0.35)",
-      min_semantic_sim: "number (0.0-1.0, default 0.60)",
+      min_semantic_sim: "number (0.0-1.0, default 0.78)",
       window_words: "number (50-300, default 120; sliding paragraph window size in words)",
       overlap_words: "number (0-100, default 30; word overlap between consecutive windows)",
       match_mode: "'or' | 'and' (default 'or')",
@@ -598,6 +599,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
       model_id: "string (optional HF model ID; auto-defaults to 'Qwen/Qwen3-14B-AWQ' on L4 or 'Qwen/Qwen3-32B-AWQ' on A100)",
       custom_json_schema: "object (required when task_preset === 'custom_schema'; valid JSON Schema with type='object' and properties)",
       custom_instruction: "string (optional extra scholarly instruction for the system prompt)",
+      skip_non_grammatical_pages: "boolean (optional for ilal_nahwiyyah, default true; pre-filter non-grammatical pages lacking nahwu/ta'lil signals)",
       max_pages: "number (1-50000, default 500)",
       needs_hf_token: "boolean (default false, for gated HF models)",
     },

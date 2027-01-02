@@ -15,10 +15,11 @@ from typing import Any, List, Optional, Sequence
 
 _LOGGER = logging.getLogger("colab_hub.plot")
 _HAS_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+_ARABIC_PRES_FORMS_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEFF]")
 _FIRST_STRONG_RE = re.compile(r"[A-Za-z\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 _ARABIC_RUN_RE = re.compile(
     r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+"
-    r"(?:\s+[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*"
+    r"(?:(?:[ \t]+|[ \t]*(?:/|<->|↔|—|؛|،)[ \t]*)[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*"
 )
 _HTML_MATHML_TAG_RE = re.compile(r"<[^>]+>")
 _MULTI_SPACE_RE = re.compile(r"[ \t\r\f\v]+")
@@ -135,6 +136,10 @@ def ar(text: Any, max_len: Optional[int] = None) -> str:
 
     s = _truncate_logical_text(s, max_len)
     if not _HAS_ARABIC_RE.search(s):
+        return s
+
+    # Idempotency guard: already reshaped into Arabic Presentation Forms -> never double-reverse.
+    if _ARABIC_PRES_FORMS_RE.search(s):
         return s
 
     if _matplotlib_has_native_bidi():

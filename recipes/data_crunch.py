@@ -147,36 +147,36 @@ if cfg.get("charts", True) and row_count > 0:
     if chart_x and chart_y and chart_x in df.columns and chart_y in df.columns:
         cols_sel = [chart_x] if chart_x == chart_y else [chart_x, chart_y]
         sample = df.select(cols_sel).drop_nulls().head(1000)
-        xs = [reporting.shape_arabic_text(str(v)) for v in sample[chart_x].to_list()]
+        xs = [reporting.format_arabic_label(str(v)) for v in sample[chart_x].to_list()]
         ys = sample[chart_y].to_list()
         if len(xs) <= 25:
             ax1.bar(xs, ys, color="#2563eb")
             ax1.tick_params(axis="x", rotation=35)
         else:
             ax1.plot(ys, color="#2563eb")
-        ax1.set_title(reporting.shape_arabic_text(f"{chart_y} by {chart_x}"))
+        ax1.set_title(reporting.format_arabic_label(f"{chart_y} by {chart_x}"))
     elif numeric_cols:
         col0 = numeric_cols[0]
         vals = df[col0].drop_nulls().head(50_000).to_list()
         ax1.hist(vals, bins=min(30, max(5, len(set(vals)))), color="#2563eb", alpha=0.85)
-        ax1.set_title(reporting.shape_arabic_text(f"Distribution: {col0}"))
+        ax1.set_title(reporting.format_arabic_label(f"Distribution: {col0}"))
     else:
         ax1.text(0.5, 0.5, "No numeric columns", ha="center", va="center")
         ax1.axis("off")
 
     if cat_cols and top_categories.get(cat_cols[0]):
         c0 = cat_cols[0]
-        labels = [reporting.shape_arabic_text(k[:28]) for k, _ in top_categories[c0]][::-1]
+        labels = [reporting.format_arabic_label(k[:28]) for k, _ in top_categories[c0]][::-1]
         counts = [v for _, v in top_categories[c0]][::-1]
         ax2.barh(labels, counts, color="#0d9488")
-        ax2.set_title(reporting.shape_arabic_text(f"Top Values: {c0}"))
+        ax2.set_title(reporting.format_arabic_label(f"Top Values: {c0}"))
     elif len(numeric_cols) >= 2:
         c0, c1 = numeric_cols[0], numeric_cols[1]
         sub = df.select([c0, c1]).drop_nulls().head(3000)
         ax2.scatter(sub[c0].to_list(), sub[c1].to_list(), s=12, alpha=0.6, color="#0d9488")
-        ax2.set_title(reporting.shape_arabic_text(f"{c0} vs {c1}"))
+        ax2.set_title(reporting.format_arabic_label(f"{c0} vs {c1}"))
     else:
-        ax2.bar([reporting.shape_arabic_text(c[:18]) for c in df.columns[:10]], [null_rates[c] for c in df.columns[:10]], color="#f59e0b")
+        ax2.bar([reporting.format_arabic_label(c[:18]) for c in df.columns[:10]], [null_rates[c] for c in df.columns[:10]], color="#f59e0b")
         ax2.set_title("Null Rate (%)")
         ax2.tick_params(axis="x", rotation=35)
 

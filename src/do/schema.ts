@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   last_heartbeat_at      INTEGER,
   finished_at            INTEGER,
   phase                  TEXT,
+  cache_sync_stage       TEXT,
   cache_sync_bytes       INTEGER,
   cache_sync_total_bytes INTEGER,
   cache_sync_throughput_mbps REAL,
@@ -167,7 +168,7 @@ CREATE INDEX IF NOT EXISTS idx_runtime_sessions_acquired
   ON runtime_sessions(acquired_at DESC);
 `;
 
-const SCHEMA_VERSION = "4";
+const SCHEMA_VERSION = "5";
 
 const V3_MIGRATIONS: readonly string[] = [
   `ALTER TABLE jobs ADD COLUMN drive_inputs_json TEXT`,
@@ -187,6 +188,10 @@ const V4_MIGRATIONS: readonly string[] = [
   `ALTER TABLE jobs ADD COLUMN cache_sync_last_progress_at INTEGER`,
 ];
 
+const V5_MIGRATIONS: readonly string[] = [
+  `ALTER TABLE jobs ADD COLUMN cache_sync_stage TEXT`,
+];
+
 export function initSchema(sql: SqlStorageLike): void {
   try {
     const row = sql
@@ -199,7 +204,7 @@ export function initSchema(sql: SqlStorageLike): void {
     // Fresh DO database: tg_state table does not exist yet
   }
   sql.exec(SCHEMA_DDL);
-  for (const ddl of [...V3_MIGRATIONS, ...V4_MIGRATIONS]) {
+  for (const ddl of [...V3_MIGRATIONS, ...V4_MIGRATIONS, ...V5_MIGRATIONS]) {
     try {
       sql.exec(ddl);
     } catch {

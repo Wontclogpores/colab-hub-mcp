@@ -16,7 +16,9 @@ from typing import Any, Dict, List
 NUQTA_DEFAULT_MODEL_ID = "SalahALHaismawi/Nuqta-Arabic-OCR-4B"
 NUQTA_OCR_PROMPT = (
     "Transcribe the Arabic text in this image exactly as written. "
-    "Include only the diacritics (tashkeel) that are visible in the image."
+    "Include only the diacritics (tashkeel) that are visible in the image. "
+    "Preserve original line breaks (\\n) line by line, keep any running header on its own top line, "
+    "and separate footnotes at the bottom from the main text with a blank line."
 )
 
 

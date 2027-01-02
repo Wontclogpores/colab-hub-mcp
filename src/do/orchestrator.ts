@@ -79,6 +79,7 @@ import {
   getProvisionCooldownUntil,
   HEARTBEAT_WATCHDOG_MS,
   isGoogleAuthValid,
+  NON_DOWNLOAD_CACHE_SYNC_STAGES,
   pickNextEligibleJob,
   provisionBackoffMs,
   recordProfileProvisionFailure,
@@ -2606,8 +2607,12 @@ export class OrchestratorCore {
       const isCacheSyncPhase = j.phase === "cache_sync";
 
       if (isCacheSyncPhase) {
+        const stageNorm =
+          typeof j.cache_sync_stage === "string" ? j.cache_sync_stage.trim().toLowerCase() : "";
+        const isNonDownloadStage = NON_DOWNLOAD_CACHE_SYNC_STAGES.has(stageNorm);
         const lastProgress = j.cache_sync_last_progress_at ?? j.last_heartbeat_at ?? started;
-        const cacheSyncStalled = now >= lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
+        const cacheSyncStalled =
+          !isNonDownloadStage && now >= lastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
         const hbCompletelyDead =
           j.last_heartbeat_at !== null && now >= j.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS;
         if ((!cacheSyncStalled && !hbCompletelyDead) || probes >= 2) continue;
@@ -2638,16 +2643,27 @@ export class OrchestratorCore {
           appendJobLog(this.sql, j.id, "warn", `Watchdog tail: ${tail.slice(-600)}`, now);
         }
         const fresh = this.sql
-          .exec<Pick<JobRow, "status" | "phase" | "last_heartbeat_at" | "cache_sync_last_progress_at">>(
-            `SELECT status, phase, last_heartbeat_at, cache_sync_last_progress_at FROM jobs WHERE id = ? LIMIT 1`,
+          .exec<
+            Pick<
+              JobRow,
+              "status" | "phase" | "last_heartbeat_at" | "cache_sync_last_progress_at" | "cache_sync_stage"
+            >
+          >(
+            `SELECT status, phase, last_heartbeat_at, cache_sync_last_progress_at, cache_sync_stage FROM jobs WHERE id = ? LIMIT 1`,
             j.id
           )
           .toArray()[0];
         if (!fresh || fresh.status !== "running" || fresh.phase !== "cache_sync") {
           continue;
         }
+        const freshStage =
+          typeof fresh.cache_sync_stage === "string"
+            ? fresh.cache_sync_stage.trim().toLowerCase()
+            : "";
+        const freshIsNonDownload = NON_DOWNLOAD_CACHE_SYNC_STAGES.has(freshStage);
         const freshLastProgress = fresh.cache_sync_last_progress_at ?? fresh.last_heartbeat_at ?? started;
-        const stillStalled = now >= freshLastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
+        const stillStalled =
+          !freshIsNonDownload && now >= freshLastProgress + CACHE_SYNC_STALL_WATCHDOG_MS;
         const stillDead =
           fresh.last_heartbeat_at !== null && now >= fresh.last_heartbeat_at + HEARTBEAT_WATCHDOG_MS;
         if (!stillStalled && !stillDead) {
@@ -2658,23 +2674,41 @@ export class OrchestratorCore {
           ? "Cache sync macet: byte counter stagnan >180 detik (throughput 0 MB/s)"
           : "Runner tidak mengirim heartbeat selama >10 menit saat cache_sync";
         const rel = releaseRuntimeForJob(this.sql, j, "timed_out", now, timeoutErr);
-        const upd = this.sql.exec(
-          `UPDATE jobs
-           SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
-               error_msg = ?,
-               runtime_cleanup_state = ?,
-               next_cleanup_at = ?,
-               tg_notify_pending = 1
-           WHERE id = ? AND status = 'running' AND phase = 'cache_sync'
-             AND COALESCE(cache_sync_last_progress_at, last_heartbeat_at, 0) + ? <= ?`,
-          now,
-          timeoutErr,
-          rel.cleanupState,
-          rel.nextCleanupAt,
-          j.id,
-          CACHE_SYNC_STALL_WATCHDOG_MS,
-          now
-        );
+        const upd = stillStalled
+          ? this.sql.exec(
+              `UPDATE jobs
+               SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
+                   error_msg = ?,
+                   runtime_cleanup_state = ?,
+                   next_cleanup_at = ?,
+                   tg_notify_pending = 1
+               WHERE id = ? AND status = 'running' AND phase = 'cache_sync'
+                 AND COALESCE(cache_sync_last_progress_at, last_heartbeat_at, 0) + ? <= ?`,
+              now,
+              timeoutErr,
+              rel.cleanupState,
+              rel.nextCleanupAt,
+              j.id,
+              CACHE_SYNC_STALL_WATCHDOG_MS,
+              now
+            )
+          : this.sql.exec(
+              `UPDATE jobs
+               SET status = 'timed_out', finished_at = ?, job_secret_hash = NULL,
+                   error_msg = ?,
+                   runtime_cleanup_state = ?,
+                   next_cleanup_at = ?,
+                   tg_notify_pending = 1
+               WHERE id = ? AND status = 'running' AND phase = 'cache_sync'
+                 AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at + ? <= ?`,
+              now,
+              timeoutErr,
+              rel.cleanupState,
+              rel.nextCleanupAt,
+              j.id,
+              HEARTBEAT_WATCHDOG_MS,
+              now
+            );
         if (upd.rowsWritten > 0) {
           cascadeBlockedByFailure(this.sql, j.pipeline_id, j.stage_index, j.id);
         }

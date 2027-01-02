@@ -638,6 +638,7 @@ export function handlePreemptedRunningJob(
              started_at = NULL,
              last_heartbeat_at = NULL,
              phase = NULL,
+             cache_sync_stage = NULL,
              cache_sync_bytes = NULL,
              cache_sync_total_bytes = NULL,
              cache_sync_throughput_mbps = NULL,
@@ -757,15 +758,22 @@ export function applyColabWebhook(
         const total = finiteNumOrNull(payload.cache_sync?.total_bytes, true);
         const mbps = finiteNumOrNull(payload.cache_sync?.throughput_mbps, false);
         const stage =
-          typeof payload.cache_sync?.stage === "string" ? payload.cache_sync.stage : null;
+          typeof payload.cache_sync?.stage === "string"
+            ? payload.cache_sync.stage.trim().toLowerCase()
+            : null;
         const entering = job.phase !== "cache_sync";
         const bytesAdvanced =
           bytes !== null &&
           (job.cache_sync_bytes === null ||
             job.cache_sync_bytes === undefined ||
             bytes > job.cache_sync_bytes);
-        const activeFlow =
-          (mbps !== null && mbps > 0) || stage === "extracting" || stage === "verifying";
+        const nonDownloadStage =
+          stage === "extracting" ||
+          stage === "verifying" ||
+          stage === "compressing" ||
+          stage === "hashing" ||
+          stage === "finalizing";
+        const activeFlow = (mbps !== null && mbps > 0) || nonDownloadStage;
         const nextLastProgressAt =
           entering || bytesAdvanced || activeFlow
             ? nowMs
@@ -779,6 +787,7 @@ export function applyColabWebhook(
                progress_pct = ?,
                progress_msg = ?,
                phase = 'cache_sync',
+               cache_sync_stage = COALESCE(?, cache_sync_stage),
                cache_sync_bytes = COALESCE(?, cache_sync_bytes),
                cache_sync_total_bytes = COALESCE(?, cache_sync_total_bytes),
                cache_sync_throughput_mbps = COALESCE(?, cache_sync_throughput_mbps),
@@ -789,6 +798,7 @@ export function applyColabWebhook(
           nowMs,
           pct,
           msg,
+          stage,
           bytes,
           total,
           mbps,
@@ -805,6 +815,7 @@ export function applyColabWebhook(
                progress_pct = ?,
                progress_msg = ?,
                phase = NULL,
+               cache_sync_stage = NULL,
                cache_sync_bytes = NULL,
                cache_sync_total_bytes = NULL,
                cache_sync_throughput_mbps = NULL,
@@ -926,6 +937,7 @@ export function applyColabWebhook(
              started_at = NULL,
              last_heartbeat_at = NULL,
              phase = NULL,
+             cache_sync_stage = NULL,
              cache_sync_bytes = NULL,
              cache_sync_total_bytes = NULL,
              cache_sync_throughput_mbps = NULL,

@@ -1105,21 +1105,58 @@ class DriveIO:
 
         stop_evt = threading.Event()
         stage_ref = ["compressing"]
+        bytes_ref = [0, 0]  # [sent_bytes, total_bytes]
         proc_ref: List[Optional[subprocess.Popen[bytes]]] = [None]
         revoked_err: List[Optional[JobRevokedError]] = [None]
         hb_thread: Optional[threading.Thread] = None
         t0 = time.monotonic()
 
-        if on_heartbeat is not None:
+        with self._sync_state_lock:
+            self._active_sync_state = {
+                "bundle": bundle_name,
+                "stage": "compressing",
+                "bytes_downloaded": 0,
+                "total_bytes": None,
+                "throughput_mbps": 0.0,
+                "started_at": t0,
+            }
+
+        def _set_upload_stage(stage_key: str, display_stage: Optional[str] = None) -> None:
+            stage_ref[0] = display_stage or stage_key
+            with self._sync_state_lock:
+                if self._active_sync_state is not None:
+                    self._active_sync_state["stage"] = stage_key
+
+        effective_hb_cb = on_heartbeat if on_heartbeat is not None else self._on_cache_heartbeat
+        uses_dict_cb = on_heartbeat is None and self._on_cache_heartbeat is not None
+        if effective_hb_cb is not None:
             interval = max(0.05, min(float(heartbeat_interval_sec), 45.0))
 
             def _hb_loop() -> None:
                 while not stop_evt.wait(interval):
                     elapsed = int(time.monotonic() - t0)
+                    msg = f"Cache upload '{bundle_name}' ({stage_ref[0]}, {elapsed}s)..."
                     try:
-                        on_heartbeat(
-                            f"Cache upload '{bundle_name}' ({stage_ref[0]}, {elapsed}s)..."
-                        )
+                        if uses_dict_cb:
+                            snap = self.get_active_cache_sync_telemetry() or {
+                                "bundle": bundle_name,
+                                "stage": stage_ref[0].split()[0],
+                                "bytes_downloaded": bytes_ref[0],
+                                "total_bytes": bytes_ref[1] or None,
+                                "throughput_mbps": 0.0,
+                                "elapsed_s": float(elapsed),
+                            }
+                            effective_hb_cb(
+                                {
+                                    "event": "heartbeat",
+                                    "status": "running",
+                                    "phase": "cache_sync",
+                                    "cache_sync": snap,
+                                    "message": msg,
+                                }
+                            )
+                        else:
+                            effective_hb_cb(msg)
                     except JobRevokedError as rev_exc:
                         revoked_err[0] = rev_exc
                         p = proc_ref[0]
@@ -1138,9 +1175,18 @@ class DriveIO:
         def _on_chunk(sent_bytes: int, total_bytes: int) -> None:
             if revoked_err[0] is not None:
                 raise revoked_err[0]
+            bytes_ref[0] = int(sent_bytes)
+            bytes_ref[1] = int(total_bytes)
             sent_mb = sent_bytes / (1024 * 1024)
             total_mb = max(0.1, total_bytes / (1024 * 1024))
+            elapsed_u = max(0.001, time.monotonic() - t0)
             stage_ref[0] = f"uploading {sent_mb:.0f}/{total_mb:.0f} MB"
+            with self._sync_state_lock:
+                if self._active_sync_state is not None:
+                    self._active_sync_state["stage"] = "uploading"
+                    self._active_sync_state["bytes_downloaded"] = int(sent_bytes)
+                    self._active_sync_state["total_bytes"] = int(total_bytes)
+                    self._active_sync_state["throughput_mbps"] = round(sent_mb / elapsed_u, 3)
 
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -1153,11 +1199,11 @@ class DriveIO:
                     self._compress_dir(src_dir, local_arch, proc_ref=proc_ref)
                 if revoked_err[0] is not None:
                     raise revoked_err[0]
-                stage_ref[0] = "hashing"
+                _set_upload_stage("hashing")
                 digest = _sha256_file(local_arch)
                 if revoked_err[0] is not None:
                     raise revoked_err[0]
-                stage_ref[0] = "uploading"
+                _set_upload_stage("uploading")
                 uploaded = self.upload_file_resumable(
                     local_arch,
                     parent_id=cache_folder_id,
@@ -1169,7 +1215,7 @@ class DriveIO:
 
             if revoked_err[0] is not None:
                 raise revoked_err[0]
-            stage_ref[0] = "finalizing"
+            _set_upload_stage("finalizing")
             self.rename_file(new_id, final_name)
             # Clean up older duplicates with the same filename in cache_folder_id
             for item in self.list_files(cache_folder_id, name_equals=final_name, page_size=20):
@@ -1181,6 +1227,8 @@ class DriveIO:
             stop_evt.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
+            with self._sync_state_lock:
+                self._active_sync_state = None
 
     def sync_cache_bundle(
         self,

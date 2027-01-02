@@ -70,6 +70,10 @@ _THEME_STOPWORDS = frozenset(
         "إليهم", "اليهم", "إليكم", "اليكم", "إلينا", "الينا", "إليك", "اليك", "إليهما", "اليهما",
         "عنكم", "عنا", "عنه", "عنك", "عنهما",
         "الأولى", "الاولى", "الاولي", "الثانية", "الثانيه", "الثالثة", "الثالثه", "الرابعة", "الرابعه", "الخامسة", "الخامسه",
+        # Wave 3 generic classical verbs & poetic boilerplate that hijack single-doc TF-IDF theme labels
+        "يضر", "تضر", "كفى", "كفي", "يكفي", "سمع", "يسمع", "رأى", "راى", "راي", "يرى", "يري",
+        "علم", "يعلم", "عرف", "يعرف", "جعل", "يجعل", "أخذ", "اخذ", "يأخذ", "ياخذ", "وجد", "يوجد",
+        "شعر", "الشعر", "البيت", "الأبيات", "الابيات",
         # HTML/MathML & generic boilerplate
         "math", "msup", "mrow", "mfrac", "msub", "mspace", "mtext", "html", "span", "href",
         "http", "https", "nbsp", "style", "class", "display", "inline",
@@ -430,6 +434,7 @@ def _extract_ctfidf_theme_label(
 ) -> str:
     """Extract top Arabic (or Latin if no Arabic exists) c-TF-IDF keyphrases for a theme cluster."""
     cluster_tf: Counter[str] = Counter()
+    cluster_doc_freq: Counter[str] = Counter()
     excl = excluded_tokens or set()
     has_arabic = any(
         _ARABIC_KEYPHRASE_TOKEN_RE.search(_DIACRITICS_RE.sub("", strip_html_and_mathml(sections[idx].text[:2500])))
@@ -437,18 +442,40 @@ def _extract_ctfidf_theme_label(
     )
     for idx in member_indices:
         raw = f"{sections[idx].section_title} {sections[idx].text[:2500]}"
+        doc_terms: set[str] = set()
         for tok in _extract_clean_tokens(raw, prefer_arabic_only=has_arabic):
             if _canonical_theme_key(tok) in excl:
                 continue
             cluster_tf[tok] += 1
+            doc_terms.add(tok)
+        for tok in doc_terms:
+            cluster_doc_freq[tok] += 1
     if not cluster_tf:
         return fallback
-    scored: List[tuple[float, str]] = []
-    for term, tf in cluster_tf.items():
-        df = max(1, doc_freq.get(term, 1))
-        idf = math.log(1.0 + (total_docs / float(df)))
-        scored.append((tf * idf, term))
-    scored.sort(key=lambda x: (-x[0], x[1]))
+
+    min_cluster_df = 2 if len(member_indices) >= 3 else 1
+
+    def _rank_terms(req_cluster_df: int, enforce_max_df: bool) -> List[tuple[float, str]]:
+        out: List[tuple[float, str]] = []
+        for term, tf in cluster_tf.items():
+            if cluster_doc_freq.get(term, 0) < req_cluster_df:
+                continue
+            df = max(1, doc_freq.get(term, 1))
+            if enforce_max_df and total_docs >= 5 and (df / float(total_docs)) > 0.80:
+                continue
+            idf = math.log(1.0 + (total_docs / float(df)))
+            # Weight by sublinear TF + cluster spread so a single noisy doc cannot hijack the cluster label
+            spread = cluster_doc_freq.get(term, 1) / float(max(1, len(member_indices)))
+            out.append(((1.0 + math.log(float(tf))) * idf * (0.5 + spread), term))
+        out.sort(key=lambda x: (-x[0], x[1]))
+        return out
+
+    scored = _rank_terms(min_cluster_df, enforce_max_df=True)
+    if not scored and min_cluster_df > 1:
+        scored = _rank_terms(1, enforce_max_df=True)
+    if not scored:
+        scored = _rank_terms(1, enforce_max_df=False)
+
     top_terms: List[str] = []
     seen_canon: set[str] = set()
     for _, term in scored:

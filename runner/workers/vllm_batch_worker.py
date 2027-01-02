@@ -366,8 +366,8 @@ _PERSIAN_WORD_MARKERS_RE = re.compile(
     r"(?![\u0621-\u064A\u0671\u067E\u0686\u0698\u06AF])"
 )
 _HARAKAT_STRIP_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
-_ENGLISH_LEAK_RE = re.compile(r"[A-Za-z]{4,}")
-_ALLOWED_LATIN_ENUMS = frozenset({"istiarah", "tasybih", "kinayah", "majaz_mursal", "qiyas", "takhfif", "sama", "istihsan"})
+_ENGLISH_LEAK_RE = re.compile(r"[\u0621-\u064A][A-Za-z]{2,}|[A-Za-z]{2,}[\u0621-\u064A]|[A-Za-z]{4,}")
+_ALLOWED_LATIN_ENUMS = frozenset({"istiarah", "tasybih", "kinayah", "qiyas", "takhfif", "sama", "istihsan", "haml_ala_mana", "awlawiyyah", "other"})
 
 
 def has_language_leak_in_parsed(parsed: Any) -> bool:
@@ -650,166 +650,256 @@ def run_batch_inference(cfg: Dict[str, Any]) -> Dict[str, Any]:
         llm_kwargs["quantization"] = profile["quantization"]
 
     heartbeat_interval = float(cfg.get("heartbeat_interval_sec", 45.0))
+    t_run_start = time.monotonic()
     emit({"type": "loading_model", "model_id": profile["model_id"], "tier": profile["tier"], "vram_gb": profile["vram_gb"]})
-    with _HeartbeatEmitter("loading_model", profile["model_id"], interval_sec=heartbeat_interval):
-        llm = LLM(**llm_kwargs)
-    tokenizer = llm.get_tokenizer() if hasattr(llm, "get_tokenizer") else None
-    sampling_params, structured_mode = build_sampling_params_with_mode(
-        json_schema=json_schema,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        repetition_penalty=repetition_penalty,
-        presence_penalty=presence_penalty,
-    )
-    emit({"type": "sampling_config", "structured_output_mode": structured_mode, "model_id": profile["model_id"]})
+    llm = None
+    try:
+        with _HeartbeatEmitter("loading_model", profile["model_id"], interval_sec=heartbeat_interval):
+            llm = LLM(**llm_kwargs)
+        tokenizer = llm.get_tokenizer() if hasattr(llm, "get_tokenizer") else None
+        sampling_params, structured_mode = build_sampling_params_with_mode(
+            json_schema=json_schema,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+        )
+        emit({"type": "sampling_config", "structured_output_mode": structured_mode, "model_id": profile["model_id"]})
 
-    total_pages = len(pages)
-    processed_now = 0
-    valid_json_count = 0
-    invalid_json_count = 0
-    retry_recovered_count = 0
-    failed_pages: List[Dict[str, str]] = []
-    reject_language_leak = bool(cfg.get("reject_language_leak", False))
-    max_retries = max(0, int(cfg.get("max_retries", 1)))
-    retry_sampling_params, _ = build_sampling_params_with_mode(
-        json_schema=json_schema,
-        temperature=0.0,
-        max_tokens=max_tokens,
-        repetition_penalty=repetition_penalty,
-        presence_penalty=presence_penalty,
-    )
-    retry_system_prompt = (
-        system_prompt
-        + "\nتنبيه صارم: أعد كائن JSON صالحاً فقط وفق المخطط المطلوب، واكتب جميع الشروحات بالعربية الفصحى الخالصة دون أي أحرف صينية أو إنجليزية أو تعليقات جانبية."
-    )
+        total_pages = len(pages)
+        processed_now = 0
+        valid_json_count = 0
+        invalid_json_count = 0
+        retry_recovered_count = 0
+        total_tokens_processed = 0
+        failed_pages: List[Dict[str, str]] = []
+        reject_language_leak = bool(cfg.get("reject_language_leak", False))
+        max_retries = max(0, int(cfg.get("max_retries", 1)))
+        retry_sampling_params, _ = build_sampling_params_with_mode(
+            json_schema=json_schema,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+        )
+        retry_system_prompt = (
+            system_prompt
+            + "\nتنبيه صارم: أعد كائن JSON صالحاً فقط وفق المخطط المطلوب، واكتب جميع الشروحات بالعربية الفصحى الخالصة دون أي أحرف صينية أو إنجليزية أو تعليقات جانبية."
+        )
 
-    chunks = _chunk_sequence(pending_pages, checkpoint_every)
-    for chunk_idx, chunk in enumerate(chunks, start=1):
-        prompts = []
-        for page in chunk:
-            chat_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
-                system_prompt=system_prompt,
-                user_prompt_template=user_prompt_template,
-                page=page,
-                max_model_len=profile["max_model_len"],
-                max_tokens=max_tokens,
-                tokenizer=tokenizer,
-                enable_thinking=enable_thinking,
-            )
-            prompts.append(chat_prompt)
+        def _count_output_tokens(out_obj: Any, fallback_text: str) -> int:
+            tok_n = 0
+            p_ids = getattr(out_obj, "prompt_token_ids", None)
+            if isinstance(p_ids, (list, tuple)):
+                tok_n += len(p_ids)
+            outs = getattr(out_obj, "outputs", None)
+            if outs:
+                o_ids = getattr(outs[0], "token_ids", None)
+                if isinstance(o_ids, (list, tuple)):
+                    tok_n += len(o_ids)
+            if tok_n == 0 and fallback_text:
+                tok_n = max(1, len(fallback_text) // 4)
+            return tok_n
 
-        with _HeartbeatEmitter(f"generating_chunk_{chunk_idx}", profile["model_id"], interval_sec=heartbeat_interval):
-            outputs = llm.generate(prompts, sampling_params)
-
-        # First pass parse + identify candidates for automatic 1x retry (parse error or language leak)
-        chunk_results: List[Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Optional[str], bool]] = []
-        retry_indices: List[int] = []
-        for idx_in_chunk, (page, out) in enumerate(zip(chunk, outputs)):
-            raw_text = ""
-            if getattr(out, "outputs", None):
-                raw_text = str(out.outputs[0].text or "")
-            parsed, err = parse_and_validate_json_output(raw_text, json_schema=json_schema)
-            leaked = bool(reject_language_leak and err is None and has_language_leak_in_parsed(parsed))
-            chunk_results.append((page, raw_text, parsed, err, leaked))
-            if max_retries > 0 and (err is not None or leaked):
-                retry_indices.append(idx_in_chunk)
-
-        if retry_indices:
-            retry_prompts = []
-            for r_idx in retry_indices:
-                r_page = chunk_results[r_idx][0]
-                r_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
-                    system_prompt=retry_system_prompt,
+        chunks = _chunk_sequence(pending_pages, checkpoint_every)
+        for chunk_idx, chunk in enumerate(chunks, start=1):
+            prompts = []
+            for page in chunk:
+                chat_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
+                    system_prompt=system_prompt,
                     user_prompt_template=user_prompt_template,
-                    page=r_page,
+                    page=page,
                     max_model_len=profile["max_model_len"],
                     max_tokens=max_tokens,
                     tokenizer=tokenizer,
                     enable_thinking=enable_thinking,
                 )
-                retry_prompts.append(r_prompt)
-            retry_outputs = llm.generate(retry_prompts, retry_sampling_params)
-            for r_idx, r_out in zip(retry_indices, retry_outputs):
-                r_page = chunk_results[r_idx][0]
-                r_raw = str(r_out.outputs[0].text or "") if getattr(r_out, "outputs", None) else ""
-                r_parsed, r_err = parse_and_validate_json_output(r_raw, json_schema=json_schema)
-                r_leaked = bool(reject_language_leak and r_err is None and has_language_leak_in_parsed(r_parsed))
-                if r_err is None and not r_leaked:
-                    retry_recovered_count += 1
-                    chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, False)
-                elif r_err is None and chunk_results[r_idx][3] is not None:
-                    # Recovered valid JSON even if leak check flagged an item (recipe post-processor will filter leaked items)
-                    retry_recovered_count += 1
-                    chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, r_leaked)
+                prompts.append(chat_prompt)
 
-        with output_jsonl.open("a", encoding="utf-8") as fh:
-            for page, raw_text, parsed, err, leaked in chunk_results:
-                if err is None:
-                    valid_json_count += 1
-                else:
-                    invalid_json_count += 1
-                    failed_pages.append(
-                        {
-                            "page_id": str(page.get("page_id") or ""),
-                            "citation": str(page.get("citation") or ""),
-                            "error": str(err)[:160],
-                        }
+            with _HeartbeatEmitter(f"generating_chunk_{chunk_idx}", profile["model_id"], interval_sec=heartbeat_interval):
+                outputs = llm.generate(prompts, sampling_params)
+
+            # First pass parse + identify candidates for automatic 1x retry (parse error or language leak)
+            chunk_results: List[Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Optional[str], bool]] = []
+            retry_indices: List[int] = []
+            for idx_in_chunk, (page, out) in enumerate(zip(chunk, outputs)):
+                raw_text = ""
+                if getattr(out, "outputs", None):
+                    raw_text = str(out.outputs[0].text or "")
+                total_tokens_processed += _count_output_tokens(out, raw_text)
+                parsed, err = parse_and_validate_json_output(raw_text, json_schema=json_schema)
+                leaked = bool(reject_language_leak and err is None and has_language_leak_in_parsed(parsed))
+                chunk_results.append((page, raw_text, parsed, err, leaked))
+                if max_retries > 0 and (err is not None or leaked):
+                    retry_indices.append(idx_in_chunk)
+
+            if retry_indices:
+                retry_prompts = []
+                for r_idx in retry_indices:
+                    r_page = chunk_results[r_idx][0]
+                    r_prompt, _fitted_txt, _trunc = truncate_text_for_prompt_budget(
+                        system_prompt=retry_system_prompt,
+                        user_prompt_template=user_prompt_template,
+                        page=r_page,
+                        max_model_len=profile["max_model_len"],
+                        max_tokens=max_tokens,
+                        tokenizer=tokenizer,
+                        enable_thinking=enable_thinking,
                     )
+                    retry_prompts.append(r_prompt)
+                retry_outputs = llm.generate(retry_prompts, retry_sampling_params)
+                for r_idx, r_out in zip(retry_indices, retry_outputs):
+                    r_page = chunk_results[r_idx][0]
+                    r_raw = str(r_out.outputs[0].text or "") if getattr(r_out, "outputs", None) else ""
+                    total_tokens_processed += _count_output_tokens(r_out, r_raw)
+                    r_parsed, r_err = parse_and_validate_json_output(r_raw, json_schema=json_schema)
+                    r_leaked = bool(reject_language_leak and r_err is None and has_language_leak_in_parsed(r_parsed))
+                    if r_err is None and not r_leaked:
+                        retry_recovered_count += 1
+                        chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, False)
+                    elif r_err is None and chunk_results[r_idx][3] is not None:
+                        # Recovered valid JSON even if leak check flagged an item (recipe post-processor will filter leaked items)
+                        retry_recovered_count += 1
+                        chunk_results[r_idx] = (r_page, r_raw, r_parsed, None, r_leaked)
 
-                record = {
-                    "page_id": str(page.get("page_id") or ""),
-                    "book_title": str(page.get("book_title") or ""),
-                    "author": str(page.get("author") or ""),
-                    "century_h": page.get("century_h"),
-                    "chapter": str(page.get("chapter") or ""),
-                    "citation": str(page.get("citation") or ""),
-                    "source_file": str(page.get("source_file") or ""),
-                    "parsed": parsed,
-                    "schema_error": err,
-                    "language_leak": leaked,
-                    "raw_response": raw_text if err is not None else "",
+            with output_jsonl.open("a", encoding="utf-8") as fh:
+                for page, raw_text, parsed, err, leaked in chunk_results:
+                    if err is None:
+                        valid_json_count += 1
+                    else:
+                        invalid_json_count += 1
+                        failed_pages.append(
+                            {
+                                "page_id": str(page.get("page_id") or ""),
+                                "citation": str(page.get("citation") or ""),
+                                "error": str(err)[:160],
+                            }
+                        )
+
+                    record = {
+                        "page_id": str(page.get("page_id") or ""),
+                        "book_title": str(page.get("book_title") or ""),
+                        "author": str(page.get("author") or ""),
+                        "century_h": page.get("century_h"),
+                        "chapter": str(page.get("chapter") or ""),
+                        "citation": str(page.get("citation") or ""),
+                        "source_file": str(page.get("source_file") or ""),
+                        "parsed": parsed,
+                        "schema_error": err,
+                        "language_leak": leaked,
+                        "raw_response": raw_text if err is not None else "",
+                    }
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    processed_now += 1
+                fh.flush()
+
+            completed_total = len(completed_ids) + processed_now
+            elapsed_now = max(0.001, time.monotonic() - t_run_start)
+            ckpt_state = {
+                "completed_pages": completed_total,
+                "total_pages": total_pages,
+                "chunk_index": chunk_idx,
+                "total_chunks": len(chunks),
+                "valid_json_count": valid_json_count,
+                "invalid_json_count": invalid_json_count,
+                "retry_recovered_count": retry_recovered_count,
+                "elapsed_sec": round(elapsed_now, 2),
+                "pages_per_min": round(processed_now / (elapsed_now / 60.0), 2),
+                "total_tokens": total_tokens_processed,
+                "tok_per_sec": round(total_tokens_processed / elapsed_now, 2),
+                "failed_pages": failed_pages[:50],
+                "model_id": profile["model_id"],
+                "tier": profile["tier"],
+                "structured_output_mode": structured_mode,
+                "output_jsonl": str(output_jsonl),
+                "completed_page_ids": sorted(load_completed_page_ids(output_jsonl)),
+            }
+            checkpoint_state_path.write_text(json.dumps(ckpt_state, ensure_ascii=False, indent=2), encoding="utf-8")
+            emit(
+                {
+                    "type": "checkpoint",
+                    **ckpt_state,
+                    "output_jsonl": str(output_jsonl),
                 }
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-                processed_now += 1
-            fh.flush()
+            )
 
-        completed_total = len(completed_ids) + processed_now
-        ckpt_state = {
-            "completed_pages": completed_total,
+        elapsed_total = max(0.001, time.monotonic() - t_run_start)
+        summary = {
+            "status": "completed",
+            "profile": profile,
             "total_pages": total_pages,
-            "chunk_index": chunk_idx,
-            "total_chunks": len(chunks),
+            "processed_now": processed_now,
             "valid_json_count": valid_json_count,
             "invalid_json_count": invalid_json_count,
             "retry_recovered_count": retry_recovered_count,
+            "elapsed_sec": round(elapsed_total, 2),
+            "pages_per_min": round(processed_now / (elapsed_total / 60.0), 2),
+            "total_tokens": total_tokens_processed,
+            "tok_per_sec": round(total_tokens_processed / elapsed_total, 2),
             "failed_pages": failed_pages[:50],
-            "model_id": profile["model_id"],
-            "tier": profile["tier"],
-            "structured_output_mode": structured_mode,
-            "output_jsonl": str(output_jsonl),
-            "completed_page_ids": sorted(load_completed_page_ids(output_jsonl)),
         }
-        checkpoint_state_path.write_text(json.dumps(ckpt_state, ensure_ascii=False, indent=2), encoding="utf-8")
-        emit(
-            {
-                "type": "checkpoint",
-                **ckpt_state,
-                "output_jsonl": str(output_jsonl),
-            }
+        emit({"type": "done", **summary})
+        return summary
+    finally:
+        _shutdown_vllm_engine(llm)
+        llm = None
+
+
+def _shutdown_vllm_engine(llm: Any) -> None:
+    """Explicitly tear down vLLM EngineCore, model parallel groups, and CUDA VRAM so idle runtimes stay clean."""
+    import gc
+
+    if llm is not None:
+        try:
+            eng = getattr(llm, "llm_engine", None)
+            if eng is not None:
+                core = getattr(eng, "engine_core", None)
+                if core is not None and hasattr(core, "shutdown"):
+                    core.shutdown()
+                elif hasattr(eng, "shutdown"):
+                    eng.shutdown()
+        except Exception:
+            pass
+    try:
+        from vllm.distributed.parallel_state import (  # type: ignore[import-not-found]
+            destroy_distributed_environment,
+            destroy_model_parallel,
         )
 
-    summary = {
-        "status": "completed",
-        "profile": profile,
-        "total_pages": total_pages,
-        "processed_now": processed_now,
-        "valid_json_count": valid_json_count,
-        "invalid_json_count": invalid_json_count,
-        "retry_recovered_count": retry_recovered_count,
-        "failed_pages": failed_pages[:50],
-    }
-    emit({"type": "done", **summary})
-    return summary
+        try:
+            destroy_model_parallel()
+        except Exception:
+            pass
+        try:
+            destroy_distributed_environment()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        dist = getattr(torch, "distributed", None)
+        if dist is not None and hasattr(dist, "is_initialized") and dist.is_initialized():
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        del llm
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+    except Exception:
+        pass
 
 
 def main(cfg_path: str) -> None:
@@ -817,7 +907,17 @@ def main(cfg_path: str) -> None:
     run_batch_inference(cfg)
 
 
+def _resolve_cli_config_path(argv: Sequence[str]) -> str:
+    """Accept both `vllm_batch_worker.py <config.json>` and `vllm_batch_worker.py --config <config.json>`."""
+    args = list(argv[1:])
+    if len(args) >= 2 and args[0] == "--config":
+        return args[1]
+    if len(args) >= 1 and args[0].startswith("--config="):
+        return args[0].split("=", 1)[1]
+    if len(args) >= 1:
+        return args[0]
+    raise SystemExit("Usage: vllm_batch_worker.py [--config] <config.json>")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("Usage: vllm_batch_worker.py <config.json>")
-    main(sys.argv[1])
+    main(_resolve_cli_config_path(sys.argv))

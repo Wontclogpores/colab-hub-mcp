@@ -103,7 +103,12 @@ def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
 
 
 _ARABIC_CHARS = r"\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
-_ARABIC_RUN_RE = re.compile(rf"[{_ARABIC_CHARS}]+(?:[ \t]+[{_ARABIC_CHARS}]+)*")
+_ARABIC_PRES_FORMS_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEFF]")
+# Keep Arabic pairs connected by `/`, `<->`, `↔`, `—`, `؛`, `،` inside a single RTL unit so
+# `الرحيم / القديم` or `الرحيم <-> القديم` never invert into `القديم / الرحيم` on LTR-led lines.
+_ARABIC_RUN_RE = re.compile(
+    rf"[{_ARABIC_CHARS}]+(?:(?:[ \t]+|[ \t]*(?:/|<->|↔|—|؛|،)[ \t]*)[{_ARABIC_CHARS}]+)*"
+)
 _ARABIC_BRACKET_CIT_RE = re.compile(rf"\[(?=[^\]]*[{_ARABIC_CHARS}])([^\[\]\n]+)\]")
 _LTR_META_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s*\[|Term\s+|Figure\s+\d+|\[[A-Za-z0-9_/\-]+\])")
 _LTR_STRUCTURAL_OP_RE = re.compile(r"(?:->|<-|=>|\|)")
@@ -248,6 +253,9 @@ def shape_arabic_text(text: str, *, force_ltr: Optional[bool] = None) -> str:
     if not text:
         return ""
     s = unicodedata.normalize("NFC", str(text))
+    # Idempotency guard: text already containing Arabic Presentation Forms was shaped once -> do not double-reverse.
+    if _ARABIC_PRES_FORMS_RE.search(s):
+        return s
     try:
         import arabic_reshaper  # type: ignore
         try:
@@ -971,19 +979,25 @@ def _render_pdf_fpdf2(
         pad_y = 1.2
 
         def _draw_row(cells: List[str], *, is_header: bool) -> None:
-            shaped_cells: List[str] = []
+            # Wrap each cell in LOGICAL order BEFORE BiDi/shaping so wrapped Arabic lines stay in
+            # natural reading order (line 1 -> line 2) and never get re-wrapped after visual shaping.
+            wrapped_logical_cells: List[Tuple[List[str], bool]] = []
             max_lines = 1
             for c_idx, raw_c in enumerate(cells):
-                sc = _select_font_and_prepare(raw_c, 8.0)
-                shaped_cells.append(sc)
-                if not sc:
+                clean_c = _strip_inline_markdown(raw_c)
+                cell_is_ltr = _needs_ltr_base(clean_c)
+                if not clean_c.strip():
+                    wrapped_logical_cells.append(([""], cell_is_ltr))
                     continue
                 cw_in = max(4.0, col_widths[c_idx] - 2.0)
-                try:
-                    wrapped_lines = pdf.multi_cell(cw_in, line_h, sc, dry_run=True, output="LINES")
-                except TypeError:
-                    wrapped_lines = pdf.multi_cell(cw_in, line_h, sc, split_only=True)
-                max_lines = max(max_lines, len(wrapped_lines) if wrapped_lines else 1)
+                cell_lines = _wrap_logical_for_width(
+                    clean_c,
+                    cw_in,
+                    8.0,
+                    force_ltr=cell_is_ltr,
+                )
+                wrapped_logical_cells.append((cell_lines or [clean_c], cell_is_ltr))
+                max_lines = max(max_lines, len(cell_lines) if cell_lines else 1)
             row_h = max_lines * line_h + 2.0 * pad_y
             if pdf.get_y() + row_h > pdf.page_break_trigger:
                 pdf.add_page()
@@ -997,16 +1011,32 @@ def _render_pdf_fpdf2(
             prev_b_margin = getattr(pdf, "b_margin", 15.0)
             pdf.set_auto_page_break(False)
             try:
-                for c_idx, sc in enumerate(shaped_cells):
+                for c_idx, (logical_lines, cell_is_ltr) in enumerate(wrapped_logical_cells):
                     cw = col_widths[c_idx]
                     pdf.rect(x0, y0, cw, row_h, style="DF" if is_header else "D")
-                    if sc:
-                        _select_font_and_prepare(cells[c_idx], 8.0)
-                        pdf.set_xy(x0 + 1.0, y0 + pad_y)
+                    if any(ln.strip() for ln in logical_lines):
                         al = "C" if is_header else aligns[c_idx]
-                        pdf.multi_cell(max(2.0, cw - 2.0), line_h, sc, align=al)
-                        if has_harfbuzz:
-                            pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+                        if (
+                            not is_header
+                            and al == "L"
+                            and rtl
+                            and (not cell_is_ltr)
+                            and any(_HAS_ARABIC_RE.search(ln) for ln in logical_lines)
+                        ):
+                            al = "R"
+                        cw_in = max(2.0, cw - 2.0)
+                        for l_idx, logical_ln in enumerate(logical_lines):
+                            if not logical_ln.strip():
+                                continue
+                            rendered_ln = _select_font_and_prepare(
+                                logical_ln,
+                                8.0,
+                                force_ltr=cell_is_ltr,
+                            )
+                            pdf.set_xy(x0 + 1.0, y0 + pad_y + l_idx * line_h)
+                            pdf.multi_cell(cw_in, line_h, rendered_ln, align=al)
+                            if has_harfbuzz:
+                                pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
                     x0 += cw
             finally:
                 pdf.set_auto_page_break(prev_auto, margin=prev_b_margin)

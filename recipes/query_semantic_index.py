@@ -38,6 +38,158 @@ MAX_QUERIES = 30
 MAX_TOP_K = 100
 
 
+_SHAMELA_BIBLIO_CARD_RE = re.compile(
+    r"(?:\[\s*ترقيم\s+الكتاب|بطاقة\s+الكتاب|الناشر\s*[:\uFF1A]|رقم\s+الإيداع)"
+)
+_SHAMELA_BIBLIO_FIELD_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|\n)\s*الكتاب\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*المؤلف\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*المحقق\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*الناشر\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*الطبعة\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*عدد\s+الأجزاء\s*[:\uFF1A]"),
+    re.compile(r"(?:^|\n)\s*سنة\s+النشر\s*[:\uFF1A]"),
+)
+
+
+def is_shamela_biblio_card(text: str, fm_meta: Optional[Dict[str, str]] = None) -> bool:
+    """Return True if a note/record is a Shamela bibliographic metadata card or frontmatter page."""
+    if fm_meta:
+        if str(fm_meta.get("is_frontmatter") or "").strip().lower() in ("true", "1", "yes"):
+            return True
+    sample = (text or "")[:1200]
+    if not sample.strip():
+        return False
+    if _SHAMELA_BIBLIO_CARD_RE.search(sample):
+        # Confirm it's predominantly a biblio card / metadata snippet rather than long author matn
+        field_hits = sum(1 for pat in _SHAMELA_BIBLIO_FIELD_PATTERNS if pat.search(sample))
+        if field_hits >= 2 or "ترقيم الكتاب" in sample or "بطاقة الكتاب" in sample:
+            return True
+    field_hits = sum(1 for pat in _SHAMELA_BIBLIO_FIELD_PATTERNS if pat.search(sample))
+    return field_hits >= 3
+
+
+def select_best_rerank_window(
+    query: str,
+    text: str,
+    *,
+    window_chars: int = 800,
+    overlap_chars: int = 150,
+) -> str:
+    """Select the highest-relevance ~800-char sub-window of a long note before cross-encoder reranking."""
+    clean_text = strip_tashkil(str(text or "")).strip()
+    if len(clean_text) <= window_chars:
+        return clean_text
+
+    q_norm = re.sub(r"[إأآٱ]", "ا", strip_tashkil(str(query or "")).replace("ى", "ي"))
+    q_tokens = {
+        tok
+        for tok in re.findall(r"[\u0621-\u064A0-9A-Za-z]{2,}", q_norm)
+        if len(tok) >= 2
+    }
+    stride = max(120, window_chars - overlap_chars)
+    windows: List[str] = []
+    pos = 0
+    n = len(clean_text)
+    while pos < n:
+        end = min(n, pos + window_chars)
+        if end < n:
+            sp = clean_text.rfind(" ", pos + int(window_chars * 0.6), end)
+            if sp > pos:
+                end = sp
+        win = clean_text[pos:end].strip()
+        if win:
+            windows.append(win)
+        if end >= n:
+            break
+        pos += stride
+
+    if not windows:
+        return clean_text[:window_chars]
+    if not q_tokens:
+        return windows[0]
+
+    best_win = windows[0]
+    best_score = -1.0
+    for idx, win in enumerate(windows):
+        w_norm = re.sub(r"[إأآٱ]", "ا", win.replace("ى", "ي"))
+        w_toks = set(re.findall(r"[\u0621-\u064A0-9A-Za-z]{2,}", w_norm))
+        overlap = len(q_tokens & w_toks)
+        # Substring bonus for morphological variants (e.g. النظم matching نظم)
+        sub_bonus = sum(0.35 for qt in q_tokens if qt in w_norm)
+        score = float(overlap) + sub_bonus - (idx * 0.001)
+        if score > best_score:
+            best_score = score
+            best_win = win
+    return best_win
+
+
+def _clean_vault_note_path(path: Path, base_dir: Optional[Path] = None) -> str:
+    """Return clean vault-relative markdown path (stripping internal `_unzipped/<archive>/` prefix)."""
+    rel = path.relative_to(base_dir).as_posix() if base_dir is not None else path.name
+    parts = rel.split("/")
+    if len(parts) >= 3 and parts[0] == "_unzipped":
+        return "/".join(parts[2:])
+    return rel
+
+
+def _ensure_hf_model_downloaded_with_heartbeat(
+    model_id: str,
+    hf_cache_dir: Path,
+    report_progress: Optional[Callable[[Optional[int], str], Any]] = None,
+    pct: int = 32,
+    heartbeat_interval_sec: float = 30.0,
+) -> Optional[Path]:
+    """Pre-download an uncached HF model with periodic heartbeats so 600s watchdogs never starve."""
+    import threading
+    import time
+
+    hub_dir = hf_cache_dir / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    slug = "models--" + model_id.replace("/", "--")
+    snaps_dir = hub_dir / slug / "snapshots"
+    if snaps_dir.exists():
+        for snap in sorted(snaps_dir.iterdir(), reverse=True):
+            if snap.is_dir() and any(snap.glob("*.safetensors")) and (snap / "config.json").exists():
+                return snap
+
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    stop_evt = threading.Event()
+    t0 = time.monotonic()
+
+    def _hb_loop() -> None:
+        while not stop_evt.wait(max(0.05, heartbeat_interval_sec)):
+            if callable(report_progress):
+                try:
+                    report_progress(
+                        pct,
+                        f"Mengunduh model HuggingFace '{model_id}' ({int(time.monotonic() - t0)}s)...",
+                    )
+                except Exception:
+                    pass
+
+    hb_t = threading.Thread(target=_hb_loop, daemon=True)
+    hb_t.start()
+    try:
+        if callable(report_progress):
+            report_progress(pct, f"Pre-download model HuggingFace '{model_id}' ke cache lokal...")
+        local_path = snapshot_download(
+            repo_id=model_id,
+            cache_dir=str(hub_dir),
+            token=os.environ.get("HF_TOKEN") or None,
+        )
+        return Path(local_path)
+    except Exception:
+        return None
+    finally:
+        stop_evt.set()
+        hb_t.join(timeout=1.0)
+
+
 def format_arabic_citation(record: Dict[str, Any]) -> str:
     """Format a standardized Arabic verbatim citation as [الكتاب، ج / ص]."""
     book = str(
@@ -118,7 +270,7 @@ def _strip_obsidian_boilerplate(body: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
+def _parse_markdown_records(path: Path, *, base_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     """Parse book_*.md or Obsidian vault markdown notes into queryable passage records."""
     raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     if not raw:
@@ -141,11 +293,13 @@ def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
 
     book_title = fm_meta.get("book_title") or fm_meta.get("title") or path.stem
     page_re = re.compile(r"\[ج\s*(\d+)\s*/\s*ص\s*(\d+)\]")
+    note_stem = path.stem
+    note_path = _clean_vault_note_path(path, base_dir=base_dir)
 
     # Colab-Hub Obsidian vault section note: emit 1 clean section record aligned 1:1 with embeddings.npz source_hash
     if fm_meta.get("generated_by") == "colab-hub":
         clean_body = _strip_obsidian_boilerplate(body)
-        if len(clean_body) < 12:
+        if len(clean_body) < 12 or is_shamela_biblio_card(clean_body, fm_meta):
             return []
         m = page_re.search(clean_body) or page_re.search(fm_meta.get("section_title", ""))
         juz = int(m.group(1)) if m else None
@@ -163,6 +317,8 @@ def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
                 "juz": juz,
                 "page": page,
                 "citation": m.group(0) if m else f"{path.stem}#{fallback_page}",
+                "note_path": note_path,
+                "note_stem": note_stem,
                 "text": clean_body,
                 "content_sha256": sha,
             }
@@ -170,12 +326,15 @@ def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
 
     # Generic markdown fallback: strip any Obsidian boilerplate & heading-only lines
     clean_body = _strip_obsidian_boilerplate(body)
+    if is_shamela_biblio_card(clean_body, fm_meta):
+        return []
     chunks = [
         b.strip()
         for b in re.split(r"\n\s*\n+", clean_body)
         if len(b.strip()) >= 12
         and not b.strip().startswith("> Navigasi:")
         and not re.fullmatch(r"#{1,6}\s+[^\n]+", b.strip())
+        and not is_shamela_biblio_card(b.strip())
     ]
     records: List[Dict[str, Any]] = []
     for idx, chunk in enumerate(chunks, start=1):
@@ -189,6 +348,8 @@ def _parse_markdown_records(path: Path) -> List[Dict[str, Any]]:
                 "juz": juz,
                 "page": page,
                 "citation": m.group(0) if m else f"{path.stem}#{idx}",
+                "note_path": note_path,
+                "note_stem": note_stem,
                 "text": chunk,
                 "content_sha256": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
             }
@@ -235,7 +396,7 @@ def load_metadata_records(input_dir: Path) -> List[Dict[str, Any]]:
     )
     md_records: List[Dict[str, Any]] = []
     for mf in md_files:
-        md_records.extend(_parse_markdown_records(mf))
+        md_records.extend(_parse_markdown_records(mf, base_dir=input_dir))
     return md_records
 
 
@@ -281,8 +442,10 @@ _CITATION_PARSE_RE = re.compile(
 def _normalize_metadata_rows(rows: List[Dict[str, Any]], fallback_book: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, rec in enumerate(rows, start=1):
+        if bool(rec.get("is_frontmatter")):
+            continue
         text = str(rec.get("text") or rec.get("body") or rec.get("content") or "").strip()
-        if not text:
+        if not text or is_shamela_biblio_card(text):
             continue
         book_id = str(rec.get("book_id") or rec.get("doc_id") or rec.get("book_slug") or fallback_book)
         raw_title = str(rec.get("book_title") or rec.get("title") or "").strip()
@@ -299,6 +462,8 @@ def _normalize_metadata_rows(rows: List[Dict[str, Any]], fallback_book: str) -> 
                 if page is None and cm.group("page"):
                     page = int(cm.group("page"))
         book_title = raw_title or book_id
+        note_path = str(rec.get("note_path") or "")
+        note_stem = str(rec.get("note_stem") or (Path(note_path).stem if note_path else ""))
         item = {
             "row_index": len(out),
             "book_id": book_id,
@@ -309,6 +474,8 @@ def _normalize_metadata_rows(rows: List[Dict[str, Any]], fallback_book: str) -> 
             "page": page if page is not None else idx,
             "citation": citation,
             "century_h": rec.get("century_h"),
+            "note_path": note_path or None,
+            "note_stem": note_stem or None,
             "text": text,
             "content_sha256": str(
                 rec.get("content_sha256") or hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -716,8 +883,10 @@ def render_query_results_markdown(
                     score_txt = f"sim={h['similarity_score']:.4f}"
                     if h.get("rerank_score") is not None:
                         score_txt += f", rerank={h['rerank_score']:.4f}"
+                    display_cit = h.get("wikilink") or h["formatted_citation"]
+                    path_suffix = f" (`{h['note_path']}`)" if h.get("note_path") else ""
                     quoted = str(h["text"]).replace("\r\n", "\n").replace("\n", "\n  > ")
-                    lines.append(f"- **{h['formatted_citation']}** ({score_txt})")
+                    lines.append(f"- **{display_cit}**{path_suffix} ({score_txt})")
                     lines.append(f"  > {quoted}")
                 lines.append("")
         else:
@@ -725,8 +894,10 @@ def render_query_results_markdown(
                 score_txt = f"sim={h['similarity_score']:.4f}"
                 if h.get("rerank_score") is not None:
                     score_txt += f", rerank={h['rerank_score']:.4f}"
+                display_cit = h.get("wikilink") or h["formatted_citation"]
+                path_suffix = f" (`{h['note_path']}`)" if h.get("note_path") else ""
                 quoted = str(h["text"]).replace("\r\n", "\n").replace("\n", "\n   > ")
-                lines.append(f"{rank}. **{h['formatted_citation']}** ({score_txt})")
+                lines.append(f"{rank}. **{display_cit}**{path_suffix} ({score_txt})")
                 lines.append(f"   > {quoted}")
             lines.append("")
     return "\n".join(lines).strip() + "\n"
@@ -821,6 +992,10 @@ def run_semantic_queries(
                 continue
             seen_idx.add(doc_idx)
             rec = records[doc_idx]
+            fmt_cit = rec.get("formatted_citation") or format_arabic_citation(rec)
+            n_path = rec.get("note_path")
+            n_stem = rec.get("note_stem") or (Path(str(n_path)).stem if n_path else None)
+            wikilink = f"[[{n_stem}|{fmt_cit}]]" if n_stem else None
             candidates.append(
                 {
                     "doc_index": doc_idx,
@@ -828,7 +1003,9 @@ def run_semantic_queries(
                     "book_title": rec["book_title"],
                     "juz": rec.get("juz"),
                     "page": rec.get("page"),
-                    "formatted_citation": rec.get("formatted_citation") or format_arabic_citation(rec),
+                    "formatted_citation": fmt_cit,
+                    "note_path": n_path,
+                    "wikilink": wikilink,
                     "text": rec["text"],
                     "similarity_score": round(float(sim_score), 6),
                     "rerank_score": None,
@@ -839,7 +1016,8 @@ def run_semantic_queries(
         if use_reranker and candidates:
             q_norm = strip_tashkil(q_text)
             for c in candidates:
-                all_rerank_pairs.append((q_norm, strip_tashkil(c["text"][:1500])))
+                best_win = select_best_rerank_window(q_norm, c["text"], window_chars=800, overlap_chars=150)
+                all_rerank_pairs.append((q_norm, best_win))
         rerank_slices.append((start_pos, len(all_rerank_pairs)))
 
     all_rr_scores: List[float] = []
@@ -868,6 +1046,8 @@ def run_semantic_queries(
                         "doc_index": h["doc_index"],
                         "hit_rank": rank,
                         "formatted_citation": h["formatted_citation"],
+                        "note_path": h.get("note_path"),
+                        "wikilink": h.get("wikilink"),
                         "similarity_score": h["similarity_score"],
                         "rerank_score": h["rerank_score"],
                     }
@@ -952,6 +1132,21 @@ def run(ctx: Any) -> None:
             emb_cache_hit = bool(ctx.drive_io.sync_cache_bundle(emb_bundle, hf_cache_dir))
             if use_reranker:
                 rerank_cache_hit = bool(ctx.drive_io.sync_cache_bundle(rerank_bundle, hf_cache_dir))
+
+    if not emb_cache_hit:
+        _ensure_hf_model_downloaded_with_heartbeat(
+            embedding_model,
+            hf_cache_dir,
+            report_progress=ctx.report_progress,
+            pct=30,
+        )
+    if use_reranker and not rerank_cache_hit:
+        _ensure_hf_model_downloaded_with_heartbeat(
+            reranker_model,
+            hf_cache_dir,
+            report_progress=ctx.report_progress,
+            pct=38,
+        )
 
     ctx.report_progress(45, f"Menjalankan {len(queries)} query semantik (top_k={top_k}, reranker={use_reranker})...")
     result = run_semantic_queries(
