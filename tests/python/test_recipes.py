@@ -424,6 +424,42 @@ class TestWave1Recipes(unittest.TestCase):
         self.assertNotIn("--cookies", seen_cmds[1])
         self.assertEqual(saved_cp["completed_urls"], ["https://www.youtube.com/watch?v=Ms_l8Ydv3Wg"])
 
+    def test_download_to_drive_direct_mode_never_falls_back_to_ytdlp_without_aria2c(self):
+        from unittest import mock
+        import download_to_drive
+
+        ctx, _, saved_cp = make_ctx(
+            self.tmp_path / "dl_direct",
+            params={
+                "urls": ["https://archive.org/download/fakihani/fakihani.pdf"],
+                "mode": "direct",
+                "extract_metadata": False,
+            },
+        )
+        seen_cmds = []
+
+        def fake_curl_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"%PDF-1.4 sample")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_which(name):
+            return "/usr/bin/curl" if name == "curl" else None
+
+        with (
+            mock.patch.object(download_to_drive, "ensure_recipe_venv", side_effect=AssertionError("yt-dlp venv must not run in direct mode")),
+            mock.patch.object(download_to_drive.shutil, "which", side_effect=fake_which),
+            mock.patch.object(download_to_drive.subprocess, "run", side_effect=fake_curl_run),
+        ):
+            download_to_drive.run(ctx)
+
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertEqual(seen_cmds[0][0], "curl")
+        self.assertIn("--retry-all-errors", seen_cmds[0])
+        self.assertTrue((ctx.output_dir / "fakihani.pdf").exists())
+        self.assertEqual(saved_cp["completed_urls"], ["https://archive.org/download/fakihani/fakihani.pdf"])
+
     def test_e07_meja_a_filters_camel_pseudo_roots_and_pins_transformers(self):
         from unittest import mock
         import lab_morphology_semantics as meja_a

@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import subprocess
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -340,6 +342,94 @@ def _resolve_cookies_file(ctx: Any, cookies_id: str) -> Optional[Path]:
     return cookies_file
 
 
+def _derive_direct_filename(url: str, output_dir: Path, idx: int) -> Path:
+    """Derive a collision-free local filename inside output_dir for a direct HTTP download."""
+    parsed = urllib.parse.urlparse(url)
+    raw_name = urllib.parse.unquote(Path(parsed.path).name or "").strip()
+    safe_name = "".join(ch for ch in raw_name if ch not in '/\\:*?"<>|\r\n')
+    if not safe_name or safe_name in (".", ".."):
+        safe_name = f"download_{idx + 1}"
+    dst = output_dir / safe_name
+    if dst.exists():
+        dst = output_dir / f"{dst.stem}_{idx + 1}{dst.suffix}"
+    return dst
+
+
+def _download_direct_url(url: str, output_dir: Path, idx: int) -> Tuple[str, Optional[str]]:
+    """Download a direct binary URL (PDF/MP3/ZIP) via aria2c -> curl -> urllib streaming.
+
+    Never falls back to yt-dlp for mode='direct' so binary files on Archive.org or
+    Turath are streamed cleanly with retry/backoff instead of parsed as webpages.
+    """
+    ua = "Mozilla/5.0 (compatible; ColabHubRunner/1.0)"
+    if shutil.which("aria2c"):
+        res = subprocess.run(
+            [
+                "aria2c",
+                "-x",
+                "8",
+                "-s",
+                "8",
+                "--max-tries=4",
+                "--retry-wait=3",
+                f"--user-agent={ua}",
+                "-d",
+                str(output_dir),
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return "direct_aria2c", None
+        detail = ((getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")).strip()[-500:]
+        raise RuntimeError(f"aria2c gagal mengunduh {url} (exit {res.returncode}): {detail}")
+
+    dst = _derive_direct_filename(url, output_dir, idx)
+    if shutil.which("curl"):
+        res = subprocess.run(
+            [
+                "curl",
+                "-fLsS",
+                "--retry",
+                "4",
+                "--retry-delay",
+                "3",
+                "--retry-all-errors",
+                "--connect-timeout",
+                "20",
+                "-A",
+                ua,
+                "-o",
+                str(dst),
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            return "direct_curl", dst.name
+        detail = ((getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")).strip()[-500:]
+        raise RuntimeError(f"curl gagal mengunduh {url} (exit {res.returncode}): {detail}")
+
+    last_err: Optional[Exception] = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=60) as resp, dst.open("wb") as out:
+                shutil.copyfileobj(resp, out, length=262144)
+            return "direct_urllib", dst.name
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
+                break
+            if attempt < 3:
+                time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError(f"HTTP direct gagal mengunduh {url}: {last_err}")
+
+
 def run(ctx: Any) -> None:
     urls: List[str] = list(ctx.params.get("urls") or [])
     if not urls:
@@ -353,26 +443,32 @@ def run(ctx: Any) -> None:
     prefer_h264 = bool(ctx.params.get("prefer_h264", True))
     extract_metadata = bool(ctx.params.get("extract_metadata", True))
 
-    ctx.report_progress(10, "Menyiapkan environment yt-dlp...")
-    try:
-        py_bin = ensure_recipe_venv(
-            "download_to_drive",
-            packages=["yt-dlp[default]"],
-            system_site_packages=True,
-        )
-    except Exception:
-        py_bin = ensure_recipe_venv(
-            "download_to_drive",
-            packages=["yt-dlp"],
-            system_site_packages=True,
-        )
-
-    deno_path = ensure_deno_runtime()
-    yt_env = _build_ytdlp_env(deno_path)
-
+    py_bin: Optional[Path] = None
+    deno_path: Optional[str] = None
+    yt_env: Optional[Dict[str, str]] = None
     cookies_file: Optional[Path] = None
-    if cookies_id:
-        cookies_file = _resolve_cookies_file(ctx, str(cookies_id))
+
+    if mode != "direct":
+        ctx.report_progress(10, "Menyiapkan environment yt-dlp...")
+        try:
+            py_bin = ensure_recipe_venv(
+                "download_to_drive",
+                packages=["yt-dlp[default]"],
+                system_site_packages=True,
+            )
+        except Exception:
+            py_bin = ensure_recipe_venv(
+                "download_to_drive",
+                packages=["yt-dlp"],
+                system_site_packages=True,
+            )
+
+        deno_path = ensure_deno_runtime()
+        yt_env = _build_ytdlp_env(deno_path)
+        if cookies_id:
+            cookies_file = _resolve_cookies_file(ctx, str(cookies_id))
+    else:
+        ctx.report_progress(10, "Menyiapkan pengunduh langsung (aria2c / curl / HTTP stream)...")
 
     completed_urls = set(ctx.checkpoint.get("completed_urls") or [])
     results: List[Dict[str, Any]] = []
@@ -386,19 +482,11 @@ def run(ctx: Any) -> None:
             f"Mengunduh ({idx + 1}/{len(urls)}): {url[:80]}",
         )
         strategy_used = mode
-        if mode == "direct" and shutil.which("aria2c"):
-            res = subprocess.run(
-                ["aria2c", "-x", "8", "-s", "8", "-d", str(ctx.output_dir), url],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode != 0:
-                detail = (
-                    (getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")
-                ).strip()[-500:]
-                raise RuntimeError(f"aria2c gagal mengunduh {url} (exit {res.returncode}): {detail}")
+        downloaded_file: Optional[str] = None
+        if mode == "direct":
+            strategy_used, downloaded_file = _download_direct_url(url, ctx.output_dir, idx)
         else:
+            assert py_bin is not None
             if extract_metadata:
                 meta = _probe_yt_metadata(py_bin, url, cookies_file, deno_path=deno_path, yt_env=yt_env)
                 if meta is not None:
@@ -444,7 +532,10 @@ def run(ctx: Any) -> None:
                 )
 
         completed_urls.add(url)
-        results.append({"url": url, "mode": mode, "strategy": strategy_used, "status": "downloaded"})
+        rec: Dict[str, Any] = {"url": url, "mode": mode, "strategy": strategy_used, "status": "downloaded"}
+        if downloaded_file:
+            rec["filename"] = downloaded_file
+        results.append(rec)
         ctx.save_checkpoint({"completed_urls": sorted(completed_urls)})
 
     if extract_metadata and metadata_entries:
