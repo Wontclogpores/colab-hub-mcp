@@ -304,7 +304,7 @@ CLASSICAL_TRIBE_GEO: Dict[str, Dict[str, Any]] = {
         "lon": 41.5,
         "lat": 23.6,
         "region": "Upper Najd (ʿĀliyat Najd)",
-        "aliases": ["أهل العالية", "اهل العالية", "العالية"],
+        "aliases": ["أهل العالية", "اهل العالية", "لغة العالية", "لهجة العالية", "عالية نجد"],
     },
     "أهل مكة": {
         "lon": 39.85,
@@ -340,7 +340,7 @@ CLASSICAL_TRIBE_GEO: Dict[str, Dict[str, Any]] = {
         "lon": 42.8,
         "lat": 24.9,
         "region": "Interior Bedouin Dialects",
-        "aliases": ["أهل البادية", "اهل البادية", "البادية"],
+        "aliases": ["أهل البادية", "اهل البادية", "لغة البادية", "لهجة البادية"],
     },
 }
 
@@ -481,17 +481,10 @@ LAHAJAT_PHENOMENA_SPECS: Dict[str, Dict[str, Any]] = {
     "itba_harakat": {
         "arabic": "إتباع الحركات",
         "patterns": [
-            r"(?<![\u0621-\u064A])اتباع(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])[يت]تبع(?:ون|وا)?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])(?:ال|ب)?كسر[ةه]?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])[يت]كسر(?:ون|وا)?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])مكسور[ةه]?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])(?:ال|ب)?ضم[ةه]?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])[يت]ضم(?:ون|وا)?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])مضموم[ةه]?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])(?:ال|ب)?فتح[ةه]?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])[يت]فتح(?:ون|وا)?(?![\u0621-\u064A])",
-            r"(?<![\u0621-\u064A])مفتوح[ةه]?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:ال|ب)?اتباع(?:ا)?(?![\u0621-\u064A])",
+            r"(?<![\u0621-\u064A])(?:[يت]تبع(?:ون|وا|ها|ه)?|اتبع(?:وا|ت|ها|ه)?)\s+(?:ال)?(?:كسر[ةه]?|ضم[ةه]?|فتح[ةه]?|حرك[ةه]?|\S+\s+(?:ال)?(?:كسر[ةه]?|ضم[ةه]?|فتح[ةه]?))",
+            r"(?<![\u0621-\u064A])(?:كسر|ضم|فتح)(?:وا|ت)?\s+\S+(?:\s+\S+)?\s+(?:ل|لاتباع|تبعا\s+ل|لمجاور[ةه])(?:كسر[ةه]?|ضم[ةه]?|فتح[ةه]?|حرك[ةه]?)",
+            r"تجانس\s+الحركات",
         ],
     },
     "iskan_takhfif": {
@@ -522,22 +515,26 @@ ATTRIBUTION_CUE_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("لغة", rf"{_AR_BOUND_L}(?:[وفبل])?لغ[ةه]{_AR_BOUND_R}"),
     ("لغات", rf"{_AR_BOUND_L}(?:[وفبل])?لغات{_AR_BOUND_R}"),
     ("لهجة", rf"{_AR_BOUND_L}(?:[وفبل])?لهج(?:[ةه]|ات){_AR_BOUND_R}"),
-    ("أهل/بنو/قبيلة", rf"{_AR_BOUND_L}(?:اهل|بن[يو]|قبيل[ةه]){_AR_BOUND_R}"),
-    ("عند", rf"{_AR_BOUND_L}(?:[وف])?عند{_AR_BOUND_R}"),
     ("في كلام", rf"في\s+كلام|{_AR_BOUND_L}كلامه[ما]?{_AR_BOUND_R}"),
-    ("تقول/يقولون", rf"{_AR_BOUND_L}(?:[وف])?(?:تقول|يقولون|يقولوا|يقول){_AR_BOUND_R}"),
-    ("يقرؤون/قراءة", rf"{_AR_BOUND_L}(?:[وفبل])?(?:قراء[ةه]|يقر[اأؤء]ون|قر[اأ](?:وا)?|تقر[اأ]){_AR_BOUND_R}"),
-    ("تميل/يميلون", rf"{_AR_BOUND_L}(?:[وف])?(?:تميل|يميلون|يميلوا|امال|امالوا){_AR_BOUND_R}"),
-    ("تهمز/يهمزون", rf"{_AR_BOUND_L}(?:لا\s+يهمزون|(?:[وف])?(?:تهمز|يهمزون|يهمزوا|يهمز|يحققون|يسهلون|تسهل)){_AR_BOUND_R}"),
-    ("تبدل/تقلب", rf"{_AR_BOUND_L}(?:[وف])?(?:تبدل|يبدلون|يبدلوا|يبدل|تقلب|يقلبون|يقلبوا|يقلب|تجعل|يجعلون){_AR_BOUND_R}"),
-    ("تدغم/يدغمون", rf"{_AR_BOUND_L}(?:[وف])?(?:تدغم|يدغمون|يدغموا|يدغم|يظهرون|يكسرون|يكسر|يسكنون|يسكن|يفتحون|يفتح|يضمون|يضم|يشددون|يشدد|يخففون|يخفف|يثقلون|يثقل|يختارون){_AR_BOUND_R}"),
+    ("تقول/يقولون", rf"{_AR_BOUND_L}(?:[وف])?(?:تقول|يقولون|يقولوا){_AR_BOUND_R}"),
+    ("يقرؤون/قراءة", rf"{_AR_BOUND_L}(?:[وفبل])?(?:قراء[ةه]|قراءات|يقر[اأؤء]ون|قر[اأ](?:وا)?|تقر[اأ]){_AR_BOUND_R}"),
+    ("تميل/يميلون", rf"{_AR_BOUND_L}(?:[وف])?(?:تميل|يميلون|يميلوا|امال|امالوا|امال[ةه]){_AR_BOUND_R}"),
+    ("تهمز/يهمزون", rf"{_AR_BOUND_L}(?:لا\s+يهمزون|(?:[وف])?(?:تهمز|يهمزون|يهمزوا|يهمز|يحققون|يسهلون|تسهل|تسهيل)){_AR_BOUND_R}"),
+    ("تبدل/تقلب", rf"{_AR_BOUND_L}(?:[وف])?(?:تبدل|يبدلون|يبدلوا|يبدل|تقلب|يقلبون|يقلبوا|يقلب|تجعل|يجعلون|ابدال){_AR_BOUND_R}"),
+    ("تدغم/يدغمون", rf"{_AR_BOUND_L}(?:[وف])?(?:تدغم|يدغمون|يدغموا|يدغم|ادغام|يظهرون|يكسرون|يكسر|يسكنون|يسكن|يفتحون|يفتح|يضمون|يضم|يشددون|يشدد|يخففون|يخفف|يثقلون|يثقل|يختارون|اتباع){_AR_BOUND_R}"),
 )
+
+# Secondary prepositional cue ('عند') valid ONLY when paired with an explicit phonological phenomenon in the same clause
+_SECONDARY_IND_CUE_RE = re.compile(rf"{_AR_BOUND_L}(?:[وف])?عند{_AR_BOUND_R}")
 
 # Canonical Qira'at 7/10/14 Imams, Rawis, and major Al-Muhtasab Qurra'
 CLASSICAL_QURRA_SPECS: Dict[str, Dict[str, Any]] = {
-    "نافع": {"aliases": ["نافع", "نافع المدني"], "ambiguous": False},
+    "نافع": {"aliases": ["نافع", "نافع المدني"], "ambiguous_aliases": ["نافع"]},
     "ابن كثير": {"aliases": ["ابن كثير", "ابن كثير المكي"], "ambiguous": False},
-    "أبو عمرو": {"aliases": ["ابو عمرو", "ابي عمرو", "ابا عمرو", "ابو عمرو بن العلاء", "ابي عمرو بن العلاء"], "ambiguous": False},
+    "أبو عمرو": {
+        "aliases": ["ابو عمرو", "ابي عمرو", "ابا عمرو", "ابو عمرو بن العلاء", "ابي عمرو بن العلاء", "ابو عمرو البصري"],
+        "ambiguous_aliases": ["ابو عمرو", "ابي عمرو", "ابا عمرو"],
+    },
     "ابن عامر": {"aliases": ["ابن عامر", "ابن عامر الشامي"], "ambiguous": False},
     "عاصم": {"aliases": ["عاصم", "عاصم بن ابي النجود", "عاصم الكوفي"], "ambiguous": True},
     "حمزة": {"aliases": ["حمزة", "حمزة الزيات", "حمزة الكوفي"], "ambiguous": False},
@@ -586,7 +583,19 @@ CLASSICAL_QURRA_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 _QIRAAT_ATTR_CUE_RE = re.compile(
-    rf"{_AR_BOUND_L}(?:[وفب])?(?:قرا|قراء[ةه]|يقر[اأؤء]|روي|روى|رواي[ةه]|حكي|اختار|مذهب|عن|عند|قال){_AR_BOUND_R}"
+    rf"{_AR_BOUND_L}(?:[وفب])?(?:قرا|قراء[ةه]|قراءات|يقر[اأؤء](?:ون)?|تقرا|روي|روى|رواي[ةه]|"
+    r"القراء|مقرئ|امال(?:وا|ت|[ةه])?|يميل|ادغام|ادغم|يدغم|تسهيل|سهل|همز[ةه]?|ورش|قالون|اختار|مذهب)"
+    rf"{_AR_BOUND_R}"
+)
+_ABU_AMR_NON_QARI_RE = re.compile(
+    rf"{_AR_BOUND_L}(?:[وفبل])?(?:ابو|ابي|ابا)\s+عمرو\s+(?:الشيباني|الزاهد|الاوزاعي|بن\s+الصلاح|بن\s+الحاجب|الجرمي|الداني|الكندي|التغلبي|المعافري){_AR_BOUND_R}"
+)
+_NAFI_ADJECTIVE_PRE_RE = re.compile(
+    rf"{_AR_BOUND_L}(?:علم|كتاب|باب|فصل|بحث|شيء|عمل|دواء|امر|قول|كلام|مختصر|شرح|درس|فن|طعام|شراب|مطر|غيث|ماء|خبر|راي|نصح|وهو|هو|هذا|ذلك|غير|ليس)\s+نافع{_AR_BOUND_R}"
+)
+_NAFI_TANWIN_RAW_RE = re.compile(r"نَ?افِع[\u064B\u064C\u064D]")
+_NAFI_STRICT_QIRAAT_VERB_RE = re.compile(
+    rf"{_AR_BOUND_L}(?:[وفب])?(?:قرا|قراء[ةه]|قراءات|يقر[اأؤء](?:ون)?|تقرا|رواي[ةه]|ورش|قالون|امال[ةه]?|المدني){_AR_BOUND_R}"
 )
 
 _EXPLICIT_EXCLUDED_TRIBE_TOKENS = frozenset(
@@ -1604,6 +1613,16 @@ _NEGATIVE_SPAN_PATTERNS: Tuple[re.Pattern[str], ...] = (
         r"(?:الهذلي|الاسدي|العقيلي|الثقفي|التميمي|القيسي|القرشي|البكري|الطائي|الازدي)"
         rf"{_AR_BOUND_R}"
     ),
+    # Biographical / geographical nisbah & genealogical clauses (never dialect attributions)
+    re.compile(
+        rf"{_AR_BOUND_L}(?:[وف])?(?:نسبت[هة]|نسب[هة]|ينسب|تنتسب|منسوب[ةه]?|انتسب)\s+الي\b[^،؛.\n]{{0,120}}"
+    ),
+    re.compile(
+        rf"{_AR_BOUND_L}(?:[وف])?(?:ولد|مولد[هة]|توفي|مات|دفن|اقام|سكن|نزل|نشا|اصل[هة]\s+من|موطن[هة]|بلد[هة]|رحل\s+الي|قدم\s+من)\b[^،؛.\n]{{0,90}}"
+    ),
+    re.compile(
+        rf"{_AR_BOUND_L}(?:الرتب|المكان[ةه]|الدرج[ةه]|المنزل[ةه]|الهم[ةه]|الهمم|الطبق[ةه]|الاسانيد|المراتب|المقامات|الاخلاق|الصف[ةه]|الصفات)\s+العالي[ةه]{_AR_BOUND_R}"
+    ),
     # Non-tribal adjective & grammatical proper-noun example collocations
     re.compile(rf"{_AR_BOUND_L}(?:قلب|لفظ|حرف|صحيح)\s+سليم{_AR_BOUND_R}"),
     re.compile(rf"{_AR_BOUND_L}(?:هذا|هذه|رايت|مررت\s+ب|جاء|قام|ضرب|اكرمت|سلمت\s+علي)\s*(?:ب)?بكر{_AR_BOUND_R}"),
@@ -1692,8 +1711,8 @@ def _compile_qurra_matchers() -> List[Tuple[str, re.Pattern[str], set[str]]]:
 _QURRA_MATCHERS = _compile_qurra_matchers()
 
 
-def extract_qurra_from_sentence(norm_sent: str) -> List[str]:
-    """Extract canonical Qurra' names from a normalized Arabic sentence with ambiguity guard."""
+def extract_qurra_from_sentence(norm_sent: str, raw_sent: str = "") -> List[str]:
+    """Extract canonical Qurra' names from a normalized Arabic sentence with disambiguation & context gating."""
     if not norm_sent:
         return []
     word_spans = [(wm.start(), wm.end()) for wm in re.finditer(r"\S+", norm_sent)]
@@ -1703,12 +1722,25 @@ def extract_qurra_from_sentence(norm_sent: str) -> List[str]:
         _char_span_to_word_range(word_spans, cm.start(), cm.end())
         for cm in _QIRAAT_ATTR_CUE_RE.finditer(norm_sent)
     ]
+    abu_amr_excl_spans = [(m.start(), m.end()) for m in _ABU_AMR_NON_QARI_RE.finditer(norm_sent)]
+    nafi_adj_spans = [(m.start(), m.end()) for m in _NAFI_ADJECTIVE_PRE_RE.finditer(norm_sent)]
+    raw_has_nafi_tanwin = bool(_NAFI_TANWIN_RAW_RE.search(raw_sent or ""))
+    has_strict_nafi_cue = bool(_NAFI_STRICT_QIRAAT_VERB_RE.search(norm_sent))
+
     found: List[str] = []
     for canon, rx, ambig_set in _QURRA_MATCHERS:
         for m in rx.finditer(norm_sent):
+            ms, me = m.start("qari"), m.end("qari")
             q_txt = _norm_ar_match(m.group("qari"))
+            if canon == "أبو عمرو" and _overlaps_any(ms, me, abu_amr_excl_spans):
+                continue
+            if canon == "نافع":
+                if _overlaps_any(ms, me, nafi_adj_spans):
+                    continue
+                if raw_has_nafi_tanwin and not has_strict_nafi_cue:
+                    continue
             if q_txt in ambig_set:
-                q_wrange = _char_span_to_word_range(word_spans, m.start("qari"), m.end("qari"))
+                q_wrange = _char_span_to_word_range(word_spans, ms, me)
                 if not any(_word_range_distance(q_wrange, cr) <= 6 for cr in cue_ranges):
                     continue
             if canon not in found:
@@ -1718,7 +1750,7 @@ def extract_qurra_from_sentence(norm_sent: str) -> List[str]:
 
 
 def _compile_verbal_attribution_patterns(tribes_filter: Sequence[str]) -> Tuple[re.Pattern[str], re.Pattern[str]]:
-    """Compile classical verbal dialect patterns: (و/ف)?(بعض)? [KABILA] (تقول/يقولون/قال/قرأ/تميل/تهمز/تبدل/تدغم)."""
+    """Compile classical verbal dialect patterns: (و/ف)?(بعض)? [KABILA] (تقول/يقولون/قرأ/تميل/تهمز/تبدل/تدغم)."""
     all_aliases: List[str] = []
     for raw_tribe in tribes_filter:
         tribe = str(raw_tribe).strip()
@@ -1730,15 +1762,16 @@ def _compile_verbal_attribution_patterns(tribes_filter: Sequence[str]) -> Tuple[
     unique_forms = sorted(set(all_aliases), key=len, reverse=True)
     tribe_alt = "|".join(re.escape(f) for f in unique_forms) if unique_forms else r"\S+"
     verbs = (
-        r"(?:تقول|يقولون|يقولوا|قال|قر[اأ]|يقر[اأؤء]ون|تميل|يميلون|"
+        r"(?:تقول|يقولون|يقولوا|قر[اأ]|يقر[اأؤء]ون|تميل|يميلون|"
         r"تهمز|يهمزون|تبدل|يبدلون|تدغم|يدغمون|تقلب|يقلبون|تسهل|يسهلون|"
         r"يحققون|يكسرون|يسكنون|يفتحون|يضمون|يختارون)"
     )
+    inv_verbs = rf"(?:يقول|{verbs})"
     fwd = re.compile(
         rf"(?:^|[\s،؛:()«»\"'ـ])(?:[وف])?(?:(?:بعض|عام[ةه]|اكثر|بن[يو]|اهل)\s+)?(?:{tribe_alt})\s+(?:لا\s+)?(?P<cue>{verbs})\b"
     )
     inv = re.compile(
-        rf"(?:^|[\s،؛:()«»\"'ـ])(?:[وف])?(?P<cue>{verbs})\s+(?:{tribe_alt})\b"
+        rf"(?:^|[\s،؛:()«»\"'ـ])(?:[وف])?(?P<cue>{inv_verbs})\s+(?:{tribe_alt})\b"
     )
     return fwd, inv
 
@@ -1842,7 +1875,7 @@ def extract_lahajat_from_passages(
             if not word_spans:
                 continue
 
-            sent_qurra = extract_qurra_from_sentence(norm_sent)
+            sent_qurra = extract_qurra_from_sentence(norm_sent, raw_sent=sent)
             matched_phenoms = [key for key, _ar, rx in phenom_matchers if rx.search(norm_sent)]
             if sent_qurra:
                 for q in sent_qurra:
@@ -1869,19 +1902,30 @@ def extract_lahajat_from_passages(
                     prev_qurra = []
                 continue
 
-            # Collect dialectal attribution cue occurrences (lexical cues + classical verbal patterns)
+            # Collect explicit linguistic/dialectal/qira'at attribution cues (excluding negative spans)
             cue_hits: List[Tuple[str, Tuple[int, int]]] = []
             for lbl, rx in cue_matchers:
                 for cm in rx.finditer(norm_sent):
-                    cue_hits.append((lbl, _char_span_to_word_range(word_spans, cm.start(), cm.end())))
+                    if not _overlaps_any(cm.start(), cm.end(), neg_spans):
+                        cue_hits.append((lbl, _char_span_to_word_range(word_spans, cm.start(), cm.end())))
             for vrx in (verbal_fwd_rx, verbal_inv_rx):
                 for vm in vrx.finditer(norm_sent):
                     cs, ce = vm.start("cue"), vm.end("cue")
                     if not _overlaps_any(cs, ce, neg_spans):
                         cue_hits.append(("نمط فعلي كلاسيكي", _char_span_to_word_range(word_spans, cs, ce)))
 
+            # Secondary cue 'عند' is accepted ONLY when an explicit phonological phenomenon appears in the clause
+            if matched_phenoms:
+                for cm in _SECONDARY_IND_CUE_RE.finditer(norm_sent):
+                    if not _overlaps_any(cm.start(), cm.end(), neg_spans):
+                        cue_hits.append(("عند (بسياق صوتي)", _char_span_to_word_range(word_spans, cm.start(), cm.end())))
+
             distinct_tribes_in_sent = {t for t, _ in tribe_hits}
-            if len(distinct_tribes_in_sent) >= 2 and re.search(rf"{_AR_BOUND_L}(?:بخلاف|واما|اما){_AR_BOUND_R}", norm_sent):
+            if (
+                len(distinct_tribes_in_sent) >= 2
+                and (matched_phenoms or cue_hits)
+                and re.search(rf"{_AR_BOUND_L}(?:بخلاف|واما|اما){_AR_BOUND_R}", norm_sent)
+            ):
                 for t, wr in tribe_hits:
                     cue_hits.append(("مقابلة لهجية", wr))
 
@@ -2101,8 +2145,98 @@ def _get_synced_lahajat_rows(text_res: Dict[str, Any]) -> List[Dict[str, Any]]:
     return active if active else all_rows[:6]
 
 
+def _compute_repelled_label_positions(
+    points: Sequence[Tuple[float, float]],
+    labels: Sequence[str],
+    *,
+    xlim: Tuple[float, float] = (33.5, 61.0),
+    ylim: Tuple[float, float] = (11.5, 33.5),
+    iterations: int = 45,
+) -> List[Tuple[float, float]]:
+    """Compute deterministic non-overlapping map label coordinates with radial fan-out + box repulsion.
+
+    Specifically spreads dense clusters such as the Hijaz/Najd corridor even when adjustText is unavailable.
+    """
+    n = len(points)
+    if n == 0:
+        return []
+
+    # Estimate label width/height in map degrees
+    box_w = [max(2.1, min(5.4, 0.28 * max(4, len(lbl)))) for lbl in labels]
+    box_h = [1.15 for _ in labels]
+
+    # Initial radial fan-out for dense neighbor clusters (points within 2.5 degrees of another)
+    pos = [[float(px), float(py) + 0.55] for px, py in points]
+    for i, (xi, yi) in enumerate(points):
+        neighbors = [
+            j
+            for j, (xj, yj) in enumerate(points)
+            if j != i and math.hypot(xi - xj, yi - yj) < 2.6
+        ]
+        if neighbors:
+            cx = (xi + sum(points[j][0] for j in neighbors)) / float(len(neighbors) + 1)
+            cy = (yi + sum(points[j][1] for j in neighbors)) / float(len(neighbors) + 1)
+            dx = xi - cx
+            dy = yi - cy
+            if abs(dx) < 1e-4 and abs(dy) < 1e-4:
+                angle = (2.0 * math.pi * i) / float(max(1, n))
+            else:
+                angle = math.atan2(dy, dx) + (0.18 * (i % 5 - 2))
+            radius = 1.45 + 0.25 * (i % 3)
+            pos[i][0] = xi + radius * math.cos(angle)
+            pos[i][1] = yi + radius * math.sin(angle)
+
+    x_lo, x_hi = xlim[0] + 1.8, xlim[1] - 1.8
+    y_lo, y_hi = ylim[0] + 1.4, ylim[1] - 1.2
+
+    for _ in range(iterations):
+        moved = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                dx = pos[i][0] - pos[j][0]
+                dy = pos[i][1] - pos[j][1]
+                min_dx = 0.5 * (box_w[i] + box_w[j]) + 0.25
+                min_dy = 0.5 * (box_h[i] + box_h[j]) + 0.18
+                ov_x = min_dx - abs(dx)
+                ov_y = min_dy - abs(dy)
+                if ov_x > 0.0 and ov_y > 0.0:
+                    moved = True
+                    # Push apart preferentially along the axis of smaller overlap (or deterministic angle)
+                    if ov_y <= ov_x:
+                        sign_y = 1.0 if dy >= 0 else -1.0
+                        if abs(dy) < 1e-5:
+                            sign_y = 1.0 if (i % 2 == 0) else -1.0
+                        push = 0.55 * ov_y
+                        pos[i][1] += sign_y * push
+                        pos[j][1] -= sign_y * push
+                        # Add slight horizontal shear to avoid vertical stacking
+                        shear = 0.18 * ov_y * (1.0 if dx >= 0 else -1.0)
+                        pos[i][0] += shear
+                        pos[j][0] -= shear
+                    else:
+                        sign_x = 1.0 if dx >= 0 else -1.0
+                        if abs(dx) < 1e-5:
+                            sign_x = 1.0 if (i % 2 == 0) else -1.0
+                        push = 0.55 * ov_x
+                        pos[i][0] += sign_x * push
+                        pos[j][0] -= sign_x * push
+            # Gentle spring tether toward own marker + clamp to map bounds
+            tx, ty = points[i]
+            dist = math.hypot(pos[i][0] - tx, pos[i][1] - ty)
+            if dist > 4.2:
+                scale = 4.2 / dist
+                pos[i][0] = tx + (pos[i][0] - tx) * scale
+                pos[i][1] = ty + (pos[i][1] - ty) * scale
+            pos[i][0] = max(x_lo, min(x_hi, pos[i][0]))
+            pos[i][1] = max(y_lo, min(y_hi, pos[i][1]))
+        if not moved:
+            break
+
+    return [(round(p[0], 3), round(p[1], 3)) for p in pos]
+
+
 def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
-    """Plot schematic classical Arabian Peninsula dialect map using matplotlib + adjustText."""
+    """Plot schematic classical Arabian Peninsula dialect map using deterministic repulsion + adjustText."""
     from matplotlib.lines import Line2D  # type: ignore
 
     ax.set_facecolor("#EBF5FB")
@@ -2132,7 +2266,9 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
     rows = _get_synced_lahajat_rows(text_res)
     max_m = max((int(r.get("total_mentions") or 0) for r in rows), default=1)
     seen_doms: List[str] = []
-    label_texts: List[Any] = []
+    points: List[Tuple[float, float]] = []
+    raw_labels: List[str] = []
+    counts_list: List[int] = []
     xs: List[float] = []
     ys: List[float] = []
     for r in rows:
@@ -2146,16 +2282,24 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
         size = 55.0 + (260.0 * (cnt / max(1, max_m))) if cnt > 0 else 32.0
         alpha = 0.88 if cnt > 0 else 0.4
         ax.scatter([lon], [lat], s=size, color=col, alpha=alpha, edgecolors="#1A202C", linewidth=0.9, zorder=4)
+        points.append((lon, lat))
         xs.append(lon)
         ys.append(lat)
-        lbl = ar(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
+        counts_list.append(cnt)
+        raw_labels.append(f"{r['tribe']} ({cnt})" if cnt > 0 else str(r["tribe"]))
+
+    label_coords = _compute_repelled_label_positions(points, raw_labels, xlim=(33.5, 61.0), ylim=(11.5, 33.5))
+    label_texts: List[Any] = []
+    for (lon, lat), (lx, ly), raw_lbl, cnt in zip(points, label_coords, raw_labels, counts_list):
+        if math.hypot(lx - lon, ly - lat) > 0.75:
+            ax.plot([lon, lx], [lat, ly], color="#64748B", linewidth=0.7, linestyle="-", alpha=0.75, zorder=3)
         txt = ax.text(
-            lon,
-            lat + 0.45,
-            lbl,
-            fontsize=10,
+            lx,
+            ly,
+            ar(raw_lbl),
+            fontsize=9.5,
             ha="center",
-            va="bottom",
+            va="center",
             fontweight="bold" if cnt > 0 else "normal",
             color="#0F172A",
             zorder=6,
@@ -2166,7 +2310,7 @@ def _plot_arabia_lahajat_map_ax(ax: Any, text_res: Dict[str, Any]) -> None:
     ax.set_xlim(33.5, 61.0)
     ax.set_ylim(11.5, 33.5)
 
-    # Repel overlapping tribe labels (especially the 7 tribes in the Hijaz-Najd corridor)
+    # Optional adjustText fine pass when installed
     adjust_map_labels(
         ax,
         label_texts,

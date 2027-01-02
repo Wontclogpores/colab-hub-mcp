@@ -1348,9 +1348,43 @@ def _cleanup_transient_checkpoint_artifacts(ctx: Any) -> None:
                 pass
 
 
+def _collect_written_formats(
+    output_dir: Path,
+    requested_formats: List[str],
+    book_md_files: Dict[str, str],
+    parquet_written: bool,
+) -> List[str]:
+    """Dynamically determine output format tags from artifacts actually written to disk."""
+    req = {str(f).strip().lower() for f in requested_formats if str(f).strip()}
+    written: List[str] = []
+
+    jsonl_path = output_dir / "corpus.jsonl"
+    if jsonl_path.is_file() and jsonl_path.stat().st_size > 0:
+        written.append("jsonl")
+
+    parquet_path = output_dir / "corpus.parquet"
+    if parquet_written and parquet_path.is_file() and parquet_path.stat().st_size > 0:
+        written.append("parquet")
+
+    has_md = any(
+        (output_dir / name).is_file() and (output_dir / name).stat().st_size > 0
+        for name in book_md_files.values()
+    ) or any(p.is_file() and p.stat().st_size > 0 for p in output_dir.glob("book_*.md"))
+    if has_md:
+        if "markdown" in req or "md" in req or "obsidian" not in req:
+            written.append("markdown")
+        if "obsidian" in req:
+            written.append("obsidian")
+
+    if any(p.is_file() and p.stat().st_size > 0 for p in output_dir.glob("*.epub")):
+        written.append("epub")
+
+    return written
+
+
 def run(ctx: Any) -> Optional[Dict[str, Any]]:
     source = str(ctx.params.get("source") or "shamela_mcp")
-    formats = list(ctx.params.get("formats") or ["jsonl", "markdown"])
+    formats = [str(f).strip().lower() for f in (ctx.params.get("formats") or ["jsonl", "markdown"]) if str(f).strip()]
     preserve_citations = bool(ctx.params.get("preserve_citations", True))
     raw_min_words = ctx.params.get("min_arabic_words")
     min_arabic_words = max(0, int(raw_min_words)) if raw_min_words is not None else DEFAULT_MIN_ARABIC_WORDS
@@ -1449,7 +1483,7 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
 
     used_md_ids: set[str] = set()
     book_md_files: Dict[str, str] = {}
-    if "markdown" in formats or "obsidian" in formats:
+    if "markdown" in formats or "md" in formats or "obsidian" in formats:
         for bid, rows in by_book.items():
             title = rows[0].get("book_title") or rows[0].get("title") or bid
             author = rows[0].get("author", "")
@@ -1513,6 +1547,12 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         for bid, rows in by_book.items()
         if rows
     }
+    actual_formats = _collect_written_formats(
+        ctx.output_dir,
+        requested_formats=formats,
+        book_md_files=book_md_files,
+        parquet_written=parquet_written,
+    )
     manifest = {
         "source": source,
         "books_exported": sorted(by_book.keys()),
@@ -1520,7 +1560,8 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         "total_records": len(records),
         "filtered_short_pages": filtered_short_pages,
         "min_arabic_words": min_arabic_words,
-        "formats": formats,
+        "formats": actual_formats,
+        "requested_formats": formats,
         "parquet_generated": parquet_written,
         "preserve_citations": preserve_citations,
     }
@@ -1533,7 +1574,7 @@ def run(ctx: Any) -> Optional[Dict[str, Any]]:
         f"- Books exported: `{len(by_book)}` ({', '.join(sorted(by_book.keys())[:20])})\n"
         f"- Total pages/records: `{len(records)}`\n"
         f"- Filtered short/empty pages (< {min_arabic_words} Arabic words): `{filtered_short_pages}`\n"
-        f"- Formats: `{', '.join(formats)}`\n"
+        f"- Formats: `{', '.join(actual_formats)}`\n"
         f"- Citations preserved (`[ج X / ص Y]`): `{preserve_citations}`\n",
         encoding="utf-8",
     )

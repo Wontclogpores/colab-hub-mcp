@@ -6,15 +6,17 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from corpus_loader import load_corpus_records
-from reporting import render_report_pdf, write_summary_markdown
-from uv_env import ensure_recipe_venv, run_worker_subprocess
+from reporting import find_arabic_font, render_report_pdf, write_summary_markdown
+from uv_env import ensure_recipe_venv, resolve_constraints_path, run_worker_subprocess
 
 RECIPE_META = {
     "name": "lab_arudh_stylometry",
@@ -223,14 +225,238 @@ _HEMI_SPLIT_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 _POETRY_CUE_RE = re.compile(
-    r"(?:قال\s+الشاعر|قول\s+الشاعر|الشاعر\s*:|قال\s*:|قوله\s*:|قولهم\s*:|"
-    r"كقوله|كقول|ومنه\s+قول|أنشد|ينشد|البيت\s*:|الشاهد\s*:|في\s+شعره|قول\s+أبي|قال\s+أبو)"
+    r"(?:قال\s+الشاعر|وقال\s+الشاعر|قول\s+الشاعر|الشاعر\s*:|قال\s*:|وقال\s*:|قوله\s*:|قولهم\s*:|"
+    r"وله\s+أيض(?:اً|ًا|ا)?|وله\s+ايض(?:اً|ًا|ا)?|وقال\s+أيض(?:اً|ًا|ا)?|وقال\s+ايض(?:اً|ًا|ا)?|وقال\s+آخر|وقال\s+اخر|"
+    r"كقوله|كقول|ومنه\s+قول|أنشد|وأنشد|ينشد|البيت\s*:|الشاهد\s*:|في\s+شعره|قول\s+أبي|قال\s+أبو)"
 )
+_VERSE_LEADIN_ONLY_RE = re.compile(
+    r"^\s*(?:و)?(?:له\s+أيض(?:اً|ًا|ا)?|له\s+ايض(?:اً|ًا|ا)?|قال\s+أيض(?:اً|ًا|ا)?|قال\s+ايض(?:اً|ًا|ا)?|"
+    r"قال\s+آخر|قال\s+اخر|قال\s+بعضهم|قال\s+الشاعر|قول\s+الشاعر|قوله|كقوله|ومنه\s+قوله|"
+    r"أنشد|انشد|قال|البيت|الشاهد|أجاب|اجاب)"
+    r"(?:\s+في\s+[\u0621-\u065F\u0670]+(?:\s+[\u0621-\u065F\u0670]+){0,3})?"
+    r"\s*[:：؛.\-–—]*\s*(?:[\(\[]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[\)\]])?\s*$"
+)
+_VERSE_INLINE_LEADIN_RE = re.compile(
+    r"^\s*(?:و)?(?:"
+    r"له\s+أيض(?:اً|ًا|ا)?|له\s+ايض(?:اً|ًا|ا)?|قال\s+أيض(?:اً|ًا|ا)?|قال\s+ايض(?:اً|ًا|ا)?|"
+    r"قال\s+آخر|قال\s+اخر|قال\s+بعضهم|قال\s+الشاعر|قول\s+الشاعر|ومنه\s+قوله|"
+    r"كقوله|قوله|أنشد(?:نا)?|انشد(?:نا)?|قال|البيت|الشاهد"
+    r")(?:\s+(?:[\u0621-\u065F\u0670]+\s+){0,3})?\s*[:：]\s*(.+)$"
+)
+_FOOTNOTE_BRACKET_RE = re.compile(r"[\(\[\{]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,4}\s*[\)\]\}]")
+_FOOTNOTE_SUPERSCRIPT_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+_FOOTNOTE_ATTACHED_RE = re.compile(r"(?<=[\u0621-\u065F\u0670])[0-9\u0660-\u0669\u06F0-\u06F9]{1,4}(?![0-9\u0660-\u0669\u06F0-\u06F9])")
+_FOOTNOTE_BEFORE_HEMI_RE = re.compile(r"\s+[0-9\u0660-\u0669\u06F0-\u06F9]{1,4}(?=\s*(?:\*{3,}|[—–|]))")
+_FOOTNOTE_TRAILING_RE = re.compile(r"(?:\s+[-–—]?\s*)[0-9\u0660-\u0669\u06F0-\u06F9]{1,4}\s*$")
 _PROSE_START_RE = re.compile(
     r"^(?:[-–—•*\s\d\u0660-\u0669|]*)(?:باب|الباب|فصل|الفصل|المبحث|المسألة|القاعدة|انظر|راجع|حاشية|المصدر|صفحة|النتيجة|قال|حدثنا|حدثني|أخبرنا|أخبرني|روى|سمعت)\b"
 )
 _SHAMELA_METER_TAG_RE = re.compile(r"(?://\s*من\s+[^/\n]+//|\[\s*من\s+[^\]]+\])")
 _OCR_TABLE_PIPE_RE = re.compile(r"\|[\d\u0660-\u0669]{2,}")
+
+# Contextual Presentation Forms-B table (isolated, final, initial, medial) for fallback Arabic shaping
+_ARABIC_FORMS_B: Dict[str, Tuple[str, str, Optional[str], Optional[str]]] = {
+    "ء": ("\uFE80", "\uFE80", None, None),
+    "آ": ("\uFE81", "\uFE82", None, None),
+    "أ": ("\uFE83", "\uFE84", None, None),
+    "ؤ": ("\uFE85", "\uFE86", None, None),
+    "إ": ("\uFE87", "\uFE88", None, None),
+    "ئ": ("\uFE89", "\uFE8A", "\uFE8B", "\uFE8C"),
+    "ا": ("\uFE8D", "\uFE8E", None, None),
+    "ب": ("\uFE8F", "\uFE90", "\uFE91", "\uFE92"),
+    "ة": ("\uFE93", "\uFE94", None, None),
+    "ت": ("\uFE95", "\uFE96", "\uFE97", "\uFE98"),
+    "ث": ("\uFE99", "\uFE9A", "\uFE9B", "\uFE9C"),
+    "ج": ("\uFE9D", "\uFE9E", "\uFE9F", "\uFEA0"),
+    "ح": ("\uFEA1", "\uFEA2", "\uFEA3", "\uFEA4"),
+    "خ": ("\uFEA5", "\uFEA6", "\uFEA7", "\uFEA8"),
+    "د": ("\uFEA9", "\uFEAA", None, None),
+    "ذ": ("\uFEAB", "\uFEAC", None, None),
+    "ر": ("\uFEAD", "\uFEAE", None, None),
+    "ز": ("\uFEAF", "\uFEB0", None, None),
+    "س": ("\uFEB1", "\uFEB2", "\uFEB3", "\uFEB4"),
+    "ش": ("\uFEB5", "\uFEB6", "\uFEB7", "\uFEB8"),
+    "ص": ("\uFEB9", "\uFEBA", "\uFEBB", "\uFEBC"),
+    "ض": ("\uFEBD", "\uFEBE", "\uFEBF", "\uFEC0"),
+    "ط": ("\uFEC1", "\uFEC2", "\uFEC3", "\uFEC4"),
+    "ظ": ("\uFEC5", "\uFEC6", "\uFEC7", "\uFEC8"),
+    "ع": ("\uFEC9", "\uFECA", "\uFECB", "\uFECC"),
+    "غ": ("\uFECD", "\uFECE", "\uFECF", "\uFED0"),
+    "ف": ("\uFED1", "\uFED2", "\uFED3", "\uFED4"),
+    "ق": ("\uFED5", "\uFED6", "\uFED7", "\uFED8"),
+    "ك": ("\uFED9", "\uFEDA", "\uFEDB", "\uFEDC"),
+    "ل": ("\uFEDD", "\uFEDE", "\uFEDF", "\uFEE0"),
+    "م": ("\uFEE1", "\uFEE2", "\uFEE3", "\uFEE4"),
+    "ن": ("\uFEE5", "\uFEE6", "\uFEE7", "\uFEE8"),
+    "ه": ("\uFEE9", "\uFEEA", "\uFEEB", "\uFEEC"),
+    "و": ("\uFEED", "\uFEEE", None, None),
+    "ى": ("\uFEEF", "\uFEF0", None, None),
+    "ي": ("\uFEF1", "\uFEF2", "\uFEF3", "\uFEF4"),
+}
+_LAM_ALIF_LIGATURES: Dict[str, Tuple[str, str]] = {
+    "آ": ("\uFEF5", "\uFEF6"),
+    "أ": ("\uFEF7", "\uFEF8"),
+    "إ": ("\uFEF9", "\uFEFA"),
+    "ا": ("\uFEFB", "\uFEFC"),
+}
+_HAS_ARABIC_ANY_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+_FIRST_STRONG_CHAR_RE = re.compile(r"[A-Za-z\u0600-\u06FF]")
+_ARABIC_RUN_CHUNK_RE = re.compile(r"[\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+)*")
+_MIRROR_PAIRS = str.maketrans("()[]{}<>«»", ")(][}{><»«")
+
+
+def _pure_python_reshape_arabic(text: str) -> str:
+    """Pure-Python contextual Arabic reshaper to Presentation Forms-B (fallback when arabic_reshaper is absent)."""
+    chars = [ch for ch in unicodedata.normalize("NFC", text) if not ARABIC_DIACRITICS_RE.match(ch)]
+    out: List[str] = []
+    n = len(chars)
+    i = 0
+    prev_connects_after = False
+    while i < n:
+        ch = chars[i]
+        if ch == "\u0640":
+            out.append(ch)
+            prev_connects_after = True
+            i += 1
+            continue
+        if ch not in _ARABIC_FORMS_B:
+            out.append(ch)
+            prev_connects_after = False
+            i += 1
+            continue
+        # Handle Lam-Alif ligatures
+        if ch == "ل" and i + 1 < n and chars[i + 1] in _LAM_ALIF_LIGATURES:
+            iso_lig, fin_lig = _LAM_ALIF_LIGATURES[chars[i + 1]]
+            out.append(fin_lig if prev_connects_after else iso_lig)
+            prev_connects_after = False
+            i += 2
+            continue
+
+        iso, fin, ini, med = _ARABIC_FORMS_B[ch]
+        can_connect_after = ini is not None
+        nxt = chars[i + 1] if i + 1 < n else ""
+        next_connects_before = (nxt in _ARABIC_FORMS_B) or (nxt == "\u0640")
+        connect_left = can_connect_after and next_connects_before
+        connect_right = prev_connects_after
+
+        if connect_right and connect_left and med is not None:
+            out.append(med)
+        elif connect_right:
+            out.append(fin)
+        elif connect_left and ini is not None:
+            out.append(ini)
+        else:
+            out.append(iso)
+
+        prev_connects_after = connect_left
+        i += 1
+    return "".join(out)
+
+
+def _pure_python_bidi_rtl(reshaped: str) -> str:
+    """Visual RTL BiDi reordering preserving embedded LTR Latin/numeric tokens."""
+    # Reverse whole string, mirror brackets, then un-reverse embedded ASCII/digit runs
+    rev = reshaped[::-1].translate(_MIRROR_PAIRS)
+    return re.sub(r"[A-Za-z0-9._:/+-]+", lambda m: m.group(0)[::-1], rev)
+
+
+def shape_arabic_for_chart(text: str) -> str:
+    """Reshape and apply BiDi visual ordering to Arabic text for Matplotlib/canvas rendering."""
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFC", str(text))
+    if not _HAS_ARABIC_ANY_RE.search(s):
+        return s
+
+    try:
+        import arabic_reshaper  # type: ignore[import-not-found]
+        try:
+            from bidi.algorithm import get_display  # type: ignore[import-not-found]
+        except ImportError:
+            from bidi import get_display  # type: ignore[import-not-found]
+
+        def _shape_with_libs(line: str) -> str:
+            if not _HAS_ARABIC_ANY_RE.search(line):
+                return line
+            first_strong = _FIRST_STRONG_CHAR_RE.search(line)
+            if first_strong and first_strong.group(0).isascii():
+                return _ARABIC_RUN_CHUNK_RE.sub(
+                    lambda m: str(get_display(arabic_reshaper.reshape(m.group(0)))),
+                    line,
+                )
+            return str(get_display(arabic_reshaper.reshape(line)))
+
+        if "\n" in s:
+            return "\n".join(_shape_with_libs(ln) for ln in s.splitlines())
+        return _shape_with_libs(s)
+    except Exception:
+        def _shape_fallback(line: str) -> str:
+            if not _HAS_ARABIC_ANY_RE.search(line):
+                return line
+            first_strong = _FIRST_STRONG_CHAR_RE.search(line)
+            if first_strong and first_strong.group(0).isascii():
+                return _ARABIC_RUN_CHUNK_RE.sub(
+                    lambda m: _pure_python_bidi_rtl(_pure_python_reshape_arabic(m.group(0))),
+                    line,
+                )
+            return _pure_python_bidi_rtl(_pure_python_reshape_arabic(line))
+
+        if "\n" in s:
+            return "\n".join(_shape_fallback(ln) for ln in s.splitlines())
+        return _shape_fallback(s)
+
+
+def resolve_verified_arabic_font(
+    cache_dir: Optional[Path] = None,
+    allow_download: bool = False,
+) -> Optional[Path]:
+    """Locate an Arabic font and verify it carries Arabic + Presentation Forms-B glyphs."""
+    cand = find_arabic_font(cache_dir=cache_dir, allow_download=allow_download)
+    if cand is None or not cand.is_file():
+        return None
+    try:
+        from reporting import _get_font_cmap
+
+        cmap = _get_font_cmap(cand)
+        if cmap and (0x0627 not in cmap or 0xFE8D not in cmap):
+            # Font lacks Arabic Presentation Forms-B glyphs; try allowing Amiri/Noto download if requested
+            if allow_download:
+                retry = find_arabic_font(cache_dir=cache_dir, allow_download=True)
+                if retry is not None and retry.is_file():
+                    return retry
+    except Exception:
+        pass
+    return cand
+
+
+def clean_verse_candidate(line: str) -> Tuple[Optional[str], bool]:
+    """Strip prose lead-in phrases (e.g. 'وله أيضًا:', 'قال:') and footnote digits from a candidate verse.
+
+    Returns `(cleaned_verse_or_none, had_prose_intro_break)`.
+    """
+    s = BIDI_CONTROL_RE.sub("", line or "").strip()
+    if not s:
+        return (None, False)
+    s = re.sub(r"<sup\b[^>]*>.*?</sup>", " ", s, flags=re.IGNORECASE | re.DOTALL).strip()
+    if _VERSE_LEADIN_ONLY_RE.match(s):
+        return (None, True)
+
+    had_intro = False
+    m_in = _VERSE_INLINE_LEADIN_RE.match(s)
+    if m_in:
+        s = m_in.group(1).strip()
+        had_intro = True
+
+    s = _SHAMELA_METER_TAG_RE.sub(" ", s).strip()
+    s = _FOOTNOTE_BRACKET_RE.sub(" ", s)
+    s = _FOOTNOTE_SUPERSCRIPT_RE.sub("", s)
+    s = _FOOTNOTE_ATTACHED_RE.sub("", s)
+    s = _FOOTNOTE_BEFORE_HEMI_RE.sub("", s)
+    s = _FOOTNOTE_TRAILING_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return (None, had_intro)
+    return (s, had_intro)
 
 
 def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
@@ -677,7 +903,11 @@ def scan_arabic_verse(line: str, allow_midpoint_infer: bool = True) -> Dict[str,
 
 
 def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> List[Dict[str, Any]]:
-    """Harmonize meter labels across consecutive verses belonging to the same qasidah (same rawi & length)."""
+    """Harmonize meter labels ONLY across contiguous same-qasidah blocks for low-confidence/ambiguous verses.
+
+    Never overrides a verse whose local scan already achieved high confidence and clearly prefers
+    a distinct meter over the surrounding consensus meter.
+    """
     if len(scanned) < min_run:
         return scanned
 
@@ -687,11 +917,17 @@ def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> Lis
             return 0
         return sum(len(p) for p in parts) // len(parts)
 
+    def _qafiyah_tail(v: Dict[str, Any]) -> str:
+        pat = str(v.get("pattern") or "").replace(" ", "")
+        return pat[-2:] if len(pat) >= 2 else pat
+
     n = len(scanned)
     i = 0
     while i < n:
         rawi_i = str(scanned[i].get("rawi") or "")
         len_i = _hemi_len(scanned[i])
+        blk_i = scanned[i].get("block_id")
+        tail_i = _qafiyah_tail(scanned[i])
         if not rawi_i or len_i == 0:
             i += 1
             continue
@@ -699,16 +935,29 @@ def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> Lis
         while j < n:
             rawi_j = str(scanned[j].get("rawi") or "")
             len_j = _hemi_len(scanned[j])
-            if rawi_j == rawi_i and abs(len_j - len_i) <= 4:
+            blk_j = scanned[j].get("block_id")
+            if blk_i is not None and blk_j is not None and blk_j != blk_i:
+                break
+            li_prev = scanned[j - 1].get("line_idx")
+            li_curr = scanned[j].get("line_idx")
+            if isinstance(li_prev, int) and isinstance(li_curr, int) and (li_curr - li_prev) > 2:
+                break
+            tail_j = _qafiyah_tail(scanned[j])
+            tail_ok = (not tail_i or not tail_j or tail_i == tail_j or tail_j.endswith("0") == tail_i.endswith("0"))
+            if rawi_j == rawi_i and abs(len_j - len_i) <= 3 and tail_ok:
                 j += 1
             else:
                 break
         run_len = j - i
         if run_len >= min_run:
-            # Sum similarity scores across every meter for all verses in this qasidah run
+            # Sum similarity scores across every meter for all verses in this contiguous qasidah run
             meter_totals: Dict[str, float] = {name: 0.0 for name in CLASSICAL_BUHUR_TEMPLATES}
             verse_scores: List[Dict[str, float]] = []
+            local_bahr_counts: Counter[str] = Counter()
             for k in range(i, j):
+                cur_b = str(scanned[k].get("bahr") or "")
+                if cur_b and cur_b != UNKNOWN_BAHR_LABEL:
+                    local_bahr_counts[cur_b] += 1
                 parts = str(scanned[k].get("pattern") or "").split()
                 p_s = parts[0] if parts else ""
                 p_a = parts[1] if len(parts) > 1 else ""
@@ -723,22 +972,42 @@ def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> Lis
                 verse_scores.append(v_map)
             consensus_bahr = max(meter_totals, key=lambda m: meter_totals[m])
             mean_consensus = sum(vm[consensus_bahr] for vm in verse_scores) / run_len
-            if mean_consensus >= 0.70:
+            consensus_votes = local_bahr_counts.get(consensus_bahr, 0)
+            if mean_consensus >= 0.78 and consensus_votes >= 2 and (consensus_votes / run_len) >= 0.60:
                 for offset, k in enumerate(range(i, j)):
                     cur_bahr = str(scanned[k].get("bahr") or "")
-                    if cur_bahr != consensus_bahr:
-                        cur_score = verse_scores[offset].get(cur_bahr, 0.0)
-                        cons_score = verse_scores[offset].get(consensus_bahr, 0.0)
-                        if cur_bahr == UNKNOWN_BAHR_LABEL or (cur_score - cons_score) <= 0.12:
-                            scanned[k]["bahr_before_voting"] = cur_bahr
-                            scanned[k]["bahr"] = consensus_bahr
-                            scanned[k]["qasidah_voted"] = True
+                    if cur_bahr == consensus_bahr:
+                        continue
+                    cur_score = verse_scores[offset].get(cur_bahr, 0.0)
+                    cons_score = verse_scores[offset].get(consensus_bahr, 0.0)
+                    local_conf = float(scanned[k].get("confidence") or 0.0)
+                    margin = cur_score - cons_score
+
+                    if cons_score < 0.75:
+                        continue
+                    if cur_bahr == UNKNOWN_BAHR_LABEL:
+                        allow_override = True
+                    elif (local_conf >= 0.78 or cur_score >= 0.84) and margin > 0.03:
+                        # High-confidence local scan clearly distinct from consensus -> never override
+                        allow_override = False
+                    elif local_conf < 0.75 and margin <= 0.04 and cons_score >= 0.76:
+                        allow_override = True
+                    elif margin <= 0.02 and cons_score >= 0.82:
+                        # Genuine meter-template tie (e.g. Majzu' al-Kamil vs Majzu' al-Rajaz)
+                        allow_override = True
+                    else:
+                        allow_override = False
+
+                    if allow_override:
+                        scanned[k]["bahr_before_voting"] = cur_bahr
+                        scanned[k]["bahr"] = consensus_bahr
+                        scanned[k]["qasidah_voted"] = True
         i = j
     return scanned
 
 
 def sanitize_line(line: str, preserve_hemistich_sep: bool = True) -> Optional[str]:
-    """Filter Markdown headers, OCR cover/metadata noise, and non-Arabic junk lines."""
+    """Filter Markdown headers, OCR cover/metadata noise, prose lead-ins, footnotes, and non-Arabic junk lines."""
     s = BIDI_CONTROL_RE.sub("", line or "").strip()
     if not s:
         return None
@@ -768,6 +1037,13 @@ def sanitize_line(line: str, preserve_hemistich_sep: bool = True) -> Optional[st
     s = re.sub(r"[*_`~]+", "", s)
     if preserve_hemistich_sep:
         s = s.replace("\x00HEMI\x00", "***")
+
+    # Strip prose lead-in phrases (e.g. 'وله أيضًا:', 'قال الشاعر:') and footnote digits when extracting verses
+    if preserve_hemistich_sep:
+        cleaned_v, _had_intro = clean_verse_candidate(s)
+        if not cleaned_v:
+            return None
+        s = cleaned_v
 
     # Normalize standalone OCR zero-as-period (٠ surrounded by spaces or at end of Arabic text)
     s = re.sub(r"(?<![0-9\u0660-\u0669])٠(?![0-9\u0660-\u0669])", " ", s)
@@ -1179,17 +1455,21 @@ from pathlib import Path
 
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 sys.path.insert(0, cfg["runner_dir"])
+sys.path.insert(0, cfg["recipes_dir"])
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 import numpy as np
+import lab_arudh_stylometry as ar_mod
 import reporting
 
 analysis = json.loads(Path(cfg["analysis_path"]).read_text(encoding="utf-8"))
 output_dir = Path(cfg["output_dir"])
 cache_dir = Path(cfg["cache_dir"]) if cfg.get("cache_dir") else None
-font_path = reporting.find_arabic_font(cache_dir=cache_dir, allow_download=True)
+font_path = ar_mod.resolve_verified_arabic_font(cache_dir=cache_dir, allow_download=True)
+if font_path:
+    reporting.configure_matplotlib_arabic_font(cache_dir=cache_dir, allow_download=False)
 fp_kw = {"fontproperties": FontProperties(fname=str(font_path))} if font_path else {}
 
 has_arudh = bool(analysis.get("arudh"))
@@ -1200,7 +1480,7 @@ stylo_fw = (stylo.get("univariate_profile") or {}).get("top_function_words") or 
 has_stylo_plot = bool((stylo_dm and stylo_names) or stylo_fw)
 
 ncols = 2 if (has_arudh and has_stylo_plot) else 1
-fig, axes = plt.subplots(1, ncols, figsize=(6 * ncols, 4.6))
+fig, axes = plt.subplots(1, ncols, figsize=(6.5 * ncols, 4.8))
 if ncols == 1:
     axes = [axes]
 
@@ -1210,13 +1490,13 @@ if has_arudh:
     ax_idx += 1
     counts = analysis["arudh"].get("bahr_counts") or {}
     if counts:
-        labels = [reporting.shape_arabic_text(k) for k in counts.keys()]
+        labels = [ar_mod.shape_arabic_for_chart(k) for k in counts.keys()]
         vals = list(counts.values())
-        ax.barh(labels, vals, color="#2563eb")
+        ax.barh(range(len(labels)), vals, color="#2563eb")
         ax.set_yticks(range(len(labels)))
         ax.set_yticklabels(labels, **fp_kw)
-        ax.set_title(reporting.shape_arabic_text("توزيع البحور العروضية (Meter Distribution)"), **fp_kw)
-        ax.set_xlabel("Verses")
+        ax.set_title(ar_mod.shape_arabic_for_chart("توزيع البحور العروضية"), **fp_kw)
+        ax.set_xlabel(ar_mod.shape_arabic_for_chart("عدد الأبيات"), **fp_kw)
     else:
         ax.text(0.5, 0.5, "No candidate verses detected", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
@@ -1228,35 +1508,111 @@ if has_stylo_plot:
         im = ax.imshow(mat, cmap="viridis_r")
         ax.set_xticks(range(len(stylo_names)))
         ax.set_yticks(range(len(stylo_names)))
-        short_names = [reporting.shape_arabic_text(n[:16]) for n in stylo_names]
-        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8, **fp_kw)
-        ax.set_yticklabels(short_names, fontsize=8, **fp_kw)
+        short_names = [ar_mod.shape_arabic_for_chart(n[:18]) for n in stylo_names]
+        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8.5, **fp_kw)
+        ax.set_yticklabels(short_names, fontsize=8.5, **fp_kw)
         title = "Intra-Doc Rolling Burrows' Delta" if stylo.get("mode") == "single_document" else "Burrows' Delta Distance Matrix"
-        ax.set_title(title)
+        ax.set_title(title, **fp_kw)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     elif stylo_fw:
         top_items = stylo_fw[:12]
-        labels = [reporting.shape_arabic_text(item["word"]) for item in top_items]
+        labels = [ar_mod.shape_arabic_for_chart(item["word"]) for item in top_items]
         vals = [item["rel_per_1000"] for item in top_items]
-        ax.barh(labels, vals, color="#0d9488")
+        ax.barh(range(len(labels)), vals, color="#0d9488")
         ax.set_yticks(range(len(labels)))
         ax.set_yticklabels(labels, **fp_kw)
-        ax.set_title("Top Function Words (per 1,000 tokens)")
-        ax.set_xlabel("Frequency / 1,000 words")
+        ax.set_title(ar_mod.shape_arabic_for_chart("أكثر حروف المعاني تكراراً"), **fp_kw)
+        ax.set_xlabel("Frequency / 1,000 words", **fp_kw)
 
 fig.tight_layout()
 reporting.save_preview_chart(fig, output_dir, filename="preview_chart.png")
 
 if cfg.get("render_pdf"):
-    reporting.render_report_pdf(
+    ar_mod._render_arudh_report_pdf(
         output_dir,
         title=cfg["pdf_title"],
         sections=cfg["pdf_sections"],
-        image_paths=[output_dir / "preview_chart.png"] if (output_dir / "preview_chart.png").exists() else [],
-        rtl=True,
+        chart_path=output_dir / "preview_chart.png" if (output_dir / "preview_chart.png").exists() else None,
         cache_dir=cache_dir,
+        allow_font_download=True,
     )
 '''
+
+
+def _render_arudh_report_pdf(
+    output_dir: Path,
+    title: str,
+    sections: List[Tuple[str, str]],
+    chart_path: Optional[Path] = None,
+    cache_dir: Optional[Path] = None,
+    allow_font_download: bool = False,
+) -> Path:
+    """Render RTL-accurate PDF report via Typst (native HarfBuzz) when available, else verified-font fpdf2/canvas."""
+    out_pdf = output_dir / "report.pdf"
+    typst_bin = shutil.which("typst")
+    if not typst_bin and cache_dir is not None:
+        cached_typst = Path(cache_dir) / "typst_bin" / "typst"
+        if cached_typst.is_file():
+            typst_bin = str(cached_typst)
+
+    font_path = resolve_verified_arabic_font(cache_dir=cache_dir, allow_download=allow_font_download)
+
+    if typst_bin:
+        try:
+            def _esc_t(s: str) -> str:
+                r = str(s).replace("\\", r"\\").replace("//", r"\/\/")
+                for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
+                    r = r.replace(ch, f"\\{ch}")
+                return r
+
+            typ_lines: List[str] = [
+                '#set page(paper: "a4", margin: (x: 2.0cm, y: 2.2cm), numbering: "1")',
+                '#set text(font: ("Amiri", "Noto Naskh Arabic", "Noto Sans Arabic", "Arial"), dir: rtl, lang: "ar", size: 11pt)',
+                "#show raw: set text(dir: ltr)",
+                "#set par(leading: 0.78em)",
+                "",
+                f'#align(center)[#text(size: 16pt, weight: "bold")[{_esc_t(title)}]]',
+                "#v(0.8em)",
+            ]
+            for heading, body in sections:
+                typ_lines.append(f"== {_esc_t(heading)}")
+                for ln in (body or "").splitlines():
+                    if not ln.strip():
+                        typ_lines.append("")
+                        continue
+                    if _HAS_ARABIC_ANY_RE.search(ln):
+                        typ_lines.append(_esc_t(ln))
+                    else:
+                        typ_lines.append(f"#text(dir: ltr)[{_esc_t(ln)}]")
+                typ_lines.append("")
+            if chart_path and chart_path.is_file():
+                typ_lines.append(f'#align(center)[#image("{chart_path.name}", width: 95%)]')
+
+            typ_file = output_dir / "_report_arudh.typ"
+            typ_file.write_text("\n".join(typ_lines) + "\n", encoding="utf-8")
+            cmd = [typst_bin, "compile"]
+            if font_path is not None:
+                cmd.extend(["--font-path", str(font_path.parent)])
+            cmd.extend([str(typ_file), str(out_pdf)])
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=45)
+            try:
+                typ_file.unlink()
+            except OSError:
+                pass
+            if res.returncode == 0 and out_pdf.is_file() and out_pdf.stat().st_size > 100:
+                return out_pdf
+        except Exception:
+            pass
+
+    return render_report_pdf(
+        output_dir,
+        title=title,
+        sections=sections,
+        image_paths=[chart_path] if chart_path and chart_path.exists() else [],
+        rtl=True,
+        cache_dir=cache_dir,
+        allow_font_download=allow_font_download,
+    )
 
 
 def _strip_md_metadata(text: str) -> str:
@@ -1321,11 +1677,24 @@ def run(ctx: Any) -> None:
             raise FileNotFoundError("Tidak ada bait syair ditemukan pada poem_lines maupun drive_input.")
 
         lines_total = len(raw_lines)
-        sanitized_lines: List[str] = []
-        for ln in raw_lines:
+        sanitized_entries: List[Tuple[str, int, int]] = []
+        cur_block_id = 0
+        for raw_idx, ln in enumerate(raw_lines):
+            if re.match(r"^#{1,6}\s+", ln) or re.match(r"^[-*_=]{3,}\s*$", ln) or _VERSE_LEADIN_ONLY_RE.match(ln):
+                cur_block_id += 1
+                continue
+            if _VERSE_INLINE_LEADIN_RE.match(ln):
+                cur_block_id += 1
             cleaned = sanitize_line(ln, preserve_hemistich_sep=True)
             if cleaned is not None:
-                sanitized_lines.append(cleaned)
+                sanitized_entries.append((cleaned, cur_block_id, raw_idx))
+            else:
+                cur_block_id += 1
+
+        sanitized_lines = [e[0] for e in sanitized_entries]
+        entry_meta_by_line: Dict[str, List[Tuple[int, int]]] = {}
+        for txt_v, bid_v, lidx_v in sanitized_entries:
+            entry_meta_by_line.setdefault(txt_v, []).append((bid_v, lidx_v))
         lines_after_sanitization = len(sanitized_lines)
 
         if from_poem_lines or input_mode == "poetry_only":
@@ -1345,8 +1714,19 @@ def run(ctx: Any) -> None:
         selected_verses = sample_evenly(candidate_verses, max_verses)
 
         ctx.report_progress(25, f"Menjalankan taqti' 'arudhi untuk {len(selected_verses)} bait (mode={effective_mode})...")
-        scanned = [scan_arabic_verse(ln) for ln in selected_verses]
+        scanned = []
+        for ln in selected_verses:
+            sc = scan_arabic_verse(ln)
+            meta_q = entry_meta_by_line.get(ln)
+            if meta_q:
+                bid_v, lidx_v = meta_q.pop(0)
+                sc["block_id"] = bid_v
+                sc["line_idx"] = lidx_v
+            scanned.append(sc)
         scanned = apply_qasidah_voting(scanned)
+        for sc in scanned:
+            sc.pop("block_id", None)
+            sc.pop("line_idx", None)
         backend_used = "deterministic_khalil_16bahr"
 
         if arudh_model and scanned:
@@ -1528,10 +1908,11 @@ def run(ctx: Any) -> None:
 
     sections = [("Key Findings", "\n".join(highlights))]
     if "arudh" in analysis:
-        sample_v = [
-            f"- {v['bahr']} ({v['confidence']}): {v['original'][:90]} -> {v['pattern']}"
-            for v in analysis["arudh"]["verses"][:12]
-        ]
+        sample_v: List[str] = []
+        for v in analysis["arudh"]["verses"][:12]:
+            # Keep Arabic verse text on a pure-Arabic RTL line and binary scansion on a separate LTR line
+            sample_v.append(f"• البحر: {v['bahr']} — {v['original'][:100]}")
+            sample_v.append(f"  Scansion (conf={v['confidence']}): {v['pattern']}")
         sections.append(("'Arudh Scansion Sample", "\n".join(sample_v) or "(No candidate verses detected)"))
     if "stylometry" in analysis:
         st = analysis["stylometry"]
@@ -1564,20 +1945,19 @@ def run(ctx: Any) -> None:
     use_venv_pdf = False
     if ctx.drive_io is not None:
         try:
-            constraints = Path("/tmp/colab_hub/recipes/constraints/lab_arudh_stylometry.txt")
+            constraints = resolve_constraints_path("lab_arudh_stylometry.txt")
             plot_py_bin = str(
                 ensure_recipe_venv(
                     "lab_arudh_stylometry",
                     packages=[
                         "matplotlib",
                         "numpy",
-                        "scikit-learn",
                         "arabic-reshaper",
                         "python-bidi",
                         "fpdf2",
                         "uharfbuzz",
                     ],
-                    constraints_path=constraints if constraints.exists() else None,
+                    constraints_path=constraints,
                     system_site_packages=True,
                 )
             )
@@ -1594,11 +1974,12 @@ def run(ctx: Any) -> None:
                 json.dumps(
                     {
                         "runner_dir": str(Path(__file__).resolve().parents[1] / "runner"),
+                        "recipes_dir": str(Path(__file__).resolve().parent),
                         "analysis_path": str(analysis_path),
                         "output_dir": str(ctx.output_dir),
                         "cache_dir": str(ctx.cache_dir) if getattr(ctx, "cache_dir", None) else "",
                         "render_pdf": use_venv_pdf,
-                        "pdf_title": "Meja C — Arabic 'Arudh & Stylometry Report",
+                        "pdf_title": "تقرير العروض والأسلوبية — Meja C",
                         "pdf_sections": sections,
                     },
                     ensure_ascii=False,
@@ -1616,13 +1997,13 @@ def run(ctx: Any) -> None:
         pass
 
     if not (ctx.output_dir / "report.pdf").exists():
-        render_report_pdf(
+        _render_arudh_report_pdf(
             ctx.output_dir,
-            title="Meja C — Arabic 'Arudh & Stylometry Report",
+            title="تقرير العروض والأسلوبية — Meja C",
             sections=sections,
-            image_paths=[chart_path] if chart_path else [],
-            rtl=True,
+            chart_path=chart_path,
             cache_dir=getattr(ctx, "cache_dir", None),
+            allow_font_download=bool(ctx.drive_io is not None),
         )
 
     write_summary_markdown(

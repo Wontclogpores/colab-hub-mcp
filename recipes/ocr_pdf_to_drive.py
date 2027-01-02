@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from drive_io import build_isolated_hf_env
@@ -26,6 +28,381 @@ RECIPE_META = {
 DEFAULT_OCR_ENGINE = "nuqta"
 NUQTA_MODEL_ID = "SalahALHaismawi/Nuqta-Arabic-OCR-4B"
 VALID_OCR_ENGINES = ("nuqta", "waraqa", "kraken")
+
+_ANY_DIGIT_RE = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]")
+_ARABIC_WORD_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]+")
+_ARABIC_HARAKAT_RE = re.compile(r"[\u064B-\u065F\u0670]")
+_SAFE_PUNCT_CHARS = frozenset("،؛؟.!,:;-–—()[]«»\"'/\n\r\t ")
+_PDF_PAGE_OBJ_RE = re.compile(rb"/Type\s*/Page(?![sA-Za-z0-9])")
+_PDF_PAGES_COUNT_RE = re.compile(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", re.DOTALL)
+_SOURCE_PATH_FIELDS = ("source_path", "file_path", "input_path", "pdf_path", "source_file")
+
+
+def normalize_printed_page(val: Any) -> Optional[str]:
+    """Normalize printed_page, returning None when empty or punctuation/noise without any digit."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s or not _ANY_DIGIT_RE.search(s):
+        return None
+    return s
+
+
+def sanitize_source_path(raw_path: Any, fallback_name: str = "") -> str:
+    """Return a clean filename basename instead of leaking temporary paths like /tmp/colab_hub_jobs/..."""
+    clean_fallback = os.path.basename(str(fallback_name or "").replace("\\", "/")).strip()
+    if clean_fallback:
+        return clean_fallback
+    if raw_path is None:
+        return ""
+    return os.path.basename(str(raw_path).replace("\\", "/")).strip()
+
+
+def assess_ocr_page_noise(text: str) -> Dict[str, Any]:
+    """Detect extreme garbled/calligraphic-cover OCR noise without halting the pipeline."""
+    raw = str(text or "")
+    stripped = _ARABIC_HARAKAT_RE.sub("", raw)
+    non_ws = [c for c in stripped if not c.isspace()]
+    if not non_ws:
+        return {
+            "is_noisy_page": False,
+            "noise_ratio": 0.0,
+            "arabic_char_ratio": 0.0,
+            "noise_reason": None,
+        }
+
+    total_n = len(non_ws)
+    arabic_cnt = sum(1 for c in non_ws if _ARABIC_LETTER_RE.match(c))
+    arabic_ratio = arabic_cnt / float(total_n)
+    sym_cnt = sum(
+        1
+        for c in non_ws
+        if not _ARABIC_LETTER_RE.match(c) and not _ANY_DIGIT_RE.match(c) and c not in _SAFE_PUNCT_CHARS
+    )
+    non_alnum_cnt = sum(
+        1 for c in non_ws if not _ARABIC_LETTER_RE.match(c) and not _ANY_DIGIT_RE.match(c)
+    )
+    sym_noise_ratio = sym_cnt / float(total_n)
+    non_alnum_ratio = non_alnum_cnt / float(total_n)
+
+    ar_words = _ARABIC_WORD_RE.findall(stripped)
+    single_letter_ratio = (
+        sum(1 for w in ar_words if len(w) == 1) / float(len(ar_words)) if ar_words else 0.0
+    )
+    avg_word_len = (sum(len(w) for w in ar_words) / float(len(ar_words))) if ar_words else 0.0
+
+    is_noisy = False
+    reason: Optional[str] = None
+    if total_n >= 6:
+        if sym_noise_ratio >= 0.35:
+            is_noisy = True
+            reason = "extreme_symbol_noise"
+        elif arabic_ratio < 0.35 and non_alnum_ratio >= 0.45:
+            is_noisy = True
+            reason = "calligraphic_or_garbled_cover"
+        elif len(ar_words) >= 6 and single_letter_ratio >= 0.55 and avg_word_len < 1.9:
+            is_noisy = True
+            reason = "fragmented_calligraphy_glyphs"
+
+    eff_noise = sym_noise_ratio
+    if is_noisy:
+        eff_noise = max(
+            sym_noise_ratio,
+            non_alnum_ratio if arabic_ratio < 0.35 else 0.0,
+            single_letter_ratio if (len(ar_words) >= 6 and avg_word_len < 1.9) else 0.0,
+        )
+    return {
+        "is_noisy_page": is_noisy,
+        "noise_ratio": round(min(1.0, eff_noise), 4),
+        "arabic_char_ratio": round(arabic_ratio, 4),
+        "noise_reason": reason,
+    }
+
+
+def _count_pdf_pages(src: Path, py_bin: Optional[Path] = None, worker_env: Optional[Dict[str, str]] = None) -> Optional[int]:
+    """Count pages in a PDF using available backends (fitz, pypdfium2, pypdf, venv fallback, or PDF regex)."""
+    if src.suffix.lower() != ".pdf":
+        return 1
+
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+
+        with pymupdf.open(str(src)) as doc:
+            return len(doc)
+    except Exception:
+        pass
+
+    try:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+
+        pdf = pdfium.PdfDocument(str(src))
+        try:
+            return len(pdf)
+        finally:
+            pdf.close()
+    except Exception:
+        pass
+
+    try:
+        from pypdf import PdfReader  # type: ignore[import-not-found]
+
+        return len(PdfReader(str(src)).pages)
+    except Exception:
+        pass
+
+    if py_bin is not None and py_bin.is_file() and py_bin.stat().st_size > 0:
+        code = (
+            "import sys; p = sys.argv[1]\n"
+            "for mod in ('fitz', 'pypdfium2', 'pypdf'):\n"
+            "    try:\n"
+            "        if mod == 'fitz':\n"
+            "            import fitz; d = fitz.open(p); print(len(d)); d.close(); sys.exit(0)\n"
+            "        elif mod == 'pypdfium2':\n"
+            "            import pypdfium2 as pdfium; d = pdfium.PdfDocument(p); print(len(d)); d.close(); sys.exit(0)\n"
+            "        else:\n"
+            "            from pypdf import PdfReader; print(len(PdfReader(p).pages)); sys.exit(0)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "sys.exit(1)\n"
+        )
+        try:
+            probe = subprocess.run(
+                [str(py_bin), "-c", code, str(src)],
+                env=worker_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if probe.returncode == 0 and probe.stdout.strip().isdigit():
+                return int(probe.stdout.strip())
+        except Exception:
+            pass
+
+    try:
+        raw = src.read_bytes()
+        obj_hits = len(_PDF_PAGE_OBJ_RE.findall(raw))
+        if obj_hits > 0:
+            return obj_hits
+        m_cnt = _PDF_PAGES_COUNT_RE.search(raw)
+        if m_cnt:
+            return int(m_cnt.group(1))
+    except OSError:
+        pass
+    return None
+
+
+def _slice_pdf_pages(
+    src: Path,
+    dst: Path,
+    start_page: int,
+    end_page: int,
+    py_bin: Optional[Path] = None,
+    worker_env: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Write 1-based inclusive page range [start_page..end_page] from src PDF into dst."""
+    if start_page < 1 or end_page < start_page:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+
+        with pymupdf.open(str(src)) as doc:
+            clamped_end = min(len(doc), end_page)
+            if start_page > clamped_end:
+                return False
+            out = pymupdf.open()
+            try:
+                out.insert_pdf(doc, from_page=start_page - 1, to_page=clamped_end - 1)
+                out.save(str(dst))
+            finally:
+                out.close()
+        return dst.is_file() and dst.stat().st_size > 0
+    except Exception:
+        pass
+
+    try:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+
+        pdf = pdfium.PdfDocument(str(src))
+        try:
+            clamped_end = min(len(pdf), end_page)
+            if start_page > clamped_end:
+                return False
+            out = pdfium.PdfDocument.new()
+            try:
+                out.import_pages(pdf, list(range(start_page - 1, clamped_end)))
+                out.save(str(dst))
+            finally:
+                out.close()
+        finally:
+            pdf.close()
+        return dst.is_file() and dst.stat().st_size > 0
+    except Exception:
+        pass
+
+    try:
+        from pypdf import PdfReader, PdfWriter  # type: ignore[import-not-found]
+
+        reader = PdfReader(str(src))
+        clamped_end = min(len(reader.pages), end_page)
+        if start_page > clamped_end:
+            return False
+        writer = PdfWriter()
+        for p_idx in range(start_page - 1, clamped_end):
+            writer.add_page(reader.pages[p_idx])
+        with dst.open("wb") as fh:
+            writer.write(fh)
+        return dst.is_file() and dst.stat().st_size > 0
+    except Exception:
+        pass
+
+    if py_bin is not None and py_bin.is_file() and py_bin.stat().st_size > 0:
+        code = (
+            "import sys\n"
+            "src, dst, sp, ep = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])\n"
+            "try:\n"
+            "    import fitz\n"
+            "    with fitz.open(src) as d:\n"
+            "        ce = min(len(d), ep)\n"
+            "        o = fitz.open(); o.insert_pdf(d, from_page=sp-1, to_page=ce-1); o.save(dst); o.close()\n"
+            "    sys.exit(0)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "try:\n"
+            "    import pypdfium2 as pdfium\n"
+            "    d = pdfium.PdfDocument(src); ce = min(len(d), ep)\n"
+            "    o = pdfium.PdfDocument.new(); o.import_pages(d, list(range(sp-1, ce))); o.save(dst); o.close(); d.close()\n"
+            "    sys.exit(0)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "try:\n"
+            "    from pypdf import PdfReader, PdfWriter\n"
+            "    r = PdfReader(src); ce = min(len(r.pages), ep); w = PdfWriter()\n"
+            "    for i in range(sp-1, ce): w.add_page(r.pages[i])\n"
+            "    with open(dst, 'wb') as f: w.write(f)\n"
+            "    sys.exit(0)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "sys.exit(1)\n"
+        )
+        try:
+            res = subprocess.run(
+                [str(py_bin), "-c", code, str(src), str(dst), str(start_page), str(end_page)],
+                env=worker_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
+def _resolve_page_window(
+    total_pages: Optional[int],
+    start_page: int,
+    end_page: Optional[int],
+    max_pages: int,
+) -> Tuple[int, Optional[int], bool, bool]:
+    """Compute (eff_start, eff_end, needs_slice, truncated_by_max_pages) for a 1-based page window."""
+    eff_start = max(1, int(start_page or 1))
+    eff_end: Optional[int] = max(eff_start, int(end_page)) if (end_page is not None and int(end_page) > 0) else None
+    truncated_by_max_pages = False
+
+    if max_pages > 0:
+        cap_end = eff_start + max_pages - 1
+        if eff_end is None or cap_end < eff_end:
+            eff_end = cap_end
+        if total_pages is not None and total_pages > 0:
+            if eff_end < total_pages:
+                truncated_by_max_pages = True
+            eff_end = min(eff_end, total_pages)
+        else:
+            truncated_by_max_pages = True
+    elif total_pages is not None and total_pages > 0:
+        eff_end = min(eff_end, total_pages) if eff_end is not None else total_pages
+
+    if total_pages is not None and total_pages > 0:
+        eff_start = min(eff_start, total_pages)
+        if eff_end is not None and eff_end < eff_start:
+            eff_end = eff_start
+
+    needs_slice = (eff_start > 1) or (
+        eff_end is not None and (total_pages is None or eff_end < total_pages)
+    )
+    return eff_start, eff_end, needs_slice, truncated_by_max_pages
+
+
+def _sanitize_waraqa_jsonl(
+    jsonl_path: Path,
+    clean_source_name: str,
+    *,
+    eff_start: int = 1,
+    max_records: Optional[int] = None,
+    was_pre_sliced: bool = False,
+) -> Dict[str, Any]:
+    """Sanitize Waraqa JSONL records: strip /tmp source_path, normalize printed_page, flag noisy pages, enforce cap."""
+    if not jsonl_path.is_file():
+        return {"records_count": 0, "noisy_pages": []}
+
+    raw_lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    sanitized_rows: List[Dict[str, Any]] = []
+    noisy_pages: List[int] = []
+
+    for idx, line in enumerate(raw_lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+
+        if max_records is not None and max_records > 0 and len(sanitized_rows) >= max_records:
+            break
+
+        # Sanitize any leaking temporary/absolute paths to clean filename basename
+        for field in _SOURCE_PATH_FIELDS:
+            if field in rec and rec[field] is not None:
+                rec[field] = sanitize_source_path(rec[field], fallback_name=clean_source_name)
+
+        # Remap 1-based page numbers when PDF was sliced starting at eff_start > 1
+        if was_pre_sliced and eff_start > 1:
+            for p_field in ("page_number", "page"):
+                if isinstance(rec.get(p_field), int) and rec[p_field] >= 1:
+                    rec[p_field] = rec[p_field] + (eff_start - 1)
+
+        if "printed_page" in rec:
+            rec["printed_page"] = normalize_printed_page(rec.get("printed_page"))
+
+        page_text = str(rec.get("text") or rec.get("markdown") or rec.get("content") or "")
+        noise = assess_ocr_page_noise(page_text)
+        rec["is_noisy_page"] = noise["is_noisy_page"]
+        rec["noise_ratio"] = noise["noise_ratio"]
+        if noise["is_noisy_page"]:
+            rec["noise_reason"] = noise["noise_reason"]
+            pnum = rec.get("page_number") or rec.get("page") or idx
+            try:
+                noisy_pages.append(int(pnum))
+            except (TypeError, ValueError):
+                noisy_pages.append(idx)
+
+        sanitized_rows.append(rec)
+
+    jsonl_path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in sanitized_rows) + ("\n" if sanitized_rows else ""),
+        encoding="utf-8",
+    )
+    return {"records_count": len(sanitized_rows), "noisy_pages": noisy_pages}
 
 
 def _build_ocr_env(
@@ -77,9 +454,15 @@ def _collect_waraqa_outputs(
     stem: str,
     requested_outputs: List[str],
     stdout_fallback: str = "",
-) -> List[str]:
+    *,
+    clean_source_name: str = "",
+    eff_start: int = 1,
+    max_pages_cap: Optional[int] = None,
+    was_pre_sliced: bool = False,
+) -> Tuple[List[str], Dict[str, Any]]:
     req = {str(o).strip().lower() for o in requested_outputs} or {"markdown", "searchable_pdf"}
     mapped: List[str] = []
+    jsonl_stats: Dict[str, Any] = {"records_count": 0, "noisy_pages": []}
 
     if "markdown" in req:
         dst_md = output_dir / f"{stem}.md"
@@ -116,6 +499,14 @@ def _collect_waraqa_outputs(
         if src_file is not None:
             dst_file = output_dir / f"{stem}{ext}"
             shutil.copy2(src_file, dst_file)
+            if key == "jsonl":
+                jsonl_stats = _sanitize_waraqa_jsonl(
+                    dst_file,
+                    clean_source_name=clean_source_name or f"{stem}.pdf",
+                    eff_start=eff_start,
+                    max_records=max_pages_cap,
+                    was_pre_sliced=was_pre_sliced,
+                )
             mapped.append(dst_file.name)
 
     if ("markdown" in req or "html" in req) and (work_out / "assets").is_dir():
@@ -126,7 +517,7 @@ def _collect_waraqa_outputs(
             for af in asset_files:
                 shutil.copy2(af, dst_assets / af.name)
 
-    return mapped
+    return mapped, jsonl_stats
 
 
 def run(ctx: Any) -> None:
@@ -148,6 +539,8 @@ def run(ctx: Any) -> None:
         max_pages = max(0, int(ctx.params.get("max_pages") or 0))
     except (TypeError, ValueError):
         max_pages = 0
+    start_page = 1
+    end_page: Optional[int] = None
 
     inputs = sorted(
         p for p in ctx.input_dir.rglob("*")
@@ -192,6 +585,11 @@ def run(ctx: Any) -> None:
     completed_files = set(ctx.checkpoint.get("completed_files") or [])
     processed_names: List[str] = []
     waraqa_mapped_outputs: List[str] = []
+    total_pages_processed = 0
+    total_pdf_pages_all = 0
+    any_truncated_by_max_pages = False
+    noisy_pages_summary: List[str] = []
+    per_file_page_reports: List[str] = []
 
     nuqta_worker_script: Optional[Path] = None
     if engine == "nuqta":
@@ -204,34 +602,67 @@ def run(ctx: Any) -> None:
             pct = 25 + int((idx / max(1, len(inputs))) * 60)
             ctx.report_progress(pct, f"Menjalankan OCR ({engine}) pada {src.name} ({idx + 1}/{len(inputs)})...")
 
+            total_doc_pages = _count_pdf_pages(src, py_bin=py_bin, worker_env=worker_env)
+            eff_start, eff_end, needs_slice, truncated_by_cap = _resolve_page_window(
+                total_doc_pages,
+                start_page=start_page,
+                end_page=end_page,
+                max_pages=max_pages,
+            )
+            if truncated_by_cap:
+                any_truncated_by_max_pages = True
+
+            ocr_input_path = src
+            was_pre_sliced = False
+            if src.suffix.lower() == ".pdf" and needs_slice and eff_end is not None:
+                slice_dst = Path(td) / f"slice_{idx}" / src.name
+                if _slice_pdf_pages(
+                    src,
+                    slice_dst,
+                    eff_start,
+                    eff_end,
+                    py_bin=py_bin,
+                    worker_env=worker_env,
+                ):
+                    ocr_input_path = slice_dst
+                    was_pre_sliced = True
+
+            expected_page_cap: Optional[int] = None
+            if eff_end is not None:
+                expected_page_cap = max(1, eff_end - eff_start + 1)
+            elif max_pages > 0:
+                expected_page_cap = max_pages
+
             out_md = ctx.output_dir / f"{src.stem}.md"
             work_out: Optional[Path] = None
             if engine == "waraqa":
                 work_out = Path(td) / f"waraqa_{idx}"
                 work_out.mkdir(parents=True, exist_ok=True)
                 waraqa_cmd = _resolve_waraqa_cmd(py_bin)
-                cmd = [*waraqa_cmd, str(src)]
+                cmd = [*waraqa_cmd, str(ocr_input_path)]
                 if src.suffix.lower() != ".pdf":
                     cmd.append("--page")
+                elif needs_slice and not was_pre_sliced and eff_end is not None:
+                    cmd.extend(["--pages", f"{eff_start}-{eff_end}"])
                 cmd.extend(["-o", str(work_out), "--workers", str(workers)])
                 if page_breaks:
                     cmd.append("--page-breaks")
             elif engine == "kraken":
                 kraken_bin = py_bin.parent / ("kraken.exe" if py_bin.suffix == ".exe" else "kraken")
-                cmd = [str(kraken_bin), "-i", str(src), str(out_md), "binarize", "segment", "ocr"]
+                cmd = [str(kraken_bin), "-i", str(ocr_input_path), str(out_md), "binarize", "segment", "ocr"]
             else:
                 assert nuqta_worker_script is not None
                 out_json = ctx.output_dir / f"{src.stem}.nuqta.json"
                 cmd = [
                     str(py_bin),
                     str(nuqta_worker_script),
-                    str(src),
+                    str(ocr_input_path),
                     str(out_md),
                     str(out_json),
                     model_id,
                 ]
-                if max_pages > 0:
-                    cmd.append(str(max_pages))
+                if expected_page_cap is not None and (max_pages > 0 or needs_slice):
+                    cmd.append(str(expected_page_cap))
 
             res = subprocess.run(
                 cmd,
@@ -246,15 +677,51 @@ def run(ctx: Any) -> None:
                 ).strip()[-3000:]
                 raise RuntimeError(f"OCR ({engine}) gagal (exit {res.returncode}) pada {src.name}:\n{tail}")
 
+            file_processed_pages: Optional[int] = None
             if engine == "waraqa" and work_out is not None:
-                mapped = _collect_waraqa_outputs(
+                mapped, jsonl_stats = _collect_waraqa_outputs(
                     work_out,
                     ctx.output_dir,
                     src.stem,
                     outputs,
                     stdout_fallback=getattr(res, "stdout", "") or "",
+                    clean_source_name=src.name,
+                    eff_start=eff_start,
+                    max_pages_cap=expected_page_cap if (max_pages > 0 or needs_slice) else None,
+                    was_pre_sliced=was_pre_sliced,
                 )
                 waraqa_mapped_outputs.extend(mapped)
+                if jsonl_stats.get("records_count", 0) > 0:
+                    file_processed_pages = int(jsonl_stats["records_count"])
+                if jsonl_stats.get("noisy_pages"):
+                    noisy_pages_summary.append(
+                        f"{src.name}: pages {', '.join(str(p) for p in jsonl_stats['noisy_pages'][:15])}"
+                    )
+            elif engine == "nuqta":
+                out_json = ctx.output_dir / f"{src.stem}.nuqta.json"
+                if out_json.is_file():
+                    try:
+                        nuqta_rows = json.loads(out_json.read_text(encoding="utf-8"))
+                        if isinstance(nuqta_rows, list):
+                            file_processed_pages = len(nuqta_rows)
+                    except Exception:
+                        pass
+
+            if file_processed_pages is None:
+                if expected_page_cap is not None and (max_pages > 0 or needs_slice):
+                    file_processed_pages = expected_page_cap
+                elif total_doc_pages is not None:
+                    file_processed_pages = total_doc_pages
+                else:
+                    file_processed_pages = 1
+
+            doc_total_for_summary = total_doc_pages if total_doc_pages is not None else file_processed_pages
+            total_pages_processed += file_processed_pages
+            total_pdf_pages_all += doc_total_for_summary
+            per_file_page_reports.append(
+                f"{src.name}: {file_processed_pages}/{doc_total_for_summary} pages"
+                + (" (truncated by max_pages)" if truncated_by_cap else "")
+            )
 
             completed_files.add(src.name)
             processed_names.append(src.name)
@@ -307,11 +774,22 @@ def run(ctx: Any) -> None:
         if "epub" in outputs:
             notes.append("Note: EPUB conversion uses pandoc when present in environment.")
 
+    if per_file_page_reports:
+        notes.append(f"Per-file page coverage: {'; '.join(per_file_page_reports[:20])}")
+    if noisy_pages_summary:
+        notes.append(
+            f"Noisy/garbled pages flagged (e.g. calligraphic covers, pipeline continued): {'; '.join(noisy_pages_summary[:20])}"
+        )
+
+    trunc_label = f"`true` (max_pages={max_pages})" if any_truncated_by_max_pages else "`false`"
     (ctx.output_dir / "SUMMARY_FOR_GEMINI.md").write_text(
         f"# OCR Pipeline Summary\n\n"
         f"- Engine: `{engine}`\n"
         f"- Languages: `{', '.join(languages)}`\n"
         f"- Processed files ({len(processed_names)}): {', '.join(processed_names[:20])}\n"
+        f"- Pages processed: `{total_pages_processed}`\n"
+        f"- Total PDF pages: `{total_pdf_pages_all}`\n"
+        f"- Truncated by max_pages: {trunc_label}\n"
         + ("\n".join(f"- {n}" for n in notes) + "\n" if notes else ""),
         encoding="utf-8",
     )

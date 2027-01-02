@@ -103,6 +103,7 @@ WITNESS_DENYLIST_NAMES = frozenset(
     }
 )
 DEFAULT_PARAGRAPH_SIM_THRESHOLD = 0.45
+DEFAULT_MIN_OVERLAP_THRESHOLD = 0.15
 MAX_SUMMARY_SAMPLE_CHARS = 220
 
 # Philological variant weights (Lachmannian shared-error signal strength)
@@ -178,6 +179,35 @@ _ARABIC_CHAR_RE = re.compile(r"[\u0621-\u064A]")
 _HTML_SUP_RE = re.compile(r"<sup\b[^>]*>(.*?)</sup>", re.IGNORECASE | re.DOTALL)
 _HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _HTML_ANY_TAG_RE = re.compile(r"<[^>]+>")
+_YAML_FRONTMATTER_RE = re.compile(r"\A\s*---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
+_TURATH_PAGE_MARKER_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:---\s*)?"
+    r"(?:"
+    r"[\[\(]\s*ج\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[/،,\-]?\s*ص\s*[:：]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[\]\)]|"
+    r"[\[\(]\s*ص\s*[:：]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[\]\)]|"
+    r"[\[\(]\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*/\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[\]\)]|"
+    r"(?:الصفحة|صفحة|ص)\s*[:：\-]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]+|"
+    r"Page\s+\d+|PageV\d+P\d+"
+    r")(?:\s*---)?\s*$",
+    re.IGNORECASE,
+)
+_TURATH_INLINE_PAGE_MARKER_RE = re.compile(
+    r"(?:"
+    r"[\[\(]\s*ج\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[/،,\-]?\s*ص\s*[:：]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[\]\)]|"
+    r"[\[\(]\s*ص\s*[:：]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]+\s*[\]\)]"
+    r")"
+)
+_FOOTNOTE_DIVIDER_RE = re.compile(r"^\s*(?:[_ـ─═]{3,}|-{4,})\s*$")
+_NUMBERED_FOOTNOTE_LINE_RE = re.compile(
+    r"^\s*(?:[\(\[\{]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[\)\]\}]|[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[-–—/.])\s+\S"
+)
+_INLINE_FOOTNOTE_CALLOUT_RE = re.compile(
+    r"(?:[\(\[]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[\)\]]|(?<=[\u0621-\u065F\u0670])[\u0660-\u0669]+)"
+)
+_EDITOR_FOOTNOTE_CUE_RE = re.compile(
+    r"(?:المحقق|التحقيق|تحقيق|شاكر|الأيوبي|الايوبي|هنداوي|هارون|في\s+الأصل|في\s+الاصل|في\s+نسخة|في\s+ط\b|"
+    r"انظر\s*:|راجع\s*:|أخرجه|اخرجه|رواه|الهامش|حاشية|مطبوعة|الطبعة|المطبعة|كذا\s+في|سقط\s+من)"
+)
 _STANDALONE_PAGE_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:---\s*)?(Page\s+\d+|PageV\d+P\d+)(?:\s*---)?\s*$",
     re.IGNORECASE,
@@ -238,12 +268,127 @@ def _is_non_arabic_or_page_marker(text: str) -> bool:
     return not bool(_ARABIC_CHAR_RE.search(stripped))
 
 
-def preprocess_witness_markup(text: str) -> Tuple[str, List[str]]:
-    """Clean Shamela noise, extract Page N markers to margin metadata, and normalize <br>/<sup> tags."""
+def _strip_page_editor_footnotes(page_lines: List[str]) -> List[str]:
+    """Remove Shamela/Turath editor footnote blocks separated by rules (___) or trailing numbered notes."""
+    if not page_lines:
+        return []
+
+    kept: List[str] = []
+    for idx, ln in enumerate(page_lines):
+        if _FOOTNOTE_DIVIDER_RE.match(ln):
+            tail = [t for t in page_lines[idx + 1 :] if t.strip()]
+            is_underscore_rule = bool(re.search(r"[_ـ─═]{3,}", ln))
+            tail_looks_like_fn = any(
+                _NUMBERED_FOOTNOTE_LINE_RE.match(t) or _EDITOR_FOOTNOTE_CUE_RE.search(t)
+                for t in tail[:5]
+            )
+            if is_underscore_rule or tail_looks_like_fn:
+                break
+        kept.append(ln)
+
+    # Also strip trailing contiguous numbered editor footnote lines at the bottom of a page block
+    trailing_fn_start = len(kept)
+    fn_lines_seen = 0
+    has_editor_cue_in_tail = False
+    for idx in range(len(kept) - 1, -1, -1):
+        ln_s = kept[idx].strip()
+        if not ln_s:
+            continue
+        if _NUMBERED_FOOTNOTE_LINE_RE.match(ln_s):
+            trailing_fn_start = idx
+            fn_lines_seen += 1
+            if _EDITOR_FOOTNOTE_CUE_RE.search(ln_s):
+                has_editor_cue_in_tail = True
+        else:
+            break
+
+    if fn_lines_seen > 0 and trailing_fn_start > 0:
+        body_above = "\n".join(kept[:trailing_fn_start])
+        has_inline_callout = bool(_INLINE_FOOTNOTE_CALLOUT_RE.search(body_above))
+        if has_editor_cue_in_tail or fn_lines_seen >= 2 or has_inline_callout:
+            kept = kept[:trailing_fn_start]
+
+    cleaned_matan: List[str] = []
+    for ln in kept:
+        if not ln.strip():
+            if cleaned_matan and cleaned_matan[-1] != "":
+                cleaned_matan.append("")
+            continue
+        # Remove inline numeric footnote callouts like (1), (١), [2] while preserving Arabic-text brackets
+        ln_clean = _INLINE_FOOTNOTE_CALLOUT_RE.sub("", ln)
+        ln_clean = re.sub(r"[ \t]+", " ", ln_clean).strip()
+        if ln_clean:
+            cleaned_matan.append(ln_clean)
+    while cleaned_matan and cleaned_matan[-1] == "":
+        cleaned_matan.pop()
+    return cleaned_matan
+
+
+def clean_turath_witness_text(
+    text: str,
+    *,
+    strip_frontmatter: bool = True,
+    strip_page_markers: bool = True,
+    strip_editor_footnotes: bool = True,
+) -> Tuple[str, List[str]]:
+    """Clean Turath/Shamela YAML frontmatter, [ج X / ص Y] page markers, and editor footnote blocks."""
     if not text:
         return "", []
-    cleaned = clean_shamela_text(text)
+
+    working = text.replace("\r\n", "\n").replace("\r", "\n")
+    if strip_frontmatter:
+        working = _YAML_FRONTMATTER_RE.sub("", working, count=1)
+
     page_markers: List[str] = []
+    page_chunks: List[List[str]] = [[]]
+
+    for raw_line in working.splitlines():
+        if strip_page_markers and _TURATH_PAGE_MARKER_LINE_RE.match(raw_line):
+            marker = _MARKDOWN_HEADING_RE.sub("", raw_line).strip(" -")
+            if marker and marker not in page_markers:
+                page_markers.append(marker)
+            if page_chunks[-1]:
+                page_chunks.append([])
+            continue
+
+        line_val = raw_line
+        if strip_page_markers:
+            def _collect_turath_inline(m: re.Match[str]) -> str:
+                mk = _WHITESPACE_RE.sub(" ", m.group(0)).strip()
+                if mk and mk not in page_markers:
+                    page_markers.append(mk)
+                return " "
+
+            line_val = _TURATH_INLINE_PAGE_MARKER_RE.sub(_collect_turath_inline, line_val)
+        page_chunks[-1].append(line_val)
+
+    cleaned_chunks: List[str] = []
+    for chunk_lines in page_chunks:
+        if not any(ln.strip() for ln in chunk_lines):
+            continue
+        if strip_editor_footnotes:
+            # Split chunk into paragraphs only after excising bottom-of-page footnote block
+            matan_lines = _strip_page_editor_footnotes(chunk_lines)
+        else:
+            matan_lines = [ln.strip() for ln in chunk_lines if ln.strip()]
+        if matan_lines:
+            cleaned_chunks.append("\n".join(matan_lines))
+
+    return "\n\n".join(cleaned_chunks).strip(), page_markers
+
+
+def preprocess_witness_markup(text: str) -> Tuple[str, List[str]]:
+    """Clean Shamela noise, extract Page N & [ج/ص] markers to margin metadata, and normalize <br>/<sup> tags."""
+    if not text:
+        return "", []
+    turath_cleaned, turath_markers = clean_turath_witness_text(
+        text,
+        strip_frontmatter=True,
+        strip_page_markers=True,
+        strip_editor_footnotes=True,
+    )
+    cleaned = clean_shamela_text(turath_cleaned)
+    page_markers: List[str] = list(turath_markers)
     kept_lines: List[str] = []
 
     for line in cleaned.splitlines():
@@ -543,11 +688,22 @@ def _split_text_into_sections(
     max_sections: int,
     *,
     preprocess_markup: bool = True,
+    clean_turath_paratext: bool = True,
 ) -> Tuple[List[str], List[List[str]]]:
-    raw_parts = _SECTION_SPLIT_RE.split(text.strip()) if text.strip() else []
+    working_text = text or ""
+    doc_page_markers: List[str] = []
+    if clean_turath_paratext and working_text.strip():
+        working_text, doc_page_markers = clean_turath_witness_text(
+            working_text,
+            strip_frontmatter=True,
+            strip_page_markers=True,
+            strip_editor_footnotes=True,
+        )
+
+    raw_parts = _SECTION_SPLIT_RE.split(working_text.strip()) if working_text.strip() else []
     sections: List[str] = []
     margin_pages: List[List[str]] = []
-    for part in raw_parts:
+    for idx_part, part in enumerate(raw_parts):
         cleaned = part.strip()
         if not cleaned:
             continue
@@ -562,6 +718,8 @@ def _split_text_into_sections(
             joined_raw, page_markers = preprocess_witness_markup(joined_raw)
         else:
             page_markers = []
+        if idx_part < len(doc_page_markers) and doc_page_markers[idx_part] not in page_markers:
+            page_markers.insert(0, doc_page_markers[idx_part])
         joined = _WHITESPACE_RE.sub(" ", joined_raw).strip()
         if joined:
             sections.append(joined)
@@ -576,6 +734,7 @@ def _read_witness_file(
     max_sections: int,
     *,
     preprocess_markup: bool = True,
+    clean_turath_paratext: bool = True,
 ) -> Tuple[List[str], List[str], List[List[str]]]:
     """Read `.md`, `.txt`, or `.jsonl` (including Kraken/Surya OCR JSONL) into `(sections, citations, margin_pages)`."""
     ext = path.suffix.lower()
@@ -609,6 +768,7 @@ def _read_witness_file(
                     txt,
                     max_sections - len(sections),
                     preprocess_markup=preprocess_markup,
+                    clean_turath_paratext=clean_turath_paratext,
                 )
                 for s_idx, sec in enumerate(sub_secs, start=1):
                     sections.append(sec)
@@ -625,6 +785,7 @@ def _read_witness_file(
         raw_text,
         max_sections,
         preprocess_markup=preprocess_markup,
+        clean_turath_paratext=clean_turath_paratext,
     )
     citations = [f"§{i + 1}" for i in range(len(sections))]
     return sections, citations, margin_pages
@@ -637,6 +798,7 @@ def load_witnesses(
     base_witness: Optional[str] = None,
     max_sections: int = DEFAULT_MAX_SECTIONS,
     preprocess_markup: bool = True,
+    clean_turath_paratext: bool = True,
     report_progress: Any = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Discover 2..15 manuscript witness files, enforce whitelist/denylist, assign sigla, and select base witness."""
@@ -713,6 +875,7 @@ def load_witnesses(
             p,
             max_sections=max_sections,
             preprocess_markup=preprocess_markup,
+            clean_turath_paratext=clean_turath_paratext,
         )
         word_count = sum(len(_WHITESPACE_RE.split(s.strip())) for s in sections if s.strip())
         witnesses.append(
@@ -957,6 +1120,262 @@ def _needleman_wunsch_paragraphs(
     return aligned
 
 
+def _compute_rasm_pair_overlap(rasm_a: Sequence[str], rasm_b: Sequence[str]) -> float:
+    """Compute content overlap in [0.0, 1.0] using rasm 3-gram Dice + contiguous matching blocks."""
+    na, nb = len(rasm_a), len(rasm_b)
+    if na == 0 or nb == 0:
+        return 0.0
+    min_len = min(na, nb)
+
+    if min_len >= 6:
+        ng_a = Counter(tuple(rasm_a[i : i + 3]) for i in range(na - 2))
+        ng_b = Counter(tuple(rasm_b[i : i + 3]) for i in range(nb - 2))
+        ng_overlap = sum((ng_a & ng_b).values())
+        ngram3_dice = (2.0 * ng_overlap) / float((na - 2) + (nb - 2))
+    else:
+        ca, cb = Counter(rasm_a), Counter(rasm_b)
+        ngram3_dice = (2.0 * sum((ca & cb).values())) / float(na + nb)
+
+    min_block = 3 if min_len >= 15 else (2 if min_len >= 4 else 1)
+    sm = difflib.SequenceMatcher(None, rasm_a, rasm_b, autojunk=False)
+    matched_tokens = sum(b.size for b in sm.get_matching_blocks() if b.size >= min_block)
+    block_cov = (2.0 * matched_tokens) / float(na + nb)
+
+    return round(min(1.0, max(ngram3_dice, block_cov)), 4)
+
+
+def compute_pairwise_witness_overlap(
+    witnesses: List[Dict[str, Any]],
+    *,
+    min_overlap_threshold: float = DEFAULT_MIN_OVERLAP_THRESHOLD,
+) -> Dict[str, Any]:
+    """Compute pairwise content overlap across all witnesses and flag low-overlap pairs."""
+    rasm_by_sig: Dict[str, List[str]] = {
+        w["siglum"]: _paragraph_rasm_tokens(" ".join(w.get("sections") or []))
+        for w in witnesses
+    }
+    sigla = [w["siglum"] for w in witnesses]
+    pair_scores: Dict[str, float] = {}
+    pairs: List[Dict[str, Any]] = []
+    low_overlap_pairs: List[Dict[str, Any]] = []
+
+    for i in range(len(sigla)):
+        for j in range(i + 1, len(sigla)):
+            sa, sb = sigla[i], sigla[j]
+            score = _compute_rasm_pair_overlap(rasm_by_sig[sa], rasm_by_sig[sb])
+            pair_key = f"{sa}↔{sb}"
+            pair_scores[pair_key] = score
+            entry = {
+                "witness_a": sa,
+                "witness_b": sb,
+                "pair": pair_key,
+                "overlap_score": score,
+                "below_threshold": score < min_overlap_threshold,
+            }
+            pairs.append(entry)
+            if score < min_overlap_threshold:
+                low_overlap_pairs.append(entry)
+
+    min_ov = min((p["overlap_score"] for p in pairs), default=1.0)
+    warnings: List[str] = []
+    if low_overlap_pairs:
+        detail = ", ".join(f"({p['witness_a']})↔({p['witness_b']})={p['overlap_score']:.4f}" for p in low_overlap_pairs)
+        warnings.append(
+            f"LOW_OVERLAP_WARNING: Overlap konten antar saksi di bawah ambang {min_overlap_threshold:.2f} "
+            f"({detail}). Periksa apakah saksi berasal dari bagian/bab berbeda atau masih berisi mukadimah editor."
+        )
+    return {
+        "min_overlap_threshold": float(min_overlap_threshold),
+        "min_overlap": round(float(min_ov), 4),
+        "pair_scores": pair_scores,
+        "pairs": pairs,
+        "low_overlap_pairs": low_overlap_pairs,
+        "low_overlap_warning": bool(low_overlap_pairs),
+        "warnings": warnings,
+    }
+
+
+def _find_monotonic_ngram_anchors(
+    base_rasm: Sequence[str],
+    wit_rasm: Sequence[str],
+    ngram_size: int = 3,
+) -> List[Tuple[int, int]]:
+    """Find a monotonic chain of shared rasm n-gram anchor coordinates (base_idx, wit_idx)."""
+    import bisect
+
+    nb, nw = len(base_rasm), len(wit_rasm)
+    if nb < ngram_size or nw < ngram_size:
+        return []
+
+    b_pos: Dict[Tuple[str, ...], List[int]] = defaultdict(list)
+    w_pos: Dict[Tuple[str, ...], List[int]] = defaultdict(list)
+    for i in range(nb - ngram_size + 1):
+        b_pos[tuple(base_rasm[i : i + ngram_size])].append(i)
+    for j in range(nw - ngram_size + 1):
+        w_pos[tuple(wit_rasm[j : j + ngram_size])].append(j)
+
+    raw_anchors: List[Tuple[int, int]] = []
+    for ng, b_idxs in b_pos.items():
+        if len(b_idxs) > 3:
+            continue
+        w_idxs = w_pos.get(ng)
+        if not w_idxs or len(w_idxs) > 3:
+            continue
+        if len(b_idxs) == 1 and len(w_idxs) == 1:
+            raw_anchors.append((b_idxs[0], w_idxs[0]))
+        else:
+            for bi in b_idxs:
+                nearest_wj = min(w_idxs, key=lambda wj: abs((wj / max(1, nw)) - (bi / max(1, nb))))
+                raw_anchors.append((bi, nearest_wj))
+
+    if not raw_anchors:
+        return []
+
+    raw_anchors.sort(key=lambda pair: (pair[0], -pair[1]))
+    # LIS on witness positions for strictly monotonic alignment
+    dp_ends: List[int] = []
+    dp_idx: List[int] = []
+    parent = [-1] * len(raw_anchors)
+    for idx, (_bi, wj) in enumerate(raw_anchors):
+        pos = bisect.bisect_left(dp_ends, wj)
+        if pos == len(dp_ends):
+            dp_ends.append(wj)
+            dp_idx.append(idx)
+        else:
+            dp_ends[pos] = wj
+            dp_idx[pos] = idx
+        if pos > 0:
+            parent[idx] = dp_idx[pos - 1]
+
+    chain: List[Tuple[int, int]] = []
+    cur = dp_idx[-1]
+    while cur != -1:
+        chain.append(raw_anchors[cur])
+        cur = parent[cur]
+    chain.reverse()
+    return chain
+
+
+def anchor_witnesses_by_content(
+    witnesses: List[Dict[str, Any]],
+    base_siglum: str,
+    *,
+    min_overlap_threshold: float = DEFAULT_MIN_OVERLAP_THRESHOLD,
+    similarity_threshold: float = DEFAULT_PARAGRAPH_SIM_THRESHOLD,
+) -> Dict[str, Any]:
+    """Content-based anchoring: re-segment witnesses with shifted page splits onto base section boundaries."""
+    by_sig = {w["siglum"]: w for w in witnesses}
+    base_w = by_sig[base_siglum]
+    base_secs: List[str] = list(base_w.get("sections") or [])
+    if not base_secs:
+        return {"anchored_witnesses": [], "applied": False}
+
+    # Build base flattened tokens & section token boundaries
+    base_raw_tokens: List[str] = []
+    base_rasm: List[str] = []
+    base_sec_bounds: List[Tuple[int, int]] = []
+    for sec in base_secs:
+        s_start = len(base_rasm)
+        for raw, key in tokenize_arabic_section(sec, normalize_orthography=True):
+            r = extract_rasm(raw) or key
+            base_raw_tokens.append(raw)
+            base_rasm.append(r)
+        base_sec_bounds.append((s_start, len(base_rasm)))
+
+    anchored_sigs: List[str] = []
+    for w in witnesses:
+        sig = w["siglum"]
+        if sig == base_siglum:
+            continue
+        wit_secs: List[str] = list(w.get("sections") or [])
+        if not wit_secs:
+            continue
+
+        wit_raw_tokens: List[str] = []
+        wit_rasm: List[str] = []
+        for sec in wit_secs:
+            for raw, key in tokenize_arabic_section(sec, normalize_orthography=True):
+                r = extract_rasm(raw) or key
+                wit_raw_tokens.append(raw)
+                wit_rasm.append(r)
+
+        pair_ov = _compute_rasm_pair_overlap(base_rasm, wit_rasm)
+        if pair_ov < min_overlap_threshold:
+            continue
+
+        # Check whether direct paragraph alignment already succeeds cleanly
+        direct_pairs = _needleman_wunsch_paragraphs(base_secs, wit_secs, threshold=similarity_threshold)
+        direct_matched = sum(1 for bi, wi in direct_pairs if bi is not None and wi is not None)
+        direct_sim_sum = sum(
+            paragraph_rasm_similarity(base_secs[bi], wit_secs[wi])
+            for bi, wi in direct_pairs
+            if bi is not None and wi is not None
+        )
+        if len(wit_secs) == len(base_secs) and direct_matched >= max(1, len(base_secs) // 2):
+            # Already aligned 1-to-1 on section index order (e.g. genuine local divergence without shifted breaks)
+            continue
+
+        anchors = _find_monotonic_ngram_anchors(base_rasm, wit_rasm, ngram_size=3)
+        if len(anchors) < 2:
+            anchors = _find_monotonic_ngram_anchors(base_rasm, wit_rasm, ngram_size=2)
+        if not anchors:
+            continue
+
+        # Map each base section boundary [b_start, b_end) to witness token index via linear interpolation on anchors
+        def _map_base_pos_to_wit(b_pos: int) -> int:
+            if b_pos <= anchors[0][0]:
+                return max(0, anchors[0][1] - (anchors[0][0] - b_pos))
+            if b_pos >= anchors[-1][0]:
+                return min(len(wit_raw_tokens), anchors[-1][1] + (b_pos - anchors[-1][0]))
+            for k in range(len(anchors) - 1):
+                b0, w0 = anchors[k]
+                b1, w1 = anchors[k + 1]
+                if b0 <= b_pos <= b1:
+                    if b1 == b0:
+                        return w0
+                    frac = (b_pos - b0) / float(b1 - b0)
+                    return int(round(w0 + frac * (w1 - w0)))
+            return len(wit_raw_tokens)
+
+        candidate_secs: List[str] = []
+        prev_w_end = _map_base_pos_to_wit(base_sec_bounds[0][0])
+        for sec_i, (b_s, b_e) in enumerate(base_sec_bounds):
+            w_s = prev_w_end
+            w_e = _map_base_pos_to_wit(b_e)
+            if w_e < w_s:
+                w_e = w_s
+            # Only emit section if witness has tokens in this anchored span
+            seg_txt = " ".join(wit_raw_tokens[w_s:w_e]).strip()
+            candidate_secs.append(seg_txt)
+            prev_w_end = w_e
+
+        cand_non_empty = [s for s in candidate_secs if s]
+        if not cand_non_empty:
+            continue
+
+        anchored_sim_sum = sum(
+            paragraph_rasm_similarity(base_secs[idx_s], candidate_secs[idx_s])
+            for idx_s in range(len(base_secs))
+            if candidate_secs[idx_s]
+        )
+        anchored_matched = sum(
+            1
+            for idx_s in range(len(base_secs))
+            if candidate_secs[idx_s]
+            and paragraph_rasm_similarity(base_secs[idx_s], candidate_secs[idx_s]) >= similarity_threshold
+        )
+
+        # Commit anchored re-segmentation only when it strictly improves macro alignment
+        if anchored_matched > direct_matched or anchored_sim_sum > direct_sim_sum + 0.15:
+            w["sections"] = cand_non_empty
+            w["citations"] = [f"§{i + 1}" for i in range(len(cand_non_empty))]
+            w["margin_pages"] = [[] for _ in cand_non_empty]
+            w["word_count"] = sum(len(_WHITESPACE_RE.split(s)) for s in cand_non_empty)
+            anchored_sigs.append(sig)
+
+    return {"anchored_witnesses": anchored_sigs, "applied": bool(anchored_sigs)}
+
+
 def align_paragraphs_macro(
     witnesses: List[Dict[str, Any]],
     base_siglum: str,
@@ -1093,8 +1512,11 @@ def _subalign_replace_by_rasm(
 
     if max(len_b, len_w) > 120:
         sm = difflib.SequenceMatcher(None, rasm_b, rasm_w, autojunk=False)
+        sm_ops = sm.get_opcodes()
+        if len(sm_ops) == 1 and sm_ops[0][0] == "replace" and sm_ops[0][1] == 0 and sm_ops[0][2] == len_b and sm_ops[0][3] == 0 and sm_ops[0][4] == len_w:
+            return [("replace", i_offset, i_offset + len_b, j_offset, j_offset + len_w)]
         out_ops: List[Tuple[str, int, int, int, int]] = []
-        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        for tag, i1, i2, j1, j2 in sm_ops:
             if tag == "equal":
                 for k in range(i2 - i1):
                     b_i = i_offset + i1 + k
@@ -2394,9 +2816,11 @@ def _render_stemma_chart(
         for src, dst, w in edges:
             children[src].append((dst, w))
 
-        # Assign x-coordinates to leaves, then center internal nodes
+        # Assign x-coordinates to leaves, then center internal nodes with minimum vertical level spacing
         leaf_order: List[str] = []
         depth_y: Dict[str, float] = {}
+        max_raw_w = max((w for _, _, w in edges), default=0.1)
+        min_v_step = max(max_raw_w * 0.28, 0.10)
 
         def _dfs_layout(u: str, cur_d: float) -> None:
             depth_y[u] = cur_d
@@ -2404,7 +2828,7 @@ def _render_stemma_chart(
                 leaf_order.append(u)
                 return
             for v, w in children[u]:
-                _dfs_layout(v, cur_d + max(w, 0.05))
+                _dfs_layout(v, cur_d + max(w, min_v_step))
 
         _dfs_layout(root, 0.0)
         pos_x: Dict[str, float] = {leaf: float(i) for i, leaf in enumerate(leaf_order)}
@@ -2427,15 +2851,17 @@ def _render_stemma_chart(
             # Orthogonal cladogram elbow
             ax_tree.plot([x1, x2], [y1, y1], color="#4A5568", lw=1.6)
             ax_tree.plot([x2, x2], [y1, y2], color="#4A5568", lw=1.6)
-            ax_tree.text(
-                x2 + 0.04,
-                (y1 + y2) / 2.0,
-                ar(f"{w:.2f}"),
-                fontsize=9.5,
-                color="#718096",
-                ha="left",
-                va="center",
-            )
+            if abs(y1 - y2) >= max_d * 0.09:
+                ax_tree.text(
+                    x2 + 0.06,
+                    (y1 + y2) / 2.0,
+                    ar(f"{w:.2f}"),
+                    fontsize=8.5,
+                    color="#718096",
+                    ha="left",
+                    va="center",
+                    bbox={"boxstyle": "round,pad=0.08", "facecolor": "#FAF8F5", "edgecolor": "none", "alpha": 0.85},
+                )
 
         node_map = {nd["id"]: nd for nd in nodes}
         for nid, nd in node_map.items():
@@ -2443,7 +2869,32 @@ def _render_stemma_chart(
             if nd["is_internal"]:
                 ax_tree.scatter([x], [y], s=55, color="#CBD5E0", edgecolors="#2D3748", zorder=4)
                 lbl = ar("الأصل" if nid == "archetype" else nid.replace("hyparchetype_", "H"))
-                ax_tree.text(x, y + max_d * 0.04, lbl, fontsize=10, ha="center", va="bottom", color="#2D3748")
+                if nid == "archetype":
+                    ax_tree.text(
+                        x,
+                        y + max_d * 0.06,
+                        lbl,
+                        fontsize=10,
+                        fontweight="bold",
+                        ha="center",
+                        va="bottom",
+                        color="#2D3748",
+                        zorder=6,
+                    )
+                else:
+                    # Offset hyparchetype labels (H1, H2, ...) away from the incoming vertical branch
+                    ax_tree.text(
+                        x - 0.10,
+                        y + max_d * 0.03,
+                        lbl,
+                        fontsize=9.5,
+                        fontweight="bold",
+                        ha="right",
+                        va="bottom",
+                        color="#2D3748",
+                        zorder=6,
+                        bbox={"boxstyle": "round,pad=0.14", "facecolor": "#FAF8F5", "edgecolor": "#CBD5E0", "alpha": 0.92},
+                    )
             else:
                 is_base = nd["siglum"] == base_siglum
                 color = "#2B6CB0" if is_base else "#2F855A"
@@ -2460,9 +2911,9 @@ def _render_stemma_chart(
                     color="#1A202C",
                 )
 
-        ax_tree.set_title(ar("شجرة النسخ (Stemma Codicum)"), fontsize=11, fontweight="bold")
-        ax_tree.set_xlim(-0.7, max(len(leaf_order) - 0.3, 1.0))
-        ax_tree.set_ylim(-max_d * 0.22, max_d * 1.18)
+        ax_tree.set_title(ar("شجرة النسخ"), fontsize=11, fontweight="bold")
+        ax_tree.set_xlim(-0.85, max(len(leaf_order) - 0.15, 1.2))
+        ax_tree.set_ylim(-max_d * 0.24, max_d * 1.24)
         ax_tree.axis("off")
 
         # Right panel: Stacked bar chart of variant types per witness
@@ -2484,7 +2935,7 @@ def _render_stemma_chart(
                 x_idx,
                 vals,
                 bottom=bottom,
-                label=ar(f"{VARIANT_ARABIC_LABELS[vt]} ({vt})"),
+                label=ar(VARIANT_ARABIC_LABELS[vt]),
                 color=colors[vt],
                 width=0.58,
             )
@@ -2492,7 +2943,7 @@ def _render_stemma_chart(
 
         ax_bar.set_xticks(x_idx)
         ax_bar.set_xticklabels([ar(f"({s})") for s in witness_sigs], fontsize=10.5)
-        ax_bar.set_ylabel(ar("Variant Count"), fontsize=10)
+        ax_bar.set_ylabel(ar("عدد الفروق"), fontsize=10)
         ax_bar.set_title(ar("توزيع الفروق الفيلولوجية"), fontsize=11, fontweight="bold")
         ax_bar.legend(fontsize=9.5, loc="upper right", frameon=True)
         ax_bar.grid(axis="y", linestyle="--", alpha=0.35)
@@ -2541,6 +2992,8 @@ def run(ctx: Any) -> None:
     witness_labels = params.get("witness_labels") if isinstance(params.get("witness_labels"), dict) else None
     normalize_orthography = bool(params.get("normalize_orthography", True))
     preprocess_markup = bool(params.get("preprocess_markup", True))
+    clean_turath_paratext = preprocess_markup
+    min_overlap_threshold = DEFAULT_MIN_OVERLAP_THRESHOLD
     enable_llm_ocr_cleanup = bool(params.get("enable_llm_ocr_cleanup", False))
     raw_formats = params.get("export_apparatus_format")
     if isinstance(raw_formats, list) and raw_formats:
@@ -2569,6 +3022,7 @@ def run(ctx: Any) -> None:
         base_witness=base_witness_param,
         max_sections=max_sections,
         preprocess_markup=preprocess_markup,
+        clean_turath_paratext=clean_turath_paratext,
         report_progress=ctx.report_progress,
     )
 
@@ -2576,6 +3030,16 @@ def run(ctx: Any) -> None:
     if enable_llm_ocr_cleanup:
         ctx.report_progress(25, "Menjalankan koreksi OCR kontekstual via /tmp/venv_vllm...")
         ocr_cleanup_meta = _run_optional_llm_ocr_cleanup(ctx, witnesses)
+
+    overlap_report = compute_pairwise_witness_overlap(
+        witnesses,
+        min_overlap_threshold=min_overlap_threshold,
+    )
+    anchoring_report = anchor_witnesses_by_content(
+        witnesses,
+        base_siglum=base_siglum,
+        min_overlap_threshold=min_overlap_threshold,
+    )
 
     ctx.report_progress(45, f"Menjalankan kolasi multi-saksi terhadap naskah induk ({base_siglum})...")
     loci = collate_witnesses(
@@ -2646,6 +3110,14 @@ def run(ctx: Any) -> None:
             for w in witnesses
         ],
         "normalize_orthography": normalize_orthography,
+        "clean_turath_paratext": clean_turath_paratext,
+        "content_anchoring": anchoring_report,
+        "pairwise_overlap": overlap_report["pair_scores"],
+        "pairwise_overlap_details": overlap_report["pairs"],
+        "min_overlap": overlap_report["min_overlap"],
+        "min_overlap_threshold": overlap_report["min_overlap_threshold"],
+        "low_overlap_warning": overlap_report["low_overlap_warning"],
+        "warnings": overlap_report["warnings"],
         "llm_ocr_cleanup": ocr_cleanup_meta,
         "total_loci": len(loci),
         "total_variant_loci": len(variant_loci),
@@ -2757,6 +3229,8 @@ def run(ctx: Any) -> None:
         f"Stemma Codicum ({algorithm}): `{newick_str}`",
         f"Format edisi kritis diekspor: {', '.join(exported_files)}.",
     ]
+    if overlap_report["warnings"]:
+        highlights = list(overlap_report["warnings"]) + highlights
 
     sample_apparatus = [
         _truncate_summary_line(f"- `{loc['locus_id']}` ({loc['citation']}): {loc['apparatus_note']}", MAX_SUMMARY_SAMPLE_CHARS)
@@ -2797,10 +3271,14 @@ def run(ctx: Any) -> None:
             "stemma_algorithm": algorithm,
             "export_apparatus_format": export_formats,
             "normalize_orthography": normalize_orthography,
+            "clean_turath_paratext": clean_turath_paratext,
+            "min_overlap": overlap_report["min_overlap"],
+            "low_overlap_warning": overlap_report["low_overlap_warning"],
             "llm_ocr_cleanup_applied": ocr_cleanup_meta.get("applied", False),
         },
         highlights=highlights,
         notes=[
+            *(overlap_report["warnings"] or []),
             "File `critical_edition.typ` siap langsung diteruskan ke resep `publish_document` untuk kompilasi PDF cetak RTL.",
         ],
     )
