@@ -30,7 +30,7 @@
   "vars": {
     "RECIPE_REPO_RAW_URL": "https://raw.githubusercontent.com/Wontclogpores/colab-hub-mcp/main",
     "MAX_CONCURRENT_GPU": "1",
-    "MAX_CONCURRENT_CPU": "2",
+    "MAX_CONCURRENT_CPU": "1",
     "DEFAULT_MAX_RUNTIME_MINUTES": "90",
     "CACHE_HF_TO_DRIVE": "true",
     "OAUTH_DAY6_REMINDER_ENABLED": "false"
