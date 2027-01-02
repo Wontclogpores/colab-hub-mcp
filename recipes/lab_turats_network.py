@@ -87,8 +87,16 @@ CLASSICAL_TURATS_LOCATIONS: Tuple[str, ...] = (
     "تهامة",
     "عمان",
     "البحرين",
+    "فيروزاباذ",
+    "إسفراين",
+    "سامراء",
 )
 _CANONICAL_LOC_SET = frozenset(CLASSICAL_TURATS_LOCATIONS)
+_LOC_ORTHOGRAPHY_ALIASES: Dict[str, str] = {
+    "إسرافين": "إسفراين",
+    "اسرافين": "إسفراين",
+    "اسفراين": "إسفراين",
+}
 
 NASAB_LEFT_BLOCKLIST = frozenset(
     {
@@ -164,11 +172,38 @@ NASAB_LEFT_BLOCKLIST = frozenset(
         "أستاذ",
         "استاذ",
         "ود",
+        "سيرة",
+        "تهذيب",
+        "حماسة",
+        "نسب",
+        "رواية",
+        "عبارة",
+        "معاني",
+        "حديث",
+        "وفاة",
+        "عزل",
+        "كذب",
+        "انكار",
+        "إنكار",
+        "بعد",
+        "عند",
+        "قدم",
+        "شيخنا",
+        "علة",
+        "ثوب",
+        "أبلغ",
+        "ولا",
+        "وفي",
+        "ويزعم",
+        "وقول",
+        "ونسبه",
+        "فأنا",
+        "فانا",
     }
 )
 _LEADING_NASAB_STRIP = NASAB_LEFT_BLOCKLIST - frozenset({"بن", "ابن"})
 _TRAILING_DANGLING_CONNECTORS = frozenset({"بن", "ابن", "بنت", "أبو", "أبي", "أبا", "عبد"})
-_STANDALONE_REJECTED_PERSON_TOKENS = frozenset({"جني", "جنى"})
+_STANDALONE_REJECTED_PERSON_TOKENS = frozenset({"جني", "جنى", "الدين", "النجم"})
 _COORDINATED_KUNYAH_NASAB_HEADS = frozenset({"أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "ابن", "بن"})
 _COORDINATED_NARRATIVE_VERBS = frozenset({
     "ضرب", "قتل", "قال", "روى", "ذكر", "سمع", "أخذ", "جعل", "كان", "صار",
@@ -184,6 +219,13 @@ _HAMZAH_NAME_TOKEN_MAP: Dict[str, str] = {
     "ابو": "أبو",
     "ابي": "أبي",
     "ابا": "أبا",
+    "الطاءي": "الطائي",
+    "الطاعي": "الطائي",
+    "امرء": "امرؤ",
+    "محمدا": "محمد",
+    "كعبا": "كعب",
+    "زيدا": "زيد",
+    "وزيدا": "زيد",
 }
 
 _DANGLING_PERSON_TOKENS = frozenset({"أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد", "عبيد", "أم", "بنت", "ذو"})
@@ -260,14 +302,17 @@ _STOP_NAME_WORDS = frozenset(
         "ذكر", "وذكر", "ترجمته", "وترجمته", "وأما", "فأما", "أما", "اما",
         "انجمت", "السماء", "المطر", "الكتاب", "الباب", "الفصل", "الحديث", "الشعر", "البيت",
         "غلام", "بني",
+        "رسول", "عذولي", "مشهده", "مصرما", "وبزاة", "بفير", "زاباذ", "وزاباذ", "وفيروز",
+        "عم", "أخت", "أخيه", "النبي", "إذاك",
     }
 )
 _PROTECTED_PERSON_INITIALS = frozenset(
     {
         "بشر", "بكر", "بلال", "بشار", "بدر", "بندار", "بشير",
-        "وليد", "واصل", "وهب", "ورقة", "وكيع", "وداع", "وابضة", "وائل",
-        "فراس", "فضيل", "فرزدق", "فضل", "فارس", "فرقد",
-        "لبيد", "ليث", "لقمان", "لقيط",
+        "وليد", "واصل", "وهب", "ورقة", "وكيع", "وداع", "وابضة", "وائل", "وهيب", "واقد", "وثيمة", "وحشي",
+        "فراس", "فضيل", "فرزدق", "فضل", "فارس", "فرقد", "فاطمة", "فروة", "فيصل", "فهد",
+        "لبيد", "ليث", "لقمان", "لقيط", "لؤي",
+        "كعب", "كثير", "كليب", "كنانة", "كلثوم", "كريب",
     }
 )
 _COMMON_CLASSICAL_PERSON_STEMS = frozenset(
@@ -309,21 +354,33 @@ def _orthography_preference_score(name: str) -> Tuple[int, int, int]:
 def _strip_person_proclitic(
     tok: str,
     corpus_person_counts: Optional[Counter[str]] = None,
+    *,
+    followed_by_nasab: bool = False,
 ) -> str:
-    """Strip leading proclitics (و/ف/ل/ب) from Arabic person/kunyah tokens (e.g. لثعلب -> ثعلب, ومحمد -> محمد)."""
+    """Strip leading proclitics (و/ف/ل/ب/ك) from Arabic person/kunyah tokens (e.g. لثعلب -> ثعلب, ومحمد -> محمد)."""
     if tok in _PROTECTED_PERSON_INITIALS or tok in _COMMON_CLASSICAL_PERSON_STEMS:
         return tok
-    for pref in ("ول", "فل", "وب", "فب", "و", "ف", "ل", "ب"):
+    common_keys = {canonical_entity_key(s) for s in _COMMON_CLASSICAL_PERSON_STEMS}
+    for pref in ("ول", "فل", "وب", "فب", "وك", "فك", "و", "ف", "ل", "ب", "ك"):
         if tok.startswith(pref):
             rest = tok[len(pref) :]
             if rest in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "ابن", "عبد", "عبيد"):
                 return rest
-            if rest.startswith("ال") and len(rest) >= 5 and pref in ("و", "ف", "ل", "ب"):
+            if rest.startswith("ال") and len(rest) >= 5 and pref in ("و", "ف", "ل", "ب", "ك"):
                 return rest
             if len(rest) >= 3 and (
                 rest in _COMMON_CLASSICAL_PERSON_STEMS
-                or canonical_entity_key(rest) in {canonical_entity_key(s) for s in _COMMON_CLASSICAL_PERSON_STEMS}
+                or rest in _PROTECTED_PERSON_INITIALS
+                or canonical_entity_key(rest) in common_keys
                 or (corpus_person_counts is not None and corpus_person_counts.get(rest, 0) >= 1)
+            ):
+                return rest
+            if (
+                followed_by_nasab
+                and pref in ("ول", "فل", "و", "ف", "ل")
+                and len(rest) >= 3
+                and rest not in _STOP_NAME_WORDS
+                and rest not in _DANGLING_PERSON_TOKENS
             ):
                 return rest
     if tok.startswith("لل") and len(tok) >= 5:
@@ -407,6 +464,24 @@ def _split_coordinated_entity(raw_text: str, etype: str) -> List[str]:
     if not s:
         return []
     tokens = s.split()
+    if len(tokens) == 2:
+        t0, t1 = tokens[0], tokens[1]
+        joined = t0 + t1
+        if joined in _CANONICAL_LOC_SET:
+            return [joined]
+        if t0.startswith(("ب", "و", "ف", "ل")) and len(t0) >= 2:
+            stripped_joined = t0[1:] + t1
+            if stripped_joined in _CANONICAL_LOC_SET:
+                return [stripped_joined]
+        if t0 == "عبد" and t1.startswith("و") and len(t1) >= 4:
+            cand = t1[1:]
+            if (
+                t1 not in _THEOPHORIC_SECOND_PARTS
+                and cand not in _THEOPHORIC_SECOND_PARTS
+                and t1 not in _PROTECTED_PERSON_INITIALS
+            ):
+                return [cand] if len(cand) >= 3 else []
+
     if len(tokens) >= 2:
         for i in range(1, len(tokens)):
             ti = tokens[i]
@@ -419,7 +494,7 @@ def _split_coordinated_entity(raw_text: str, etype: str) -> List[str]:
             rest = ti[1:]
             if rest in _PROTECTED_PERSON_INITIALS:
                 continue
-            if rest in _COORDINATED_KUNYAH_NASAB_HEADS:
+            if rest in _COORDINATED_KUNYAH_NASAB_HEADS or (ti.startswith("وال") and len(ti) >= 5):
                 left_part = " ".join(tokens[:i]).strip()
                 right_part = " ".join([rest] + tokens[i + 1 :]).strip()
                 return [p for p in (left_part, right_part) if p]
@@ -471,21 +546,32 @@ def normalize_arabic_entity(
         return ""
 
     if entity_type == "PERSON":
+        # Reject truncated spans ending with cut-off "الح" (e.g. "عبد الح", "أبو محمد عبد الح")
+        if tokens[-1] == "الح":
+            return ""
         # Strip leading isnad/narrative verbs & particles before proclitic stripping (e.g. "وقال ثعلب", "وكان بن جنى")
         while tokens and (tokens[0] in _LEADING_NASAB_STRIP or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
         if not tokens:
             return ""
-        tokens[0] = _strip_person_proclitic(tokens[0], corpus_person_counts=corpus_person_counts)
+        followed_by_nasab = len(tokens) >= 3 and tokens[1] in ("بن", "ابن")
+        tokens[0] = _strip_person_proclitic(
+            tokens[0],
+            corpus_person_counts=corpus_person_counts,
+            followed_by_nasab=followed_by_nasab,
+        )
         tokens[-1] = _strip_person_pronominal_suffix(tokens[-1])
         while tokens and (tokens[0] in _LEADING_NASAB_STRIP or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
         while tokens and tokens[-1] in _STOP_NAME_WORDS:
             tokens.pop()
-        if not tokens:
+        if not tokens or tokens[-1] == "الح":
             return ""
-        # Normalize common bare-alif classical name tokens (ابراهيم -> إبراهيم, احمد -> أحمد, ابو -> أبو, ...)
+        # Normalize common bare-alif & spelling/tanwin classical name tokens (ابراهيم -> إبراهيم, الطاءي -> الطائي, محمدا -> محمد)
         tokens = [_HAMZAH_NAME_TOKEN_MAP.get(tok, tok) for tok in tokens]
+        for idx in range(1, len(tokens)):
+            if tokens[idx] in ("افضل", "أفضل") and tokens[idx - 1] in ("أبو", "أبي", "أبا"):
+                tokens[idx] = "الفضل"
         # Reject truncated nasab/kunyah fragments ending with a dangling connector (e.g. "أبو بكر محمد بن قال")
         if tokens[-1] in _TRAILING_DANGLING_CONNECTORS:
             return ""
@@ -548,6 +634,8 @@ def normalize_arabic_entity(
         loc = " ".join(tokens)
         if len(loc) < 3:
             return ""
+        if loc in _LOC_ORTHOGRAPHY_ALIASES:
+            return _LOC_ORTHOGRAPHY_ALIASES[loc]
         # Protect canonical city names starting with ب/ل/و/ف (e.g., بغداد, بخارى, بلخ, فاس)
         if loc in _CANONICAL_LOC_SET:
             return loc
@@ -556,6 +644,8 @@ def normalize_arabic_entity(
             for pref in ("وب", "ول", "وف", "ب", "ل", "و", "ف", "ك"):
                 if loc.startswith(pref) and len(loc) - len(pref) >= 3:
                     cand = loc[len(pref) :]
+                    if cand in _LOC_ORTHOGRAPHY_ALIASES:
+                        return _LOC_ORTHOGRAPHY_ALIASES[cand]
                     if cand in _CANONICAL_LOC_SET or (
                         corpus_loc_counts is not None and corpus_loc_counts.get(cand, 0) >= 2
                     ):
@@ -566,6 +656,8 @@ def normalize_arabic_entity(
                             corpus_loc_counts is not None and corpus_loc_counts.get(cand_no_al, 0) >= 2
                         ):
                             return cand_no_al
+                        if pref in ("و", "ب", "وب"):
+                            return cand
         return loc
 
     return " ".join(tokens)

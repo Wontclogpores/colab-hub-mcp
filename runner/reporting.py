@@ -108,6 +108,7 @@ _ARABIC_BRACKET_CIT_RE = re.compile(rf"\[(?=[^\]]*[{_ARABIC_CHARS}])([^\[\]\n]+)
 _LTR_META_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s*\[|Term\s+|Figure\s+\d+|\[[A-Za-z0-9_/\-]+\])")
 _LTR_STRUCTURAL_OP_RE = re.compile(r"(?:->|<-|=>|\|)")
 _LTR_ARROW_OP_RE = re.compile(r"(?<!\u200E)(->|<-|=>)(?!\u200E)")
+_BIDI_CONTROL_CHARS_RE = re.compile(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069]")
 _PDF_RENDER_PIP_SPECS: Tuple[str, ...] = ("fpdf2>=2.7.9,<3.0.0", "uharfbuzz>=0.39.0,<1.0.0")
 
 
@@ -190,9 +191,9 @@ def _shape_bidi_line(
                 parts.append("[" + _bidi_display(reshaper.reshape(m.group(1)), get_display, base_dir="R") + "]")
                 last = m.end()
             parts.append(_shape_ltr_segment(line[last:]))
-            return _wrap_ltr_arrows("".join(parts))
+            return "".join(parts)
 
-        return _wrap_ltr_arrows(_shape_ltr_segment(line))
+        return _shape_ltr_segment(line)
     return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
 
 
@@ -866,10 +867,12 @@ def _render_pdf_fpdf2(
             # and emit explicit visual order with isolated Arabic runs so Latin tokens & brackets never flip.
             if has_harfbuzz:
                 pdf.set_text_shaping(use_shaping_engine=False)
+            clean_visual_src = _BIDI_CONTROL_CHARS_RE.sub("", safe_txt)
             try:
-                return shape_arabic_text(safe_txt, force_ltr=use_ltr)
+                shaped = shape_arabic_text(clean_visual_src, force_ltr=use_ltr)
             except TypeError:
-                return shape_arabic_text(safe_txt)
+                shaped = shape_arabic_text(clean_visual_src)
+            return _BIDI_CONTROL_CHARS_RE.sub("", shaped)
         if has_harfbuzz:
             pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
         return safe_txt

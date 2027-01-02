@@ -89,7 +89,7 @@ _HAL_QAWL_HEAD_VERBS = frozenset({
 _HAL_MARKERS = frozenset({"و", "قد", "وقد", "بينما", "اذ", "اذما"})
 _HAL_NAQISAH_MUQARABAH_SHURU = frozenset({
     # كان وأخواتها (21 lemmas + inflections + masdar كون)
-    "كان", "يكون", "تكون", "اكون", "نكون", "كن", "كنت", "كانت", "كانوا",
+    "كان", "يكون", "تكون", "اكون", "نكون", "كن", "كنت", "كنا", "كانت", "كانوا", "كنتم", "كنتن",
     "يكن", "تكن", "اكن", "نكن", "كون", "كونه", "كونها", "كونهم", "كوني", "كوننا", "كونك", "كونكم", "كونهما",
     "الكون", "لكون", "لكونه", "لكونها", "بكون", "بكونه", "كائن",
     "اصبح", "يصبح", "تصبح", "نصبح", "اصبحت", "اصبحوا", "اصباح", "اصباحه", "اصباحها", "الاصباح",
@@ -373,7 +373,7 @@ def format_cited_construction_pdf_lines(c: Dict[str, Any]) -> List[str]:
     trigger = re.sub(r"\s+", " ", str(c.get("trigger") or "")).strip()
     if "->" in trigger:
         left, right = trigger.split("->", 1)
-        trigger = f"{left.strip()} \u200E->\u200E {right.strip()}"
+        trigger = f"dep: {left.strip()} -> head: {right.strip()}"
     book_title = re.sub(r"\s+", " ", str(c.get("book_title") or c.get("group_key") or "كتاب")).strip()
     citation = str(c.get("citation") or "")
     vol_val = c.get("volume")
@@ -1462,6 +1462,14 @@ def detect_constructions(
             head_is_verb = str(head.get("upos") or "").upper() == "VERB"
             head_text_norm = normalize_arabic_token(str(head.get("text") or ""))
             head_text_base = _strip_verb_enclitic_norm(head_text_norm)
+            head_candidates = {head_norm, head_text_norm, head_text_base}
+            if head_text_norm.startswith(("و", "ف")) and len(head_text_norm) >= 4:
+                head_no_conj = head_text_norm[1:]
+                if len(head_no_conj) >= 3:
+                    head_candidates.add(head_no_conj)
+                head_no_conj_base = _strip_verb_enclitic_norm(head_no_conj)
+                if len(head_no_conj_base) >= 3:
+                    head_candidates.add(head_no_conj_base)
             if dep == "xcomp" and (
                 head_norm in _HAL_CONTROL_VERBS
                 or head_text_norm in _HAL_CONTROL_VERBS
@@ -1473,11 +1481,7 @@ def detect_constructions(
                 if not head_is_verb:
                     continue
                 # Af'al al-qulub/tahwil (ظن وأخواتها), naqishah, زال, and excluded heads take maf'ul thani/khabar, never hal (both advcl & xcomp)
-                if (
-                    head_norm in _HAL_EXCLUDED_HEAD_VERBS
-                    or head_text_norm in _HAL_EXCLUDED_HEAD_VERBS
-                    or head_text_base in _HAL_EXCLUDED_HEAD_VERBS
-                ):
+                if head_candidates & _HAL_EXCLUDED_HEAD_VERBS:
                     continue
                 # Maqul al-qawl: verbal complement under قال/يقول/روى/أخبر/ذكر is reported speech, not hal
                 if upos == "VERB" and (
@@ -1536,10 +1540,10 @@ def detect_constructions(
                 # na'at (adjective) or jumlah na'tiyyah right after a nakirah noun: لسانا عربيا مبينا / روح تذهب
                 if _hal_is_nat_after_nakirah(words, idx_w, children_of):
                     continue
-                # Al-jumal ba'da an-nakirat shifat: advcl VERB preceded within 1-2 tokens by an explicit nakirah noun/adj (e.g. شخصا واحدًا يلقى الورى)
+                # Al-jumal ba'da an-nakirat shifat: advcl VERB preceded within 1-3 tokens by an explicit nakirah noun/adj/num (e.g. شخصا واحدًا يلقى الورى)
                 if dep == "advcl" and upos == "VERB":
                     is_sifah_after_nakirah = False
-                    for back_off in (1, 2):
+                    for back_off in (1, 2, 3):
                         p_idx = idx_w - back_off
                         if p_idx < 0:
                             break
@@ -1548,21 +1552,44 @@ def detect_constructions(
                         if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in p_raw):
                             break
                         p_upos = _tok_upos(p_tok)
+                        if p_upos == "VERB":
+                            break
                         if p_upos == "PRON":
                             continue
-                        if p_upos in ("NOUN", "ADJ"):
+                        if p_upos in ("NOUN", "ADJ", "NUM"):
                             p_feats = str(p_tok.get("feats") or "")
                             p_bare = _HARAKAT_TATWIL_RE.sub("", p_raw).strip()
+                            no_al = not p_bare.startswith(("ال", "لل", "وال", "فال", "بال", "كال"))
                             if p_upos == "NOUN":
-                                is_nakirah = _is_nakirah_noun(p_tok, children_of)
+                                has_def_nmod = any(
+                                    _base_deprel(str(pc.get("deprel") or "")) == "nmod"
+                                    and (
+                                        _tok_upos(pc) in ("PROPN", "PRON", "DET")
+                                        or "Definite=Def" in str(pc.get("feats") or "")
+                                        or _HARAKAT_TATWIL_RE.sub("", str(pc.get("text") or "")).strip().startswith(
+                                            ("ال", "لل", "وال", "فال", "بال", "كال")
+                                        )
+                                    )
+                                    for pc in children_of.get(int(p_tok.get("id") or 0), [])
+                                )
+                                has_tanwin_fath = ("\u064b" in p_raw) or (
+                                    "Case=Acc" in p_feats and p_bare.endswith("ا") and len(p_bare) >= 3 and no_al
+                                )
+                                is_nakirah = _is_nakirah_noun(p_tok, children_of) or (
+                                    no_al and not has_def_nmod and ("Definite=Ind" in p_feats or has_tanwin_fath)
+                                )
+                            elif p_upos == "NUM":
+                                has_ar_letters = any("\u0621" <= ch <= "\u064a" for ch in p_bare)
+                                is_nakirah = has_ar_letters and (
+                                    "\u064b" in p_raw
+                                    or "Definite=Ind" in p_feats
+                                    or ("Definite=Def" not in p_feats and no_al)
+                                )
                             else:
                                 is_nakirah = (
                                     "Definite=Ind" in p_feats
                                     or "\u064b" in p_raw
-                                    or (
-                                        "Definite=Def" not in p_feats
-                                        and not p_bare.startswith(("ال", "لل", "وال", "فال", "بال", "كال"))
-                                    )
+                                    or ("Definite=Def" not in p_feats and no_al)
                                 )
                             if is_nakirah:
                                 is_sifah_after_nakirah = True

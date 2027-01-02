@@ -868,7 +868,8 @@ class TestWave2PolishRegressions(unittest.TestCase):
         self.assertNotIn("[-", s2)
 
         s3 = reporting._shape_bidi_line("(يوما -> نمى)", _FakeReshaper, _fake_get_display)
-        self.assertIn("\u200E->\u200E", s3)
+        self.assertIn(" -> ", s3)
+        self.assertNotIn("\u200E", s3)
         self.assertTrue(s3.startswith("(") and s3.endswith(")"))
         self.assertNotIn("<-", s3)
 
@@ -933,6 +934,7 @@ class TestWave2PolishRegressions(unittest.TestCase):
             def fit_predict(self, X):
                 return np.zeros(len(X), dtype=np.int32)
 
+        import re
         import types
 
         fake_mod = types.SimpleNamespace(HDBSCAN=_SingleClusterHDBSCAN)
@@ -1219,6 +1221,7 @@ class TestWave2PolishRegressions(unittest.TestCase):
             def output(self, dest):
                 Path(dest).write_bytes(b"%PDF-1.4\n%fake\n")
 
+        import re
         import types
 
         fake_fpdf_mod = types.SimpleNamespace(FPDF=_FakeFPDF)
@@ -1393,8 +1396,9 @@ class TestWave2PolishRegressions(unittest.TestCase):
         def _fake_get_display(s: str, base_dir=None) -> str:
             return s[::-1]
 
-        shaped_arrow = reporting._shape_bidi_line("(يوما -> نمى)", _FakeReshaper, _fake_get_display)
-        self.assertIn("\u200E->\u200E", shaped_arrow)
+        shaped_arrow = reporting._shape_bidi_line("(dep: يوما -> head: نمى)", _FakeReshaper, _fake_get_display)
+        self.assertIn(" -> head: ", shaped_arrow)
+        self.assertNotIn("\u200E", shaped_arrow)
         native_lines = reporting.wrap_and_shape_bidi_lines(
             "- [taqdim/obl_before_verb] (يوما -> نمى) | الخصائص (j. 1 / p. 18)",
             width=120,
@@ -1415,7 +1419,8 @@ class TestWave2PolishRegressions(unittest.TestCase):
                 "sentence": long_quote,
             }
         )
-        self.assertIn("يوما \u200E->\u200E نمى", c_lines[0])
+        self.assertIn("(dep: يوما -> head: نمى)", c_lines[0])
+        self.assertNotIn("\u200E", c_lines[0])
         self.assertTrue(c_lines[1].endswith("..."))
         # Word-boundary truncation: character before "..." must end a complete word from long_quote
         trimmed_body = c_lines[1][:-3]
@@ -1534,6 +1539,216 @@ class TestWave2PolishRegressions(unittest.TestCase):
         self.assertEqual(norm("أستاذ بن جني", "PERSON"), "ابن جني")
         self.assertEqual(norm("ود بكر بن وائل", "PERSON"), "بكر بن وائل")
         self.assertEqual(norm("غلام", "PERSON"), "")
+
+    def test_wave2_final_100_polish_bugs_11_12_16(self):
+        # --- Bug #11: explicit dep/head trigger, zero U+200E in Meja G / _shape_bidi_line / fpdf2 visual path ---
+        c_lines = lab_nahwu_syntax_profiler.format_cited_construction_pdf_lines(
+            {
+                "construction_type": "taqdim",
+                "subtype": "obl_before_verb",
+                "trigger": "يوما -> نمى",
+                "book_title": "دلائل الإعجاز ت شاكر",
+                "volume": 1,
+                "page": 19,
+                "sentence": "يوما نمى الخبر في الدار",
+            }
+        )
+        self.assertEqual(
+            c_lines[0],
+            "- [taqdim/obl_before_verb] (dep: يوما -> head: نمى) | دلائل الإعجاز ت شاكر (j. 1 / p. 19)",
+        )
+        self.assertNotIn("\u200E", c_lines[0])
+
+        class _FakeReshaper:
+            @staticmethod
+            def reshape(s: str) -> str:
+                return s
+
+        def _fake_get_display(s: str, base_dir=None) -> str:
+            return s[::-1]
+
+        shaped_header = reporting._shape_bidi_line(c_lines[0], _FakeReshaper, _fake_get_display)
+        self.assertNotIn("\u200E", shaped_header)
+        self.assertIn("(dep: اموي -> head: ىمن)", shaped_header)
+
+        # Verify fpdf2 use_shaping_engine=False path strips any BiDi control chars (\u200E, \u200F, \u202A-\u202E, \u2066-\u2069)
+        recorded_pdf_texts: list[str] = []
+
+        class _FakeFPDF:
+            def __init__(self, *args, **kwargs):
+                self.epw = 180.0
+                self.l_margin = 10.0
+                self.b_margin = 15.0
+                self.page_break_trigger = 280.0
+                self.auto_page_break = True
+                self._y = 20.0
+
+            def set_auto_page_break(self, auto, margin=15):
+                self.auto_page_break = auto
+                self.b_margin = margin
+
+            def set_margins(self, *args):
+                pass
+
+            def add_page(self):
+                self._y = 20.0
+
+            def add_font(self, *args, **kwargs):
+                pass
+
+            def set_font(self, *args, **kwargs):
+                pass
+
+            def set_text_shaping(self, use_shaping_engine=False, direction="ltr", **kwargs):
+                pass
+
+            def get_string_width(self, txt):
+                return len(txt) * 1.2
+
+            def get_y(self):
+                return self._y
+
+            def set_y(self, y):
+                self._y = y
+
+            def set_x(self, x):
+                pass
+
+            def ln(self, h=5.0):
+                self._y += h
+
+            def multi_cell(self, w, h, txt="", align="L", **kwargs):
+                recorded_pdf_texts.append(txt)
+                self._y += h
+
+            def output(self, dest):
+                Path(dest).write_bytes(b"%PDF-1.4\n%fake\n")
+
+        import re
+        import types
+
+        fake_fpdf_mod = types.SimpleNamespace(FPDF=_FakeFPDF)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_font = out_dir / "Amiri-Regular.ttf"
+            fake_font.write_bytes(b"\x00\x01\x00\x00fakefont")
+            contaminated_line = "- [taqdim/obl_before_verb] (dep: يوما \u200E->\u200F head: \u2066نمى\u2069) | دلائل (j. 1 / p. 19)"
+            with mock.patch.dict(sys.modules, {"fpdf": fake_fpdf_mod}), mock.patch.object(
+                reporting, "_find_latin_fallback_font", return_value=None
+            ), mock.patch.object(
+                reporting, "shape_arabic_text", side_effect=lambda s, force_ltr=None: reporting._shape_bidi_line(s, _FakeReshaper, _fake_get_display, force_ltr=force_ltr)
+            ):
+                reporting._render_pdf_fpdf2(
+                    out_dir / "out.pdf",
+                    "Test",
+                    [("Sec", contaminated_line)],
+                    [],
+                    True,
+                    fake_font,
+                )
+        joined_pdf = "\n".join(recorded_pdf_texts)
+        self.assertIsNone(re.search(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069]", joined_pdf))
+        self.assertIn("dep: اموي -> head: ىمن", joined_pdf)
+
+        # --- Bug #12: Reject فنكون ... شخصا واحدًا (NUM) يلقى الورى; keep TP hal ---
+        detect = lab_nahwu_syntax_profiler.detect_constructions
+
+        # Case A: head is فنكون (prefixed كان inflection) AND واحدًا is NUM
+        hal_fanakun_num = [
+            {"id": 1, "text": "فنكون", "lemma": "فنكون", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "في", "lemma": "في", "upos": "ADP", "head": 3, "deprel": "case"},
+            {"id": 3, "text": "رأي", "lemma": "رأي", "upos": "NOUN", "feats": "Case=Gen", "head": 1, "deprel": "obl"},
+            {"id": 4, "text": "العين", "lemma": "عين", "upos": "NOUN", "feats": "Case=Gen|Definite=Def", "head": 3, "deprel": "nmod"},
+            {"id": 5, "text": "شخصا", "lemma": "شخص", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "obj"},
+            {"id": 6, "text": "واحدًا", "lemma": "واحد", "upos": "NUM", "feats": "Case=Acc", "head": 5, "deprel": "nummod"},
+            {"id": 7, "text": "يلقى", "lemma": "لقي", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+            {"id": 8, "text": "الورى", "lemma": "ورى", "upos": "NOUN", "feats": "Case=Acc|Definite=Def", "head": 7, "deprel": "obj"},
+        ]
+        self.assertEqual(detect(hal_fanakun_num, enabled=("hal",)), [])
+
+        # Case B: non-excluded head verb (قابل) with NUM واحدًا after nakirah شخصا
+        hal_nakirah_num = [dict(t) for t in hal_fanakun_num]
+        hal_nakirah_num[0] = {"id": 1, "text": "قابل", "lemma": "قابل", "upos": "VERB", "feats": "Aspect=Perf", "head": 0, "deprel": "root"}
+        self.assertEqual(detect(hal_nakirah_num, enabled=("hal",)), [])
+
+        # Case C: TP hal — فجاءها الكسر يستقصي عن الخبر
+        hal_tp_yastaqsi = [
+            {"id": 1, "text": "فجاءها", "lemma": "جاء", "upos": "VERB", "feats": "Aspect=Perf", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "الكسر", "lemma": "كسر", "upos": "NOUN", "feats": "Case=Nom|Definite=Def", "head": 1, "deprel": "nsubj"},
+            {"id": 3, "text": "يستقصي", "lemma": "استقصى", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+            {"id": 4, "text": "عن", "lemma": "عن", "upos": "ADP", "head": 5, "deprel": "case"},
+            {"id": 5, "text": "الخبر", "lemma": "خبر", "upos": "NOUN", "feats": "Case=Gen|Definite=Def", "head": 3, "deprel": "obl"},
+        ]
+        res_yastaqsi = detect(hal_tp_yastaqsi, enabled=("hal",))
+        self.assertEqual(len(res_yastaqsi), 1)
+        self.assertEqual(res_yastaqsi[0]["subtype"], "hal_clause")
+
+        # Case D: TP hal — وتنحى وهو معدول
+        hal_tp_madul = [
+            {"id": 1, "text": "وتنحى", "lemma": "تنحى", "upos": "VERB", "feats": "Aspect=Perf", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "و", "lemma": "و", "upos": "CCONJ", "head": 4, "deprel": "mark"},
+            {"id": 3, "text": "هو", "lemma": "هو", "upos": "PRON", "head": 4, "deprel": "nsubj"},
+            {"id": 4, "text": "معدول", "lemma": "معدول", "upos": "ADJ", "feats": "Case=Nom", "head": 1, "deprel": "advcl"},
+        ]
+        res_madul = detect(hal_tp_madul, enabled=("hal",))
+        self.assertEqual(len(res_madul), 1)
+        self.assertEqual(res_madul[0]["subtype"], "waw_al_hal")
+
+        # --- Bug #16: Turats Network final entity cleanup ---
+        split_fn = lab_turats_network._split_coordinated_entity
+        norm = lab_turats_network.normalize_arabic_entity
+
+        # Toponym protection & conjunction splitting
+        self.assertEqual(split_fn("بفير وزاباذ", "LOC"), ["فيروزاباذ"])
+        self.assertEqual(split_fn("ابن أبي الدنيا والبيهقي", "PERSON"), ["ابن أبي الدنيا", "البيهقي"])
+        self.assertEqual(split_fn("عبد وتيم", "PERSON"), ["تيم"])
+
+        # LOC proclitics & aliases
+        self.assertEqual(norm("بإسرافين", "LOC"), "إسفراين")
+        self.assertEqual(norm("بإسفراين", "LOC"), "إسفراين")
+        self.assertEqual(norm("بسامراء", "LOC"), "سامراء")
+        self.assertEqual(norm("والمغرب", "LOC"), "المغرب")
+        self.assertEqual(norm("بالهند", "LOC"), "الهند")
+        self.assertEqual(norm("بالأمينية", "LOC"), "الأمينية")
+        self.assertEqual(norm("بالنجيبية", "LOC"), "النجيبية")
+
+        # Leading nasab/particle stripping & generic kinship rejection
+        self.assertEqual(norm("سيرة بن هشام", "PERSON"), "ابن هشام")
+        self.assertEqual(norm("ولا بن جني", "PERSON"), "ابن جني")
+        self.assertEqual(norm("وفي بن يعيش", "PERSON"), "ابن يعيش")
+        self.assertEqual(norm("ويزعم بن الطيب", "PERSON"), "ابن الطيب")
+        self.assertEqual(norm("وقول بن الرومي", "PERSON"), "ابن الرومي")
+        self.assertEqual(norm("وفاة بن عم", "PERSON"), "")
+
+        # Multi-token nasab/kunyah proclitic stripping + protected initials
+        self.assertEqual(norm("وعلقمة بن علاثة", "PERSON"), "علقمة بن علاثة")
+        self.assertEqual(norm("ولورقة بن نوفل", "PERSON"), "ورقة بن نوفل")
+        self.assertEqual(norm("فمسلم بن الوليد", "PERSON"), "مسلم بن الوليد")
+        self.assertEqual(norm("لبشر بن الحارث", "PERSON"), "بشر بن الحارث")
+        self.assertEqual(norm("لحراقة بن الحسين", "PERSON"), "حراقة بن الحسين")
+        self.assertEqual(norm("لساعدة بن جؤية", "PERSON"), "ساعدة بن جؤية")
+        self.assertEqual(norm("لقيس بن معدان", "PERSON"), "قيس بن معدان")
+        self.assertEqual(norm("لمطرود بن كعب", "PERSON"), "مطرود بن كعب")
+        self.assertEqual(norm("كأبي إسحاق السبيعي", "PERSON"), "أبو إسحاق السبيعي")
+        self.assertEqual(norm("ورقة بن نوفل", "PERSON"), "ورقة بن نوفل")
+        self.assertEqual(norm("بشر بن الحارث", "PERSON"), "بشر بن الحارث")
+        self.assertEqual(norm("لبيد بن ربيعة", "PERSON"), "لبيد بن ربيعة")
+        self.assertEqual(norm("كعب بن زهير", "PERSON"), "كعب بن زهير")
+
+        # Noise / truncated / generic kinship rejection
+        for noisy in ("عبد الح", "أبو محمد عبد الح", "أبو إذاك", "ابن أخيه", "ابن أخت", "ابن النبي", "ابن عم", "الدين", "النجم", "رسول الله", "عذولي", "مشهده", "مصرما", "وبزاة", "بفير", "زاباذ", "وزاباذ", "وفيروز"):
+            self.assertEqual(norm(noisy, "PERSON"), "", f"Expected empty for noisy person {noisy!r}")
+        self.assertEqual(norm("صلاح الدين", "PERSON"), "صلاح الدين")
+
+        # Spelling & accusative tanwin normalization
+        self.assertEqual(norm("الطاءي", "PERSON"), "الطائي")
+        self.assertEqual(norm("الطاعي", "PERSON"), "الطائي")
+        self.assertEqual(norm("امرء القيس", "PERSON"), "امرؤ القيس")
+        self.assertEqual(norm("أبو افضل", "PERSON"), "أبو الفضل")
+        self.assertEqual(norm("محمدا", "PERSON"), "محمد")
+        self.assertEqual(norm("كعبا", "PERSON"), "كعب")
+        self.assertEqual(norm("زيدا", "PERSON"), "زيد")
+        self.assertEqual(norm("وزيدا", "PERSON"), "زيد")
 
 
 if __name__ == "__main__":
