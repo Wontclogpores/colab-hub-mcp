@@ -1011,6 +1011,168 @@ class TestAuditBugFixes3To8(unittest.TestCase):
         self.assertFalse(manifest2["parquet_generated"])
         self.assertNotIn("parquet", manifest2["formats"])
 
+    def test_bug6_polish_native_bidi_no_double_reversal_ajuz_tail_dedup_and_qasidah_voted(self):
+        from unittest import mock
+        import lab_arudh_stylometry as ar
+        import plot_utils
+
+        # 1. Mock Matplotlib >= 3.11 native HarfBuzz/FriBidi (ft2font.LayoutItem) -> NO double-reversal
+        fake_ft2 = SimpleNamespace(LayoutItem=object)
+        fake_mpl = SimpleNamespace(ft2font=fake_ft2)
+        fake_reshaper = SimpleNamespace(reshape=lambda s: f"R({s})")
+        fake_bidi_alg = SimpleNamespace(get_display=lambda s: f"B({s})")
+        fake_bidi_pkg = SimpleNamespace(algorithm=fake_bidi_alg)
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "matplotlib": fake_mpl,
+                "matplotlib.ft2font": fake_ft2,
+                "arabic_reshaper": fake_reshaper,
+                "bidi": fake_bidi_pkg,
+                "bidi.algorithm": fake_bidi_alg,
+            },
+        ):
+            self.assertTrue(ar._matplotlib_has_native_bidi())
+            self.assertEqual(ar.shape_arabic_for_chart("توزيع البحور العروضية"), "توزيع البحور العروضية")
+            self.assertEqual(plot_utils.ar("توزيع البحور العروضية"), "توزيع البحور العروضية")
+            # Explicit force=True still performs shaping for non-HarfBuzz canvas/mixed fpdf2 lines
+            self.assertEqual(ar.shape_arabic_for_chart("الطويل", force=True), "B(R(الطويل))")
+
+        # _PLOT_WORKER must use plot_utils.ar + plot_utils.configure_arabic_matplotlib
+        self.assertIn("plot_utils.configure_arabic_matplotlib", ar._PLOT_WORKER)
+        self.assertIn("plot_utils.ar(", ar._PLOT_WORKER)
+        self.assertNotIn("ar_mod.shape_arabic_for_chart", ar._PLOT_WORKER)
+        # Typst PDF helper isolates Latin token inside mixed RTL title
+        self.assertIn("#text(dir: ltr)[Meja C]", ar._wrap_typst_ltr_runs("تقرير العروض والأسلوبية — Meja C"))
+
+        # 2. Trailing prose & edition apparatus tails at end of ajuz are stripped cleanly
+        v_tail1, _ = ar.clean_verse_candidate(
+            "قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ *** بِسِقْطِ اللِّوَى بَيْنَ الدَّخُولِ فَحَوْمَلِ ومنه:"
+        )
+        v_tail2, _ = ar.clean_verse_candidate(
+            "قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ *** بِسِقْطِ اللِّوَى بَيْنَ الدَّخُولِ فَحَوْمَلِ ومن شعره:"
+        )
+        v_tail3, _ = ar.clean_verse_candidate(
+            "عَلَى قَدْرِ أَهْلِ العَزْمِ تَأْتِي العَزَائِمُ *** وَتَأْتِي عَلَى قَدْرِ الكِرَامِ المَكَارِمُ الفوات: تخالهم."
+        )
+        v_tail4, _ = ar.clean_verse_candidate(
+            "عَلَى قَدْرِ أَهْلِ العَزْمِ تَأْتِي العَزَائِمُ *** وَتَأْتِي عَلَى قَدْرِ الكِرَامِ المَكَارِمُ الفوات: أعذاره."
+        )
+        for cleaned, forbidden in (
+            (v_tail1, "ومنه"),
+            (v_tail2, "ومن شعره"),
+            (v_tail3, "الفوات"),
+            (v_tail4, "أعذاره"),
+        ):
+            self.assertIsNotNone(cleaned)
+            self.assertNotIn(forbidden, cleaned)
+
+        # 3. End-to-end run deduplicates identical verses ([0] and [2]) and records bool qasidah_voted on every verse
+        v_a = "وَأَبْيَضُ يُسْتَسْقَى الغَمَامُ بِوَجْهِهِ *** ثِمَالُ اليَتَامَى عِصْمَةٌ لِلْأَرَامِلِ"
+        v_b = "قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ *** بِسِقْطِ اللِّوَى بَيْنَ الدَّخُولِ فَحَوْمَلِ"
+        v_a_dup = "وابيض يستسقى الغمام بوجهه *** ثمال اليتامى عصمة للارامل ومنه:"
+        ctx, _, _ = make_ctx(
+            self.tmp_path / "bug6_polish_run",
+            params={
+                "task": "arudh",
+                "input_mode": "poetry_only",
+                "poem_lines": [v_a, v_b, v_a_dup],
+            },
+        )
+        ar.run(ctx)
+        analysis = json.loads((ctx.output_dir / "analysis.json").read_text(encoding="utf-8"))
+        verses = analysis["arudh"]["verses"]
+        self.assertEqual(len(verses), 2, f"Expected deduplicated 2 verses, got {len(verses)}")
+        for item in verses:
+            self.assertIn("qasidah_voted", item)
+            self.assertIsInstance(item["qasidah_voted"], bool)
+
+    def test_bug5_polish_strips_edition_headings_and_unseparated_apparatus_keeps_matan(self):
+        import lab_tahqiq_stemma as meja_i
+
+        raw_ed1 = (
+            "---\nbook_id: 100\n---\n"
+            "# دلائل الإعجاز ت هنداوي\n"
+            "[ج 1 / ص 10]\n"
+            "حمد الشاكرين وشكر الحامدين والنظم توخي معاني النحو في الكلام.\n"
+            "في هامش المطبوعة: كذا في الأصل المعتمد.\n"
+            "في س: زيادة واو في أول السطر.\n"
+            "انظر الفقرة ٤٢ من مقدمة التحقيق.\n"
+            "بتحقيق د. عبد الحميد هنداوي.\n"
+            "طرابلس لبنان — ياسين الأيوبي.\n"
+        )
+        raw_ed2 = (
+            "# دلائل الإعجاز ت شاكر\n"
+            "[ج 1 / ص 12]\n"
+            "حمد الشاكرين وشكر الحامدين والنظم توخي معاني النحو في الكلام.\n"
+            "في المطبوعة بغير هذا الوجه.\n"
+            "بتحقيقنا في الطبعة المنقحة.\n"
+        )
+        cleaned1, _ = meja_i.clean_turath_witness_text(raw_ed1)
+        cleaned2, _ = meja_i.clean_turath_witness_text(raw_ed2)
+
+        for forbidden in (
+            "هنداوي",
+            "ت شاكر",
+            "الأيوبي",
+            "هامش المطبوعة",
+            "في المطبوعة",
+            "في س:",
+            "انظر الفقرة",
+            "بتحقيق د.",
+            "بتحقيقنا",
+            "طرابلس لبنان",
+        ):
+            self.assertNotIn(forbidden, cleaned1)
+            self.assertNotIn(forbidden, cleaned2)
+
+        # Classical matan phrase containing 'الشاكرين' MUST be preserved intact
+        self.assertIn("حمد الشاكرين", cleaned1)
+        self.assertIn("حمد الشاكرين", cleaned2)
+
+        # Collation between the two cleaned editions produces 0 false ibdal_taqdim from editor titles/notes
+        ctx, _, _ = make_ctx(
+            self.tmp_path / "bug5_polish_run",
+            params={"preprocess_markup": True, "export_apparatus_format": ["markdown"]},
+        )
+        (ctx.input_dir / "witness_a.md").write_text(raw_ed1, encoding="utf-8")
+        (ctx.input_dir / "witness_b.md").write_text(raw_ed2, encoding="utf-8")
+        meja_i.run(ctx)
+        metrics = json.loads((ctx.output_dir / "stemma_metrics.json").read_text(encoding="utf-8"))
+        self.assertEqual(metrics["variant_totals"].get("ibdal_taqdim", 0), 0)
+
+    def test_bug4_polish_html_entities_unescaped_before_typst_ltr_wrapping(self):
+        import publish_document
+
+        md = "انظر الصفحة ٦٠٨/&rlm;١٢ وفي الحاشية&nbsp;نص&lrm; مع &zwj;فصل&zwnj; وكود `x = 1` ورابط https://example.com/a."
+        typ = publish_document.markdown_to_typst(md, title="دلائل &rlm;الإعجاز", rtl=True)
+        self.assertNotIn("&#text(dir: ltr)[rlm];", typ)
+        self.assertNotIn("&rlm;", typ)
+        self.assertNotIn("&lrm;", typ)
+        self.assertNotIn("&nbsp;", typ)
+        self.assertNotIn("&zwj;", typ)
+        self.assertNotIn("&zwnj;", typ)
+        self.assertIn("٦٠٨/١٢", typ)
+        self.assertIn(r"#text(dir: ltr)[https:\/\/example.com/a.]", typ)
+
+    def test_bug3_polish_assess_ocr_page_noise_flags_calligraphic_cover_and_keeps_clean_matan(self):
+        import ocr_pdf_to_drive as ocr
+
+        garbled_cover = "كثَابُ َلاَِلِ اأاخازٍ: ثَالي َالَّح الإمام أبِيَرِ، َبد الَاهِر"
+        res_cover = ocr.assess_ocr_page_noise(garbled_cover)
+        self.assertTrue(res_cover["is_noisy_page"], f"Expected calligraphic cover flagged noisy, got {res_cover}")
+        self.assertGreaterEqual(res_cover["noise_ratio"], 0.20)
+        self.assertEqual(res_cover["noise_reason"], "arabic_ocr_orthographic_noise")
+
+        # Normal classical Arabic body pages (both unvocalized and fully vocalized) must stay clean
+        clean_pages = [
+            "بسم الله الرحمن الرحيم، الحمد لله رب العالمين، والصلاة والسلام على سيدنا محمد وعلى آله وصحبه أجمعين. أما بعد فإن النظم هو توخي معاني النحو فيما بين الكلم على حسب الأغراض التي يصاغ لها الكلام.",
+            "بِسْمِ اللَّهِ الرَّحْمَنِ الرَّحِيمِ، الْحَمْدُ لِلَّهِ رَبِّ الْعَالَمِينَ، وَاعْلَمْ أَنَّ الفَصَاحَةَ وَالبَلَاغَةَ تَظْهَرَانِ فِي تَأْلِيفِ الكَلَامِ وَحُسْنِ النَّظْمِ.",
+        ]
+        for page_txt in clean_pages:
+            res_clean = ocr.assess_ocr_page_noise(page_txt)
+            self.assertFalse(res_clean["is_noisy_page"], f"Clean matan wrongly flagged noisy: {res_clean}")
+
 
 if __name__ == "__main__":
     unittest.main()

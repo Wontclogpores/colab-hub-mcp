@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import shutil
@@ -44,6 +45,19 @@ _LATIN_OR_URL_RUN_RE = re.compile(
 )
 _HTML_OPEN_TAG_RE = re.compile(r"<html\b([^>]*)>", re.IGNORECASE)
 _OPF_SPINE_TAG_RE = re.compile(r"<spine\b([^>]*)>", re.IGNORECASE)
+_HTML_BIDI_ENTITY_RE = re.compile(r"&(?:rlm|lrm|#8207|#x200f|#8206|#x200e);", re.IGNORECASE)
+_HTML_NBSP_ENTITY_RE = re.compile(r"&(?:nbsp|#160|#xa0);", re.IGNORECASE)
+_HTML_ZERO_WIDTH_ENTITY_RE = re.compile(r"&(?:zwj|zwnj|#8205|#x200d|#8204|#x200c);", re.IGNORECASE)
+
+
+def _clean_html_entities_for_typst(text: str) -> str:
+    """Strip BiDi/zero-width HTML entities (&rlm;, &lrm;, &zwj;, &zwnj;) and unescape others before LTR wrapping."""
+    if not text or "&" not in text:
+        return text
+    s = _HTML_BIDI_ENTITY_RE.sub("", text)
+    s = _HTML_NBSP_ENTITY_RE.sub(" ", s)
+    s = _HTML_ZERO_WIDTH_ENTITY_RE.sub("", s)
+    return html.unescape(s)
 
 
 def escape_typst(text: str) -> str:
@@ -74,18 +88,19 @@ def escape_latex(text: str) -> str:
 
 def _wrap_ltr_runs_typst(text: str, *, rtl: bool = True) -> str:
     """Escape text for Typst and isolate Latin/URL runs with `#text(dir: ltr)[...]` in RTL mode."""
-    if not rtl or not text:
-        return escape_typst(text)
+    cleaned = _clean_html_entities_for_typst(text)
+    if not rtl or not cleaned:
+        return escape_typst(cleaned)
     out: List[str] = []
     pos = 0
-    for m in _LATIN_OR_URL_RUN_RE.finditer(text):
+    for m in _LATIN_OR_URL_RUN_RE.finditer(cleaned):
         if m.start() > pos:
-            out.append(escape_typst(text[pos : m.start()]))
+            out.append(escape_typst(cleaned[pos : m.start()]))
         span = m.group(0)
         out.append(f"#text(dir: ltr)[{escape_typst(span)}]")
         pos = m.end()
-    if pos < len(text):
-        out.append(escape_typst(text[pos:]))
+    if pos < len(cleaned):
+        out.append(escape_typst(cleaned[pos:]))
     return "".join(out)
 
 

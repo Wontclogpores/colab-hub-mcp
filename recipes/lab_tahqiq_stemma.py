@@ -208,6 +208,26 @@ _EDITOR_FOOTNOTE_CUE_RE = re.compile(
     r"(?:المحقق|التحقيق|تحقيق|شاكر|الأيوبي|الايوبي|هنداوي|هارون|في\s+الأصل|في\s+الاصل|في\s+نسخة|في\s+ط\b|"
     r"انظر\s*:|راجع\s*:|أخرجه|اخرجه|رواه|الهامش|حاشية|مطبوعة|الطبعة|المطبعة|كذا\s+في|سقط\s+من)"
 )
+_EDITION_TITLE_HEADING_RE = re.compile(r"^\s*#\s+\S")
+_EDITION_EDITOR_TAG_TITLE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?[^\n]{2,110}\s+(?:ت|تحقيق|بتحقيق)\s+"
+    r"(?:د\.?\s*|الدكتور\s+|الأستاذ\s+|الشيخ\s+)?"
+    r"[\u0621-\u065F\u0670]+(?:\s+[\u0621-\u065F\u0670]+){0,3}\s*$"
+)
+_MODERN_APPARATUS_LINE_RE = re.compile(
+    r"(?:"
+    r"في\s+هامش\s+(?:المطبوعة|الأصل|الاصل|النسخة|المخطوط|ط\b|س\b|ج\b)|"
+    r"في\s+المطبوعة(?:\s|:|،|\.|$)|"
+    r"(?:^|[\s،.(«\-–—])(?:و)?في\s+(?:س|ج|ط|أ|ب|م|هـ|د|ك)\s*(?:[:،.]|زيادة|سقط|كذا|بدل|مكرر|ناقص|بياض|هنا|مثله|فقط|$)|"
+    r"(?:سقط\s+من|زيادة\s+في|كذا\s+في)\s+(?:س|ج|ط|أ|ب|م|هـ|المطبوعة|الأصل|الاصل|النسخة|المخطوط)|"
+    r"(?:انظر|راجع)\s+(?:الفقرة|فقرة|ص\b|صفحة|هامش|حاشية|التعليق|المقدمة|مقدمة\s+التحقيق|ما\s+سبق\s+ص)|"
+    r"بتحقيقنا(?:\s|:|،|\.|$)|"
+    r"(?:ب)?تحقيق\s+(?:د\.|الدكتور|الأستاذ|الاستاذ|الشيخ|أ\.|محمود\s+(?:محمد\s+)?شاكر|عبد\s+الحميد\s+هنداوي|ياسين\s+الأيوبي|ياسين\s+الايوبي|محمد\s+رشيد\s+رضا)|"
+    r"(?:ياسين\s+الأيوبي|ياسين\s+الايوبي|محمود\s+محمد\s+شاكر|عبد\s+الحميد\s+هنداوي)|"
+    r"(?:طرابلس\s*[-–—،,]?\s*لبنان|بيروت\s*[-–—،,]?\s*لبنان|القاهرة\s*[-–—،,]?\s*مصر)|"
+    r"(?:الطبعة\s+(?:الأولى|الثانية|الثالثة|الرابعة|المنقحة)|دار\s+الكتب\s+العلمية|مطبعة\s+المدني|المكتبة\s+العصرية)"
+    r")"
+)
 _STANDALONE_PAGE_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:---\s*)?(Page\s+\d+|PageV\d+P\d+)(?:\s*---)?\s*$",
     re.IGNORECASE,
@@ -314,6 +334,8 @@ def _strip_page_editor_footnotes(page_lines: List[str]) -> List[str]:
             if cleaned_matan and cleaned_matan[-1] != "":
                 cleaned_matan.append("")
             continue
+        if _MODERN_APPARATUS_LINE_RE.search(ln):
+            continue
         # Remove inline numeric footnote callouts like (1), (١), [2] while preserving Arabic-text brackets
         ln_clean = _INLINE_FOOTNOTE_CALLOUT_RE.sub("", ln)
         ln_clean = re.sub(r"[ \t]+", " ", ln_clean).strip()
@@ -343,6 +365,10 @@ def clean_turath_witness_text(
     page_chunks: List[List[str]] = [[]]
 
     for raw_line in working.splitlines():
+        if strip_editor_footnotes and (
+            _EDITION_TITLE_HEADING_RE.match(raw_line) or _EDITION_EDITOR_TAG_TITLE_RE.match(raw_line)
+        ):
+            continue
         if strip_page_markers and _TURATH_PAGE_MARKER_LINE_RE.match(raw_line):
             marker = _MARKDOWN_HEADING_RE.sub("", raw_line).strip(" -")
             if marker and marker not in page_markers:

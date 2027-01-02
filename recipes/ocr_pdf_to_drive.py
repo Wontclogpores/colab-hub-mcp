@@ -33,6 +33,11 @@ _ANY_DIGIT_RE = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]")
 _ARABIC_WORD_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]+")
 _ARABIC_HARAKAT_RE = re.compile(r"[\u064B-\u065F\u0670]")
+_ORPHAN_LEADING_DIACRITIC_RE = re.compile(
+    r"(?:^|(?<=[\s،؛؟.!,:;\-–—()\[\]«»\"'/]))[\u064B-\u065F\u0670]+"
+)
+_INVALID_ALIF_CLUSTER_RE = re.compile(r"(?:[اأإآ]{3,}|ا[أإآ]|أإ|إأ|إإ)")
+_DOUBLE_VOWEL_DIACRITIC_RE = re.compile(r"[\u064B-\u0650\u0652]{2,}")
 _SAFE_PUNCT_CHARS = frozenset("،؛؟.!,:;-–—()[]«»\"'/\n\r\t ")
 _PDF_PAGE_OBJ_RE = re.compile(rb"/Type\s*/Page(?![sA-Za-z0-9])")
 _PDF_PAGES_COUNT_RE = re.compile(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", re.DOTALL)
@@ -92,6 +97,32 @@ def assess_ocr_page_noise(text: str) -> Dict[str, Any]:
     )
     avg_word_len = (sum(len(w) for w in ar_words) / float(len(ar_words))) if ar_words else 0.0
 
+    # Arabic OCR calligraphic/garbled orthography anomaly checks (e.g. orphan leading harakat,
+    # impossible alif/hamzah clusters like 'اأا', or consecutive vowel diacritics without shaddah)
+    raw_ar_tokens = [
+        tok
+        for tok in re.split(r"\s+", raw.strip())
+        if tok and (_ARABIC_LETTER_RE.search(tok) or _ARABIC_HARAKAT_RE.search(tok))
+    ]
+    orphan_diacritic_words = 0
+    invalid_alif_words = 0
+    double_diacritic_words = 0
+    anomalous_words = 0
+    for tok in raw_ar_tokens:
+        has_orphan = bool(_ORPHAN_LEADING_DIACRITIC_RE.search(tok))
+        has_alif_err = bool(_INVALID_ALIF_CLUSTER_RE.search(tok))
+        has_double_v = bool(_DOUBLE_VOWEL_DIACRITIC_RE.search(tok))
+        if has_orphan:
+            orphan_diacritic_words += 1
+        if has_alif_err:
+            invalid_alif_words += 1
+        if has_double_v:
+            double_diacritic_words += 1
+        if has_orphan or has_alif_err or has_double_v:
+            anomalous_words += 1
+    ortho_anomaly_ratio = (anomalous_words / float(len(raw_ar_tokens))) if raw_ar_tokens else 0.0
+    orphan_word_ratio = (orphan_diacritic_words / float(len(raw_ar_tokens))) if raw_ar_tokens else 0.0
+
     is_noisy = False
     reason: Optional[str] = None
     if total_n >= 6:
@@ -104,6 +135,12 @@ def assess_ocr_page_noise(text: str) -> Dict[str, Any]:
         elif len(ar_words) >= 6 and single_letter_ratio >= 0.55 and avg_word_len < 1.9:
             is_noisy = True
             reason = "fragmented_calligraphy_glyphs"
+        elif len(raw_ar_tokens) >= 4 and (
+            (anomalous_words >= 2 and ortho_anomaly_ratio >= 0.20)
+            or (orphan_diacritic_words >= 3 and orphan_word_ratio >= 0.12)
+        ):
+            is_noisy = True
+            reason = "arabic_ocr_orthographic_noise"
 
     eff_noise = sym_noise_ratio
     if is_noisy:
@@ -111,11 +148,13 @@ def assess_ocr_page_noise(text: str) -> Dict[str, Any]:
             sym_noise_ratio,
             non_alnum_ratio if arabic_ratio < 0.35 else 0.0,
             single_letter_ratio if (len(ar_words) >= 6 and avg_word_len < 1.9) else 0.0,
+            ortho_anomaly_ratio if reason == "arabic_ocr_orthographic_noise" else 0.0,
         )
     return {
         "is_noisy_page": is_noisy,
         "noise_ratio": round(min(1.0, eff_noise), 4),
         "arabic_char_ratio": round(arabic_ratio, 4),
+        "orthographic_anomaly_ratio": round(ortho_anomaly_ratio, 4),
         "noise_reason": reason,
     }
 

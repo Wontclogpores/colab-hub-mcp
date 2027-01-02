@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
@@ -232,7 +233,7 @@ _POETRY_CUE_RE = re.compile(
 _VERSE_LEADIN_ONLY_RE = re.compile(
     r"^\s*(?:و)?(?:له\s+أيض(?:اً|ًا|ا)?|له\s+ايض(?:اً|ًا|ا)?|قال\s+أيض(?:اً|ًا|ا)?|قال\s+ايض(?:اً|ًا|ا)?|"
     r"قال\s+آخر|قال\s+اخر|قال\s+بعضهم|قال\s+الشاعر|قول\s+الشاعر|قوله|كقوله|ومنه\s+قوله|"
-    r"أنشد|انشد|قال|البيت|الشاهد|أجاب|اجاب)"
+    r"منه|من\s+شعره|من\s+قصيدة|أنشد|انشد|قال|البيت|الشاهد|أجاب|اجاب)"
     r"(?:\s+في\s+[\u0621-\u065F\u0670]+(?:\s+[\u0621-\u065F\u0670]+){0,3})?"
     r"\s*[:：؛.\-–—]*\s*(?:[\(\[]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,3}\s*[\)\]])?\s*$"
 )
@@ -240,8 +241,22 @@ _VERSE_INLINE_LEADIN_RE = re.compile(
     r"^\s*(?:و)?(?:"
     r"له\s+أيض(?:اً|ًا|ا)?|له\s+ايض(?:اً|ًا|ا)?|قال\s+أيض(?:اً|ًا|ا)?|قال\s+ايض(?:اً|ًا|ا)?|"
     r"قال\s+آخر|قال\s+اخر|قال\s+بعضهم|قال\s+الشاعر|قول\s+الشاعر|ومنه\s+قوله|"
-    r"كقوله|قوله|أنشد(?:نا)?|انشد(?:نا)?|قال|البيت|الشاهد"
+    r"منه|من\s+شعره|من\s+قصيدة|كقوله|قوله|أنشد(?:نا)?|انشد(?:نا)?|قال|البيت|الشاهد"
     r")(?:\s+(?:[\u0621-\u065F\u0670]+\s+){0,3})?\s*[:：]\s*(.+)$"
+)
+_VERSE_TRAILING_APPARATUS_RE = re.compile(
+    r"(?:[\s،.؛\-–—]+)(?:(?:في|وفي)\s+)?(?:"
+    r"الفوات|الديوان|الأغاني|الاغاني|العقد|البيان|الحماسة|المفضليات|الأمالي|الامالي|"
+    r"الوفيات|المعجم|التذكرة|اليتيمة|الذخيرة|الحلبة|نسخة|رواية|الأصل|الاصل|المطبوعة|الهامش"
+    r")\s*[:：]\s*[\u0621-\u065F\u0670]+(?:\s+[\u0621-\u065F\u0670]+){0,6}\s*[.،؛]?\s*$"
+)
+_VERSE_TRAILING_PROSE_LEADIN_RE = re.compile(
+    r"(?:[\s،.؛\-–—]+)(?:و)?(?:"
+    r"منه|من\s+شعره|من\s+قصيدة|"
+    r"له\s+أيض(?:اً|ًا|ا)?|له\s+ايض(?:اً|ًا|ا)?|له\s+في\s+[\u0621-\u065F\u0670]+|"
+    r"قال\s+أيض(?:اً|ًا|ا)?|قال\s+ايض(?:اً|ًا|ا)?|قال\s+الشاعر|قال\s+آخر|قال\s+اخر|قال\s+بعضهم|قال|"
+    r"قوله|كقوله|ومنه\s+قوله|أنشد(?:نا)?|انشد(?:نا)?|في\s+مثله|غيره"
+    r")\s*[:：]\s*$"
 )
 _FOOTNOTE_BRACKET_RE = re.compile(r"[\(\[\{]\s*[0-9\u0660-\u0669\u06F0-\u06F9]{1,4}\s*[\)\]\}]")
 _FOOTNOTE_SUPERSCRIPT_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
@@ -360,12 +375,24 @@ def _pure_python_bidi_rtl(reshaped: str) -> str:
     return re.sub(r"[A-Za-z0-9._:/+-]+", lambda m: m.group(0)[::-1], rev)
 
 
-def shape_arabic_for_chart(text: str) -> str:
-    """Reshape and apply BiDi visual ordering to Arabic text for Matplotlib/canvas rendering."""
+def _matplotlib_has_native_bidi() -> bool:
+    """Return True when Matplotlib >= 3.11 native HarfBuzz/FriBidi text layout is active."""
+    try:
+        import matplotlib.ft2font as ft2  # type: ignore[import-not-found]
+
+        return hasattr(ft2, "LayoutItem")
+    except Exception:
+        return False
+
+
+def shape_arabic_for_chart(text: str, *, force: bool = False) -> str:
+    """Reshape and apply BiDi visual ordering to Arabic text when native Matplotlib BiDi is absent."""
     if not text:
         return ""
     s = unicodedata.normalize("NFC", str(text))
     if not _HAS_ARABIC_ANY_RE.search(s):
+        return s
+    if not force and _matplotlib_has_native_bidi():
         return s
 
     try:
@@ -453,10 +480,43 @@ def clean_verse_candidate(line: str) -> Tuple[Optional[str], bool]:
     s = _FOOTNOTE_ATTACHED_RE.sub("", s)
     s = _FOOTNOTE_BEFORE_HEMI_RE.sub("", s)
     s = _FOOTNOTE_TRAILING_RE.sub("", s)
+    for _ in range(4):
+        prev = s
+        s = _VERSE_TRAILING_PROSE_LEADIN_RE.sub("", s).strip()
+        s = _VERSE_TRAILING_APPARATUS_RE.sub("", s).strip()
+        s = _FOOTNOTE_TRAILING_RE.sub("", s).strip()
+        if s == prev:
+            break
+    s = re.sub(r"[\s:：؛\-–—]+$", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return (None, had_intro)
     return (s, had_intro)
+
+
+def normalize_verse_for_dedup(verse: str) -> str:
+    """Produce a normalized Arabic-only key to detect duplicate verse candidates."""
+    s = BIDI_CONTROL_RE.sub("", verse or "")
+    s = ARABIC_DIACRITICS_RE.sub("", s).replace("\u0640", "")
+    s = re.sub(r"[أإآٱ]", "ا", s)
+    s = s.replace("ى", "ي").replace("ة", "ه")
+    words = ARABIC_WORD_RE.findall(s)
+    return " ".join(words)
+
+
+def deduplicate_verses(verses: List[str]) -> List[str]:
+    """Remove duplicate verses (after orthographic normalization) while preserving first-seen order."""
+    seen: set[str] = set()
+    out: List[str] = []
+    for v in verses:
+        key = normalize_verse_for_dedup(v)
+        if not key:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(v)
+    return out
 
 
 def resolve_arudh_model_ref(ref: str) -> Tuple[str, str]:
@@ -899,6 +959,7 @@ def scan_arabic_verse(line: str, allow_midpoint_infer: bool = True) -> Dict[str,
         "vocalized_ratio": vocalized_ratio,
         "evaluation_mode": evaluation_mode,
         "scansion_reliability": scansion_reliability,
+        "qasidah_voted": False,
     }
 
 
@@ -908,6 +969,8 @@ def apply_qasidah_voting(scanned: List[Dict[str, Any]], min_run: int = 3) -> Lis
     Never overrides a verse whose local scan already achieved high confidence and clearly prefers
     a distinct meter over the surrounding consensus meter.
     """
+    for v in scanned:
+        v["qasidah_voted"] = bool(v.get("qasidah_voted", False))
     if len(scanned) < min_run:
         return scanned
 
@@ -1172,7 +1235,7 @@ def extract_candidate_verses(sanitized_lines: List[str]) -> List[str]:
                 candidates.append(text_to_check)
                 cue_window = 0
 
-    return candidates
+    return deduplicate_verses(candidates)
 
 
 def sample_evenly(items: List[str], max_items: int) -> List[str]:
@@ -1459,18 +1522,15 @@ sys.path.insert(0, cfg["recipes_dir"])
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.font_manager import FontProperties
 import numpy as np
 import lab_arudh_stylometry as ar_mod
+import plot_utils
 import reporting
 
 analysis = json.loads(Path(cfg["analysis_path"]).read_text(encoding="utf-8"))
 output_dir = Path(cfg["output_dir"])
 cache_dir = Path(cfg["cache_dir"]) if cfg.get("cache_dir") else None
-font_path = ar_mod.resolve_verified_arabic_font(cache_dir=cache_dir, allow_download=True)
-if font_path:
-    reporting.configure_matplotlib_arabic_font(cache_dir=cache_dir, allow_download=False)
-fp_kw = {"fontproperties": FontProperties(fname=str(font_path))} if font_path else {}
+plot_utils.configure_arabic_matplotlib(cache_dir=cache_dir)
 
 has_arudh = bool(analysis.get("arudh"))
 stylo = analysis.get("stylometry") or {}
@@ -1490,13 +1550,13 @@ if has_arudh:
     ax_idx += 1
     counts = analysis["arudh"].get("bahr_counts") or {}
     if counts:
-        labels = [ar_mod.shape_arabic_for_chart(k) for k in counts.keys()]
+        labels = [plot_utils.ar(k) for k in counts.keys()]
         vals = list(counts.values())
         ax.barh(range(len(labels)), vals, color="#2563eb")
         ax.set_yticks(range(len(labels)))
-        ax.set_yticklabels(labels, **fp_kw)
-        ax.set_title(ar_mod.shape_arabic_for_chart("توزيع البحور العروضية"), **fp_kw)
-        ax.set_xlabel(ar_mod.shape_arabic_for_chart("عدد الأبيات"), **fp_kw)
+        ax.set_yticklabels(labels)
+        ax.set_title(plot_utils.ar("توزيع البحور العروضية"))
+        ax.set_xlabel(plot_utils.ar("عدد الأبيات"))
     else:
         ax.text(0.5, 0.5, "No candidate verses detected", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
@@ -1508,21 +1568,21 @@ if has_stylo_plot:
         im = ax.imshow(mat, cmap="viridis_r")
         ax.set_xticks(range(len(stylo_names)))
         ax.set_yticks(range(len(stylo_names)))
-        short_names = [ar_mod.shape_arabic_for_chart(n[:18]) for n in stylo_names]
-        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8.5, **fp_kw)
-        ax.set_yticklabels(short_names, fontsize=8.5, **fp_kw)
+        short_names = [plot_utils.ar(n, max_len=18) for n in stylo_names]
+        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8.5)
+        ax.set_yticklabels(short_names, fontsize=8.5)
         title = "Intra-Doc Rolling Burrows' Delta" if stylo.get("mode") == "single_document" else "Burrows' Delta Distance Matrix"
-        ax.set_title(title, **fp_kw)
+        ax.set_title(title)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     elif stylo_fw:
         top_items = stylo_fw[:12]
-        labels = [ar_mod.shape_arabic_for_chart(item["word"]) for item in top_items]
+        labels = [plot_utils.ar(item["word"]) for item in top_items]
         vals = [item["rel_per_1000"] for item in top_items]
         ax.barh(range(len(labels)), vals, color="#0d9488")
         ax.set_yticks(range(len(labels)))
-        ax.set_yticklabels(labels, **fp_kw)
-        ax.set_title(ar_mod.shape_arabic_for_chart("أكثر حروف المعاني تكراراً"), **fp_kw)
-        ax.set_xlabel("Frequency / 1,000 words", **fp_kw)
+        ax.set_yticklabels(labels)
+        ax.set_title(plot_utils.ar("أكثر حروف المعاني تكراراً"))
+        ax.set_xlabel("Frequency / 1,000 words")
 
 fig.tight_layout()
 reporting.save_preview_chart(fig, output_dir, filename="preview_chart.png")
@@ -1539,6 +1599,33 @@ if cfg.get("render_pdf"):
 '''
 
 
+_LATIN_SPAN_FOR_PDF_RE = re.compile(
+    r"(https?://[^\s\])<>]+|[A-Za-z][A-Za-z0-9_./:@?&=%+-]*(?:\s+[A-Za-z0-9][A-Za-z0-9_./:@?&=%+-]*)*)"
+)
+
+
+def _wrap_typst_ltr_runs(text: str) -> str:
+    """Escape text for Typst and isolate Latin/ASCII runs inside RTL paragraphs."""
+    def _esc(s: str) -> str:
+        r = str(s).replace("\\", r"\\").replace("//", r"\/\/")
+        for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
+            r = r.replace(ch, f"\\{ch}")
+        return r
+
+    if not _HAS_ARABIC_ANY_RE.search(text or ""):
+        return f"#text(dir: ltr)[{_esc(text)}]"
+    out: List[str] = []
+    pos = 0
+    for m in _LATIN_SPAN_FOR_PDF_RE.finditer(text):
+        if m.start() > pos:
+            out.append(_esc(text[pos : m.start()]))
+        out.append(f"#text(dir: ltr)[{_esc(m.group(0))}]")
+        pos = m.end()
+    if pos < len(text):
+        out.append(_esc(text[pos:]))
+    return "".join(out)
+
+
 def _render_arudh_report_pdf(
     output_dir: Path,
     title: str,
@@ -1547,7 +1634,7 @@ def _render_arudh_report_pdf(
     cache_dir: Optional[Path] = None,
     allow_font_download: bool = False,
 ) -> Path:
-    """Render RTL-accurate PDF report via Typst (native HarfBuzz) when available, else verified-font fpdf2/canvas."""
+    """Render RTL-accurate PDF report via Typst, mixed-safe fpdf2, or Matplotlib PdfPages (plot_utils.ar)."""
     out_pdf = output_dir / "report.pdf"
     typst_bin = shutil.which("typst")
     if not typst_bin and cache_dir is not None:
@@ -1559,31 +1646,22 @@ def _render_arudh_report_pdf(
 
     if typst_bin:
         try:
-            def _esc_t(s: str) -> str:
-                r = str(s).replace("\\", r"\\").replace("//", r"\/\/")
-                for ch in ("#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
-                    r = r.replace(ch, f"\\{ch}")
-                return r
-
             typ_lines: List[str] = [
                 '#set page(paper: "a4", margin: (x: 2.0cm, y: 2.2cm), numbering: "1")',
                 '#set text(font: ("Amiri", "Noto Naskh Arabic", "Noto Sans Arabic", "Arial"), dir: rtl, lang: "ar", size: 11pt)',
                 "#show raw: set text(dir: ltr)",
                 "#set par(leading: 0.78em)",
                 "",
-                f'#align(center)[#text(size: 16pt, weight: "bold")[{_esc_t(title)}]]',
+                f'#align(center)[#text(size: 16pt, weight: "bold")[{_wrap_typst_ltr_runs(title)}]]',
                 "#v(0.8em)",
             ]
             for heading, body in sections:
-                typ_lines.append(f"== {_esc_t(heading)}")
+                typ_lines.append(f"== {_wrap_typst_ltr_runs(heading)}")
                 for ln in (body or "").splitlines():
                     if not ln.strip():
                         typ_lines.append("")
                         continue
-                    if _HAS_ARABIC_ANY_RE.search(ln):
-                        typ_lines.append(_esc_t(ln))
-                    else:
-                        typ_lines.append(f"#text(dir: ltr)[{_esc_t(ln)}]")
+                    typ_lines.append(_wrap_typst_ltr_runs(ln))
                 typ_lines.append("")
             if chart_path and chart_path.is_file():
                 typ_lines.append(f'#align(center)[#image("{chart_path.name}", width: 95%)]')
@@ -1603,6 +1681,140 @@ def _render_arudh_report_pdf(
                 return out_pdf
         except Exception:
             pass
+
+    # Path 2: Direct fpdf2 with strict separation of pure-Arabic HarfBuzz RTL vs mixed/LTR lines
+    if font_path is not None and font_path.is_file():
+        try:
+            from fpdf import FPDF  # type: ignore[import-not-found]
+
+            pdf = FPDF(format="A4")
+            pdf.set_auto_page_break(auto=True, margin=15)
+            pdf.set_margins(15, 15, 15)
+            pdf.add_page()
+            pdf.add_font("ArabicFont", fname=str(font_path))
+            pdf.set_font("ArabicFont", size=11)
+            has_hb = (
+                importlib.util.find_spec("uharfbuzz") is not None
+                and hasattr(pdf, "set_text_shaping")
+            )
+
+            def _write_fpdf_line(raw_line: str, line_h: float, font_size: float, *, center: bool = False) -> None:
+                clean = re.sub(r"[`*_]+", "", str(raw_line or "")).strip()
+                if not clean:
+                    pdf.ln(line_h * 0.6)
+                    return
+                pdf.set_font("ArabicFont", size=font_size)
+                has_ar = bool(_HAS_ARABIC_ANY_RE.search(clean))
+                has_lat = bool(re.search(r"[A-Za-z]", clean))
+                first_strong = _FIRST_STRONG_CHAR_RE.search(clean)
+                rtl_lead = bool(first_strong and not first_strong.group(0).isascii())
+                align = "C" if center else ("R" if (has_ar and (not has_lat or rtl_lead)) else "L")
+
+                if has_ar and not has_lat:
+                    if has_hb:
+                        pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
+                        rendered = clean
+                    else:
+                        rendered = shape_arabic_for_chart(clean, force=True)
+                elif has_ar and has_lat:
+                    # Disable HarfBuzz on mixed Arabic+Latin lines and apply explicit BiDi/shaping
+                    # so neither Arabic words nor Latin tokens ever reverse.
+                    if has_hb:
+                        pdf.set_text_shaping(use_shaping_engine=False)
+                    rendered = shape_arabic_for_chart(clean, force=True)
+                else:
+                    if has_hb:
+                        pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+                    rendered = clean
+
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(pdf.epw, line_h, rendered, align=align, new_x="LMARGIN", new_y="NEXT")
+                if has_hb:
+                    pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+
+            _write_fpdf_line(title, 8.5, 15, center=True)
+            pdf.ln(3)
+            for heading, body in sections:
+                _write_fpdf_line(heading, 7.5, 12)
+                pdf.ln(1)
+                for ln in (body or "").splitlines():
+                    _write_fpdf_line(ln, 5.5, 9.5)
+                pdf.ln(3)
+            if chart_path and chart_path.is_file():
+                pdf.add_page()
+                pdf.set_x(pdf.l_margin)
+                pdf.image(str(chart_path), w=min(180.0, float(pdf.epw)))
+            pdf.output(str(out_pdf))
+            if out_pdf.is_file() and out_pdf.stat().st_size > 100:
+                return out_pdf
+        except Exception:
+            pass
+
+    # Path 3: Matplotlib PdfPages using plot_utils.ar() (guard against Matplotlib 3.11+ double-reversal)
+    try:
+        import matplotlib  # type: ignore[import-not-found]
+        matplotlib.use("Agg")
+        import matplotlib.image as mpimg  # type: ignore[import-not-found]
+        import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+        from matplotlib.backends.backend_pdf import PdfPages  # type: ignore[import-not-found]
+
+        try:
+            import plot_utils  # type: ignore[import-not-found]
+        except ImportError:
+            from runner import plot_utils  # type: ignore[import-not-found]
+
+        plot_utils.configure_arabic_matplotlib(cache_dir=cache_dir)
+        matplotlib.rcParams["pdf.fonttype"] = 42
+
+        with PdfPages(out_pdf) as pdf:
+            fig = plt.figure(figsize=(8.27, 11.69))
+            fig.text(0.50, 0.94, plot_utils.ar(title), fontsize=15, fontweight="bold", ha="center", va="top")
+            y = 0.89
+            for heading, body in sections:
+                if y < 0.14:
+                    pdf.savefig(fig)
+                    plt.close(fig)
+                    fig = plt.figure(figsize=(8.27, 11.69))
+                    y = 0.94
+                fig.text(0.08, y, plot_utils.ar(heading), fontsize=12, fontweight="bold", va="top")
+                y -= 0.03
+                for ln in (body or "").splitlines():
+                    if y < 0.08:
+                        pdf.savefig(fig)
+                        plt.close(fig)
+                        fig = plt.figure(figsize=(8.27, 11.69))
+                        y = 0.94
+                    clean_ln = re.sub(r"[`*_]+", "", ln).strip()
+                    if not clean_ln:
+                        y -= 0.015
+                        continue
+                    has_ar = bool(_HAS_ARABIC_ANY_RE.search(clean_ln))
+                    first_s = _FIRST_STRONG_CHAR_RE.search(clean_ln)
+                    rtl_lead = bool(has_ar and first_s and not first_s.group(0).isascii())
+                    fig.text(
+                        0.92 if rtl_lead else 0.08,
+                        y,
+                        plot_utils.ar(clean_ln),
+                        fontsize=9.5,
+                        ha="right" if rtl_lead else "left",
+                        va="top",
+                    )
+                    y -= 0.022
+                y -= 0.015
+            pdf.savefig(fig)
+            plt.close(fig)
+
+            if chart_path and chart_path.is_file():
+                fig_img = plt.figure(figsize=(8.27, 11.69))
+                ax_img = fig_img.add_axes([0.05, 0.15, 0.90, 0.72])
+                ax_img.imshow(mpimg.imread(str(chart_path)))
+                ax_img.axis("off")
+                pdf.savefig(fig_img)
+                plt.close(fig_img)
+        if out_pdf.is_file() and out_pdf.stat().st_size > 100:
+            return out_pdf
+    except Exception:
+        pass
 
     return render_report_pdf(
         output_dir,
@@ -1707,7 +1919,7 @@ def run(ctx: Any) -> None:
         if effective_mode == "mixed_prose":
             candidate_verses = extract_candidate_verses(sanitized_lines)
         else:
-            candidate_verses = sanitized_lines
+            candidate_verses = deduplicate_verses(sanitized_lines)
 
         candidate_count = len(candidate_verses)
         sampling_applied = candidate_count > max_verses
