@@ -868,7 +868,7 @@ class TestWave2PolishRegressions(unittest.TestCase):
         self.assertNotIn("[-", s2)
 
         s3 = reporting._shape_bidi_line("(يوما -> نمى)", _FakeReshaper, _fake_get_display)
-        self.assertIn(" -> ", s3)
+        self.assertIn("\u200E->\u200E", s3)
         self.assertTrue(s3.startswith("(") and s3.endswith(")"))
         self.assertNotIn("<-", s3)
 
@@ -1370,6 +1370,170 @@ class TestWave2PolishRegressions(unittest.TestCase):
         self.assertEqual(split_fn("البصرة والكوفة", "LOC"), ["البصرة", "الكوفة"])
         self.assertEqual(split_fn("سيبويه والخليل", "PERSON"), ["سيبويه", "الخليل"])
         self.assertEqual(split_fn("أبو وليد", "PERSON"), ["أبو وليد"])
+
+    def test_wave2_final_audit_micro_patches_bugs_9_11_12_16(self):
+        # --- Bug #9: reversed guillemet/question inline Arabic-Indic footnotes & unbracketed refs ---
+        cleaned_b9 = corpus_utils.strip_muhaqqiq_footnotes(
+            "ذكر ابنَ يوسف«٣. وقال إن هذا لَسِحْرا»؟ ٣\n"
+            "وقد أورده في ترجمته. طبقات السبكي: ٨٩ - ١١١."
+        )
+        self.assertNotIn("«٣", cleaned_b9)
+        self.assertIn("ابنَ يوسف«.", cleaned_b9)
+        self.assertNotIn("؟ ٣", cleaned_b9)
+        self.assertIn("لَسِحْرا»؟", cleaned_b9)
+        self.assertNotIn("طبقات السبكي", cleaned_b9)
+        self.assertIn("وقد أورده في ترجمته.", cleaned_b9)
+
+        # --- Bug #11: LRM around -> (UBA Rule N1) & word-boundary truncation ---
+        class _FakeReshaper:
+            @staticmethod
+            def reshape(s: str) -> str:
+                return s
+
+        def _fake_get_display(s: str, base_dir=None) -> str:
+            return s[::-1]
+
+        shaped_arrow = reporting._shape_bidi_line("(يوما -> نمى)", _FakeReshaper, _fake_get_display)
+        self.assertIn("\u200E->\u200E", shaped_arrow)
+        native_lines = reporting.wrap_and_shape_bidi_lines(
+            "- [taqdim/obl_before_verb] (يوما -> نمى) | الخصائص (j. 1 / p. 18)",
+            width=120,
+            rtl=True,
+            native_bidi=True,
+        )
+        self.assertIn("\u200E->\u200E", native_lines[0])
+
+        long_quote = "وسطوع روائح الأزهار الفواحة في رياض الأدب العربي القديم وعن ثأنأة الإمام البليغ " * 4
+        c_lines = lab_nahwu_syntax_profiler.format_cited_construction_pdf_lines(
+            {
+                "construction_type": "taqdim",
+                "subtype": "obl_before_verb",
+                "trigger": "يوما -> نمى",
+                "book_title": "الخصائص",
+                "volume": 1,
+                "page": 18,
+                "sentence": long_quote,
+            }
+        )
+        self.assertIn("يوما \u200E->\u200E نمى", c_lines[0])
+        self.assertTrue(c_lines[1].endswith("..."))
+        # Word-boundary truncation: character before "..." must end a complete word from long_quote
+        trimmed_body = c_lines[1][:-3]
+        self.assertLessEqual(len(trimmed_body), 220)
+        self.assertIn(trimmed_body + " ", long_quote)
+
+        aw_lines = lab_diachronic_lexicon.format_awwal_istimal_pdf_lines(
+            "أدب",
+            {
+                "sense_id": 0,
+                "cluster_size": 7,
+                "first_book": "البيان",
+                "first_volume": 2,
+                "first_page": 14,
+                "first_context": long_quote,
+            },
+        )
+        self.assertTrue(aw_lines[1].endswith("..."))
+        self.assertIn(aw_lines[1][:-3] + " ", long_quote)
+
+        # --- Bug #12: advcl qulub/tahwil, no-obj maf'ul bih, nakirah sifah, and remaining 2 taqdim FPs ---
+        detect = lab_nahwu_syntax_profiler.detect_constructions
+
+        # advcl under أفعل القلوب/التحويل & ما زلت
+        for sent in (
+            [
+                {"id": 1, "text": "لا", "lemma": "لا", "upos": "PART", "head": 2, "deprel": "advmod"},
+                {"id": 2, "text": "يراه", "lemma": "رأى", "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 3, "text": "مقصورًا", "lemma": "مقصور", "upos": "ADJ", "feats": "Case=Acc", "head": 2, "deprel": "advcl"},
+            ],
+            [
+                {"id": 1, "text": "خال", "lemma": "خال", "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 2, "text": "السؤال", "lemma": "سؤال", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "obj"},
+                {"id": 3, "text": "محرما", "lemma": "محرم", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "advcl"},
+            ],
+            [
+                {"id": 1, "text": "لم", "lemma": "لم", "upos": "PART", "head": 2, "deprel": "advmod"},
+                {"id": 2, "text": "يترك", "lemma": "ترك", "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 3, "text": "محلا", "lemma": "محل", "upos": "ADJ", "feats": "Case=Acc", "head": 2, "deprel": "advcl"},
+            ],
+            [
+                {"id": 1, "text": "ما", "lemma": "ما", "upos": "PART", "head": 2, "deprel": "advmod"},
+                {"id": 2, "text": "زلت", "lemma": "زال", "upos": "VERB", "head": 0, "deprel": "root"},
+                {"id": 3, "text": "تحسبُ", "lemma": "حسب", "upos": "VERB", "feats": "Aspect=Imp", "head": 2, "deprel": "advcl"},
+            ],
+        ):
+            self.assertEqual(detect(sent, enabled=("hal",)), [])
+
+        # صنع إليك عبدي معروفًا (ADJ/NOUN advcl/xcomp with no other obj) -> maf'ul bih, not hal
+        hal_sanaa_adj = [
+            {"id": 1, "text": "صنع", "lemma": "صنع", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "إليك", "lemma": "إلى", "upos": "ADP", "head": 1, "deprel": "obl"},
+            {"id": 3, "text": "عبدي", "lemma": "عبد", "upos": "NOUN", "feats": "Case=Nom", "head": 1, "deprel": "nsubj"},
+            {"id": 4, "text": "معروفًا", "lemma": "معروف", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(hal_sanaa_adj, enabled=("hal",)), [])
+
+        # Al-jumal ba'da an-nakirat shifat: شخصا واحدًا يلقى الورى -> sifah, not hal_clause
+        hal_nakirah_sifah = [
+            {"id": 1, "text": "رأى", "lemma": "رأى", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "شخصا", "lemma": "شخص", "upos": "NOUN", "feats": "Case=Acc|Definite=Ind", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "واحدًا", "lemma": "واحد", "upos": "ADJ", "feats": "Case=Acc|Definite=Ind", "head": 2, "deprel": "amod"},
+            {"id": 4, "text": "يلقى", "lemma": "لقي", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+            {"id": 5, "text": "الورى", "lemma": "ورى", "upos": "NOUN", "feats": "Case=Acc", "head": 4, "deprel": "obj"},
+        ]
+        self.assertEqual(detect(hal_nakirah_sifah, enabled=("hal",)), [])
+        # Also when head is non-excluded verb (e.g. قابل شخصا واحدًا يلقى الورى)
+        hal_nakirah_sifah[0] = {"id": 1, "text": "قابل", "lemma": "قابل", "upos": "VERB", "head": 0, "deprel": "root"}
+        self.assertEqual(detect(hal_nakirah_sifah, enabled=("hal",)), [])
+
+        # Taqdim: diacritic-stripped 1-letter space-separated fragment ("ب الجد يستسقي الغمام به")
+        taqdim_ba_plain = [
+            {"id": 1, "text": "ب", "lemma": "ب", "upos": "ADP", "head": 2, "deprel": "case", "start_char": 0, "end_char": 1},
+            {"id": 2, "text": "الجد", "lemma": "جد", "upos": "NOUN", "feats": "Case=Gen", "head": 3, "deprel": "obl", "start_char": 2, "end_char": 6},
+            {"id": 3, "text": "يستسقي", "lemma": "استسقى", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root", "start_char": 7, "end_char": 13},
+            {"id": 4, "text": "الغمام", "lemma": "غمام", "upos": "NOUN", "feats": "Case=Nom", "head": 3, "deprel": "nsubj", "start_char": 14, "end_char": 20},
+            {"id": 5, "text": "به", "lemma": "ب", "upos": "PRON", "head": 3, "deprel": "obl", "start_char": 21, "end_char": 23},
+        ]
+        self.assertEqual(
+            detect(taqdim_ba_plain, enabled=("taqdim",), raw_sentence="ب الجد يستسقي الغمام به"),
+            [],
+        )
+        self.assertEqual(detect(taqdim_ba_plain, enabled=("taqdim",)), [])
+
+        # Taqdim: distant negated obl ("البلدان على تعمل هذا الديوان لم يقع")
+        taqdim_neg_distant = [
+            {"id": 1, "text": "في", "lemma": "في", "upos": "ADP", "head": 2, "deprel": "case"},
+            {"id": 2, "text": "البلدان", "lemma": "بلد", "upos": "NOUN", "head": 7, "deprel": "obl"},
+            {"id": 3, "text": "على", "lemma": "على", "upos": "ADP", "head": 4, "deprel": "case"},
+            {"id": 4, "text": "تعمل", "lemma": "عمل", "upos": "NOUN", "head": 7, "deprel": "obl"},
+            {"id": 5, "text": "هذا", "lemma": "هذا", "upos": "DET", "head": 6, "deprel": "det"},
+            {"id": 6, "text": "الديوان", "lemma": "ديوان", "upos": "NOUN", "head": 7, "deprel": "nsubj"},
+            {"id": 7, "text": "لم", "lemma": "لم", "upos": "PART", "head": 8, "deprel": "advmod"},
+            {"id": 8, "text": "يقع", "lemma": "وقع", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+        ]
+        # Re-point obl heads to verb id=8
+        taqdim_neg_distant[1]["head"] = 8
+        taqdim_neg_distant[3]["head"] = 8
+        taqdim_neg_distant[5]["head"] = 8
+        self.assertEqual(detect(taqdim_neg_distant, enabled=("taqdim",)), [])
+
+        # --- Bug #16: 2-token & 3+-token coordinated splitting + hygiene ---
+        split_fn = lab_turats_network._split_coordinated_entity
+        norm = lab_turats_network.normalize_arabic_entity
+
+        self.assertEqual(split_fn("عائشة وحفصة", "PERSON"), ["عائشة", "حفصة"])
+        self.assertEqual(split_fn("اليمن وعدنان", "LOC"), ["اليمن", "عدنان"])
+        self.assertEqual(split_fn("الزجاج وابن السراج", "PERSON"), ["الزجاج", "ابن السراج"])
+        self.assertEqual(split_fn("إبراهيم الموصلي وأبو العتاهية", "PERSON"), ["إبراهيم الموصلي", "أبو العتاهية"])
+        self.assertEqual(split_fn("مالك وبن أبي الدنيا", "PERSON"), ["مالك", "بن أبي الدنيا"])
+        self.assertEqual(split_fn("محمد وضرب سعيد", "PERSON"), ["محمد"])
+        self.assertEqual(split_fn("عبد المطلب وبني", "PERSON"), ["عبد المطلب"])
+        self.assertEqual(split_fn("بكر بن وائل", "PERSON"), ["بكر بن وائل"])
+
+        self.assertEqual(norm("عمارةبن الوليد", "PERSON"), "عمارة بن الوليد")
+        self.assertEqual(norm("أستاذ بن جني", "PERSON"), "ابن جني")
+        self.assertEqual(norm("ود بكر بن وائل", "PERSON"), "بكر بن وائل")
+        self.assertEqual(norm("غلام", "PERSON"), "")
 
 
 if __name__ == "__main__":

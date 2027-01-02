@@ -107,7 +107,15 @@ _ARABIC_RUN_RE = re.compile(rf"[{_ARABIC_CHARS}]+(?:[ \t]+[{_ARABIC_CHARS}]+)*")
 _ARABIC_BRACKET_CIT_RE = re.compile(rf"\[(?=[^\]]*[{_ARABIC_CHARS}])([^\[\]\n]+)\]")
 _LTR_META_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s*\[|Term\s+|Figure\s+\d+|\[[A-Za-z0-9_/\-]+\])")
 _LTR_STRUCTURAL_OP_RE = re.compile(r"(?:->|<-|=>|\|)")
+_LTR_ARROW_OP_RE = re.compile(r"(?<!\u200E)(->|<-|=>)(?!\u200E)")
 _PDF_RENDER_PIP_SPECS: Tuple[str, ...] = ("fpdf2>=2.7.9,<3.0.0", "uharfbuzz>=0.39.0,<1.0.0")
+
+
+def _wrap_ltr_arrows(text: str) -> str:
+    """Wrap ASCII arrow operators with LRM so UBA Rule N1 never reverses 'A -> B' between Arabic words."""
+    if not text or not _LTR_ARROW_OP_RE.search(text):
+        return text
+    return _LTR_ARROW_OP_RE.sub(lambda m: f"\u200E{m.group(1)}\u200E", text)
 
 
 def _needs_ltr_base(line: str) -> bool:
@@ -182,9 +190,9 @@ def _shape_bidi_line(
                 parts.append("[" + _bidi_display(reshaper.reshape(m.group(1)), get_display, base_dir="R") + "]")
                 last = m.end()
             parts.append(_shape_ltr_segment(line[last:]))
-            return "".join(parts)
+            return _wrap_ltr_arrows("".join(parts))
 
-        return _shape_ltr_segment(line)
+        return _wrap_ltr_arrows(_shape_ltr_segment(line))
     return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
 
 
@@ -225,7 +233,7 @@ def wrap_and_shape_bidi_lines(
             out.append(ln)
         elif native_bidi:
             # Matplotlib >= 3.11 runs native HarfBuzz/FriBidi: keep logical text, prepend LRM for LTR-led metadata.
-            out.append(("\u200E" + ln) if para_is_ltr else ln)
+            out.append(("\u200E" + _wrap_ltr_arrows(ln)) if para_is_ltr else ln)
         else:
             try:
                 out.append(shape_arabic_text(ln, force_ltr=para_is_ltr))

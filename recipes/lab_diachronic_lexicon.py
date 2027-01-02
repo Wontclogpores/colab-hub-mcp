@@ -206,6 +206,17 @@ _CIT_VOL_RE = re.compile(r"ج\s*([0-9\u0660-\u0669]+)")
 _CIT_PAGE_RE = re.compile(r"ص\s*([0-9\u0660-\u0669]+)")
 
 
+def _truncate_word_boundary(text: str, max_chars: int = 220) -> str:
+    """Truncate text at the last whitespace boundary before max_chars without severing Arabic words."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s.rfind(" ", 0, max_chars)
+    if cut <= 0:
+        return s[:max_chars].rstrip() + "..."
+    return s[:cut].rstrip() + "..."
+
+
 def format_awwal_istimal_pdf_lines(term: str, aw: Dict[str, Any]) -> List[str]:
     """Format an Awwal Isti'mal entry as 2 BiDi-safe lines: LTR metadata header + pure RTL Arabic quote."""
     sid = aw.get("sense_id", 0)
@@ -225,7 +236,7 @@ def format_awwal_istimal_pdf_lines(term: str, aw: Dict[str, Any]) -> List[str]:
         if mp:
             page = mp.group(1)
     header = f"- Term: {term} | Sense {sid} (n={n}) | {book_title} (j. {vol or '-'} / p. {page or '-'})"
-    clean_ctx = re.sub(r"\s+", " ", str(aw.get("first_context") or "")).strip()[:220]
+    clean_ctx = _truncate_word_boundary(str(aw.get("first_context") or ""), 220)
     return [header, clean_ctx] if clean_ctx else [header]
 
 

@@ -161,11 +161,21 @@ NASAB_LEFT_BLOCKLIST = frozenset(
         "وأخبر",
         "حدث",
         "وحدث",
+        "أستاذ",
+        "استاذ",
+        "ود",
     }
 )
 _LEADING_NASAB_STRIP = NASAB_LEFT_BLOCKLIST - frozenset({"بن", "ابن"})
 _TRAILING_DANGLING_CONNECTORS = frozenset({"بن", "ابن", "بنت", "أبو", "أبي", "أبا", "عبد"})
 _STANDALONE_REJECTED_PERSON_TOKENS = frozenset({"جني", "جنى"})
+_COORDINATED_KUNYAH_NASAB_HEADS = frozenset({"أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "ابن", "بن"})
+_COORDINATED_NARRATIVE_VERBS = frozenset({
+    "ضرب", "قتل", "قال", "روى", "ذكر", "سمع", "أخذ", "جعل", "كان", "صار",
+    "ذهب", "خرج", "دخل", "كتب", "قرأ", "أمر", "نهى", "بعث", "أرسل",
+    "أتى", "جاء", "رأى", "علم", "عرف", "نزل", "بنى", "فتح", "هزم", "غزا",
+    "مات", "توفي", "ولد", "بني",
+})
 _HAMZAH_NAME_TOKEN_MAP: Dict[str, str] = {
     "ابراهيم": "إبراهيم",
     "اسحاق": "إسحاق",
@@ -249,12 +259,13 @@ _STOP_NAME_WORDS = frozenset(
         "رواه", "روى", "وروى", "لاسبيل", "سبيل", "أيضا", "ايضا", "يعمل", "تعمل", "عمل",
         "ذكر", "وذكر", "ترجمته", "وترجمته", "وأما", "فأما", "أما", "اما",
         "انجمت", "السماء", "المطر", "الكتاب", "الباب", "الفصل", "الحديث", "الشعر", "البيت",
+        "غلام", "بني",
     }
 )
 _PROTECTED_PERSON_INITIALS = frozenset(
     {
         "بشر", "بكر", "بلال", "بشار", "بدر", "بندار", "بشير",
-        "وليد", "واصل", "وهب", "ورقة", "وكيع", "وداع",
+        "وليد", "واصل", "وهب", "ورقة", "وكيع", "وداع", "وابضة", "وائل",
         "فراس", "فضيل", "فرزدق", "فضل", "فارس", "فرقد",
         "لبيد", "ليث", "لقمان", "لقيط",
     }
@@ -389,28 +400,46 @@ def resolve_passage_entities(
 
 
 def _split_coordinated_entity(raw_text: str, etype: str) -> List[str]:
-    """Split 2-token coordinated multi-entities (e.g. 'مكة واليمن' -> ['مكة', 'اليمن'], 'البصرة والكوفة' -> ['البصرة', 'الكوفة'])."""
+    """Split coordinated multi-entities (2-token and 3+ token spans) while protecting initial-waw names."""
     s = strip_diacritics(raw_text or "").replace("##", "")
     s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
     s = _MULTI_SPACE_RE.sub(" ", s).strip()
     if not s:
         return []
     tokens = s.split()
-    if len(tokens) == 2:
-        t0, t1 = tokens[0], tokens[1]
-        if t1.startswith("و") and len(t1) >= 4:
-            cand = t1[1:]
-            if t1 not in _PROTECTED_PERSON_INITIALS and cand not in _PROTECTED_PERSON_INITIALS:
-                et = (etype or "PERSON").upper()
-                if et == "LOC":
-                    if t1 not in _CANONICAL_LOC_SET and (cand in _CANONICAL_LOC_SET or cand.startswith("ال")):
-                        return [t0, cand]
-                elif et == "PERSON":
-                    stem_keys = {canonical_entity_key(st) for st in _COMMON_CLASSICAL_PERSON_STEMS}
-                    if t0 not in _DANGLING_PERSON_TOKENS and (
-                        cand in _COMMON_CLASSICAL_PERSON_STEMS or canonical_entity_key(cand) in stem_keys
-                    ):
-                        return [t0, cand]
+    if len(tokens) >= 2:
+        for i in range(1, len(tokens)):
+            ti = tokens[i]
+            if not (ti.startswith("و") and (len(ti) >= 4 or ti == "وبن")):
+                continue
+            if ti in _PROTECTED_PERSON_INITIALS or ti in _CANONICAL_LOC_SET:
+                continue
+            if tokens[i - 1] in _TRAILING_DANGLING_CONNECTORS:
+                continue
+            rest = ti[1:]
+            if rest in _PROTECTED_PERSON_INITIALS:
+                continue
+            if rest in _COORDINATED_KUNYAH_NASAB_HEADS:
+                left_part = " ".join(tokens[:i]).strip()
+                right_part = " ".join([rest] + tokens[i + 1 :]).strip()
+                return [p for p in (left_part, right_part) if p]
+            if rest in _COORDINATED_NARRATIVE_VERBS:
+                left_part = " ".join(tokens[:i]).strip()
+                return [left_part] if left_part else []
+
+        if len(tokens) == 2:
+            t0, t1 = tokens[0], tokens[1]
+            if t1.startswith("و") and len(t1) >= 4:
+                cand = t1[1:]
+                if (
+                    t0 not in _DANGLING_PERSON_TOKENS
+                    and len(t0) >= 3
+                    and len(cand) >= 3
+                    and t1 not in _PROTECTED_PERSON_INITIALS
+                    and cand not in _PROTECTED_PERSON_INITIALS
+                    and t1 not in _CANONICAL_LOC_SET
+                ):
+                    return [t0, cand]
     return [raw_text]
 
 
@@ -425,6 +454,7 @@ def normalize_arabic_entity(
     s = s.replace("##", "")
     s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
     s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    s = re.sub(r"([\u0621-\u064A]{3,})بن(?=\s)", r"\1 بن", s)
     if not s:
         return ""
     tokens = s.split()

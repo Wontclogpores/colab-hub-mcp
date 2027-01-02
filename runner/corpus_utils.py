@@ -139,10 +139,13 @@ _INLINE_FN_PROTECTED_NEXT_RE = re.compile(
 )
 _INLINE_FN_PREV_WORD_RE = re.compile(r"([\u0621-\u064A\u0671\u064B-\u065F\u0640]+)[.:]?\s*$")
 _INLINE_POST_QUOTE_AR_FN_RE = re.compile(
-    rf"(?<=[»\"”])[ \t]*[{_ARABIC_INDIC_DIGITS}]{{1,2}}(?![{_DIGITS_CLASS}])(?=[ \t]*[.،؛:؟!,;\)\]]|[ \t]|$)"
+    rf"(?<=[»«\"”؟?!])[ \t]*[{_ARABIC_INDIC_DIGITS}]{{1,2}}(?![{_DIGITS_CLASS}])(?=[ \t]*[.،؛:؟!,;\)\]]|[ \t]|$)"
 )
 _INLINE_PRE_PUNCT_AR_FN_RE = re.compile(
     rf"(?:(?<=[\u0600-\u065F\u066A-\u06FF»\"”])|[ \t]+)[{_ARABIC_INDIC_DIGITS}]{{1,2}}(?![{_DIGITS_CLASS}])(?=[ \t]*[.،؛:؟!,;])"
+)
+_UNBRACKETED_REF_CIT_RE = re.compile(
+    rf"(?:^|(?<=\s))(?:طبقات|تاريخ|معجم\s+الأدباء|معجم|ديوان|الأغاني|المغني|الوفيات|البيان|الخصائص|الكامل|العقد|الإنباه|بغية|شذرات)[\u0621-\u064A\s]{{0,25}}[:\uFF1A]\s*[{_DIGITS_CLASS}]+\s*[-\u2013\u2014]\s*[{_DIGITS_CLASS}]+\.?"
 )
 
 
@@ -199,6 +202,7 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
         cleaned_line = _INLINE_APPARATUS_RE.sub("", cleaned_line)
         cleaned_line = _DANGLING_FOOTNOTE_MARKER_RE.sub("", cleaned_line)
         cleaned_line = _INLINE_PAREN_FOOTNOTE_RE.sub("", cleaned_line)
+        cleaned_line = _UNBRACKETED_REF_CIT_RE.sub("", cleaned_line)
         cleaned_line = _strip_inline_arabic_indic_footnotes(cleaned_line)
         cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).strip()
         if cleaned_line:
