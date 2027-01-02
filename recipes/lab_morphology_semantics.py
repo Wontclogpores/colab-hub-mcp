@@ -702,6 +702,8 @@ def run(ctx: Any) -> None:
         "scikit-learn",
         "arabic-reshaper",
         "python-bidi",
+        "fpdf2",
+        "uharfbuzz",
     ]
     if mode in ("full", "semantics") or disambiguator == "bert":
         packages.append("transformers")

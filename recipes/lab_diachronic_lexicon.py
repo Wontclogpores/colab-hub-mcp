@@ -19,9 +19,9 @@ import numpy as np
 
 from corpus_loader import load_corpus_records
 try:
-    from corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata
+    from corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata, strip_muhaqqiq_footnotes
 except ImportError:
-    from runner.corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata
+    from runner.corpus_utils import filter_frontmatter_pages, lookup_classical_book_metadata, strip_muhaqqiq_footnotes
 from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 from reporting import (
     render_report_pdf,
@@ -45,6 +45,8 @@ DEFAULT_GROUP_BY = "book"
 VALID_CLUSTER_SELECTION_METHODS = ("auto", "eom", "leaf")
 DEFAULT_CLUSTER_SELECTION_METHOD = "auto"
 AUTO_LEAF_FALLBACK_MIN_OCCURRENCES = 40
+CALIBRATED_KMEANS_MIN_OCCURRENCES = 20
+CALIBRATED_KMEANS_MIN_SILHOUETTE = 0.08
 DEFAULT_MODEL_NAME = "CAMeL-Lab/bert-base-arabic-camelbert-ca"
 DEFAULT_MIN_CLUSTER_SIZE = 5
 DEFAULT_MAX_OCCURRENCES_PER_TERM = 1500
@@ -600,6 +602,9 @@ def load_corpus_passages(
     )
     passages: List[Dict[str, Any]] = []
     for rec in records:
+        clean_text = strip_muhaqqiq_footnotes(str(rec["text"]))
+        if not clean_text:
+            continue
         dah, cent = _resolve_chronological_metadata(
             rec,
             filename=str(rec.get("source_file") or ""),
@@ -618,7 +623,7 @@ def load_corpus_passages(
                 "century_h": cent,
                 "death_ah": dah,
                 "region": "unknown",
-                "text": str(rec["text"])[:3000],
+                "text": clean_text[:3000],
             }
         )
     return passages
@@ -666,7 +671,8 @@ def find_term_occurrences(
 
     global_seq = 0
     for p_idx, p in enumerate(filtered_passages):
-        text = str(p.get("text") or "")
+        # Muhaqqiq footnotes / variant apparatus must never leak into context windows or embeddings
+        text = strip_muhaqqiq_footnotes(str(p.get("text") or ""))
         if not text:
             continue
         group_key = resolve_group_key(p, group_by)
@@ -755,11 +761,16 @@ def find_term_occurrences(
                 window_text = text[win_start:win_end]
                 char_start_win = m.start() - win_start
                 char_end_win = m.end() - win_start
+                # `context_window` keeps the ORIGINAL quoted text (consistent with drift_metrics.json);
+                # the normalized-target variant is used only for embedding/pooling.
+                emb_window_text = window_text
+                emb_start_win = char_start_win
+                emb_end_win = char_end_win
                 if normalize_target_surface:
                     surf_norm = _normalize_target_surface_token(raw_tok)
                     if surf_norm:
-                        window_text = window_text[:char_start_win] + surf_norm + window_text[char_end_win:]
-                        char_end_win = char_start_win + len(surf_norm)
+                        emb_window_text = window_text[:char_start_win] + surf_norm + window_text[char_end_win:]
+                        emb_end_win = emb_start_win + len(surf_norm)
                 definiteness = _classify_token_definiteness(raw_tok, base_term=term)
                 kwic_start = max(0, m.start() - 100)
                 kwic_end = min(len(text), m.end() + 100)
@@ -784,6 +795,9 @@ def find_term_occurrences(
                         "char_start_in_window": char_start_win,
                         "char_end_in_window": char_end_win,
                         "context_window": window_text,
+                        "embedding_context_window": emb_window_text,
+                        "embedding_char_start_in_window": emb_start_win,
+                        "embedding_char_end_in_window": emb_end_win,
                         "kwic_snippet": kwic_snippet,
                         "group_key": group_key,
                         "book_id": p.get("book_id", ""),
@@ -880,16 +894,33 @@ def _pca_2d(embeddings: np.ndarray) -> np.ndarray:
     return proj.astype(np.float32)
 
 
-def _kmeans_fallback(coords: np.ndarray, k: int, max_iter: int = 25) -> np.ndarray:
-    """Pure-numpy deterministic K-means fallback when HDBSCAN is unavailable or marks all points noise."""
+def _kmeans_fallback(coords: np.ndarray, k: int, max_iter: int = 25, init: str = "spaced") -> np.ndarray:
+    """Pure-numpy deterministic K-means fallback when HDBSCAN is unavailable or marks all points noise.
+
+    `init="spaced"` picks evenly spaced rows (legacy); `init="farthest"` uses order-independent
+    farthest-point seeding (robust to corpus/book ordering).
+    """
     n = coords.shape[0]
     k = max(1, min(k, n))
     if k == 1:
         return np.zeros(n, dtype=np.int32)
-    # Deterministic spaced initialization
-    idx = np.linspace(0, n - 1, k, dtype=int)
-    centers = coords[idx].astype(np.float64).copy()
     x = coords.astype(np.float64)
+    if init == "farthest":
+        first = int(np.argmax(np.linalg.norm(x - x.mean(axis=0, keepdims=True), axis=1)))
+        chosen = [first]
+        min_d = np.linalg.norm(x - x[first], axis=1)
+        while len(chosen) < k:
+            nxt = int(np.argmax(min_d))
+            if min_d[nxt] <= 1e-12:
+                break
+            chosen.append(nxt)
+            min_d = np.minimum(min_d, np.linalg.norm(x - x[nxt], axis=1))
+        k = len(chosen)
+        centers = x[chosen].copy()
+    else:
+        # Deterministic spaced initialization
+        idx = np.linspace(0, n - 1, k, dtype=int)
+        centers = coords[idx].astype(np.float64).copy()
     labels = np.zeros(n, dtype=np.int32)
     for _ in range(max_iter):
         dists = np.linalg.norm(x[:, None, :] - centers[None, :, :], axis=2)
@@ -943,6 +974,61 @@ def _merge_similar_sense_clusters(
         if out[idx] >= 0:
             out[idx] = remap[int(out[idx])]
     return out
+
+
+def _cosine_silhouette(normed: np.ndarray, labels: np.ndarray) -> float:
+    """Mean cosine silhouette on L2-normalized vectors (pure numpy; sklearn not required)."""
+    ids = sorted({int(c) for c in labels if int(c) >= 0})
+    if len(ids) < 2 or normed.shape[0] < 3:
+        return -1.0
+    dist = np.clip(1.0 - normed @ normed.T, 0.0, 2.0)
+    lab = np.asarray(labels)
+    scores: List[float] = []
+    for i in range(normed.shape[0]):
+        own = lab == lab[i]
+        own_n = int(own.sum())
+        if own_n <= 1:
+            scores.append(0.0)
+            continue
+        a = float(dist[i, own].sum() / (own_n - 1))
+        b = min(float(dist[i, lab == cid].mean()) for cid in ids if cid != int(lab[i]))
+        denom = max(a, b)
+        scores.append((b - a) / denom if denom > 1e-12 else 0.0)
+    return float(np.mean(scores))
+
+
+def _calibrated_cosine_kmeans(
+    embs: np.ndarray,
+    eff_min: int,
+    min_silhouette: float = CALIBRATED_KMEANS_MIN_SILHOUETTE,
+) -> Tuple[Optional[Tuple[float, int, np.ndarray]], float]:
+    """Calibrated cosine K-means (k=2..5) used when HDBSCAN (eom + leaf) still collapses to <= 1 sense.
+
+    Accepts a split only when, after the standard centroid-similarity merge, >= 2 senses survive with
+    adequate size and the cosine silhouette reaches `min_silhouette`. Returns `(best, best_seen_silhouette)`.
+    """
+    n = int(embs.shape[0])
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    normed = (embs / np.where(norms > 1e-8, norms, 1.0)).astype(np.float64)
+    min_size = max(2, min(eff_min, n // 10))
+    max_k = max(2, min(5, n // max(3, min(eff_min, 5))))
+    best: Optional[Tuple[float, int, np.ndarray]] = None
+    best_seen = -1.0
+    for k in range(2, max_k + 1):
+        cand = _kmeans_fallback(normed, k=k, init="farthest")
+        if len({int(c) for c in cand}) < 2:
+            continue
+        merged = _merge_similar_sense_clusters(embs, cand, cos_threshold=0.90)
+        ids = sorted({int(c) for c in merged if int(c) >= 0})
+        if len(ids) < 2:
+            continue
+        if min(int(np.sum(merged == cid)) for cid in ids) < min_size:
+            continue
+        sil = _cosine_silhouette(normed, merged)
+        best_seen = max(best_seen, sil)
+        if sil >= min_silhouette and (best is None or sil > best[0]):
+            best = (sil, k, merged)
+    return best, best_seen
 
 
 def reduce_and_cluster_senses(
@@ -1159,6 +1245,31 @@ def reduce_and_cluster_senses(
 
     labels = _merge_similar_sense_clusters(embs, labels, cos_threshold=0.90)
 
+    calibrated_meta: Dict[str, Any] = {}
+    if (
+        req_method == "auto"
+        and n >= CALIBRATED_KMEANS_MIN_OCCURRENCES
+        and clusterer_used in ("hdbscan", "sklearn_hdbscan")
+        and len({int(x) for x in labels if int(x) >= 0}) <= 1
+    ):
+        best_cal, best_seen_sil = _calibrated_cosine_kmeans(embs, eff_min)
+        if best_cal is not None:
+            cal_sil, cal_k, cal_labels = best_cal
+            labels = cal_labels
+            clusterer_used = "cosine_kmeans_silhouette"
+            fallback_reason = (
+                "hdbscan_leaf_collapse_kmeans_fallback"
+                if hdbscan_method_used == "leaf_fallback"
+                else "hdbscan_eom_collapse_kmeans_fallback"
+            )
+            calibrated_meta = {"calibrated_fallback": True, "silhouette_score": round(cal_sil, 4), "kmeans_k": cal_k}
+        else:
+            fallback_reason = fallback_reason or "hdbscan_single_cluster_low_silhouette"
+            calibrated_meta = {
+                "calibrated_fallback": False,
+                "silhouette_score": round(best_seen_sil, 4) if best_seen_sil > -1.0 else None,
+            }
+
     return coords, labels, {
         "reducer": reducer_used,
         "clusterer": clusterer_used,
@@ -1168,6 +1279,7 @@ def reduce_and_cluster_senses(
         "n_samples": n,
         "min_cluster_size": eff_min,
         "explicit_min_cluster_size": explicit_min_cluster_size,
+        **calibrated_meta,
     }
 
 
@@ -1580,9 +1692,9 @@ for start in range(0, len(occurrences), batch_size):
     texts = []
     eff_spans = []
     for o in batch:
-        cw = str(o["context_window"])
-        cs = int(o["char_start_in_window"])
-        ce = int(o["char_end_in_window"])
+        cw = str(o.get("embedding_context_window") or o["context_window"])
+        cs = int(o.get("embedding_char_start_in_window", o["char_start_in_window"]))
+        ce = int(o.get("embedding_char_end_in_window", o["char_end_in_window"]))
         if mask_target_surface and mask_tok and 0 <= cs < ce <= len(cw):
             cw = cw[:cs] + mask_tok + cw[ce:]
             ce = cs + len(mask_tok)
@@ -1649,6 +1761,8 @@ def _extract_contextual_embeddings_gpu(
             "arabic-reshaper",
             "python-bidi",
             "adjustText",
+            "fpdf2",
+            "uharfbuzz",
         ],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
@@ -2034,6 +2148,8 @@ def run(
         metrics["clustering_meta"] = cluster_meta
         metrics["hdbscan_method_used"] = cluster_meta.get("hdbscan_method_used")
         metrics["fallback_reason"] = cluster_meta.get("fallback_reason")
+        metrics["clusterer"] = cluster_meta.get("clusterer")
+        metrics["silhouette_score"] = cluster_meta.get("silhouette_score")
         all_cluster_rows.extend(rows)
         term_metrics.append(metrics)
 
@@ -2134,6 +2250,7 @@ def run(
         title="Meja E — Diachronic Lexicon & Word Sense Induction",
         sections=pdf_sections,
         image_paths=[chart_path] if chart_path else None,
+        image_captions={"preview_chart.png": "Figure 1: Meja E — UMAP Sense Clusters & Semantic Drift (JSD / Cosine)"},
         rtl=True,
         cache_dir=Path(ctx.cache_dir),
         allow_font_download=False,

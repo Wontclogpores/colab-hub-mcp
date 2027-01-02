@@ -25,12 +25,17 @@ RECIPE_META = {
 VALID_ENGINES = ("catt", "camel_tashkeel", "auto")
 DEFAULT_CHECKPOINT_INTERVAL_PAGES = 50
 DEFAULT_SOFT_SLICE_MINUTES = 45.0
+DEFAULT_MAX_CHUNK_CHARS = 300
 PARTIAL_FILENAME = "partial_tashkil.jsonl"
 
 _HARAKAT_RE = re.compile(r"[\u064B-\u065F\u0670]")
 _ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A]")
 _WORD_SPLIT_RE = re.compile(r"(\s+)")
 _HARAKAT_CHAR_SET = frozenset([*(chr(c) for c in range(0x064B, 0x0660)), "\u0670"])
+_VOWEL_OR_TANWIN_SET = frozenset({"\u064B", "\u064C", "\u064D", "\u064E", "\u064F", "\u0650", "\u0670"})
+_TANWIN_SET = frozenset({"\u064B", "\u064C", "\u064D"})
+_SENT_BOUNDARY_RE = re.compile(r"[\.؟\?!؛]")
+_CLAUSE_BOUNDARY_RE = re.compile(r"[،,:]")
 
 
 def _canonical_base_char(ch: str) -> str:
@@ -198,6 +203,215 @@ def count_harakat_stats(text: str) -> Tuple[int, int]:
     letters = len(_ARABIC_LETTER_RE.findall(text or ""))
     marks = len(_HARAKAT_RE.findall(text or ""))
     return letters, marks
+
+
+def sanitize_impossible_harakat(text: str) -> str:
+    """Remove phonologically impossible Arabic diacritics from neural tashkil output.
+
+    Enforces four Arabic phonological invariants without altering base letters or whitespace:
+    1. At most one vowel/tanwin (and at most one shaddah, never shaddah+sukun) per letter (e.g. رَوََت -> رَوَت).
+    2. No shaddah (U+0651) on the first Arabic letter of a word (e.g. مَّر -> مَر, يَّأتي -> يَأتي).
+    3. No tanwin (U+064B-U+064D) in the middle of a word (e.g. يشُرْبٍون -> يشُرْبون); allows
+       tanwin fath (U+064B) on the penultimate letter before final ا/ى (e.g. كِتَابًا, هُدًى).
+    4. No short vowel/sukun/shaddah on medial (or non-tanwin-fath) bare alif madd ا (U+0627)
+       (e.g. قاِلتُ -> قالتُ, وَأَخاَهُ -> وَأَخاهُ), while preserving hamza-alif أ/إ/آ and كتاباً.
+    """
+    if not text or not _HARAKAT_RE.search(text):
+        return text or ""
+
+    out_parts: List[str] = []
+    for tok in _WORD_SPLIT_RE.split(text):
+        if not tok or tok.isspace() or not _HARAKAT_RE.search(tok):
+            out_parts.append(tok)
+            continue
+        pairs = _extract_base_and_marks(tok)
+        ar_indices = [idx for idx, (b, _) in enumerate(pairs) if _ARABIC_LETTER_RE.match(b)]
+        if not ar_indices:
+            out_parts.append(tok)
+            continue
+
+        last_ar_pos = len(ar_indices) - 1
+        last_ar_base = pairs[ar_indices[last_ar_pos]][0]
+        ar_pos_map = {pair_idx: ar_pos for ar_pos, pair_idx in enumerate(ar_indices)}
+
+        rebuilt: List[str] = []
+        for pair_idx, (b, raw_marks) in enumerate(pairs):
+            if pair_idx not in ar_pos_map or not raw_marks:
+                rebuilt.append(b + raw_marks)
+                continue
+            ar_pos = ar_pos_map[pair_idx]
+            has_shaddah = "\u0651" in raw_marks
+            has_sukun = "\u0652" in raw_marks
+            vowels = [ch for ch in raw_marks if ch in _VOWEL_OR_TANWIN_SET]
+            vowel = vowels[0] if vowels else ""
+
+            # Rule 1: sukun cannot combine with shaddah or any vowel
+            if vowel or has_shaddah:
+                has_sukun = False
+
+            # Rule 2: no shaddah on first Arabic letter of a word
+            if ar_pos == 0:
+                has_shaddah = False
+
+            # Rule 3: no mid-word tanwin (except tanwin fath before final ا/ى)
+            if vowel in _TANWIN_SET:
+                is_final = ar_pos == last_ar_pos
+                is_penult_fath_alif = (
+                    vowel == "\u064B"
+                    and ar_pos == last_ar_pos - 1
+                    and last_ar_base in ("ا", "ى")
+                )
+                if not (is_final or is_penult_fath_alif):
+                    vowel = ""
+
+            # Rule 4: bare alif madd (ا U+0627) after index 0 cannot carry short vowels/sukun/shaddah
+            if b == "ا" and ar_pos > 0:
+                has_shaddah = False
+                has_sukun = False
+                if not (ar_pos == last_ar_pos and vowel == "\u064B"):
+                    vowel = ""
+
+            if has_shaddah or vowel:
+                clean_marks = ("\u0651" if has_shaddah else "") + vowel
+            elif has_sukun:
+                clean_marks = "\u0652"
+            else:
+                clean_marks = ""
+            rebuilt.append(b + clean_marks)
+        out_parts.append("".join(rebuilt))
+    return "".join(out_parts)
+
+
+def _split_segment_spans(text: str, seg_start: int, seg_end: int, max_chars: int) -> List[Tuple[int, int]]:
+    """Split text[seg_start:seg_end] (no newlines) into <= max_chars spans on sentence/clause/word boundaries."""
+    spans: List[Tuple[int, int]] = []
+    cur = seg_start
+    while cur < seg_end:
+        while cur < seg_end and text[cur].isspace():
+            cur += 1
+        if cur >= seg_end:
+            break
+        if seg_end - cur <= max_chars:
+            end = seg_end
+            while end > cur and text[end - 1].isspace():
+                end -= 1
+            if end > cur:
+                spans.append((cur, end))
+            break
+
+        window = text[cur : cur + max_chars]
+        cut_rel = -1
+        for pat in (_SENT_BOUNDARY_RE, _CLAUSE_BOUNDARY_RE):
+            matches = list(pat.finditer(window))
+            if matches:
+                cand = matches[-1].end()
+                if cand >= max(20, max_chars // 4):
+                    cut_rel = cand
+                    break
+        if cut_rel <= 0:
+            ws = window.rfind(" ")
+            if ws > 0:
+                cut_rel = ws
+            else:
+                nxt_ws = text.find(" ", cur + max_chars, seg_end)
+                cut_rel = (nxt_ws - cur) if nxt_ws != -1 else (seg_end - cur)
+
+        end = cur + cut_rel
+        while end > cur and text[end - 1].isspace():
+            end -= 1
+        if end > cur:
+            spans.append((cur, end))
+        cur = cur + cut_rel
+    return spans
+
+
+def split_text_into_tashkil_chunks(
+    text: str,
+    max_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+) -> List[Tuple[int, int]]:
+    """Split long Arabic text into exact (start, end) spans (<= max_chars) on \\n / . / ؟ / ؛ / ، boundaries.
+
+    Never splits inside a word and allows exact verbatim reassembly of all whitespace and punctuation.
+    """
+    if not text:
+        return []
+    limit = max(60, int(max_chars))
+    spans: List[Tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        if line_end > pos:
+            spans.extend(_split_segment_spans(text, pos, line_end, limit))
+        if nl == -1:
+            break
+        pos = nl + 1
+    return spans
+
+
+def diacritize_texts_chunked(
+    texts: List[str],
+    batch_diacritize_fn: Callable[[List[str]], Tuple[List[str], str]],
+    *,
+    max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+) -> Tuple[List[str], str]:
+    """Chunk long paragraphs (> max_chunk_chars) before diacritization and reassemble verbatim."""
+    if not texts:
+        return [], "auto"
+    if all(len(t or "") <= max_chunk_chars for t in texts):
+        return batch_diacritize_fn(texts)
+
+    per_text_spans: List[List[Tuple[int, int]]] = []
+    flat_chunks: List[str] = []
+    for t in texts:
+        spans = split_text_into_tashkil_chunks(t or "", max_chars=max_chunk_chars)
+        per_text_spans.append(spans)
+        for s, e in spans:
+            flat_chunks.append((t or "")[s:e])
+
+    if not flat_chunks:
+        return list(texts), "auto"
+
+    diac_chunks, engine_used = batch_diacritize_fn(flat_chunks)
+    if len(diac_chunks) != len(flat_chunks):
+        # Defensive fallback if a custom mock returned mismatched length
+        return batch_diacritize_fn(texts)
+
+    rebuilt_texts: List[str] = []
+    idx = 0
+    for orig, spans in zip(texts, per_text_spans):
+        if not spans:
+            rebuilt_texts.append(orig)
+            continue
+        parts: List[str] = []
+        cursor = 0
+        for s, e in spans:
+            if s > cursor:
+                parts.append(orig[cursor:s])
+            parts.append(diac_chunks[idx])
+            idx += 1
+            cursor = e
+        if cursor < len(orig):
+            parts.append(orig[cursor:])
+        rebuilt_texts.append("".join(parts))
+    return rebuilt_texts, engine_used
+
+
+def resolve_auto_engine_candidates(
+    engine: str,
+    catt_model_id: str = "",
+    catt_available: Optional[bool] = None,
+) -> List[str]:
+    """Return ordered engine candidates; 'auto' prioritizes 'catt' when available with safe fallback to camel_tashkeel."""
+    eng = str(engine or "auto").strip().lower()
+    if eng == "catt":
+        return ["catt"]
+    if eng == "camel_tashkeel":
+        return ["camel_tashkeel"]
+    if catt_available is False and not (catt_model_id or "").strip():
+        return ["camel_tashkeel"]
+    return ["catt", "camel_tashkeel"]
 
 
 def merge_preserve_existing_harakat(original: str, diacritized: str) -> Tuple[str, int, int]:
@@ -380,36 +594,42 @@ catt_model_id = (cfg.get("catt_model_id") or "").strip()
 
 
 def _run_catt(items):
-    import torch
-    from transformers import AutoModelForTokenClassification, AutoTokenizer
+    if catt_model_id:
+        import torch
+        from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    if not catt_model_id:
-        raise RuntimeError(
-            "Model CATT tidak tersedia di Hugging Face secara default (abjadai/catt-eo-base tidak ada). "
-            "Set parameter catt_model_id ke repo HF / path lokal yang valid, atau gunakan engine='camel_tashkeel' / 'auto'."
-        )
-    model_id = catt_model_id
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    tok = AutoTokenizer.from_pretrained(model_id)
-    mdl = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
-    mdl.eval()
-    id2label = mdl.config.id2label
+        model_id = catt_model_id
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        tok = AutoTokenizer.from_pretrained(model_id)
+        mdl = AutoModelForTokenClassification.from_pretrained(model_id).to(device)
+        mdl.eval()
+        id2label = mdl.config.id2label
+        out = []
+        for start in range(0, len(items), batch_size):
+            chunk = items[start : start + batch_size]
+            enc = tok(chunk, return_tensors="pt", padding=True, truncation=True, max_length=512).to(device)
+            with torch.no_grad():
+                logits = mdl(**enc).logits
+            preds = logits.argmax(dim=-1).cpu().tolist()
+            for text, pred_ids in zip(chunk, preds):
+                chars = list(text)
+                rebuilt = []
+                for ch, pid in zip(chars, pred_ids[1 : 1 + len(chars)]):
+                    lbl = str(id2label.get(pid, ""))
+                    rebuilt.append(ch + (lbl if lbl and lbl not in ("O", "PAD", "<pad>") else ""))
+                if len(chars) > len(rebuilt):
+                    rebuilt.extend(chars[len(rebuilt) :])
+                out.append("".join(rebuilt))
+        return out
+
+    from catt_tashkeel import CATTEncoderOnly  # type: ignore[import-not-found]
+
+    catt_model = CATTEncoderOnly()
     out = []
     for start in range(0, len(items), batch_size):
         chunk = items[start : start + batch_size]
-        enc = tok(chunk, return_tensors="pt", padding=True, truncation=True, max_length=512).to(device)
-        with torch.no_grad():
-            logits = mdl(**enc).logits
-        preds = logits.argmax(dim=-1).cpu().tolist()
-        for text, pred_ids in zip(chunk, preds):
-            chars = list(text)
-            rebuilt = []
-            for ch, pid in zip(chars, pred_ids[1 : 1 + len(chars)]):
-                lbl = str(id2label.get(pid, ""))
-                rebuilt.append(ch + (lbl if lbl and lbl not in ("O", "PAD", "<pad>") else ""))
-            if len(chars) > len(rebuilt):
-                rebuilt.extend(chars[len(rebuilt) :])
-            out.append("".join(rebuilt))
+        preds = catt_model.do_tashkeel_batch(chunk, verbose=False)
+        out.extend(list(preds))
     return out
 
 
@@ -463,15 +683,16 @@ def _run_camel(items):
 
 
 resolved_engine = engine
+fallback_reason = None
 if engine == "auto":
-    if catt_model_id:
-        try:
-            results = _run_catt(texts)
-            resolved_engine = "catt"
-        except Exception:
-            results = _run_camel(texts)
-            resolved_engine = "camel_tashkeel"
-    else:
+    # Prioritize CATT (catt_model_id or catt-tashkeel) for Classical Turats; fall back safely to camel_tashkeel
+    try:
+        results = _run_catt(texts)
+        if len(results) != len(texts):
+            raise RuntimeError(f"catt output length mismatch: {len(results)} != {len(texts)}")
+        resolved_engine = "catt"
+    except Exception as _catt_exc:
+        fallback_reason = f"catt_unavailable_or_failed: {type(_catt_exc).__name__}"
         results = _run_camel(texts)
         resolved_engine = "camel_tashkeel"
 elif engine == "catt":
@@ -480,7 +701,7 @@ else:
     results = _run_camel(texts)
 
 Path(cfg["out_json"]).write_text(
-    json.dumps({"engine_used": resolved_engine, "texts": results}, ensure_ascii=False),
+    json.dumps({"engine_used": resolved_engine, "fallback_reason": fallback_reason, "texts": results}, ensure_ascii=False),
     encoding="utf-8",
 )
 '''
@@ -495,7 +716,17 @@ def _diacritize_batch(
 ) -> Tuple[List[str], str]:
     """Run neural diacritization in an isolated uv venv without modifying the base Colab venv."""
     pkgs = ["transformers", "camel-tools", "polars", "pyarrow"]
-    py_bin = ensure_recipe_venv("lab_tashkil_pipeline", packages=pkgs, system_site_packages=True)
+    if engine in ("catt", "auto") and not catt_model_id:
+        try:
+            py_bin = ensure_recipe_venv(
+                "lab_tashkil_pipeline",
+                packages=pkgs + ["catt-tashkeel"],
+                system_site_packages=True,
+            )
+        except Exception:
+            py_bin = ensure_recipe_venv("lab_tashkil_pipeline", packages=pkgs, system_site_packages=True)
+    else:
+        py_bin = ensure_recipe_venv("lab_tashkil_pipeline", packages=pkgs, system_site_packages=True)
     hf_cache = cache_dir / "hf"
     camel_cache = cache_dir / "camel"
     hf_cache.mkdir(parents=True, exist_ok=True)
@@ -631,9 +862,14 @@ def run(
         chunk = pending[cursor : cursor + batch_size]
         cursor += len(chunk)
         raw_texts = [rec["text"] for _, rec in chunk]
-        diac_texts, engine_used = do_diacritize(raw_texts, engine, batch_size, cache_dir)
+        diac_texts, engine_used = diacritize_texts_chunked(
+            raw_texts,
+            lambda items: do_diacritize(items, engine, batch_size, cache_dir),
+            max_chunk_chars=DEFAULT_MAX_CHUNK_CHARS,
+        )
 
-        for (key, rec), orig_text, diac_text in zip(chunk, raw_texts, diac_texts):
+        for (key, rec), orig_text, raw_diac_text in zip(chunk, raw_texts, diac_texts):
+            diac_text = sanitize_impossible_harakat(raw_diac_text)
             if preserve_existing:
                 final_text, preserved_w, applied_w = merge_preserve_existing_harakat(orig_text, diac_text)
             else:

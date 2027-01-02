@@ -438,7 +438,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     description:
       "Mass neural Arabic diacritization (CATT / CAMeLBERT-Tashkeel) over corpus.jsonl / book_*.md with harakat preservation, incremental Drive checkpoints per 50 pages, and soft-slice yield.",
     params_schema: {
-      engine: "'catt' | 'camel_tashkeel' | 'auto' (default 'auto' — uses CAMeLBERT-MSA camel_tashkeel unless catt_model_id is provided)",
+      engine: "'catt' | 'camel_tashkeel' | 'auto' (default 'auto' — prioritizes CATT via catt-tashkeel / catt_model_id for Turats, with safe fallback to CAMeLBERT-MSA camel_tashkeel)",
       catt_model_id: "string (optional HF repo ID or local path for custom CATT token-classification model)",
       batch_size: "number (optional VRAM-aware batch size, 1-256)",
       preserve_existing_harakat: "boolean (default true)",
@@ -513,7 +513,7 @@ export const RECIPES: readonly RecipeDefinition[] = [
     outputs: [
       "network.graphml",
       "entities.parquet",
-      "obsidian_entity_notes/",
+      "obsidian_entity_notes.zip",
       "preview_chart.png",
       "report.pdf",
       "SUMMARY_FOR_GEMINI.md",

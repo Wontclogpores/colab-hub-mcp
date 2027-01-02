@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -573,6 +575,8 @@ def _extract_entities_camel_ner(
             "matplotlib",
             "arabic-reshaper",
             "python-bidi",
+            "fpdf2",
+            "uharfbuzz",
         ],
         system_site_packages=True,
     )
@@ -857,6 +861,28 @@ def export_obsidian_entity_notes(
     return written
 
 
+def bundle_obsidian_entity_notes_zip(
+    notes_dir: Path,
+    zip_path: Path,
+    *,
+    remove_source_dir: bool = True,
+) -> int:
+    """Pack all Markdown notes in `notes_dir` into a single deterministic ZIP archive before Drive upload.
+
+    Removes the unpacked `notes_dir` once the archive is finalized so Drive uploads 1 file instead of
+    hundreds of individual `.md` files. Returns the total count of bundled Markdown notes.
+    """
+    md_files = sorted(p for p in notes_dir.glob("*.md") if p.is_file()) if notes_dir.exists() else []
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for md_path in md_files:
+            arcname = f"obsidian_entity_notes/{md_path.name}"
+            zf.write(md_path, arcname=arcname)
+    if remove_source_dir and notes_dir.exists():
+        shutil.rmtree(notes_dir, ignore_errors=True)
+    return len(md_files)
+
+
 def _write_entities_parquet(entity_rows: List[Dict[str, Any]], parquet_path: Path) -> bool:
     rows = entity_rows or [
         {
@@ -1091,12 +1117,20 @@ def run(
     _write_entities_parquet(entity_rows, out_dir / "entities.parquet")
 
     notes_written = 0
+    notes_bundled = 0
+    notes_zip_path = out_dir / "obsidian_entity_notes.zip"
     if export_obsidian_notes:
+        notes_dir = out_dir / "obsidian_entity_notes"
         notes_written = export_obsidian_entity_notes(
-            out_dir / "obsidian_entity_notes",
+            notes_dir,
             entity_rows,
             filtered_edges,
             nodes_meta,
+        )
+        notes_bundled = bundle_obsidian_entity_notes_zip(
+            notes_dir,
+            notes_zip_path,
+            remove_source_dir=True,
         )
 
     chart_path = _render_network_chart(entity_rows, out_dir)
@@ -1116,11 +1150,12 @@ def run(
                 "Graph Summary",
                 f"Entities: {len(entity_rows)} (PERSON={person_count}, LOC={loc_count})\n"
                 f"Edges: {len(filtered_edges)} (Isnad chains extracted={total_isnad_chains})\n"
-                f"Communities detected: {communities} | Obsidian notes exported: {notes_written}",
+                f"Communities detected: {communities} | Obsidian notes bundled: {notes_bundled} (obsidian_entity_notes.zip)",
             ),
             ("Top Central Entities (PageRank)", "\n".join(top_lines) or "No entities extracted."),
         ],
         image_paths=[chart_path] if chart_path else None,
+        image_captions={"preview_chart.png": "Figure 1: Turats Entity, Isnad & Literary Geography Network"},
         rtl=True,
         cache_dir=Path(ctx.cache_dir),
     )
@@ -1142,10 +1177,13 @@ def run(
             "isnad_chains": total_isnad_chains,
             "communities": communities,
             "obsidian_notes_written": notes_written,
+            "obsidian_notes_bundled": notes_bundled,
+            "obsidian_notes_archive": "obsidian_entity_notes.zip" if export_obsidian_notes else None,
         },
         highlights=[
             f"Built turats network with {len(entity_rows)} nodes ({person_count} PERSON, {loc_count} LOC) and {len(filtered_edges)} edges.",
             f"Extracted {total_isnad_chains} directed isnad chains and detected {communities} communities.",
+            f"Bundled {notes_bundled} Obsidian entity notes into `obsidian_entity_notes.zip`.",
             *(top_lines[:5]),
         ],
     )

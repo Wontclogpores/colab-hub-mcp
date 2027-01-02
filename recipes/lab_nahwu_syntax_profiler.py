@@ -16,9 +16,9 @@ import numpy as np
 from arabic_text import strip_tashkil
 from corpus_loader import load_corpus_records
 try:
-    from corpus_utils import clean_shamela_text
+    from corpus_utils import clean_shamela_text, strip_muhaqqiq_footnotes
 except ImportError:
-    from runner.corpus_utils import clean_shamela_text
+    from runner.corpus_utils import clean_shamela_text, strip_muhaqqiq_footnotes
 try:
     from plot_utils import ar, configure_arabic_matplotlib, log_plot_failure, save_figure_safely
 except ImportError:
@@ -156,7 +156,33 @@ _HAL_INNA_PARTICLES = frozenset({
 _HAL_INNA_RAW_RE = re.compile(r"^(?:[وفبل])?[إأا]ن(?:ه|ها|هم|هن|هما|ك|كم|كن|كما|ي|ني|نا)?$")
 _HAL_ZARF_MUDHAF_MARKERS = frozenset({"حيث", "بحيث", "وحيث", "فحيث", "اذ", "واذ", "فاذ", "حين", "حينما", "عندما"})
 _HAL_QUOTE_CHARS = frozenset({'"', "'", "«", "»", "“", "”", "‘", "’"})
-_ISM_SYART_INTRO_TOKENS = frozenset({"قال", "روي", "نحو", "مثل", "ان", "فان", "اما", "الا", "حديث", "قوله", "تعالي"})
+_ISM_SYART_INTRO_TOKENS = frozenset({"قال", "روي", "نحو", "مثل", "ان", "فان", "الا", "حديث", "قوله", "تعالي"})
+# Tokens that make a following من/ما an ism mawshul / coordinated relative, never an ism syart
+_ISM_SYART_BLOCKING_PREV = frozenset({"اما", "واما", "فاما", "او", "ام", "اوما", "بل", "لكن", "ولكن"})
+_SYART_JAWAB_FA_RE = re.compile(r"^(?:ف|فهو|فهي|فهم|فقد|فلا|فلن|فلم|فان|فإن|فله|فلها|فلهم|فعليه|فعليها|فما|فليس|فانه|فإنه)$")
+_SYART_SUBORDINATE_PREV = frozenset({"ان", "الذي", "التي", "الذين", "كي", "حتي", "لان", "ل", "لكي", "لئلا"})
+_HAL_CONTROL_VERBS = frozenset({
+    "اراد", "يريد", "استطاع", "يستطيع", "احب", "يحب", "امر", "يامر", "طلب", "يطلب",
+    "سال", "يسال", "حاول", "يحاول", "يمكن", "ينبغي", "يجب", "ود", "يود", "وسع", "اطاق", "يطيق",
+})
+# Nouns whose initial lam is part of the stem (لحاظ، لسان ...) and must never be split into jar ل + stem
+_LAM_INITIAL_STEMS = frozenset({
+    "لحاظ", "لسان", "لفظ", "لغة", "لقاء", "لباس", "ليل", "لون", "لحم", "لحن", "لطف", "لعب", "لغز",
+    "لقب", "لمح", "لهب", "لوح", "لوم", "لين", "لذة", "لواء", "لحظ", "لحظة", "لبن", "لجنة", "لقاح", "لحية", "لهجة",
+})
+_LAM_FRAGMENTS = frozenset(s[1:] for s in _LAM_INITIAL_STEMS)
+_INNA_SISTERS_TAQDIM = _HAL_INNA_PARTICLES - frozenset({"كان", "لكن", "لكنه", "لكنها"})
+_ISTITHNA_GHAIR_NEGATED_SIFAH = frozenset({
+    "مطابق", "مطابقه", "موافق", "موافقه", "مخالف", "مخالفه", "متفق", "منتظم", "منتظمه", "مقبول", "مقبوله",
+    "مناسب", "مناسبه", "واضح", "واضحه", "ثابت", "ثابته", "ظاهر", "ظاهره", "مباشر", "مباشره", "معروف",
+    "مشروع", "مشروعه", "مستقيم", "مستقيمه", "مضبوط", "مضبوطه", "صالح", "صالحه", "كاف", "كافيه", "دقيق", "دقيقه",
+})
+_ISTITHNA_GHAIR_PARTICIPLE_RE = re.compile(r"^م[\u0621-\u064A]{3,6}$")
+_ISTITHNA_TANZIH_NEXT = frozenset({"كلا", "وكلا", "لله", "الله"})
+_ISTITHNA_KHALA_LAZIM_NEXT = frozenset({"من", "عن", "الي", "ب", "في", "علي"})
+_SAFE_CUT_TRAILING = frozenset({
+    "ان", "اذا", "من", "ما", "الا", "غير", "في", "علي", "عن", "الي", "ب", "ل", "و", "ف", "لو", "لم", "لا", "قد", "حتي", "كان",
+})
 _MAN_SYART_FIIL_VERBAL_FORMS = frozenset({
     "كفي", "وقي", "رزق", "هدي", "اعطي", "سئل", "دعي", "نودي", "قتل", "ظلم", "اصيب", "ابتلي", "حرم",
     "عرف", "جهل", "شاء", "اراد", "احب", "ابغض", "صبر", "شكر", "تاب", "امن", "كفر", "ظن",
@@ -280,9 +306,29 @@ def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     return meta, raw[m.end() :]
 
 
+def _safe_cut_index(cur: str, limit: int = 240, min_cut: int = 60) -> int:
+    """Choose a whitespace boundary near `limit` so words and 1-word triggers are never severed."""
+    cut = cur.rfind(" ", 0, limit)
+    if cut < min_cut:
+        nxt = cur.find(" ", limit)
+        cut = nxt if nxt != -1 else len(cur)
+    # Do not strand a trigger particle (إن / إذا / من / ما / إلا / غير ...) at the end of a chunk
+    guard = 0
+    while 0 < cut < len(cur) and guard < 3:
+        last_word = cur[:cut].rsplit(" ", 1)[-1]
+        if normalize_arabic_token(last_word) not in _SAFE_CUT_TRAILING:
+            break
+        prev_space = cur.rfind(" ", 0, cut)
+        if prev_space < min_cut:
+            break
+        cut = prev_space
+        guard += 1
+    return cut
+
+
 def split_arabic_sentences(text: str, max_clause_chars: int = 160) -> List[str]:
     """Split a passage into clean Arabic sentences/clauses balanced across books for UD parsing."""
-    cleaned = clean_shamela_text(text or "")
+    cleaned = strip_muhaqqiq_footnotes(clean_shamela_text(text or ""))
     if not cleaned:
         return []
     raw_parts: List[str] = []
@@ -320,9 +366,7 @@ def split_arabic_sentences(text: str, max_clause_chars: int = 160) -> List[str]:
         for clause in merged_clauses:
             cur = clause
             while len(cur) > 260:
-                cut = cur.rfind(" ", 0, 240)
-                if cut < 60:
-                    cut = 240
+                cut = _safe_cut_index(cur)
                 out.append(cur[:cut].strip())
                 cur = cur[cut:].strip()
             if len(cur) >= 6:
@@ -350,7 +394,7 @@ def load_corpus_sentences(
         author = str(rec["author"] or "unknown_author")
         cent = rec["century_h"]
         citation = str(rec["citation"] or f"[{book_title}، #{rec['page'] or 1}]")
-        for s_text in split_arabic_sentences(clean_shamela_text(str(rec["text"]))):
+        for s_text in split_arabic_sentences(strip_muhaqqiq_footnotes(clean_shamela_text(str(rec["text"])))):
             if per_book_count[book_id] >= max_sentences_per_book:
                 break
             dedup_norm = re.sub(r"\s+", " ", strip_tashkil(s_text)).strip()
@@ -633,6 +677,114 @@ def _has_clause_initial_waw(
     return False
 
 
+def _tok_upos(tok: Optional[Dict[str, Any]]) -> str:
+    return str((tok or {}).get("upos") or "").upper()
+
+
+def _is_nakirah_noun(tok: Dict[str, Any], children_of: Dict[int, List[Dict[str, Any]]]) -> bool:
+    """True for an indefinite common noun (no \u0627\u0644\u0640, no Definite=Def, not idafah to a definite/pronoun)."""
+    if _tok_upos(tok) != "NOUN":
+        return False
+    raw = _HARAKAT_TATWIL_RE.sub("", str(tok.get("text") or "")).strip()
+    if raw.startswith(("\u0627\u0644", "\u0644\u0644", "\u0648\u0627\u0644", "\u0641\u0627\u0644", "\u0628\u0627\u0644", "\u0643\u0627\u0644")) or "Definite=Def" in str(tok.get("feats") or ""):
+        return False
+    for c in children_of.get(int(tok.get("id") or 0), []):
+        if _base_deprel(str(c.get("deprel") or "")) in ("nmod", "det", "flat") and _tok_upos(c) in ("PROPN", "PRON", "DET"):
+            return False
+    return True
+
+
+def _hal_is_nat_after_nakirah(
+    words: Sequence[Dict[str, Any]],
+    idx_w: int,
+    children_of: Dict[int, List[Dict[str, Any]]],
+) -> bool:
+    """Reject na'at (adjective/jumlah na'tiyyah) that directly follows a nakirah noun: \u0644\u0633\u0627\u0646\u0627 \u0639\u0631\u0628\u064a\u0627 \u0645\u0628\u064a\u0646\u0627\u060c \u0631\u0648\u062d \u062a\u0630\u0647\u0628."""
+    w = words[idx_w]
+    w_upos = _tok_upos(w)
+    if w_upos not in ("ADJ", "VERB"):
+        return False
+    j = idx_w - 1
+    if w_upos == "ADJ":
+        while j >= 0 and _tok_upos(words[j]) == "ADJ":
+            j -= 1
+    if j < 0:
+        return False
+    ant = words[j]
+    if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in str(ant.get("text") or "")):
+        return False
+    return _is_nakirah_noun(ant, children_of)
+
+
+def _same_surface_token(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    a_sc, a_ec = a.get("start_char"), a.get("end_char")
+    b_sc, b_ec = b.get("start_char"), b.get("end_char")
+    return isinstance(a_sc, int) and isinstance(b_sc, int) and (a_sc == b_sc or a_ec == b_sc)
+
+
+def _is_lam_prefix_fragment(words: Sequence[Dict[str, Any]], idx_w: int) -> bool:
+    """True when `w` is the truncated stem of a lam-initial noun split as jar \u0644 + stem (\u0644\u062d\u0627\u0638\u0647 -> \u0644 + \u062d\u0627\u0638 + \u0647)."""
+    w = words[idx_w]
+    wid = int(w.get("id") or 0)
+    stem = normalize_arabic_token(str(w.get("text") or ""))
+    if not stem:
+        return False
+    for j in range(max(0, idx_w - 2), idx_w):
+        p = words[j]
+        if normalize_arabic_token(str(p.get("text") or "")) != "\u0644":
+            continue
+        attached = _same_surface_token(p, w) or (
+            _tok_upos(p) == "ADP" and int(p.get("head") or 0) == wid
+        ) or (_base_deprel(str(p.get("deprel") or "")) == "case" and int(p.get("head") or 0) == wid)
+        if attached and ("\u0644" + stem in _LAM_INITIAL_STEMS or stem in _LAM_FRAGMENTS):
+            return True
+    return stem in _LAM_FRAGMENTS and len(stem) <= 3 and idx_w > 0 and normalize_arabic_token(
+        str(words[idx_w - 1].get("text") or "")
+    ) == "\u0644"
+
+
+def _has_near_inna_before(words: Sequence[Dict[str, Any]], idx_w: int, window: int = 3) -> bool:
+    """True when an inna/layta/la'alla/anna sister opens the same clause right before index `idx_w`."""
+    for j in range(idx_w - 1, max(-1, idx_w - 1 - window), -1):
+        bw = words[j]
+        b_raw = _HARAKAT_TATWIL_RE.sub("", str(bw.get("text") or "")).strip()
+        if any(ch in _TAQDIM_CLAUSE_BREAK_PUNCT for ch in b_raw):
+            break
+        b_norm = normalize_arabic_token(b_raw)
+        if _tok_upos(bw) in ("SCONJ", "PART", "CCONJ") and (
+            b_norm in _INNA_SISTERS_TAQDIM or (_HAL_INNA_RAW_RE.match(b_raw) and b_norm not in ("\u0627\u0646\u0645\u0627",))
+        ):
+            return True
+    return False
+
+
+def _select_balanced_construction_samples(
+    constructions: Sequence[Dict[str, Any]],
+    categories: Sequence[str] = VALID_CONSTRUCTIONS,
+    max_total: int = 12,
+) -> List[Dict[str, Any]]:
+    """Round-robin sample across construction categories (syart/hal/istithna/taqdim) for reports."""
+    buckets: Dict[str, List[Dict[str, Any]]] = {c: [] for c in categories}
+    for rec in constructions:
+        ctype = str(rec.get("construction_type") or "")
+        if ctype in buckets:
+            buckets[ctype].append(rec)
+    out: List[Dict[str, Any]] = []
+    cursors = {c: 0 for c in categories}
+    while len(out) < max_total:
+        progressed = False
+        for c in categories:
+            if len(out) >= max_total:
+                break
+            if cursors[c] < len(buckets[c]):
+                out.append(buckets[c][cursors[c]])
+                cursors[c] += 1
+                progressed = True
+        if not progressed:
+            break
+    return out
+
+
 def detect_constructions(
     words: Sequence[Dict[str, Any]],
     enabled: Sequence[str] = VALID_CONSTRUCTIONS,
@@ -727,6 +879,10 @@ def detect_constructions(
                 prev_upos = str(prev_w.get("upos") or "").upper() if prev_w else ""
                 prev_raw_no_h = _HARAKAT_TATWIL_RE.sub("", str(prev_w.get("text") or "")).strip() if prev_w else ""
                 prev_norm = normalize_arabic_token(prev_raw_no_h) if prev_w else ""
+
+                # Reject ism mawshul coordinated/topicalized after أما / وأما / أو / أم (e.g. "أو ما فعله")
+                if prev_norm in _ISM_SYART_BLOCKING_PREV:
+                    continue
 
                 # Reject explicit kasrah مِنْ (مِـ / ومِـ / فمِـ)
                 if raw_text.startswith(("مِ", "ومِ", "فمِ")):
@@ -910,6 +1066,27 @@ def detect_constructions(
                                 if k_dep == "conj" and int(kw.get("head") or 0) == v1_id and prev_k_norm == "و":
                                     continue
                                 if is_ma_token and next_non_punct_norm == "لا" and k_dep in ("acl", "ccomp", "xcomp", "conj"):
+                                    continue
+                                # A real syart needs a jawab: فـ rabithah OR main/root/paratactic jawab verb;
+                                # relative clauses (acl) or verbs introduced by أن/الذي/كي/حتى/لأن are mawshul/subordinate.
+                                if k_dep == "acl" or prev_k_norm in _SYART_SUBORDINATE_PREV:
+                                    continue
+                                k_id = int(kw.get("id") or 0)
+                                v1_head_id = int(words[v1_idx].get("head") or 0)
+                                has_rabita = (
+                                    (k_raw_no_h.startswith("ف") and len(k_raw_no_h) >= 3 and not k_lemma_norm.startswith("ف"))
+                                    or bool(_SYART_JAWAB_FA_RE.match(prev_k_norm))
+                                )
+                                structural_jawab = k_dep == "root" or int(kw.get("head") or 0) == 0 or v1_head_id == k_id
+                                man_parataxis_jawab = is_man_token and (
+                                    k_dep == "parataxis"
+                                    or (
+                                        k_dep == "ccomp"
+                                        and int(kw.get("head") or 0) == v1_id
+                                        and (k_norm in _MAN_SYART_JAWAB_VERBAL_FORMS or k_lemma_norm in _MAN_SYART_JAWAB_VERBAL_FORMS)
+                                    )
+                                )
+                                if not (has_rabita or structural_jawab or man_parataxis_jawab):
                                     continue
                                 v2_found = True
                                 break
@@ -1173,6 +1350,24 @@ def detect_constructions(
             ):
                 continue
 
+            # Precision guards (Bug #12): maf'ul bih, khabar mubtada', na'at after nakirah, waw al-'athaf
+            if dep in ("obj", "iobj"):
+                continue
+            is_waw_hal = _has_clause_initial_waw(wid, int(head.get("id") or 0), by_id, children_of)
+            head_is_verb = str(head.get("upos") or "").upper() == "VERB"
+            if dep == "xcomp" and (head_norm in _HAL_CONTROL_VERBS or normalize_arabic_token(str(head.get("text") or "")) in _HAL_CONTROL_VERBS):
+                continue
+            if not is_waw_hal:
+                # khabar mubtada' / nominal predicate head: never a hal
+                if not head_is_verb:
+                    continue
+                # hal is mansub; a marfu' word here is a khabar/na'at, not a hal
+                if "Case=Nom" in feats and upos in ("ADJ", "NOUN", "PROPN"):
+                    continue
+                # na'at (adjective) or jumlah na'tiyyah right after a nakirah noun: لسانا عربيا مبينا / روح تذهب
+                if _hal_is_nat_after_nakirah(words, idx_w, children_of):
+                    continue
+
             if dep == "advcl" and wid > int(head.get("id") or 0):
                 # Reject sequential فـ-clauses (e.g. فنغني) and syart clauses
                 if w_text_clean.startswith("ف") and len(w_text_clean) >= 4:
@@ -1200,6 +1395,10 @@ def detect_constructions(
                 )
                 has_initial_waw = _has_clause_initial_waw(wid, int(head.get("id") or 0), by_id, children_of)
                 has_nsubj = any(_base_deprel(str(c.get("deprel") or "")) in ("nsubj", "csubj") for c in w_children)
+                # waw al-'athaf (e.g. والغيظ صرفا): a nominal/adjectival word after waw is a real hal clause only
+                # when it is a marfu' predicate with its own explicit subject; accusative/subject-less = 'athaf.
+                if has_initial_waw and upos in ("ADJ", "NOUN", "PROPN") and ("Case=Acc" in feats or not has_nsubj):
+                    continue
 
                 if has_initial_waw and (
                     upos == "ADJ"
@@ -1319,10 +1518,38 @@ def detect_constructions(
                 )
                 if has_adj_or_demo_child:
                     continue
+                # غير as negation/attribute of a nakirah sifah (غير مطابقة / غير موافق ...) is not an exception particle
+                if next_w is not None:
+                    nw_sifah = normalize_arabic_token(str(next_w.get("text") or ""))
+                    nw_sifah_lemma = normalize_arabic_token(str(next_w.get("lemma") or ""))
+                    if (
+                        nw_sifah in _ISTITHNA_GHAIR_NEGATED_SIFAH
+                        or nw_sifah_lemma in _ISTITHNA_GHAIR_NEGATED_SIFAH
+                        or (
+                            nw_sifah.endswith("ة")
+                            and _ISTITHNA_GHAIR_PARTICIPLE_RE.match(nw_sifah[:-1])
+                            and str(next_w.get("upos") or "").upper() in ("ADJ", "NOUN")
+                        )
+                    ):
+                        continue
                 hits.append({"type": "istithna", "subtype": "adat_istithna", "trigger": raw_text})
                 break
             if norm in ("خلا", "عدا", "حاشا") and upos in ("ADP", "PART", "SCONJ", "VERB"):
                 if wid <= 2 or content_len < 4:
+                    continue
+                prev_ist = words[idx_w - 1] if idx_w > 0 else None
+                next_ist = words[idx_w + 1] if idx_w + 1 < len(words) else None
+                next2_ist = words[idx_w + 2] if idx_w + 2 < len(words) else None
+                next_ist_norm = normalize_arabic_token(str(next_ist.get("text") or "")) if next_ist else ""
+                next2_ist_norm = normalize_arabic_token(str(next2_ist.get("text") or "")) if next2_ist else ""
+                prev_ist_norm = normalize_arabic_token(str(prev_ist.get("text") or "")) if prev_ist else ""
+                # Tanzih idiom (حاشا وكلا / حاشا لله) is not an exception
+                if next_ist_norm in _ISTITHNA_TANZIH_NEXT or (next_ist_norm == "و" and next2_ist_norm in _ISTITHNA_TANZIH_NEXT):
+                    continue
+                if prev_ist_norm in ("كلا", "وكلا"):
+                    continue
+                # خلا + من/عن/إلى ... is the intransitive verb "was empty of" (fi'il lazim), not istithna
+                if norm == "خلا" and next_ist_norm in _ISTITHNA_KHALA_LAZIM_NEXT:
                     continue
                 hits.append({"type": "istithna", "subtype": "adat_istithna", "trigger": raw_text})
                 break
@@ -1352,6 +1579,40 @@ def detect_constructions(
             dep_norm = normalize_arabic_token(str(w.get("text") or ""))
             if head_norm in _TAQDIM_EXCLUDED_HEAD_VERBS or dep_norm in _TAQDIM_EXCLUDED_DEPENDENTS:
                 continue
+
+            # Precision guards (Bug #12): head must be the MAIN verb; reject mubtada', ism inna/layta,
+            # single-letter lexical quotes («ك م ل») and truncated lam-prefix stems (لحاظه -> حاظ)
+            head_parent_tq = by_id.get(int(head.get("head") or 0))
+            head_is_main_tq = (
+                head_dep == "root"
+                or int(head.get("head") or 0) == 0
+                or (
+                    head_dep == "conj"
+                    and head_parent_tq is not None
+                    and _base_deprel(str(head_parent_tq.get("deprel") or "")) == "root"
+                )
+            )
+            if not head_is_main_tq:
+                continue
+            w_idx_tq = idx_map.get(wid)
+            w_feats_tq = str(w.get("feats") or "")
+            if "Case=Nom" in w_feats_tq:
+                continue
+            if dep == "obj" and any(
+                _base_deprel(str(c.get("deprel") or "")) == "obj" and int(c.get("id") or 0) > hid
+                for c in children_of.get(hid, [])
+            ):
+                continue
+            if len(dep_norm) <= 1 and w_upos != "PRON":
+                continue
+            if w_idx_tq is not None:
+                if _has_near_inna_before(words, w_idx_tq):
+                    continue
+                if _is_lam_prefix_fragment(words, w_idx_tq):
+                    continue
+                head_idx_tq = idx_map.get(hid)
+                if head_idx_tq is not None and _is_inside_lexical_quote(words, w_idx_tq, head_idx_tq):
+                    continue
 
             # Require intact single clause between dependent and VERB (no : ؛ . ، or coordinated cc break)
             w_raw_txt = str(w.get("text") or "").strip()
@@ -1793,6 +2054,8 @@ def _parse_sentences_stanza_gpu(
             "arabic-reshaper",
             "python-bidi",
             "adjustText",
+            "fpdf2",
+            "uharfbuzz",
         ],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
@@ -2034,17 +2297,19 @@ def run(
     ]
     sample_lines = [
         f"- [{c['construction_type']}/{c['subtype']}] {c['citation']} ({c['trigger']}): {c['sentence'][:150]}"
-        for c in constructions_out[:12]
+        for c in _select_balanced_construction_samples(constructions_out, VALID_CONSTRUCTIONS, max_total=12)
     ]
 
     render_report_pdf(
         out_dir,
         title="Meja G — Nahwu Syntax Profiler & UD Construction Analysis",
         sections=[
-            ("Syntactic Profile Summary", "\n".join(highlights)),
+            (
+                "Syntactic Profile Summary", "\n".join(highlights)),
             ("Cited Nahwu Constructions (Syart / Hal / Istithna / Taqdim)", "\n".join(sample_lines) or "No constructions matched."),
         ],
         image_paths=[chart_path] if chart_path else None,
+        image_captions={"preview_chart.png": "Figure 1: Meja G — Arabic Syntactic Profile (Fi'liyyah/Ismiyyah, MDD, Constructions)"},
         rtl=True,
         cache_dir=Path(ctx.cache_dir),
     )

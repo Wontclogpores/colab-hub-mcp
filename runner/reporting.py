@@ -102,8 +102,59 @@ def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
         return False
 
 
+_ARABIC_CHARS = r"\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+_ARABIC_RUN_RE = re.compile(rf"[{_ARABIC_CHARS}]+(?:[ \t]+[{_ARABIC_CHARS}]+)*")
+_PDF_RENDER_PIP_SPECS: Tuple[str, ...] = ("fpdf2>=2.7.9,<3.0.0", "uharfbuzz>=0.39.0,<1.0.0")
+
+
+def _matplotlib_has_native_bidi() -> bool:
+    """True when Matplotlib >= 3.11 lays out Arabic/BiDi natively (pre-shaped text would double-reverse)."""
+    try:
+        import matplotlib.ft2font as ft2  # type: ignore
+
+        return hasattr(ft2, "LayoutItem")
+    except Exception:
+        return False
+
+
+def _bidi_display(reshaped: str, get_display: Any, base_dir: Optional[str] = None) -> str:
+    if base_dir is not None:
+        try:
+            return str(get_display(reshaped, base_dir=base_dir))
+        except TypeError:
+            pass
+    return str(get_display(reshaped))
+
+
+def _shape_bidi_line(line: str, reshaper: Any, get_display: Any) -> str:
+    """Shape one logical line into visual order without flipping Latin tokens or brackets.
+
+    - Pure Arabic lines: reshape + BiDi with an RTL base.
+    - Mixed lines led by Latin (or dominated by Latin): keep an LTR base and isolate each contiguous
+      Arabic run, so Latin words, digits, ``=``/``:`` and ``[...]`` keep their logical order.
+    - Mixed lines dominated by Arabic: single BiDi pass with an RTL base (UBA mirrors brackets).
+    """
+    if not _HAS_ARABIC_RE.search(line):
+        return line
+    ar_cnt = len(_HAS_ARABIC_RE.findall(line))
+    lat_cnt = len(_LATIN_CHAR_RE.findall(line))
+    if lat_cnt == 0:
+        return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
+    first_strong = re.search(rf"[A-Za-z{_ARABIC_CHARS}]", line)
+    latin_led = bool(first_strong and first_strong.group(0).isascii())
+    # Any mixed Arabic-Latin line containing Latin tokens/metadata (e.g. "- شعر [Sense 0, n=28] Awwal Isti'mal: ...")
+    # must stay in LTR base order with each contiguous Arabic run isolated so Latin words & brackets never flip.
+    if latin_led or lat_cnt >= 2:
+
+        def _isolate(match: "re.Match[str]") -> str:
+            return _bidi_display(reshaper.reshape(match.group(0)), get_display, base_dir="R")
+
+        return _ARABIC_RUN_RE.sub(_isolate, line)
+    return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
+
+
 def shape_arabic_text(text: str) -> str:
-    """Reshape and apply BiDi display ordering to Arabic text when optional libs exist."""
+    """Reshape and apply BiDi display ordering to (possibly mixed Arabic-Latin) text when optional libs exist."""
     if not text:
         return ""
     s = unicodedata.normalize("NFC", str(text))
@@ -114,9 +165,47 @@ def shape_arabic_text(text: str) -> str:
         except ImportError:
             from bidi import get_display  # type: ignore
 
-        return str(get_display(arabic_reshaper.reshape(s)))
+        return "\n".join(_shape_bidi_line(ln, arabic_reshaper, get_display) for ln in s.split("\n"))
     except Exception:
         return s
+
+
+def ensure_pdf_rendering_libs(auto_install: bool = False) -> bool:
+    """Ensure fpdf2 (+ uharfbuzz shaping) are importable; optionally pip-install them at runtime."""
+    has_fpdf = importlib.util.find_spec("fpdf") is not None
+    has_hb = importlib.util.find_spec("uharfbuzz") is not None
+    if has_fpdf and has_hb:
+        return True
+    if auto_install:
+        try:
+            import subprocess
+
+            missing = []
+            if not has_fpdf:
+                missing.append(_PDF_RENDER_PIP_SPECS[0])
+            if not has_hb:
+                missing.append(_PDF_RENDER_PIP_SPECS[1])
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", *missing],
+                check=False,
+                timeout=120,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            importlib.invalidate_caches()
+        except Exception:
+            pass
+    return importlib.util.find_spec("fpdf") is not None
+
+
+def _humanize_image_caption(img_p: Path, report_title: str = "", fig_index: int = 1) -> str:
+    """Turn a raw image filename (e.g. preview_chart.png) into a tidy figure title."""
+    stem = re.sub(r"[_\-]+", " ", img_p.stem).strip()
+    generic = {"", "preview chart", "preview", "chart", "figure", "plot", "image"}
+    if stem.lower() in generic:
+        subject = (report_title or "Report").strip()
+        return f"Figure {fig_index}: {subject} — Visual Summary"
+    return f"Figure {fig_index}: {stem.title()}"
 
 
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
@@ -671,22 +760,41 @@ def _render_pdf_fpdf2(
         pdf.set_font("ArabicFont", size=font_size)
         safe_txt = sanitize_pdf_ipa_text(text, font_path)
         if rtl and has_ar:
-            if has_harfbuzz:
-                if _is_mostly_arabic(safe_txt):
-                    pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
-                else:
-                    pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
+            has_lat = bool(_LATIN_CHAR_RE.search(safe_txt))
+            if has_harfbuzz and not has_lat:
+                # Pure Arabic: HarfBuzz RTL shaping handles ordering natively.
+                pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
                 return safe_txt
+            # Mixed Arabic-Latin (or no HarfBuzz): disable the shaping engine and emit explicit visual order
+            # with isolated Arabic runs so Latin tokens / brackets are never reversed.
+            if has_harfbuzz:
+                pdf.set_text_shaping(use_shaping_engine=False)
             return shape_arabic_text(safe_txt)
         if has_harfbuzz:
             pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
         return safe_txt
 
-    def _write_line(line: str, line_h: float, font_size: float) -> None:
+    def _ensure_space(min_h: float) -> None:
+        """Start a new page when less than `min_h` mm remain (keep-with-next / anti-orphan)."""
+        if pdf.get_y() + min_h > pdf.page_break_trigger:
+            pdf.add_page()
+
+    def _write_line(line: str, line_h: float, font_size: float, *, keep_with_next: float = 0.0) -> None:
         clean_line = _strip_inline_markdown(line)
         if not clean_line.strip():
             pdf.ln(line_h * 0.6)
             return
+        rendered = _select_font_and_prepare(clean_line, font_size)
+        try:
+            n_lines = len(pdf.multi_cell(pdf.epw, line_h, rendered, dry_run=True, output="LINES") or [1])
+        except Exception:
+            n_lines = 1
+        avail_lines = int(max(0.0, pdf.page_break_trigger - pdf.get_y()) // line_h)
+        if n_lines > avail_lines and (n_lines <= 4 or avail_lines < 2):
+            # Short paragraphs stay together; never leave a lone 1-line orphan at the page bottom.
+            pdf.add_page()
+        else:
+            _ensure_space(n_lines * line_h + keep_with_next)
         rendered = _select_font_and_prepare(clean_line, font_size)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
@@ -758,7 +866,8 @@ def _render_pdf_fpdf2(
     _write_line(title, 8.5, 15)
     pdf.ln(3)
     for heading, body in sections:
-        _write_line(heading, 7.5, 12)
+        # Keep the heading with at least two body lines so it is never stranded at a page bottom.
+        _write_line(heading, 7.5, 12, keep_with_next=2 * 5.5 + 1.0)
         pdf.ln(1)
         for kind, payload in _parse_markdown_body_blocks(body):
             if kind == "table":
@@ -767,15 +876,32 @@ def _render_pdf_fpdf2(
                 _write_line(str(payload), 5.5, 9.5)
         pdf.ln(3)
 
+    fig_no = 0
     for img_p in image_paths or []:
         if not img_p.exists():
             continue
-        pdf.add_page()
-        caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
+        fig_no += 1
+        caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p))
+        if not caption:
+            caption = _humanize_image_caption(img_p, report_title=title, fig_index=fig_no)
+        img_w = min(180.0, float(pdf.epw))
+        img_h = img_w * 0.6
+        try:
+            from PIL import Image as _PILImage  # type: ignore
+
+            with _PILImage.open(str(img_p)) as _im:
+                if _im.width > 0:
+                    img_h = img_w * (float(_im.height) / float(_im.width))
+        except Exception:
+            pass
+        # Reuse the current page when caption + figure fit; otherwise start a fresh page.
+        if pdf.get_y() + 7.0 + 2.0 + img_h > pdf.page_break_trigger:
+            pdf.add_page()
         _write_line(caption, 7.0, 11)
         pdf.ln(2)
         pdf.set_x(pdf.l_margin)
-        pdf.image(str(img_p), w=min(180.0, float(pdf.epw)))
+        pdf.image(str(img_p), w=img_w)
+        pdf.ln(3)
 
     pdf.output(str(out_path))
     return True
@@ -820,6 +946,7 @@ def render_report_pdf(
     is_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or Path("/content").exists())
     if rtl:
         ensure_arabic_shaping_libs(auto_install=is_colab)
+    ensure_pdf_rendering_libs(auto_install=is_colab)
     font_path = find_arabic_font(cache_dir=cache_dir, allow_download=allow_font_download)
     _log(
         f"[pdf_render] start filename={filename} timeout={timeout_sec:.1f}s "
@@ -854,7 +981,14 @@ def render_report_pdf(
             from matplotlib.font_manager import FontProperties  # type: ignore
 
             font_prop = FontProperties(fname=str(font_path)) if font_path is not None else None
-            fmt = (lambda s: shape_arabic_text(s) if _HAS_ARABIC_RE.search(s) else s) if rtl else (lambda s: s)
+            native_bidi = _matplotlib_has_native_bidi()
+            if not rtl:
+                fmt = lambda s: s  # noqa: E731
+            elif native_bidi:
+                # Matplotlib >= 3.11 runs HarfBuzz/FriBidi itself: feed logical text (no pre-shaping => no double reversal).
+                fmt = lambda s: s  # noqa: E731
+            else:
+                fmt = lambda s: shape_arabic_text(s) if _HAS_ARABIC_RE.search(s) else s  # noqa: E731
             fp_kw: Dict[str, Any] = {"fontproperties": font_prop} if font_prop is not None else {}
 
             with PdfPages(tmp_pdf) as pdf:
@@ -862,7 +996,7 @@ def render_report_pdf(
                 fig.text(0.08, 0.94, fmt(title), fontsize=16, fontweight="bold", va="top", **fp_kw)
                 y = 0.89
                 for heading, body in sections:
-                    if y < 0.14:
+                    if y < 0.18:
                         pdf.savefig(fig)
                         plt.close(fig)
                         fig = plt.figure(figsize=(8.27, 11.69))
@@ -930,7 +1064,14 @@ def render_report_pdf(
                             y -= 0.010
                         else:
                             clean_txt = _strip_inline_markdown(str(payload))
-                            for chunk in textwrap.wrap(clean_txt, width=90) or [""]:
+                            wrapped_chunks = textwrap.wrap(clean_txt, width=90) or [""]
+                            if len(wrapped_chunks) <= 3 and y - 0.022 * len(wrapped_chunks) < 0.08:
+                                # Keep short paragraphs together; avoid orphaned 1-2 line pages.
+                                pdf.savefig(fig)
+                                plt.close(fig)
+                                fig = plt.figure(figsize=(8.27, 11.69))
+                                y = 0.94
+                            for chunk in wrapped_chunks:
                                 if y < 0.08:
                                     pdf.savefig(fig)
                                     plt.close(fig)
@@ -942,14 +1083,18 @@ def render_report_pdf(
                 pdf.savefig(fig)
                 plt.close(fig)
 
+                fig_no_m = 0
                 for img_p in image_paths or []:
                     if not img_p.exists():
                         continue
+                    fig_no_m += 1
                     img = mpimg.imread(str(img_p))
                     fig_i, ax = plt.subplots(figsize=(8.27, 6.0))
                     ax.imshow(img)
                     ax.axis("off")
-                    caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p)) or img_p.name
+                    caption = (image_captions or {}).get(img_p.name) or (image_captions or {}).get(str(img_p))
+                    if not caption:
+                        caption = _humanize_image_caption(img_p, report_title=title, fig_index=fig_no_m)
                     ax.set_title(fmt(caption), fontsize=11, **fp_kw)
                     pdf.savefig(fig_i, bbox_inches="tight")
                     plt.close(fig_i)

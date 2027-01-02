@@ -20,8 +20,11 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -34,14 +37,17 @@ for _p in (RUNNER_DIR, WORKERS_DIR, RECIPES_DIR):
         sys.path.insert(0, str(_p))
 
 import corpus_loader
+import corpus_utils
 import lab_arudh_stylometry
 import lab_balaghah_rhetoric
 import lab_diachronic_lexicon
 import lab_morphology_semantics
 import lab_nahwu_syntax_profiler
+import lab_tashkil_pipeline
 import lab_text_alignment
 import lab_turats_network
 import lab_vllm_linguistic_miner
+import reporting
 import vllm_batch_worker
 
 
@@ -397,6 +403,446 @@ class TestTuratsQualityRegressions(unittest.TestCase):
         # Also verify CAMeL root placeholder normalization (BUG-06)
         self.assertEqual(lab_morphology_semantics.normalize_camel_root("ق#ل"), "قول")
         self.assertEqual(lab_morphology_semantics.normalize_camel_root("#صل"), "أصل")
+
+
+class TestWave2AuditBug9To15Regressions(unittest.TestCase):
+    """Wave 2 Audit regression tests covering Bug #9 through Bug #15."""
+
+    # ------------------------------------------------------------------
+    # Bug #11: Mixed Arabic-Latin BiDi, fpdf2/uharfbuzz deps, PDF layout
+    # ------------------------------------------------------------------
+    def test_bug11_mixed_bidi_preserves_latin_and_brackets(self):
+        fake_reshaper = SimpleNamespace(reshape=lambda s: s)
+
+        def fake_get_display(s, base_dir=None):
+            return s[::-1]
+
+        fake_bidi = SimpleNamespace(get_display=fake_get_display)
+        fake_bidi_alg = SimpleNamespace(get_display=fake_get_display)
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "arabic_reshaper": fake_reshaper,
+                "bidi": fake_bidi,
+                "bidi.algorithm": fake_bidi_alg,
+            },
+        ):
+            out1 = reporting.shape_arabic_text("Term لفظ: 64 occ")
+            self.assertTrue(out1.startswith("Term "))
+            self.assertTrue(out1.endswith(": 64 occ"))
+            self.assertIn("ظفل", out1)
+
+            out2 = reporting.shape_arabic_text(
+                "- شعر [Sense 0, n=28] Awwal Isti'mal: هذا قول العرب في الشعر والنثر والأدب والبلاغة"
+            )
+            self.assertIn("[Sense 0, n=28] Awwal Isti'mal:", out2)
+            self.assertNotIn("28=n", out2)
+            self.assertNotIn("mal'Isti", out2)
+
+            out3 = reporting.shape_arabic_text("- [hal/hal_clause] قال زيد راكبا")
+            self.assertTrue(out3.startswith("- [hal/hal_clause] "))
+
+            # Pure Arabic still reverses as RTL
+            out_pure = reporting.shape_arabic_text("كتاب البلاغة")
+            self.assertEqual(out_pure, "كتاب البلاغة"[::-1])
+
+    def test_bug11_humanized_image_caption_and_fpdf2_constraints(self):
+        cap = reporting._humanize_image_caption(
+            Path("preview_chart.png"),
+            report_title="Meja E — Diachronic Lexicon",
+            fig_index=1,
+        )
+        self.assertNotIn("preview_chart.png", cap)
+        self.assertIn("Figure 1:", cap)
+        self.assertIn("Visual Summary", cap)
+
+        cap2 = reporting._humanize_image_caption(Path("syntax_profile_chart.png"), fig_index=2)
+        self.assertEqual(cap2, "Figure 2: Syntax Profile Chart")
+
+        # Verify fpdf2 & uharfbuzz are pinned in lab constraints
+        for cname in (
+            "lab_morphology_semantics.txt",
+            "lab_text_alignment.txt",
+            "lab_qiraat_phonology.txt",
+            "lab_acoustic_phonetics.txt",
+        ):
+            txt = (RECIPES_DIR / "constraints" / cname).read_text(encoding="utf-8")
+            self.assertIn("fpdf2", txt, msg=f"Missing fpdf2 in {cname}")
+            self.assertIn("uharfbuzz", txt, msg=f"Missing uharfbuzz in {cname}")
+
+    # ------------------------------------------------------------------
+    # Bug #9: Muhaqqiq footnotes, modern editor frontmatter, surface norm
+    # ------------------------------------------------------------------
+    def test_bug9_strip_muhaqqiq_footnotes_and_editor_frontmatter(self):
+        raw_page = (
+            "قال الجاحظ في الشعر والبيان كلاما بليغا [الأغاني: ١٩٨].\n"
+            "١ الخبر والشعر في الأغاني ١٢/٣٤ وانظر الشعر والشعراء.\n"
+            "في ج: الشعر بدل النثر.\n"
+            "في المطبوعة: زيادة من الهامش.\n"
+            "في الأصل: كذا.\n"
+            "نسب الرجز إلى العجاج.\n"
+            "__________\n"
+            "٢ حاشية المحقق في آخر الصفحة حول الشعر."
+        )
+        cleaned = corpus_utils.strip_muhaqqiq_footnotes(raw_page)
+        self.assertIn("قال الجاحظ في الشعر والبيان كلاما بليغا", cleaned)
+        self.assertNotIn("الأغاني: ١٩٨", cleaned)
+        self.assertNotIn("الخبر والشعر في", cleaned)
+        self.assertNotIn("في ج:", cleaned)
+        self.assertNotIn("في المطبوعة", cleaned)
+        self.assertNotIn("في الأصل", cleaned)
+        self.assertNotIn("نسب الرجز", cleaned)
+        self.assertNotIn("حاشية المحقق", cleaned)
+
+        # Modern editor frontmatter detection (multi-page continuation)
+        pages = [
+            {
+                "book_id": "b_ed",
+                "page": 1,
+                "chapter": "تقديم",
+                "text": "تقديم بقلم الدكتور عبد السلام هارون، القاهرة ١٩٦٨ م، مكتبة الخانجي.",
+            },
+            {
+                "book_id": "b_ed",
+                "page": 2,
+                "chapter": "",
+                "text": "وقد اعتمد المحقق على ثلاث نسخ خطية محفوظة في القاهرة ١٩٦٨ م.",
+            },
+            {
+                "book_id": "b_ed",
+                "page": 3,
+                "chapter": "باب البيان",
+                "text": "بسم الله الرحمن الرحيم أما بعد فإن الشعر ديوان العرب.",
+            },
+        ]
+        filtered = corpus_utils.filter_frontmatter_pages(pages, group_key="book_id")
+        self.assertEqual([p["page"] for p in filtered], [3])
+
+    def test_bug9_meja_e_context_window_consistency_and_footnote_exclusion(self):
+        passages = [
+            {
+                "book_id": "b1",
+                "book_title": "البيان والتبيين",
+                "author": "الجاحظ",
+                "death_ah": 255,
+                "century_h": 3,
+                "citation": "[البيان، ص 10]",
+                "text": (
+                    "والشعر ديوان العرب ومعدن حكمتها.\n"
+                    "١ الخبر والشعر في الأغاني [الأغاني: ١٩٨].\n"
+                    "في ج: الشعر هنا مكرر."
+                ),
+            }
+        ]
+        occ_map = lab_diachronic_lexicon.find_term_occurrences(
+            passages,
+            ["شعر"],
+            normalize_target_surface=True,
+        )
+        occs = occ_map["شعر"]
+        self.assertEqual(len(occs), 1)
+        occ = occs[0]
+        # Original quoted form preserved in context_window; normalized form only in embedding_context_window
+        self.assertIn("والشعر", occ["context_window"])
+        self.assertNotIn("الخبر والشعر", occ["context_window"])
+        self.assertNotIn("الأغاني", occ["context_window"])
+        es, ee = occ["embedding_char_start_in_window"], occ["embedding_char_end_in_window"]
+        self.assertEqual(occ["embedding_context_window"][es:ee], "شعر")
+
+        embs = np.ones((1, 4), dtype=np.float32)
+        labels = np.zeros((1,), dtype=np.int32)
+        coords = np.zeros((1, 2), dtype=np.float32)
+        rows, metrics = lab_diachronic_lexicon.compute_term_drift_and_awwal_istimal(
+            "شعر", occs, embs, labels, coords
+        )
+        self.assertIn("والشعر", rows[0]["context_window"])
+        self.assertIn("**والشعر**", metrics["awwal_istimal"][0]["first_context"])
+
+    # ------------------------------------------------------------------
+    # Bug #10: Calibrated cosine K-means fallback when HDBSCAN collapses
+    # ------------------------------------------------------------------
+    def test_bug10_hdbscan_collapse_triggers_calibrated_kmeans_fallback(self):
+        rng = np.random.default_rng(123)
+        c1 = rng.normal(loc=[1.0, 0.0, 0.0, 0.0], scale=0.04, size=(30, 4))
+        c2 = rng.normal(loc=[0.0, 1.0, 0.0, 0.0], scale=0.04, size=(30, 4))
+        embs_2sense = np.vstack([c1, c2]).astype(np.float32)
+
+        class _AlwaysCollapseHDBSCAN:
+            def __init__(self, **kwargs):
+                pass
+
+            def fit_predict(self, coords):
+                return np.zeros(len(coords), dtype=np.int32)
+
+        fake_hdb = SimpleNamespace(HDBSCAN=_AlwaysCollapseHDBSCAN)
+        # 1. n=60: eom -> leaf_fallback still collapses to 1 -> calibrated cosine_kmeans_silhouette
+        with mock.patch.dict(sys.modules, {"hdbscan": fake_hdb}):
+            _, labels, meta = lab_diachronic_lexicon.reduce_and_cluster_senses(
+                embs_2sense,
+                min_cluster_size=5,
+                use_umap=False,
+                use_hdbscan=True,
+                cluster_selection_method="auto",
+            )
+        self.assertEqual(len({int(x) for x in labels if int(x) >= 0}), 2)
+        self.assertEqual(meta["clusterer"], "cosine_kmeans_silhouette")
+        self.assertEqual(meta["fallback_reason"], "hdbscan_leaf_collapse_kmeans_fallback")
+        self.assertGreaterEqual(meta["silhouette_score"], 0.08)
+
+        # 2. n=24 (>= 20): still escapes 1-cluster collapse into 2 genuine senses with explicit fallback_reason
+        embs_24 = np.vstack([c1[:12], c2[:12]]).astype(np.float32)
+        with mock.patch.dict(sys.modules, {"hdbscan": fake_hdb}):
+            _, labels_24, meta_24 = lab_diachronic_lexicon.reduce_and_cluster_senses(
+                embs_24,
+                min_cluster_size=5,
+                use_umap=False,
+                use_hdbscan=True,
+                cluster_selection_method="auto",
+            )
+        self.assertEqual(len({int(x) for x in labels_24 if int(x) >= 0}), 2)
+        self.assertEqual(meta_24["clusterer"], "cosine_kmeans_silhouette")
+        self.assertIsNotNone(meta_24["fallback_reason"])
+
+        # 3. Unimodal tight single cluster must NOT be falsely split
+        embs_1sense = rng.normal(loc=[1.0, 0.0, 0.0, 0.0], scale=0.01, size=(24, 4)).astype(np.float32)
+        with mock.patch.dict(sys.modules, {"hdbscan": fake_hdb}):
+            _, labels_u, meta_u = lab_diachronic_lexicon.reduce_and_cluster_senses(
+                embs_1sense,
+                min_cluster_size=5,
+                use_umap=False,
+                use_hdbscan=True,
+                cluster_selection_method="auto",
+            )
+        self.assertEqual(len({int(x) for x in labels_u if int(x) >= 0}), 1)
+        self.assertIsNotNone(meta_u["fallback_reason"])
+
+    # ------------------------------------------------------------------
+    # Bug #12: Meja G footnotes, precision guards, balanced PDF sampling
+    # ------------------------------------------------------------------
+    def test_bug12_meja_g_footnote_strip_and_no_midword_split(self):
+        raw = (
+            "قال سيبويه في الكتاب كلاما نفيسا عن النحو العربي.\n"
+            "١ الخبر والشعر في الأغاني [الأغاني: ١٩٨].\n"
+            "في ج: زيادة في الهامش."
+        )
+        sents = lab_nahwu_syntax_profiler.split_arabic_sentences(raw)
+        joined = " ".join(sents)
+        self.assertIn("سيبويه", joined)
+        self.assertNotIn("الأغاني", joined)
+        self.assertNotIn("في ج:", joined)
+
+        # Long unbroken sentence > 260 chars must split on whitespace, never mid-word
+        long_sent = " ".join(["العربية"] * 50)
+        chunks = lab_nahwu_syntax_profiler.split_arabic_sentences(long_sent)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            for w in ch.split():
+                self.assertEqual(w, "العربية")
+
+    def test_bug12_meja_g_precision_guards_all_four_constructions(self):
+        detect = lab_nahwu_syntax_profiler.detect_constructions
+
+        # 1. taqdim guards: reject mubtada' (Case=Nom), ism layta, «ك م ل», and لحاظه -> ل + حاظ
+        w_mubtada = [
+            {"id": 1, "text": "زيد", "lemma": "زيد", "upos": "PROPN", "feats": "Case=Nom", "head": 2, "deprel": "obj"},
+            {"id": 2, "text": "قام", "lemma": "قام", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_mubtada, enabled=("taqdim",)), [])
+
+        w_layta = [
+            {"id": 1, "text": "ليت", "lemma": "ليت", "upos": "PART", "head": 3, "deprel": "mark"},
+            {"id": 2, "text": "الشباب", "lemma": "شباب", "upos": "NOUN", "feats": "Case=Acc", "head": 3, "deprel": "obj"},
+            {"id": 3, "text": "يعود", "lemma": "عاد", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_layta, enabled=("taqdim",)), [])
+
+        w_root_letters = [
+            {"id": 1, "text": "«ك", "lemma": "ك", "upos": "NOUN", "head": 4, "deprel": "obj"},
+            {"id": 2, "text": "م", "lemma": "م", "upos": "NOUN", "head": 4, "deprel": "obj"},
+            {"id": 3, "text": "ل»", "lemma": "ل", "upos": "NOUN", "head": 4, "deprel": "obj"},
+            {"id": 4, "text": "أصل", "lemma": "أصل", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_root_letters, enabled=("taqdim",)), [])
+
+        w_lihaz = [
+            {"id": 1, "text": "ل", "lemma": "ل", "upos": "ADP", "head": 2, "deprel": "case", "start_char": 0, "end_char": 5},
+            {"id": 2, "text": "حاظ", "lemma": "لحاظ", "upos": "NOUN", "head": 4, "deprel": "obl", "start_char": 0, "end_char": 5},
+            {"id": 3, "text": "ه", "lemma": "هو", "upos": "PRON", "head": 2, "deprel": "nmod", "start_char": 0, "end_char": 5},
+            {"id": 4, "text": "رمى", "lemma": "رمى", "upos": "VERB", "head": 0, "deprel": "root", "start_char": 6, "end_char": 9},
+        ]
+        self.assertEqual(detect(w_lihaz, enabled=("taqdim",)), [])
+
+        # 2. hal guards: reject na'at after nakirah (لسانا عربيا مبينا, روح تذهب), khabar mubtada', waw al-'athaf
+        w_nat_adj = [
+            {"id": 1, "text": "أنزل", "lemma": "أنزل", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "لسانا", "lemma": "لسان", "upos": "NOUN", "feats": "Case=Acc|Definite=Ind", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "عربيا", "lemma": "عربي", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "xcomp"},
+            {"id": 4, "text": "مبينا", "lemma": "مبين", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "xcomp"},
+        ]
+        self.assertEqual(detect(w_nat_adj, enabled=("hal",)), [])
+
+        w_nat_verb = [
+            {"id": 1, "text": "له", "lemma": "ل", "upos": "ADP", "head": 2, "deprel": "obl"},
+            {"id": 2, "text": "روح", "lemma": "روح", "upos": "NOUN", "feats": "Definite=Ind", "head": 0, "deprel": "root"},
+            {"id": 3, "text": "تذهب", "lemma": "ذهب", "upos": "VERB", "feats": "Aspect=Imp", "head": 2, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_nat_verb, enabled=("hal",)), [])
+
+        w_waw_athaf = [
+            {"id": 1, "text": "كظم", "lemma": "كظم", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "الغضب", "lemma": "غضب", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "و", "lemma": "و", "upos": "CCONJ", "head": 5, "deprel": "cc"},
+            {"id": 4, "text": "الغيظ", "lemma": "غيظ", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "conj"},
+            {"id": 5, "text": "صرفا", "lemma": "صرف", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(w_waw_athaf, enabled=("hal",)), [])
+
+        # 3. ism_syart guards: reject أما ما فعله & أو ما فعله (ism mawshul)
+        w_aw_ma = [
+            {"id": 1, "text": "ذكر", "lemma": "ذكر", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "أو", "lemma": "أو", "upos": "CCONJ", "head": 3, "deprel": "cc"},
+            {"id": 3, "text": "ما", "lemma": "ما", "upos": "DET", "head": 1, "deprel": "conj"},
+            {"id": 4, "text": "فعله", "lemma": "فعل", "upos": "VERB", "head": 3, "deprel": "acl"},
+            {"id": 5, "text": "يعرف", "lemma": "عرف", "upos": "VERB", "head": 4, "deprel": "ccomp"},
+        ]
+        self.assertEqual(detect(w_aw_ma, enabled=("syart",)), [])
+
+        w_amma_man = [
+            {"id": 1, "text": "أما", "lemma": "أما", "upos": "PART", "head": 2, "deprel": "mark"},
+            {"id": 2, "text": "من", "lemma": "من", "upos": "DET", "head": 4, "deprel": "nsubj"},
+            {"id": 3, "text": "قال", "lemma": "قال", "upos": "VERB", "head": 2, "deprel": "acl"},
+            {"id": 4, "text": "يعلم", "lemma": "علم", "upos": "VERB", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(w_amma_man, enabled=("syart",)), [])
+
+        # 4. istithna guards: reject غير مطابقة, حاشا وكلا, خلا من
+        w_ghair_mutabiqah = [
+            {"id": 1, "text": "هذه", "lemma": "هذا", "upos": "DET", "head": 2, "deprel": "det"},
+            {"id": 2, "text": "الأقوال", "lemma": "قول", "upos": "NOUN", "head": 3, "deprel": "nsubj"},
+            {"id": 3, "text": "غير", "lemma": "غير", "upos": "NOUN", "head": 0, "deprel": "root"},
+            {"id": 4, "text": "مطابقة", "lemma": "مطابق", "upos": "NOUN", "head": 3, "deprel": "nmod"},
+        ]
+        self.assertEqual(detect(w_ghair_mutabiqah, enabled=("istithna",)), [])
+
+        w_hasha_kalla = [
+            {"id": 1, "text": "قال", "lemma": "قال", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "المؤلف", "lemma": "مؤلف", "upos": "NOUN", "head": 1, "deprel": "nsubj"},
+            {"id": 3, "text": "حاشا", "lemma": "حاشا", "upos": "PART", "head": 1, "deprel": "discourse"},
+            {"id": 4, "text": "وكلا", "lemma": "كلا", "upos": "PART", "head": 3, "deprel": "conj"},
+        ]
+        self.assertEqual(detect(w_hasha_kalla, enabled=("istithna",)), [])
+
+        w_khala_min = [
+            {"id": 1, "text": "هذا", "lemma": "هذا", "upos": "DET", "head": 2, "deprel": "det"},
+            {"id": 2, "text": "الكتاب", "lemma": "كتاب", "upos": "NOUN", "head": 3, "deprel": "nsubj"},
+            {"id": 3, "text": "خلا", "lemma": "خلا", "upos": "VERB", "head": 0, "deprel": "root"},
+            {"id": 4, "text": "من", "lemma": "من", "upos": "ADP", "head": 5, "deprel": "case"},
+            {"id": 5, "text": "العيب", "lemma": "عيب", "upos": "NOUN", "head": 3, "deprel": "obl"},
+        ]
+        self.assertEqual(detect(w_khala_min, enabled=("istithna",)), [])
+
+    def test_bug12_balanced_cited_constructions_sampling(self):
+        # Simulate constructions_out sorted by type with 20 hal rows first
+        rows = (
+            [{"construction_type": "hal", "subtype": "hal_clause", "id": i} for i in range(20)]
+            + [{"construction_type": "istithna", "subtype": "adat_istithna", "id": i} for i in range(5)]
+            + [{"construction_type": "syart", "subtype": "adawat_syart", "id": i} for i in range(5)]
+            + [{"construction_type": "taqdim", "subtype": "obl_before_verb", "id": i} for i in range(5)]
+        )
+        sampled = lab_nahwu_syntax_profiler._select_balanced_construction_samples(rows, max_total=12)
+        self.assertEqual(len(sampled), 12)
+        counts = Counter(r["construction_type"] for r in sampled)
+        self.assertEqual(counts, {"syart": 3, "hal": 3, "istithna": 3, "taqdim": 3})
+
+    # ------------------------------------------------------------------
+    # Bug #13 & #14: Tashkil chunking, impossible harakat sanitizer, auto
+    # ------------------------------------------------------------------
+    def test_bug13_tashkil_long_paragraph_chunking_preserves_whitespace_and_harakat(self):
+        sent_a = "قال الجاحظ في كتاب البيان والتبيين إن الفصاحة والبلاغة من أشرف علوم العرب."
+        sent_b = "وَقَدْ ذَكَرَ العُلَماءُ في كُتُبِهِم مَعانِيَ كَثِيرَةً، وَأَوْرَدُوا شَواهِدَ شِعْرِيَّةً."
+        sent_c = "ثم بينوا أصول النحو والصرف والعروض في مؤلفاتهم الكبرى؛ فحفظوا بذلك لغة العرب."
+        long_para = f"{sent_a} {sent_b}\n{sent_c} {sent_a} {sent_c}"
+        self.assertGreater(len(long_para), 350)
+
+        spans = lab_tashkil_pipeline.split_text_into_tashkil_chunks(long_para, max_chars=260)
+        self.assertGreaterEqual(len(spans), 2)
+        for s, e in spans:
+            self.assertLessEqual(e - s, 260)
+
+        seen_chunks = []
+
+        def fake_batch(chunks):
+            seen_chunks.extend(chunks)
+            # Add a fatha to bare Arabic letters for unvocalized words
+            return [ch.replace("قال", "قَالَ") for ch in chunks], "catt"
+
+        diac_list, eng = lab_tashkil_pipeline.diacritize_texts_chunked(
+            [long_para], fake_batch, max_chunk_chars=260
+        )
+        self.assertEqual(eng, "catt")
+        self.assertGreaterEqual(len(seen_chunks), 2)
+        merged, preserved_w, _ = lab_tashkil_pipeline.merge_preserve_existing_harakat(long_para, diac_list[0])
+        # Base text, newlines, punctuation, and pre-vocalized sentence B stay 100% intact
+        self.assertEqual(
+            lab_tashkil_pipeline.strip_harakat(merged),
+            lab_tashkil_pipeline.strip_harakat(long_para),
+        )
+        self.assertIn(sent_b, merged)
+        self.assertIn("قَالَ", merged)
+        self.assertGreater(preserved_w, 0)
+
+    def test_bug14_sanitize_impossible_harakat_and_auto_engine_priority(self):
+        san = lab_tashkil_pipeline.sanitize_impossible_harakat
+        # 1. Duplicate vowel on 1 letter: رَوََت -> رَوَت
+        self.assertEqual(san("رَ\u0648\u064e\u064eت"), "رَوَت")
+        # 2. Shaddah on first letter of word: مَّر -> مَر, يَّأتي -> يَأتي
+        self.assertEqual(san("م\u0651\u064eر"), "مَر")
+        self.assertEqual(san("ي\u0651\u064eأتي"), "يَأتي")
+        # 3. Mid-word tanwin: يشُرْبٍون -> يشُرْبون
+        self.assertEqual(san("يشُرْب\u064dون"), "يشُرْبون")
+        # 4. Vowel on medial alif madd: قاِلتُ -> قالتُ, وَأَخاَهُ -> وَأَخاهُ
+        self.assertEqual(san("قا\u0650لتُ"), "قالتُ")
+        self.assertEqual(san("وَأَخا\u064eهُ"), "وَأَخاهُ")
+        # Valid Arabic diacritics stay untouched
+        self.assertEqual(san("الش\u0651\u064eمْسُ كِتَابًا أَخَذَ"), "الش\u0651\u064eمْسُ كِتَابًا أَخَذَ")
+
+        # Auto engine prioritizes CATT with safe fallback to camel_tashkeel
+        self.assertEqual(
+            lab_tashkil_pipeline.resolve_auto_engine_candidates("auto"),
+            ["catt", "camel_tashkeel"],
+        )
+        self.assertEqual(
+            lab_tashkil_pipeline.resolve_auto_engine_candidates("auto", catt_available=False),
+            ["camel_tashkeel"],
+        )
+        self.assertEqual(
+            lab_tashkil_pipeline.resolve_auto_engine_candidates("auto", catt_model_id="local/catt", catt_available=False),
+            ["catt", "camel_tashkeel"],
+        )
+
+    # ------------------------------------------------------------------
+    # Bug #15: Bundle obsidian_entity_notes/ into obsidian_entity_notes.zip
+    # ------------------------------------------------------------------
+    def test_bug15_obsidian_notes_bundled_as_single_zip(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            notes_dir = out_dir / "obsidian_entity_notes"
+            notes_dir.mkdir()
+            for idx in range(5):
+                (notes_dir / f"entity_{idx}.md").write_text(f"# Entity {idx}\n[[link]]\n", encoding="utf-8")
+
+            zip_path = out_dir / "obsidian_entity_notes.zip"
+            count = lab_turats_network.bundle_obsidian_entity_notes_zip(
+                notes_dir, zip_path, remove_source_dir=True
+            )
+            self.assertEqual(count, 5)
+            self.assertTrue(zip_path.is_file())
+            self.assertFalse(notes_dir.exists())
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = sorted(zf.namelist())
+                self.assertEqual(len(names), 5)
+                self.assertIn("obsidian_entity_notes/entity_0.md", names)
+                self.assertIn("[[link]]", zf.read("obsidian_entity_notes/entity_0.md").decode("utf-8"))
 
 
 if __name__ == "__main__":

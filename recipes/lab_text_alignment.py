@@ -714,7 +714,7 @@ def _embed_passages(texts: List[str], model_name: str, hf_cache_dir: Path) -> np
         constraints = Path(__file__).resolve().parent / "constraints" / "lab_text_alignment.txt"
     py_bin = ensure_recipe_venv(
         "lab_text_alignment",
-        packages=["transformers", "sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText"],
+        packages=["transformers", "sentence-transformers", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "fpdf2", "uharfbuzz"],
         constraints_path=constraints if constraints.exists() else None,
         system_site_packages=True,
     )

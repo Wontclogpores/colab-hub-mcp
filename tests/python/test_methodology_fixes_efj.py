@@ -175,10 +175,12 @@ class TestMejaEMethodologyFixes(unittest.TestCase):
         matched_tokens = [o["matched_token"] for o in occ_camel["بلاغة"]]
         self.assertNotIn("البلاغي", matched_tokens)
         self.assertIn("البلاغة", matched_tokens)
-        # Verify surface normalization stripped الـ in context_window
+        # Bug #9: context_window keeps the ORIGINAL quoted text; normalization only applies to embedding window
         al_occ = next(o for o in occ_camel["بلاغة"] if o["matched_token"] == "البلاغة")
         s, e = al_occ["char_start_in_window"], al_occ["char_end_in_window"]
-        self.assertEqual(al_occ["context_window"][s:e], "بلاغة")
+        self.assertEqual(al_occ["context_window"][s:e], "البلاغة")
+        es, ee = al_occ["embedding_char_start_in_window"], al_occ["embedding_char_end_in_window"]
+        self.assertEqual(al_occ["embedding_context_window"][es:ee], "بلاغة")
 
         # Without CAMeL Tools (CPU fallback)
         occ_cpu = lab_diachronic_lexicon.find_term_occurrences(

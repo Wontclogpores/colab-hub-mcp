@@ -2574,6 +2574,8 @@ def run(ctx: Any) -> None:
                         "arabic-reshaper",
                         "python-bidi",
                         "adjustText",
+                        "fpdf2",
+                        "uharfbuzz",
                     ],
                     constraints_path=constraints,
                     system_site_packages=True,

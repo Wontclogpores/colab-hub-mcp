@@ -315,8 +315,10 @@ class TestPatchV31BFixes(unittest.TestCase):
         ]
         occ = find_term_occurrences(passages, ["مجاز"])
         self.assertEqual(len(occ["مجاز"]), 1)
-        self.assertNotIn("مجازًا", occ["مجاز"][0]["context_window"])
-        self.assertIn("مجاز", occ["مجاز"][0]["context_window"])
+        # Bug #9: original quote stays intact in context_window; normalized target only in embedding window
+        self.assertIn("مجازًا", occ["مجاز"][0]["context_window"])
+        self.assertNotIn("مجازًا", occ["مجاز"][0]["embedding_context_window"])
+        self.assertIn("مجاز", occ["مجاز"][0]["embedding_context_window"])
 
         rng = np.random.default_rng(11)
         c1 = rng.normal(loc=[2.0, 0.0, 0.0, 0.0], scale=0.1, size=(20, 4))

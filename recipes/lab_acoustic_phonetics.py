@@ -410,6 +410,8 @@ def run(ctx: Any) -> None:
         "matplotlib",
         "arabic-reshaper",
         "python-bidi",
+        "fpdf2",
+        "uharfbuzz",
     ]
     if align_arabic:
         pkgs.append("transformers")

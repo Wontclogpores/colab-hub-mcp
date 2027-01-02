@@ -3037,7 +3037,7 @@ def run(ctx: Any) -> None:
         constraints_path = resolve_constraints_path("lab_tahqiq_stemma.txt")
         ensure_recipe_venv(
             "lab_tahqiq_stemma",
-            packages=["scipy", "networkx", "rapidfuzz", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "fpdf2"],
+            packages=["scipy", "networkx", "rapidfuzz", "polars", "pyarrow", "matplotlib", "arabic-reshaper", "python-bidi", "adjustText", "fpdf2", "uharfbuzz"],
             constraints_path=constraints_path,
         )
 

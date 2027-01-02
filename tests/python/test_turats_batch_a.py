@@ -433,16 +433,23 @@ class TestLabTuratsNetwork(unittest.TestCase):
 
             self.assertTrue((ctx.output_dir / "entities.parquet").exists())
             notes_dir = ctx.output_dir / "obsidian_entity_notes"
-            self.assertTrue(notes_dir.is_dir())
-            abu_tammam_note = notes_dir / "أبو تمام.md"
-            self.assertTrue(abu_tammam_note.exists())
-            note_body = abu_tammam_note.read_text(encoding="utf-8")
+            notes_zip = ctx.output_dir / "obsidian_entity_notes.zip"
+            self.assertFalse(notes_dir.exists())
+            self.assertTrue(notes_zip.is_file())
+            import zipfile
+
+            with zipfile.ZipFile(notes_zip, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("obsidian_entity_notes/أبو تمام.md", names)
+                note_body = zf.read("obsidian_entity_notes/أبو تمام.md").decode("utf-8")
             self.assertIn("[[", note_body)
             self.assertIn("]]", note_body)
 
             self.assertTrue((ctx.output_dir / "preview_chart.png").exists())
             self.assertTrue((ctx.output_dir / "report.pdf").exists())
-            self.assertTrue((ctx.output_dir / "SUMMARY_FOR_GEMINI.md").exists())
+            summary_md = ctx.output_dir / "SUMMARY_FOR_GEMINI.md"
+            self.assertTrue(summary_md.exists())
+            self.assertIn("obsidian_entity_notes.zip", summary_md.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

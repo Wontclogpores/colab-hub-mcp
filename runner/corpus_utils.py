@@ -76,6 +76,114 @@ def clean_shamela_text(text: str) -> str:
     return joined.strip()
 
 
+_DIGITS_CLASS = r"0-9\u0660-\u0669\u06F0-\u06F9"
+_FOOTNOTE_DIVIDER_RE = re.compile(r"(?m)^[ \t]*[_\u0640\u2500\u2501=\-]{4,}[ \t]*$")
+# Footnote-numbered line: "١ ...", "١- ...", "(١) ...", "[١] ...", "1: ..." (not dates such as "٣٠٠ هـ").
+_NUMBERED_FOOTNOTE_LINE_RE = re.compile(
+    rf"^\s*(?:[\(\[\uFF08]\s*)?[{_DIGITS_CLASS}]{{1,3}}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s+"
+    rf"(?!\s*(?:\u0647\u0640|\u0647\u0020|\u0645\u0020|\u0633\u0646\u0629|\u0639\u0627\u0645))"
+    r"[\u0600-\u06FF]"
+)
+_VARIANT_NOTE_LINE_RE = re.compile(
+    r"^\s*(?:(?:[\(\[\uFF08]\s*)?[" + _DIGITS_CLASS + r"]{1,3}\s*(?:[\)\]\uFF09]|[-\u2013.:])?\s*)?"
+    r"(?:"
+    r"\u0641\u064A\s+(?:[\u0621-\u064A]{1,2}\s*[:\uFF1A]|\u0627\u0644\u0645\u0637\u0628\u0648\u0639\u0629|\u0627\u0644\u0645\u062E\u0637\u0648\u0637\u0629|"
+    r"\u0627\u0644\u0623\u0635\u0644|\u0627\u0644\u0627\u0635\u0644|\u0627\u0644\u0646\u0633\u062E\u0629|\u0647\u0627\u0645\u0634|\u0637\s*[:\uFF1A])|"
+    r"\u0643\u0630\u0627\s+\u0641\u064A|\u0633\u0642\u0637\s+\u0645\u0646|\u0632\u064A\u0627\u062F\u0629\s+\u0645\u0646|"
+    r"\u0627\u0644\u062E\u0628\u0631\s+\u0648\u0627\u0644\u0634\u0639\u0631\s+\u0641\u064A|\u0646\u0633\u0628\s+\u0627\u0644\u0631\u062C\u0632|"
+    r"\u0627\u0644\u0628\u064A\u062A\u0627?\u0646?\s+\u0641\u064A|\u0627\u0644\u0623\u0628\u064A\u0627\u062A\s+\u0641\u064A|\u0627\u0644\u0634\u0639\u0631\s+\u0641\u064A\s|"
+    r"\u0627\u0646\u0638\u0631\s*[:\uFF1A]|\u0631\u0627\u062C\u0639\s*[:\uFF1A]|\u064A\u0646\u0638\u0631\s*[:\uFF1A]|"
+    r"\u0627\u0644\u0645\u0631\u062C\u0639\s+\u0627\u0644\u0633\u0627\u0628\u0642|\u0627\u0644\u0645\u0635\u062F\u0631\s+\u0627\u0644\u0633\u0627\u0628\u0642"
+    r")"
+)
+_BRACKET_REFERENCE_RE = re.compile(
+    rf"\s*\[[^\[\]\n]{{2,60}}[:\uFF1A]\s*[{_DIGITS_CLASS}][{_DIGITS_CLASS}/\u060C,\-\s]*\]"
+)
+
+
+def strip_muhaqqiq_footnotes(text: str) -> str:
+    """Remove modern muhaqqiq footnotes / manuscript-variant apparatus from Turats page text.
+
+    Drops (1) everything below a Shamela footnote divider, (2) numbered footnote lines such as
+    ``١ الخبر والشعر في الأغاني ...``, (3) variant/apparatus lines (``في ج:``, ``في المطبوعة``,
+    ``في الأصل``, ``نسب الرجز`` ...), and (4) inline bracket references like ``[الأغاني: ١٩٨]``.
+    Author matn lines are never touched.
+    """
+    if not text:
+        return ""
+    working = text.replace("\r\n", "\n").replace("\r", "\n")
+    m_div = _FOOTNOTE_DIVIDER_RE.search(working)
+    if m_div is not None:
+        above = working[: m_div.start()].rstrip()
+        if above:
+            working = above
+    kept: List[str] = []
+    for line in working.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            kept.append("")
+            continue
+        if _NUMBERED_FOOTNOTE_LINE_RE.match(stripped) or _VARIANT_NOTE_LINE_RE.match(stripped):
+            continue
+        kept.append(_BRACKET_REFERENCE_RE.sub("", line))
+    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept))
+    return cleaned.strip()
+
+
+_EDITOR_HEADING_MARKERS: Tuple[str, ...] = tuple(
+    _ALIF_RE.sub("\u0627", _TASHKIL_AND_TATWIL_RE.sub("", m))
+    for m in (
+        "تقديم",
+        "دراسة عن المؤلف",
+        "حياة المؤلف",
+        "سيرة المؤلف",
+        "النسخ الخطية",
+        "المخطوطات المعتمدة",
+        "رموز التحقيق",
+        "عملنا في التحقيق",
+        "عملي في التحقيق",
+        "منهجنا في التحقيق",
+        "تقديم وتعليق",
+        "شرح وتحقيق",
+        "تحقيق وتعليق",
+        "ضبط وتعليق",
+        "فهرس المصادر",
+        "شكر وتقدير",
+    )
+)
+_EDITOR_ROLE_RE = re.compile(
+    r"(?:\u0627\u0644\u062F\u0643\u062A\u0648\u0631|\u0623\.?\s*\u062F\.|\u062D\u0642\u0642\u0647|\u062D\u0642\u0642\s+\u0647\u0630\u0627|\u0627\u0644\u0645\u062D\u0642\u0642|"
+    r"\u0642\u062F\u0645\s+\u0644\u0647|\u0642\u062F\u0645\u062A\s+\u0644\u0647\u0630\u0627|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u0623\u0648\u0644\u0649|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u062B\u0627\u0646\u064A\u0629)"
+)
+_EDITOR_PUBLISHER_RE = re.compile(
+    r"(?:\u062F\u0627\u0631\s+\u0627\u0644\u0645\u0639\u0627\u0631\u0641|\u0645\u0643\u062A\u0628\u0629\s+\u0627\u0644\u062E\u0627\u0646\u062C\u064A|\u0645\u0624\u0633\u0633\u0629\s+\u0627\u0644\u0631\u0633\u0627\u0644\u0629|"
+    r"\u062F\u0627\u0631\s+\u0627\u0644\u0643\u062A\u0628\s+\u0627\u0644\u0639\u0644\u0645\u064A\u0629|\u062F\u0627\u0631\s+\u0627\u0644\u0641\u0643\u0631|\u0627\u0644\u0642\u0627\u0647\u0631\u0629|\u0628\u064A\u0631\u0648\u062A|\u062F\u0645\u0634\u0642|\u0627\u0644\u0631\u064A\u0627\u0636)"
+)
+_MODERN_YEAR_RE = re.compile(
+    rf"(?:(?:19|20)\d{{2}}|[1\u0661][9\u0669\u0660\u06F9][{_DIGITS_CLASS}]{{2}}|[2\u0662][0\u0660][{_DIGITS_CLASS}]{{2}})\s*\u0645"
+)
+_CLASSICAL_OPENING_RE = re.compile(
+    r"^(?:\s*(?:بسم\s+الله|الحمد\s+لله|أما\s+بعد|اما\s+بعد|قال\s+المؤلف|قال\s+الم\u0635\u0646\u0641|باب\s|كتاب\s|فصل\s|قال\s+أبو|قال\s+ابن))"
+)
+
+
+def _editor_signal_count(head: str) -> int:
+    """Count distinct modern-editor signal categories (role, publisher/city, modern CE year)."""
+    return (
+        int(bool(_EDITOR_ROLE_RE.search(head)))
+        + int(bool(_EDITOR_PUBLISHER_RE.search(head)))
+        + int(bool(_MODERN_YEAR_RE.search(head)))
+    )
+
+
+def _footnote_line_density(text: str) -> int:
+    return sum(
+        1
+        for ln in (text or "").splitlines()
+        if ln.strip() and (_NUMBERED_FOOTNOTE_LINE_RE.match(ln.strip()) or _VARIANT_NOTE_LINE_RE.match(ln.strip()))
+    )
+
+
 def _normalize_for_frontmatter_match(text: str) -> str:
     stripped = _TASHKIL_AND_TATWIL_RE.sub("", text or "")
     stripped = _ALIF_RE.sub("ا", stripped)
@@ -96,9 +204,30 @@ def is_modern_frontmatter_page(record: Dict[str, Any] | str) -> bool:
         return False
     if any(marker in snippet for marker in _NORMALIZED_FRONTMATTER_MARKERS):
         return True
+    heading_head = _normalize_for_frontmatter_match(f"{chapter}\n{text[:120]}")
+    if any(marker in heading_head for marker in _EDITOR_HEADING_MARKERS):
+        return True
+    editor_head = f"{chapter}\n{text[:700]}"
+    if (
+        _editor_signal_count(editor_head) >= 2
+        and (_EDITOR_ROLE_RE.search(editor_head) or _MODERN_YEAR_RE.search(editor_head))
+        and not _CLASSICAL_OPENING_RE.match(_normalize_for_frontmatter_match(text[:80]))
+    ):
+        return True
     biblio_snippet = _normalize_for_frontmatter_match(f"{chapter}\n{text[:450]}")
     biblio_hits = sum(1 for field in _BIBLIO_CARD_FIELDS if field in biblio_snippet)
     return biblio_hits >= 2
+
+
+def is_editor_continuation_page(record: Dict[str, Any] | str) -> bool:
+    """True for a follow-up page of a multi-page modern editor introduction (not the author's matn)."""
+    text = record if isinstance(record, str) else str(record.get("text") or record.get("content") or "")
+    head = _normalize_for_frontmatter_match(text[:80])
+    if not head or _CLASSICAL_OPENING_RE.match(head):
+        return False
+    return _editor_signal_count(text[:900]) >= 1 and (
+        bool(_EDITOR_ROLE_RE.search(text[:900])) or _footnote_line_density(text) >= 2
+    )
 
 
 def filter_frontmatter_pages(
@@ -129,6 +258,7 @@ def filter_frontmatter_pages(
         indices = grouped_indices[gkey]
         book_kept: List[int] = []
         in_leading_frontmatter = True
+        prev_page_was_fm = False
         skipped_chapters: set[str] = set()
 
         for idx in indices:
@@ -138,7 +268,10 @@ def filter_frontmatter_pages(
                 is_fm = bool(rec.get("is_frontmatter")) or is_modern_frontmatter_page(rec)
                 if not is_fm and chap_norm and chap_norm in skipped_chapters:
                     is_fm = True
+                if not is_fm and prev_page_was_fm and is_editor_continuation_page(rec):
+                    is_fm = True
                 if is_fm:
+                    prev_page_was_fm = True
                     if chap_norm:
                         skipped_chapters.add(chap_norm)
                     continue
@@ -482,6 +615,7 @@ def mark_frontmatter_pages(
     for gkey in group_order:
         indices = grouped_indices[gkey]
         in_leading = True
+        prev_page_was_fm = False
         skipped_chapters: set[str] = set()
         for idx in indices:
             rec = out[idx]
@@ -491,7 +625,10 @@ def mark_frontmatter_pages(
                 is_fm = True if existing is True else is_modern_frontmatter_page(rec)
                 if not is_fm and chap_norm and chap_norm in skipped_chapters:
                     is_fm = True
+                if not is_fm and prev_page_was_fm and is_editor_continuation_page(rec):
+                    is_fm = True
                 if is_fm:
+                    prev_page_was_fm = True
                     rec["is_frontmatter"] = True
                     if chap_norm:
                         skipped_chapters.add(chap_norm)
