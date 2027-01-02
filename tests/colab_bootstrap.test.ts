@@ -481,5 +481,11 @@ describe("Base64 detached bootstrap generator", () => {
     expect(pyWithGh).toContain("application/vnd.github.sha");
     expect(pyWithGh).toContain("?cb={_CB}");
     expect(pyWithGh).toContain("del _gh_tok");
+    // Per-job config isolation, stale config sweep, per-job cwd, and log pruning for reused CPU/GPU VMs
+    expect(pyNoGh).toContain("_cfg_path = '/tmp/job_config_job_fresh_sha_1.json'");
+    expect(pyNoGh).toContain("COLAB_HUB_JOB_CONFIG");
+    expect(pyNoGh).toContain("_job_cwd = '/tmp/colab_hub_jobs/job_fresh_sha_1'");
+    expect(pyNoGh).toContain("cwd=_job_cwd");
+    expect(pyNoGh).toContain("_old_logs[:-20]");
   });
 });

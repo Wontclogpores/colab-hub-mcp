@@ -16,12 +16,14 @@ import {
 } from "./compute_prefs";
 import { PARENT_STAGE_READY_SQL } from "./pipeline";
 import {
+  CPU_LOCK_REQUEST_KEY,
   findEvictableUnlockedIdleRuntime,
   GPU_LOCK_REQUEST_KEY,
   getIdleTtlMs,
   getIdleWarnMs,
   getLockCheckinIntervalMs,
   IDLE_VERIFY_INTERVAL_MS,
+  isLockableCpuProfile,
   isLockableGpuProfile,
   pickReusableRuntime,
 } from "./runtime_pool";
@@ -183,6 +185,31 @@ function parseGpuLockRequestFromRaw(raw: string | undefined): { next_try_at: num
     };
     if (
       isLockableGpuProfile(parsed.profile) &&
+      typeof parsed.request_id === "string" &&
+      typeof parsed.requested_at === "number" &&
+      typeof parsed.attempts === "number" &&
+      typeof parsed.next_try_at === "number"
+    ) {
+      return { next_try_at: parsed.next_try_at };
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+function parseCpuLockRequestFromRaw(raw: string | undefined): { next_try_at: number } | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      profile?: unknown;
+      request_id?: unknown;
+      requested_at?: unknown;
+      attempts?: unknown;
+      next_try_at?: unknown;
+    };
+    if (
+      isLockableCpuProfile(parsed.profile) &&
       typeof parsed.request_id === "string" &&
       typeof parsed.requested_at === "number" &&
       typeof parsed.attempts === "number" &&
@@ -453,6 +480,7 @@ export function computeNextAlarmAt(
     "tg_rate_limited_until",
     PROVISION_COOLDOWN_UNTIL_KEY,
     GPU_LOCK_REQUEST_KEY,
+    CPU_LOCK_REQUEST_KEY,
     COMPUTE_PREFS_KEY,
     GPU_PROFILE_HEALTH_KEY,
     "day6_retry_after",
@@ -483,11 +511,15 @@ export function computeNextAlarmAt(
     }
   }
 
-  // 2. Pending GPU lock acquisition request & active runtime pool timers
+  // 2. Pending GPU/CPU lock acquisition requests & active runtime pool timers
   if (authValid) {
     const lockReq = parseGpuLockRequestFromRaw(stateMap.get(GPU_LOCK_REQUEST_KEY));
     if (lockReq) {
       push(Math.max(nowMs + 250, lockReq.next_try_at, cooldownUntil));
+    }
+    const cpuLockReq = parseCpuLockRequestFromRaw(stateMap.get(CPU_LOCK_REQUEST_KEY));
+    if (cpuLockReq) {
+      push(Math.max(nowMs + 250, cpuLockReq.next_try_at, cooldownUntil));
     }
 
     const drainingRows = sql
@@ -503,9 +535,11 @@ export function computeNextAlarmAt(
       .exec<ActiveRuntimeRow>(`SELECT * FROM active_runtimes WHERE state = 'idle'`)
       .toArray();
     for (const r of idleRows) {
-      // Periodic 10-minute liveness check against Colab list_runtimes
+      // Periodic 10-minute liveness check against Colab list_runtimes (+ keepalive ping for locked runtimes)
       push(Math.max(nowMs + 250, (r.last_verified_at ?? r.acquired_at) + IDLE_VERIFY_INTERVAL_MS));
       if (r.locked === 1) {
+        // Locked CPU remains locked indefinitely until manually released by user (no local check-in timeout)
+        if (r.pool === "cpu") continue;
         if (r.checkin_deadline_at !== null) {
           push(Math.max(nowMs + 250, r.checkin_deadline_at));
         } else {

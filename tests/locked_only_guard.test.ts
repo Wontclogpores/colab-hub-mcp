@@ -234,4 +234,118 @@ describe("submit_colab_job only_existing_locked guard", () => {
     expect(job.error_msg).toContain("only_existing_locked=true");
     expect(createCalls).toBe(0);
   });
+
+  it("NEVER routes a GPU job (with or without only_existing_locked) to a locked CPU runtime", async () => {
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_cpu",
+      gpu_profile: "cpu",
+      pool: "cpu",
+      state: "idle",
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+      current_job_id: null,
+    });
+
+    const core = makeCore();
+
+    // 1. GPU job with only_existing_locked=true MUST be rejected with no_locked_idle_gpu
+    const gpuOnlyLocked = await core.callMcpTool("submit_colab_job", {
+      name: "gpu-strict-locked",
+      recipe: "custom_script",
+      gpu_profile: "t4",
+      custom_code: "print('need gpu')",
+      only_existing_locked: true,
+    });
+    expect(gpuOnlyLocked.isError).toBe(true);
+    expect((gpuOnlyLocked.data as { code: string }).code).toBe("no_locked_idle_gpu");
+    expect(createCalls).toBe(0);
+
+    // 2. Normal GPU job MUST NOT reuse locked CPU; it provisions a separate GPU runtime
+    const gpuNormal = await core.callMcpTool("submit_colab_job", {
+      name: "gpu-normal",
+      recipe: "ocr_pdf_to_drive",
+      gpu_profile: "t4",
+    });
+    expect(gpuNormal.isError).toBe(false);
+    const gpuJobId = String((gpuNormal.data as { job_id: string }).job_id);
+    now += 1000;
+    await core.runAlarmTick();
+
+    const gpuJob = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, gpuJobId).toArray()[0]!;
+    expect(gpuJob.status).toBe("running");
+    expect(gpuJob.runtime_name).not.toBe("runtimes/locked_cpu");
+    expect(createCalls).toBe(1);
+    expect(executeRuntimes).not.toContain("runtimes/locked_cpu");
+  });
+
+  it("isolates CPU only_existing_locked: rejects when only GPU is locked, reuses matching locked CPU, and rejects incompatible cpu_highram on standard cpu", async () => {
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_l4",
+      gpu_profile: "l4",
+      pool: "gpu",
+      state: "idle",
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+      current_job_id: null,
+    });
+
+    const core = makeCore();
+
+    // Explicit CPU job with only_existing_locked=true MUST NOT jump onto locked L4 GPU
+    const cpuWithoutCpuLock = await core.callMcpTool("submit_colab_job", {
+      name: "cpu-only-locked",
+      recipe: "custom_script",
+      gpu_profile: "cpu",
+      custom_code: "print('cpu only')",
+      only_existing_locked: true,
+    });
+    expect(cpuWithoutCpuLock.isError).toBe(true);
+    expect((cpuWithoutCpuLock.data as { code: string }).code).toBe("no_locked_idle_cpu");
+    expect(createCalls).toBe(0);
+
+    // Now lock a standard CPU runtime alongside locked L4
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_cpu",
+      gpu_profile: "cpu",
+      pool: "cpu",
+      state: "idle",
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: now,
+      current_job_id: null,
+    });
+
+    // Strict cpu_highram job on locked standard cpu -> rejected as locked_cpu_incompatible
+    const highramMismatch = await core.callMcpTool("submit_colab_job", {
+      name: "cpu-hr-mismatch",
+      recipe: "custom_script",
+      gpu_profile: "cpu_highram",
+      custom_code: "print('need 51gb')",
+      only_existing_locked: true,
+    });
+    expect(highramMismatch.isError).toBe(true);
+    expect((highramMismatch.data as { code: string }).code).toBe("locked_cpu_incompatible");
+
+    // Matching cpu job reuses locked_cpu directly with 0 create_runtime calls (never touches locked_l4!)
+    const cpuMatch = await core.callMcpTool("submit_colab_job", {
+      name: "cpu-match",
+      recipe: "custom_script",
+      gpu_profile: "cpu",
+      custom_code: "print('cpu ok')",
+      only_existing_locked: true,
+    });
+    expect(cpuMatch.isError).toBe(false);
+    const cpuJobId = String((cpuMatch.data as { job_id: string }).job_id);
+    now += 1000;
+    await core.runAlarmTick();
+
+    const cpuJob = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, cpuJobId).toArray()[0]!;
+    expect(cpuJob.status).toBe("running");
+    expect(cpuJob.runtime_name).toBe("runtimes/locked_cpu");
+    expect(createCalls).toBe(0);
+    expect(executeRuntimes).toContain("runtimes/locked_cpu");
+    expect(executeRuntimes).not.toContain("runtimes/locked_l4");
+  });
 });

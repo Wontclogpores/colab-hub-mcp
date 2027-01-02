@@ -113,8 +113,20 @@ export function buildBootstrapPython(
     "        os.unlink(_pid_path)",
     "    except OSError:",
     "        pass",
+    "    try:",
+    "        os.unlink(_jid_path)",
+    "    except OSError:",
+    "        pass",
+    "# Sweep any stale /tmp/job_config*.json from prior aborted runs before writing per-job config",
+    "for _fn in os.listdir('/tmp'):",
+    "    if _fn == 'job_config.json' or (_fn.startswith('job_config_') and _fn.endswith('.json')):",
+    "        try:",
+    "            os.unlink(os.path.join('/tmp', _fn))",
+    "        except OSError:",
+    "            pass",
     `_CFG_B64 = "${cfgB64}"`,
-    "with open('/tmp/job_config.json', 'wb') as _f:",
+    `_cfg_path = '/tmp/job_config_${safeJobId}.json'`,
+    "with open(_cfg_path, 'wb') as _f:",
     "    _f.write(base64.b64decode(_CFG_B64))",
     `_BASE = ${pyQuote(baseUrl)}`,
     `_CB = ${pyQuote(safeJobId)}`,
@@ -263,15 +275,28 @@ export function buildBootstrapPython(
     lines.push("os.environ['OPENBLAS_NUM_THREADS'] = '2'");
   }
   lines.push(`_log_path = '/tmp/colab_hub_logs/${safeJobId}.log'`);
+  lines.push("try:");
+  lines.push("    _old_logs = sorted((os.path.join('/tmp/colab_hub_logs', _n) for _n in os.listdir('/tmp/colab_hub_logs') if _n.endswith('.log')), key=lambda _p: os.path.getmtime(_p))");
+  lines.push("    for _stale_log in _old_logs[:-20]:");
+  lines.push("        try:");
+  lines.push("            os.unlink(_stale_log)");
+  lines.push("        except OSError:");
+  lines.push("            pass");
+  lines.push("except Exception:");
+  lines.push("    pass");
   lines.push("_log = open(_log_path, 'w', encoding='utf-8')");
   lines.push("try:");
   lines.push("    if os.path.lexists('/tmp/job.log'): os.unlink('/tmp/job.log')");
   lines.push("    os.symlink(_log_path, '/tmp/job.log')");
   lines.push("except Exception:");
   lines.push("    pass");
+  lines.push(`_job_cwd = '/tmp/colab_hub_jobs/${safeJobId}'`);
+  lines.push("os.makedirs(_job_cwd, exist_ok=True)");
   lines.push("with open(_jid_path, 'w', encoding='utf-8') as _jf:");
   lines.push("    _jf.write(_CUR_JOB_ID)");
-  lines.push("_proc = subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, stdout=_log, stderr=subprocess.STDOUT)");
+  lines.push("_proc_env = dict(os.environ)");
+  lines.push("_proc_env['COLAB_HUB_JOB_CONFIG'] = _cfg_path");
+  lines.push("_proc = subprocess.Popen(['python3', '/tmp/colab_hub/runner/colab_runner.py'], start_new_session=True, cwd=_job_cwd, env=_proc_env, stdout=_log, stderr=subprocess.STDOUT)");
   lines.push("with open(_pid_path, 'w', encoding='utf-8') as _pf:");
   lines.push("    _pf.write(str(_proc.pid))");
   lines.push("if fcntl is not None:");

@@ -7,6 +7,7 @@ import { getPoolOccupancy, pickNextEligibleJob } from "../src/do/scheduler";
 import { applyColabWebhook, cancelJobState, enqueueSubmission, resumeJobState } from "../src/do/state";
 import {
   getActiveRuntimeByName,
+  getCpuLockRequest,
   getGpuLockRequest,
   listActiveRuntimes,
 } from "../src/do/runtime_pool";
@@ -993,5 +994,215 @@ describe("Persistent Runtime Pool, Manual Teardown, Watchdog & Kunci GPU", () =>
     expect(createCalls).toBe(1);
     expect(job.runtime_name).toBe("runtimes/rt_1");
     expect(job.runtime_name).not.toBe("runtimes/locked_l4");
+  });
+
+  it("12. Persistent CPU Lock: locks CPU once, reuses across 2+ CPU jobs with only 1x create_runtime, never auto-deletes on idle, and sends lightweight idle keepalive", async () => {
+    seedValidOAuth(store);
+    eligibleSpecs.push({
+      eligible: true,
+      key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" },
+    });
+    const core = makeCore();
+
+    // Lock CPU via MCP lock_runtime
+    const lockRes = await core.callMcpTool("lock_runtime", { gpu_profile: "cpu" });
+    expect(lockRes.isError).toBe(false);
+    expect((lockRes.data as { status: string; pool: string }).status).toBe("acquiring");
+    expect((lockRes.data as { pool: string }).pool).toBe("cpu");
+    expect(getCpuLockRequest(store.sql)?.profile).toBe("cpu");
+    expect(getGpuLockRequest(store.sql)).toBeNull();
+
+    // Alarm acquires and locks runtimes/rt_1 in pool='cpu'
+    now += 300;
+    await core.runAlarmTick();
+    expect(createCalls).toBe(1);
+    expect(getCpuLockRequest(store.sql)).toBeNull();
+    const lockedCpu = getActiveRuntimeByName(store.sql, "runtimes/rt_1")!;
+    expect(lockedCpu.pool).toBe("cpu");
+    expect(lockedCpu.gpu_profile).toBe("cpu");
+    expect(lockedCpu.locked).toBe(1);
+    expect(lockedCpu.retention_mode).toBe("persistent");
+    expect(lockedCpu.state).toBe("idle");
+
+    // Job 1 (CPU) reuses runtimes/rt_1 with 0 new create_runtime calls
+    const sub1 = await core.callMcpTool("submit_colab_job", {
+      name: "CPU Job 1",
+      recipe: "download_to_drive",
+      gpu_profile: "cpu",
+      recipe_params: { urls: ["https://example.com/1.pdf"] },
+    });
+    const j1Id = (sub1.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    expect(createCalls).toBe(1);
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, j1Id).one().runtime_name).toBe("runtimes/rt_1");
+
+    // While BUSY, advance 10m with heartbeat: lightweight keepalive "pass" MUST NOT fire while busy!
+    const sec1 = extractSecretFromBootstrap(fetchCalls, 1);
+    const passCountBeforeBusy = fetchCalls.filter(
+      (c) => c.body?.includes("execute_code") && c.body?.includes('"code":"pass"')
+    ).length;
+    now += 10 * 60_000;
+    await core.handleColabWebhook(j1Id, sec1, { event: "heartbeat" });
+    await core.runAlarmTick();
+    const passCountAfterBusy = fetchCalls.filter(
+      (c) => c.body?.includes("execute_code") && c.body?.includes('"code":"pass"')
+    ).length;
+    expect(passCountAfterBusy).toBe(passCountBeforeBusy);
+
+    // Complete Job 1 -> CPU returns to idle (NOT pending_delete!)
+    await core.handleColabWebhook(j1Id, sec1, { event: "completed" });
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.state).toBe("idle");
+    expect(getActiveRuntimeByName(store.sql, "runtimes/rt_1")!.locked).toBe(1);
+
+    // Advance 3 hours idle in 30m increments:
+    // - lightweight keepalive execute_code("pass") fires
+    // - ZERO check-in "Masih Dipakai?" prompts
+    // - ZERO auto-delete!
+    for (let i = 0; i < 6; i++) {
+      now += 30 * 60_000;
+      await core.runAlarmTick();
+    }
+    expect(deleteCalls).toBe(0);
+    expect(tgMessages.some((m) => m.text.includes("Masih Dipakai?"))).toBe(false);
+    expect(
+      fetchCalls.some((c) => c.body?.includes("execute_code") && c.body?.includes('"code":"pass"'))
+    ).toBe(true);
+    const stillLocked = getActiveRuntimeByName(store.sql, "runtimes/rt_1")!;
+    expect(stillLocked.state).toBe("idle");
+    expect(stillLocked.locked).toBe(1);
+
+    // Job 2 (CPU) reuses the exact same locked CPU VM (still only 1x create_runtime!)
+    const sub2 = await core.callMcpTool("submit_colab_job", {
+      name: "CPU Job 2",
+      recipe: "merge_corpora",
+      gpu_profile: "cpu",
+      drive_input: "drv_1",
+      drive_inputs: ["drv_1", "drv_2"],
+    });
+    const j2Id = (sub2.data as { job_id: string }).job_id;
+    now += 300;
+    await core.runAlarmTick();
+    expect(createCalls).toBe(1);
+    const j2 = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, j2Id).one();
+    expect(j2.status).toBe("running");
+    expect(j2.runtime_name).toBe("runtimes/rt_1");
+  });
+
+  it("13. Coexistence & isolated release: locked GPU and locked CPU live independently; release_runtime(pool:'cpu') never touches GPU and default release never touches CPU", async () => {
+    seedValidOAuth(store);
+    eligibleSpecs.push({
+      eligible: true,
+      key: { variant: "VARIANT_CPU", accelerator: "NONE", shape: "SHAPE_HIGHMEM" },
+    });
+    const core = makeCore();
+
+    // Lock both GPU (L4) and CPU (cpu_highram) at the same time
+    const lockGpu = await core.callMcpTool("lock_runtime", { gpu_profile: "l4" });
+    const lockCpu = await core.callMcpTool("lock_runtime", { gpu_profile: "cpu_highram" });
+    expect(lockGpu.isError).toBe(false);
+    expect(lockCpu.isError).toBe(false);
+    expect(getGpuLockRequest(store.sql)?.profile).toBe("l4");
+    expect(getCpuLockRequest(store.sql)?.profile).toBe("cpu_highram");
+
+    // Status exposes both pending locks
+    const statusPending = await core.callMcpTool("get_job_status", {});
+    const pendingData = statusPending.data as {
+      pending_gpu_lock: { profile: string } | null;
+      pending_cpu_lock: { profile: string } | null;
+    };
+    expect(pendingData.pending_gpu_lock?.profile).toBe("l4");
+    expect(pendingData.pending_cpu_lock?.profile).toBe("cpu_highram");
+
+    // Alarm acquires BOTH runtimes independently
+    now += 300;
+    await core.runAlarmTick();
+    expect(createCalls).toBe(2);
+    const active = listActiveRuntimes(store.sql, ["idle"]);
+    const gpuRt = active.find((r) => r.pool === "gpu")!;
+    const cpuRt = active.find((r) => r.pool === "cpu")!;
+    expect(gpuRt.gpu_profile).toBe("l4");
+    expect(gpuRt.locked).toBe(1);
+    expect(cpuRt.gpu_profile).toBe("cpu_highram");
+    expect(cpuRt.locked).toBe(1);
+
+    // release_runtime(pool:'cpu') without force rejects on locked CPU (anti-accident guard)
+    const relNoForce = await core.callMcpTool("release_runtime", { pool: "cpu" });
+    expect(relNoForce.isError).toBe(true);
+    expect(deleteCalls).toBe(0);
+
+    // release_runtime(pool:'cpu', force:true) immediately calls delete_runtime ONLY on CPU; GPU L4 stays untouched!
+    const relCpu = await core.callMcpTool("release_runtime", { pool: "cpu", force: true });
+    expect(relCpu.isError).toBe(false);
+    expect(deleteCalls).toBe(1);
+    expect(getActiveRuntimeByName(store.sql, cpuRt.runtime_name)).toBeNull();
+    expect(getActiveRuntimeByName(store.sql, gpuRt.runtime_name)?.locked).toBe(1);
+
+    // Re-lock CPU, then call legacy release_runtime({ force: true }) WITHOUT pool -> defaults to 'gpu' and leaves CPU untouched!
+    await core.callMcpTool("lock_runtime", { gpu_profile: "cpu" });
+    now += 300;
+    await core.runAlarmTick();
+    const cpuRt2 = listActiveRuntimes(store.sql, ["idle"]).find((r) => r.pool === "cpu")!;
+    expect(cpuRt2.locked).toBe(1);
+
+    const relDefault = await core.callMcpTool("release_runtime", { force: true });
+    expect(relDefault.isError).toBe(false);
+    expect(deleteCalls).toBe(2);
+    expect(getActiveRuntimeByName(store.sql, gpuRt.runtime_name)).toBeNull();
+    expect(getActiveRuntimeByName(store.sql, cpuRt2.runtime_name)?.locked).toBe(1);
+  });
+
+  it("14. Colab server disconnect on locked CPU: detects cleanly on idle & on reuse, notifies Telegram, and re-queues without freezing queue", async () => {
+    seedValidOAuth(store);
+    const core = makeCore();
+
+    // Case A: Disconnect while idle (10m liveness check)
+    await core.callMcpTool("lock_runtime", { gpu_profile: "cpu" });
+    now += 300;
+    await core.runAlarmTick();
+    const cpuRt1 = listActiveRuntimes(store.sql, ["idle"]).find((r) => r.pool === "cpu")!;
+    expect(cpuRt1.locked).toBe(1);
+
+    // Simulate Google Colab dropping CPU VM server-side (e.g. 12h limit)
+    colabRuntimesOnServer = [];
+    now += 10 * 60_000 + 100;
+    await core.runAlarmTick();
+    expect(getActiveRuntimeByName(store.sql, cpuRt1.runtime_name)).toBeNull();
+    expect(tgMessages.some((m) => m.text.includes("CPU") && m.text.includes("Terputus oleh Google Colab"))).toBe(true);
+
+    // Case B: Disconnect detected on Branch A job reuse (404 Not Found) -> notifies Telegram & re-queues job cleanly!
+    tgMessages = [];
+    await core.callMcpTool("lock_runtime", { gpu_profile: "cpu" });
+    now += 300;
+    await core.runAlarmTick();
+    const cpuRt2 = listActiveRuntimes(store.sql, ["idle"]).find((r) => r.pool === "cpu")!;
+
+    executeCodeOverride = (rt) => {
+      if (rt === cpuRt2.runtime_name) return new Response("Not Found", { status: 404 });
+      return null;
+    };
+
+    const sub = await core.callMcpTool("submit_colab_job", {
+      name: "AfterDropCpu",
+      recipe: "download_to_drive",
+      gpu_profile: "cpu",
+      recipe_params: { urls: ["https://example.com/b.pdf"] },
+    });
+    const jobId = (sub.data as { job_id: string }).job_id;
+
+    // Tick 1: tries reuse -> 404 -> marks runtime dead, notifies Telegram, re-queues job
+    now += 300;
+    await core.runAlarmTick();
+    expect(getActiveRuntimeByName(store.sql, cpuRt2.runtime_name)).toBeNull();
+    expect(tgMessages.some((m) => m.text.includes("CPU") && m.text.includes("Terputus oleh Google Colab"))).toBe(true);
+    expect(store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one().status).toBe("queued");
+
+    // Tick 2 (+1.5s): provisions fresh CPU VM without freezing queue!
+    executeCodeOverride = null;
+    now += 1_500;
+    await core.runAlarmTick();
+    const running = store.sql.exec<JobRow>(`SELECT * FROM jobs WHERE id = ?`, jobId).one();
+    expect(running.status).toBe("running");
+    expect(running.runtime_name).not.toBe(cpuRt2.runtime_name);
   });
 });

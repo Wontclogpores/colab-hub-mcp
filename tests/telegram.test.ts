@@ -10,7 +10,13 @@ import {
 } from "../src/telegram/client";
 import { handleTelegramWebhook, quickRunTaskLabel } from "../src/telegram/webhook";
 import { RECIPES } from "../src/recipes/registry";
-import { registerActiveRuntime, setGpuLockRequest } from "../src/do/runtime_pool";
+import {
+  getActiveRuntimeByName,
+  getCpuLockRequest,
+  getGpuLockRequest,
+  registerActiveRuntime,
+  setGpuLockRequest,
+} from "../src/do/runtime_pool";
 import { DriveClient, type DriveFileItem } from "../src/drive/client";
 import type { Env, JobRow } from "../src/types";
 
@@ -1600,5 +1606,147 @@ describe("Interactive Telegram Control Center", () => {
     expect(String(emptyMsg.body.text)).toContain("Belum ada aksi dipilih");
     const emptyBtns = (emptyMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
     expect(emptyBtns.some((b) => b.text.includes("Konfirmasi Jalankan"))).toBe(false);
+  });
+
+  it("supports Telegram Lock CPU menu, separated GPU/CPU lock status, idempotent double-tap callbacks (<64 bytes), and isolated CPU release", async () => {
+    const { calls, fetchImpl } = makeMockTgFetch();
+    const tg = new TelegramClient(env, store.sql, fetchImpl);
+    // Seed valid Google OAuth
+    store.sql.exec(
+      `INSERT OR REPLACE INTO oauth_tokens
+       (provider, access_token, refresh_token, expires_at, refresh_token_issued_at, auth_state, reauth_warned_at, reauth_alerted_at, scopes, updated_at)
+       VALUES ('google', 'at_valid', 'rt_valid', ?, ?, 'valid', NULL, NULL, 'colaboratory drive', ?)`,
+      BASE_NOW + 3_600_000,
+      BASE_NOW,
+      BASE_NOW
+    );
+
+    // Pre-seed a locked GPU L4 to verify full GPU/CPU independence in menu & release
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_l4",
+      gpu_profile: "l4",
+      pool: "gpu",
+      state: "idle",
+      current_job_id: null,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: BASE_NOW,
+    });
+
+    let alarmCount = 0;
+    let teardownCount = 0;
+    const deps = {
+      sql: store.sql,
+      tx: store.tx,
+      tg,
+      baseUrl: "https://hub.workers.dev",
+      scheduleAlarm: () => {
+        alarmCount++;
+      },
+      teardownPendingRuntimes: async () => {
+        teardownCount++;
+      },
+      nowMs: BASE_NOW + 500,
+    };
+
+    const sendText = async (text: string, msgId: number) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({ message: { message_id: msgId, chat: { id: 998877 }, text } }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "sendMessage" || c.method === "editMessageText").pop()!;
+    };
+
+    const sendCb = async (cbData: string, cqId: string) => {
+      await handleTelegramWebhook(
+        new Request("https://hub.workers.dev/api/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET },
+          body: JSON.stringify({
+            callback_query: {
+              id: cqId,
+              data: cbData,
+              message: { message_id: 100, chat: { id: 998877 } },
+            },
+          }),
+        }),
+        env,
+        deps
+      );
+      return calls.filter((c) => c.method === "sendMessage" || c.method === "editMessageText").pop()!;
+    };
+
+    // 1. /menu shows separated GPU Lock (locked L4) and CPU Lock (off) + Lock CPU button
+    const menuMsg = await sendText("/menu", 1);
+    const menuText = String(menuMsg.body.text);
+    expect(menuText).toContain("Status GPU Lock:");
+    expect(menuText).toContain("Status CPU Lock:");
+    expect(menuText).toContain("L4");
+    expect(menuText).toContain("Mati / Tidak terkunci");
+    const menuBtns = (menuMsg.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    for (const b of menuBtns) {
+      if (b.callback_data) expect(Buffer.byteLength(b.callback_data, "utf8")).toBeLessThan(64);
+    }
+    const openCpuLockBtn = menuBtns.find((b) => b.text.includes("Lock CPU"))!;
+    expect(openCpuLockBtn?.callback_data).toBeTruthy();
+
+    // 2. Open Lock CPU panel -> offers both Lock CPU and Lock CPU High-RAM (<64 bytes callback_data)
+    const cpuPanel = await sendCb(openCpuLockBtn.callback_data!, "cq_open_cpu_panel");
+    const cpuPanelBtns = (cpuPanel.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    const lockCpuBtn = cpuPanelBtns.find((b) => b.text === "🖥️ Lock CPU")!;
+    const lockCpuHrBtn = cpuPanelBtns.find((b) => b.text === "🖥️ Lock CPU High-RAM")!;
+    expect(lockCpuBtn?.callback_data).toBeTruthy();
+    expect(lockCpuHrBtn?.callback_data).toBeTruthy();
+    expect(Buffer.byteLength(lockCpuBtn.callback_data!, "utf8")).toBeLessThan(64);
+    expect(Buffer.byteLength(lockCpuHrBtn.callback_data!, "utf8")).toBeLessThan(64);
+
+    // 3. Tap Lock CPU + simulate double-tap idempotency
+    await sendCb(lockCpuBtn.callback_data!, "cq_lock_cpu_1");
+    expect(getCpuLockRequest(store.sql)?.profile).toBe("cpu");
+    expect(getGpuLockRequest(store.sql)).toBeNull();
+    expect(alarmCount).toBe(1);
+
+    await sendCb(lockCpuBtn.callback_data!, "cq_lock_cpu_dup");
+    const dupAnswer = calls.filter((c) => c.method === "answerCallbackQuery").pop();
+    expect(String(dupAnswer?.body.text)).toContain("Sudah diproses");
+    expect(alarmCount).toBe(1);
+
+    // 4. Simulate CPU runtime acquired & locked alongside L4 -> /menu shows BOTH locked + separate Release CPU button
+    store.sql.exec(`DELETE FROM tg_state WHERE key = 'cpu_lock_request'`);
+    registerActiveRuntime(store.sql, {
+      runtime_name: "runtimes/locked_cpu",
+      gpu_profile: "cpu",
+      pool: "cpu",
+      state: "idle",
+      current_job_id: null,
+      retention_mode: "persistent",
+      locked: 1,
+      nowMs: BASE_NOW + 600,
+    });
+
+    const menuBoth = await sendText("/menu", 2);
+    const bothText = String(menuBoth.body.text);
+    expect(bothText).toContain("GPU L4 Terkunci");
+    expect(bothText).toContain("CPU CPU Terkunci");
+    const bothBtns = (menuBoth.body.reply_markup as { inline_keyboard: InlineButton[][] }).inline_keyboard.flat();
+    const releaseGpuBtn = bothBtns.find((b) => b.text === "🔓 Lepas & Matikan GPU");
+    const releaseCpuBtn = bothBtns.find((b) => b.text === "🔓 Lepas & Matikan CPU");
+    expect(releaseGpuBtn).toBeDefined();
+    expect(releaseCpuBtn).toBeDefined();
+
+    // 5. Tap Release CPU -> marks ONLY CPU for teardown, triggers eager teardown callback, leaves GPU L4 locked!
+    const afterRelCpu = await sendCb(releaseCpuBtn!.callback_data!, "cq_rel_cpu");
+    expect(String(afterRelCpu.body.text)).toContain("CPU Dimatikan");
+    expect(teardownCount).toBe(1);
+    expect(getActiveRuntimeByName(store.sql, "runtimes/locked_cpu")?.state).toBe("pending_delete");
+    expect(getActiveRuntimeByName(store.sql, "runtimes/locked_cpu")?.locked).toBe(0);
+    // Locked GPU L4 MUST remain completely untouched!
+    expect(getActiveRuntimeByName(store.sql, "runtimes/locked_l4")?.state).toBe("idle");
+    expect(getActiveRuntimeByName(store.sql, "runtimes/locked_l4")?.locked).toBe(1);
   });
 });

@@ -308,9 +308,13 @@ export class TelegramClient {
           ? retainedRt
           : null;
       const keepNote = keepAlive
-        ? keepAlive.locked === 1
-          ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
-          : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai) untuk pekerjaan berikutnya`
+        ? keepAlive.pool === "cpu"
+          ? keepAlive.locked === 1
+            ? `\n• 🖥️🔒 Runtime <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan CPU berikutnya`
+            : `\n• 💤 Runtime <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai)`
+          : keepAlive.locked === 1
+            ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
+            : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai) untuk pekerjaan berikutnya`
         : "";
 
       const text =
@@ -332,12 +336,17 @@ export class TelegramClient {
       if (keepAlive) {
         const relTok = createTgAction(this.sql, {
           action_type: "release_runtime_confirm",
-          payload: { runtime_name: keepAlive.runtime_name },
+          payload: { runtime_name: keepAlive.runtime_name, pool: keepAlive.pool },
           one_time: true,
           ttl_ms: 86_400_000,
           nowMs,
         });
-        keyboard.push([{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${relTok}` }]);
+        keyboard.push([
+          {
+            text: keepAlive.pool === "cpu" ? "🔌 Matikan CPU Sekarang" : "🔌 Matikan GPU Sekarang",
+            callback_data: `a:${relTok}`,
+          },
+        ]);
       }
       return { text, keyboard };
     }
@@ -368,9 +377,13 @@ export class TelegramClient {
           ? retainedRt
           : null;
       const keepNote = keepAlive
-        ? keepAlive.locked === 1
-          ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
-          : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai)`
+        ? keepAlive.pool === "cpu"
+          ? keepAlive.locked === 1
+            ? `\n• 🖥️🔒 Runtime <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan CPU berikutnya`
+            : `\n• 💤 Runtime <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai)`
+          : keepAlive.locked === 1
+            ? `\n• 🔒 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap terkunci untuk pekerjaan berikutnya`
+            : `\n• 💤 GPU <b>${formatGpuProfileLabel(keepAlive.gpu_profile)}</b> tetap menyala (siap pakai)`
         : "";
 
       const text =
@@ -390,12 +403,17 @@ export class TelegramClient {
       if (keepAlive) {
         const relTok = createTgAction(this.sql, {
           action_type: "release_runtime_confirm",
-          payload: { runtime_name: keepAlive.runtime_name },
+          payload: { runtime_name: keepAlive.runtime_name, pool: keepAlive.pool },
           one_time: true,
           ttl_ms: 86_400_000,
           nowMs,
         });
-        keyboard.push([{ text: "🔌 Matikan GPU Sekarang", callback_data: `a:${relTok}` }]);
+        keyboard.push([
+          {
+            text: keepAlive.pool === "cpu" ? "🔌 Matikan CPU Sekarang" : "🔌 Matikan GPU Sekarang",
+            callback_data: `a:${relTok}`,
+          },
+        ]);
       }
       return { text, keyboard };
     }
@@ -645,6 +663,8 @@ export class TelegramClient {
         { command: "menu", description: "Buka Colab-Hub Control Center" },
         { command: "kunci_gpu", description: "Carikan & kunci GPU khusus untuk Anda" },
         { command: "lepas_gpu", description: "Lepas kunci & matikan GPU yang menyala" },
+        { command: "kunci_cpu", description: "Kunci runtime CPU permanen lintas job CPU" },
+        { command: "lepas_cpu", description: "Lepas kunci & matikan runtime CPU yang menyala" },
         { command: "gpu_off", description: "Matikan GPU/CPU yang sedang menganggur" },
         { command: "status", description: "Status pekerjaan aktif & antrian" },
         { command: "gpu", description: "Pilih GPU bawaan, fallback & mode tahan GPU" },

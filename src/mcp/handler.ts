@@ -1,4 +1,4 @@
-import { GPU_PROFILES, LOCKABLE_GPU_PROFILES, type Env } from "../types";
+import { GPU_PROFILES, type Env } from "../types";
 import { timingSafeEqualStr } from "../utils/crypto";
 import type { McpToolResult } from "../do/orchestrator";
 
@@ -91,7 +91,7 @@ export const MCP_TOOLS = [
         only_existing_locked: {
           type: "boolean",
           description:
-            "When true, rejects submission unless a locked GPU runtime is currently idle and never provisions a new Colab runtime.",
+            "When true, rejects submission unless a locked idle runtime in the matching pool (GPU for GPU jobs, CPU for CPU jobs) is available and compatible; never crosses CPU/GPU pools and never provisions a new Colab runtime.",
         },
         stages: {
           type: "array",
@@ -255,7 +255,7 @@ export const MCP_TOOLS = [
   {
     name: "release_runtime",
     description:
-      "Manually unlocks and shuts down active/idle Colab runtimes in the persistent pool to stop Compute Units billing.",
+      "Manually unlocks and shuts down active/idle Colab runtimes in the persistent pool (pool: 'gpu' default, 'cpu', or 'all', or specific runtime_name) and immediately invokes delete_runtime. Pass force: true to unlock & shut down a locked runtime or cancel a busy job.",
     inputSchema: {
       type: "object",
       properties: {
@@ -268,7 +268,8 @@ export const MCP_TOOLS = [
         force: {
           type: "boolean",
           default: false,
-          description: "If true, cancels any busy job on the runtime before deleting it.",
+          description:
+            "Required (true) to unlock and delete a locked GPU/CPU runtime or to cancel any busy job on the runtime before deleting it.",
         },
       },
     },
@@ -276,12 +277,12 @@ export const MCP_TOOLS = [
   {
     name: "lock_runtime",
     description:
-      "Acquires and locks a Colab GPU runtime (any, t4, t4_highmem, l4, l4_highmem, g4, a100, or a100_highmem) for immediate job reuse without auto-teardown on job completion. Supports Auto-Hunter polling (hunt_minutes, default 60m) and 'any' mode to grab the first available GPU (l4 -> l4_highmem -> t4_highmem -> t4). Single-profile requests never silently downgrade.",
+      "Acquires and locks a Colab GPU or CPU runtime (any [GPU only], cpu, cpu_highram, t4, t4_highmem, l4, l4_highmem, g4, a100, or a100_highmem) for persistent reuse across jobs without auto-teardown on job completion. CPU locks ('cpu' / 'cpu_highram') stay locked indefinitely until manually released and run independently alongside GPU locks. Supports Auto-Hunter polling (hunt_minutes, default 60m) and 'any' mode to grab the first available GPU (l4 -> l4_highmem -> t4_highmem -> t4). Single-profile requests never silently downgrade.",
     inputSchema: {
       type: "object",
       required: ["gpu_profile"],
       properties: {
-        gpu_profile: { type: "string", enum: ["any", ...LOCKABLE_GPU_PROFILES] },
+        gpu_profile: { type: "string", enum: ["any", ...GPU_PROFILES] },
         hunt_minutes: {
           type: "number",
           minimum: 0,

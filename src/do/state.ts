@@ -13,6 +13,7 @@ import { randomBase62 } from "../utils/crypto";
 import { computeStageNeedsHfToken, type StageSubmitInput } from "../recipes/validator";
 import { cascadeBlockedByFailure, unblockDownstreamStages } from "./pipeline";
 import {
+  clearCpuLockRequest,
   clearGpuLockRequest,
   getActiveRuntimeByName,
   isLockableGpuProfile,
@@ -276,7 +277,9 @@ export function cancelJobState(
       );
       const msg =
         rel.cleanupState === "released_to_pool"
-          ? "Dibatalkan — GPU tetap menyala (siap pakai)"
+          ? job.pool === "cpu"
+            ? "Dibatalkan — CPU tetap menyala (siap pakai)"
+            : "Dibatalkan — GPU tetap menyala (siap pakai)"
           : "Dibatalkan — mematikan runtime Colab...";
       sql.exec(
         `UPDATE jobs
@@ -325,6 +328,7 @@ export function stopAllJobsState(
 } {
   return tx(() => {
     clearGpuLockRequest(sql);
+    clearCpuLockRequest(sql);
 
     // Process in ascending stage_index order so cancelling root/active stage blocks never-started downstream stages cleanly
     const targets = sql
@@ -398,13 +402,13 @@ export function stopAllJobsState(
       blockedDownstream += cascadeBlockedByFailure(sql, current.pipeline_id, current.stage_index, current.id);
     }
 
-    // Also mark ALL remaining pooled active/idle/locked/draining runtimes for immediate teardown
+    // Also mark ALL remaining pooled active/idle/locked/draining/busy_probe runtimes for immediate teardown
     const markAll = sql.exec(
       `UPDATE active_runtimes
        SET state = 'pending_delete', locked = 0, current_job_id = NULL,
            next_cleanup_at = ?, drain_until_at = NULL,
            checkin_prompted_at = NULL, checkin_deadline_at = NULL
-       WHERE state IN ('idle', 'busy', 'draining')`,
+       WHERE state IN ('idle', 'busy', 'busy_probe', 'draining')`,
       nowMs
     );
     sql.exec(
@@ -561,7 +565,7 @@ export function resolveEffectivePreemptRecovery(
   if (params._preempt_recovery === "rehunt_strict") return "rehunt_strict";
 
   const rt = job.runtime_name ? getActiveRuntimeByName(sql, job.runtime_name) : null;
-  if (rt && rt.locked === 1) {
+  if (rt && rt.locked === 1 && rt.pool === "gpu") {
     const prefs = getComputePrefs(sql);
     const policy = extractJobFallbackPolicy(job.params_json, prefs.fallback_policy);
     if (policy === "strict") {

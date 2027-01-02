@@ -1,14 +1,19 @@
 import {
+  LOCKABLE_CPU_PROFILES,
   LOCKABLE_GPU_PROFILES,
   isHighVramProfile,
+  profileToPool,
   type ActiveRuntimeRow,
   type ActiveRuntimeState,
   type CleanupState,
+  type CpuLockRequest,
   type Env,
   type GpuLockRequest,
   type GpuProfile,
   type JobRow,
+  type LockableCpuProfile,
   type LockableGpuProfile,
+  type LockableRuntimeProfile,
   type PoolType,
   type RuntimeRetentionMode,
   type SqlStorageLike,
@@ -21,10 +26,24 @@ import {
 } from "./compute_prefs";
 import { estimateRuntimeCu } from "./cu_ledger";
 
-export { LOCKABLE_GPU_PROFILES, type LockableGpuProfile };
+export {
+  LOCKABLE_CPU_PROFILES,
+  LOCKABLE_GPU_PROFILES,
+  type LockableCpuProfile,
+  type LockableGpuProfile,
+  type LockableRuntimeProfile,
+};
 export const GPU_LOCK_REQUEST_KEY = "gpu_lock_request";
+export const CPU_LOCK_REQUEST_KEY = "cpu_lock_request";
 export const IDLE_VERIFY_INTERVAL_MS = 10 * 60_000;
 export const DRAIN_GRACE_MS = 5_000;
+
+export function isLockableCpuProfile(value: unknown): value is LockableCpuProfile {
+  return (
+    typeof value === "string" &&
+    (LOCKABLE_CPU_PROFILES as readonly string[]).includes(value)
+  );
+}
 
 export function isLockableGpuProfile(value: unknown): value is LockableGpuProfile {
   return (
@@ -177,6 +196,49 @@ export function clearGpuLockRequest(sql: SqlStorageLike): boolean {
   return res.rowsWritten > 0;
 }
 
+export function getCpuLockRequest(sql: SqlStorageLike): CpuLockRequest | null {
+  const row = sql
+    .exec<{ value: string }>(
+      `SELECT value FROM tg_state WHERE key = ? LIMIT 1`,
+      CPU_LOCK_REQUEST_KEY
+    )
+    .toArray()[0];
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<CpuLockRequest>;
+    if (
+      isLockableCpuProfile(parsed.profile) &&
+      typeof parsed.request_id === "string" &&
+      typeof parsed.requested_at === "number" &&
+      typeof parsed.attempts === "number" &&
+      typeof parsed.next_try_at === "number"
+    ) {
+      return parsed as CpuLockRequest;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+export function setCpuLockRequest(
+  sql: SqlStorageLike,
+  req: CpuLockRequest,
+  nowMs = Date.now()
+): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO tg_state (key, value, updated_at) VALUES (?, ?, ?)`,
+    CPU_LOCK_REQUEST_KEY,
+    JSON.stringify(req),
+    nowMs
+  );
+}
+
+export function clearCpuLockRequest(sql: SqlStorageLike): boolean {
+  const res = sql.exec(`DELETE FROM tg_state WHERE key = ?`, CPU_LOCK_REQUEST_KEY);
+  return res.rowsWritten > 0;
+}
+
 // =========================================================================
 // ACTIVE RUNTIMES & RUNTIME SESSIONS CRUD
 // =========================================================================
@@ -219,6 +281,19 @@ export function getLiveGpuRuntime(sql: SqlStorageLike): ActiveRuntimeRow | null 
       .exec<ActiveRuntimeRow>(
         `SELECT * FROM active_runtimes
          WHERE pool = 'gpu' AND state IN ('idle', 'busy', 'busy_probe', 'draining')
+         ORDER BY locked DESC, acquired_at ASC
+         LIMIT 1`
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+export function getLiveCpuRuntime(sql: SqlStorageLike): ActiveRuntimeRow | null {
+  return (
+    sql
+      .exec<ActiveRuntimeRow>(
+        `SELECT * FROM active_runtimes
+         WHERE pool = 'cpu' AND state IN ('idle', 'busy', 'busy_probe', 'draining')
          ORDER BY locked DESC, acquired_at ASC
          LIMIT 1`
       )
@@ -337,28 +412,54 @@ export function isRuntimeCompatibleForJob(
     if (rt.pool !== "gpu") return false;
   }
 
+  // Hard pool isolation: a CPU runtime (locked or unlocked) can NEVER run a GPU-pool job.
+  if (rt.pool === "cpu" && job.pool === "gpu") {
+    return false;
+  }
+
+  // Hard guard for only_existing_locked:
+  // - GPU jobs NEVER cross into CPU pool (already blocked above)
+  // - Explicit CPU jobs NEVER cross into GPU pool
+  if (
+    params._only_existing_locked === true &&
+    job.pool === "cpu" &&
+    rt.pool === "gpu" &&
+    params._explicit_gpu_profile === true
+  ) {
+    return false;
+  }
+
   // 1. Exact profile match
   if (rt.gpu_profile === job.gpu_profile) {
     return true;
   }
 
+  // 1b. Locked CPU pool reuse (within CPU pool only):
+  //     - locked cpu_highram can safely run standard cpu jobs (prevents deadlock under MAX_CONCURRENT_CPU=1)
+  //     - locked cpu rejects strict/explicit cpu_highram jobs, only allowing step-down if non-strict
+  if (rt.locked === 1 && rt.pool === "cpu" && job.pool === "cpu") {
+    if (GPU_TIER_RANK[rt.gpu_profile] >= GPU_TIER_RANK[job.gpu_profile]) return true;
+    return fallbackPolicy !== "strict";
+  }
+
   // Respect explicit CPU profile: never divert a job with explicit gpu_profile="cpu"/"cpu_highram"
   // (_explicit_gpu_profile === true) onto a GPU runtime (locked or standalone unlocked),
-  // unless only_existing_locked explicitly asked for the locked GPU or an unlocked GPU is
-  // shared with a waiting downstream GPU stage in the same pipeline.
+  // unless an unlocked GPU is shared with a waiting downstream GPU stage in the same pipeline.
   if (
     job.pool === "cpu" &&
     rt.pool === "gpu" &&
     params._explicit_gpu_profile === true &&
-    params._only_existing_locked !== true &&
     (rt.locked === 1 || !hasWaitingDownstreamGpuStage(sql, job))
   ) {
     return false;
   }
 
-  // 2. Locked GPU: user explicitly locked this GPU to handle all incoming jobs immediately
+  // 2. Locked GPU: user explicitly locked this GPU to handle incoming jobs immediately,
+  //    except when a CPU runtime or pending CPU lock exists (keep CPU jobs isolated in CPU pool).
   if (rt.locked === 1 && rt.pool === "gpu") {
-    if (job.pool === "cpu") return true;
+    if (job.pool === "cpu") {
+      return getLiveCpuRuntime(sql) === null && getCpuLockRequest(sql) === null;
+    }
     if (GPU_TIER_RANK[rt.gpu_profile] >= GPU_TIER_RANK[job.gpu_profile]) return true;
     return fallbackPolicy !== "strict";
   }
@@ -389,10 +490,12 @@ export function pickReusableRuntime(
       `SELECT * FROM active_runtimes
        WHERE state = 'idle'
           OR (state IN ('draining', 'busy_probe') AND COALESCE(drain_until_at, 0) <= ?)
-       ORDER BY locked DESC,
+       ORDER BY CASE WHEN pool = ? THEN 0 ELSE 1 END,
+                locked DESC,
                 CASE WHEN gpu_profile = ? THEN 0 ELSE 1 END,
                 last_active_at DESC`,
       nowMs,
+      job.pool,
       job.gpu_profile
     )
     .toArray();
@@ -658,12 +761,80 @@ export function requestGpuLockState(
   });
 }
 
+export interface RequestCpuLockOptions {
+  hunt_minutes?: number;
+}
+
+export type RequestCpuLockOutcome =
+  | { kind: "locked_existing"; runtime: ActiveRuntimeRow }
+  | { kind: "conflict"; activeRuntime: ActiveRuntimeRow }
+  | { kind: "acquiring"; profile: LockableCpuProfile; hunt_until: number };
+
+export function requestCpuLockState(
+  sql: SqlStorageLike,
+  tx: TxRunner,
+  profile: LockableCpuProfile,
+  nowMs = Date.now(),
+  opts: RequestCpuLockOptions = {}
+): RequestCpuLockOutcome {
+  const huntMin = clampHuntMinutes(opts.hunt_minutes);
+  const huntUntil = huntMin > 0 ? nowMs + huntMin * 60_000 : nowMs;
+
+  return tx(() => {
+    const existing = getLiveCpuRuntime(sql);
+    if (existing) {
+      if (existing.gpu_profile === profile) {
+        sql.exec(
+          `UPDATE active_runtimes
+           SET locked = 1, retention_mode = 'persistent', last_active_at = ?,
+               idle_warned_at = NULL, checkin_prompted_at = NULL, checkin_deadline_at = NULL
+           WHERE runtime_name = ?`,
+          nowMs,
+          existing.runtime_name
+        );
+        sql.exec(
+          `UPDATE runtime_sessions
+           SET locked = 1, retention_mode = 'persistent'
+           WHERE runtime_name = ? AND released_at IS NULL`,
+          existing.runtime_name
+        );
+        clearCpuLockRequest(sql);
+        const updated = getActiveRuntimeByName(sql, existing.runtime_name)!;
+        return { kind: "locked_existing", runtime: updated };
+      }
+      return { kind: "conflict", activeRuntime: existing };
+    }
+
+    // Idempotent: if an acquisition request for the same CPU profile is already in-flight,
+    // keep its existing request_id intact so an in-flight createRuntime is never aborted.
+    const existingReq = getCpuLockRequest(sql);
+    if (existingReq && existingReq.profile === profile) {
+      const nextHuntUntil = Math.max(existingReq.hunt_until ?? 0, huntUntil);
+      if (nextHuntUntil !== existingReq.hunt_until) {
+        setCpuLockRequest(sql, { ...existingReq, hunt_until: nextHuntUntil }, nowMs);
+      }
+      return { kind: "acquiring", profile, hunt_until: nextHuntUntil };
+    }
+
+    const req: CpuLockRequest = {
+      profile,
+      request_id: crypto.randomUUID(),
+      requested_at: nowMs,
+      hunt_until: huntUntil,
+      attempts: 0,
+      next_try_at: nowMs,
+    };
+    setCpuLockRequest(sql, req, nowMs);
+    return { kind: "acquiring", profile, hunt_until: huntUntil };
+  });
+}
+
 export function adoptExistingRuntime(
   sql: SqlStorageLike,
   tx: TxRunner,
   opts: {
     runtime_name: string;
-    gpu_profile: LockableGpuProfile;
+    gpu_profile: LockableRuntimeProfile;
     locked: 0 | 1;
     nowMs: number;
   }
@@ -672,7 +843,7 @@ export function adoptExistingRuntime(
     registerActiveRuntime(sql, {
       runtime_name: opts.runtime_name,
       gpu_profile: opts.gpu_profile,
-      pool: "gpu",
+      pool: profileToPool(opts.gpu_profile),
       retention_mode: "persistent",
       locked: opts.locked,
       state: "idle",
@@ -742,11 +913,13 @@ export type ReleaseRuntimesResult =
       busyRuntime?: ActiveRuntimeRow;
       lockedRuntime?: ActiveRuntimeRow;
       cancelledLockProfile: LockableGpuProfile | null;
+      cancelledCpuLockProfile: LockableCpuProfile | null;
     }
   | {
       ok: true;
       released: ReleasedRuntimeSummary[];
       cancelledLockProfile: LockableGpuProfile | null;
+      cancelledCpuLockProfile: LockableCpuProfile | null;
     };
 
 export function releaseRuntimesState(
@@ -765,11 +938,19 @@ export function releaseRuntimesState(
   return tx(() => {
     const pool = opts.pool ?? "gpu";
     let cancelledLockProfile: LockableGpuProfile | null = null;
+    let cancelledCpuLockProfile: LockableCpuProfile | null = null;
     if (!opts.runtime_name && (pool === "gpu" || pool === "all")) {
       const pending = getGpuLockRequest(sql);
       if (pending) {
         cancelledLockProfile = pending.profile;
         clearGpuLockRequest(sql);
+      }
+    }
+    if (!opts.runtime_name && (pool === "cpu" || pool === "all")) {
+      const pendingCpu = getCpuLockRequest(sql);
+      if (pendingCpu) {
+        cancelledCpuLockProfile = pendingCpu.profile;
+        clearCpuLockRequest(sql);
       }
     }
 
@@ -803,12 +984,12 @@ export function releaseRuntimesState(
 
     const busy = targets.find((rt) => rt.state === "busy");
     if (busy && opts.force !== true) {
-      return { ok: false, busyRuntime: busy, cancelledLockProfile };
+      return { ok: false, busyRuntime: busy, cancelledLockProfile, cancelledCpuLockProfile };
     }
 
     const locked = targets.find((rt) => rt.locked === 1);
     if (locked && opts.requireForceForLocked === true && opts.force !== true) {
-      return { ok: false, lockedRuntime: locked, cancelledLockProfile };
+      return { ok: false, lockedRuntime: locked, cancelledLockProfile, cancelledCpuLockProfile };
     }
 
     const released: ReleasedRuntimeSummary[] = [];
@@ -842,6 +1023,6 @@ export function releaseRuntimesState(
       });
     }
 
-    return { ok: true, released, cancelledLockProfile };
+    return { ok: true, released, cancelledLockProfile, cancelledCpuLockProfile };
   });
 }

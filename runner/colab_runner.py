@@ -541,14 +541,15 @@ def _should_skip_drive_input_download(recipe: str, params: Dict[str, Any]) -> bo
 
 
 def run_job(
-    config_path: str = "/tmp/job_config.json",
+    config_path: Optional[str] = None,
     recipes_dir: str = "/tmp/colab_hub/recipes",
     work_root: str = "/tmp",
     drive_api_base: str = "https://www.googleapis.com/drive/v3",
     drive_upload_base: str = "https://www.googleapis.com/upload/drive/v3",
     heartbeat_interval_sec: float = HEARTBEAT_INTERVAL_SEC,
 ) -> None:
-    cfg_file = Path(config_path)
+    effective_config_path = config_path or os.environ.get("COLAB_HUB_JOB_CONFIG") or "/tmp/job_config.json"
+    cfg_file = Path(effective_config_path)
     cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
     # Security (H6): unlink job_config.json immediately so job_secret never lingers on disk
     try:
@@ -656,8 +657,10 @@ def run_job(
     work = Path(work_root)
     work.mkdir(parents=True, exist_ok=True)
     pid_file = work / "colab_runner.pid"
+    jid_file = work / "colab_runner.job_id"
     try:
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        jid_file.write_text(job_id, encoding="utf-8")
     except OSError:
         pass
 
@@ -668,9 +671,40 @@ def run_job(
     output_dir = job_work_dir / "output"
     cache_dir = work / "lab_cache"
     custom_mod_dir = work / "custom_modules"
+
+    # Strict cross-job isolation on persistent/locked VMs:
+    # sweep stale sibling job dirs (e.g. from a cancelled os._exit(0) / SIGKILL run)
+    # and wipe this job's local work dir before starting so resumed or sequential jobs start clean.
+    prev_cwd: Optional[str] = None
+    try:
+        prev_cwd = os.getcwd()
+    except OSError:
+        prev_cwd = None
+    if jobs_root.exists():
+        for entry in list(jobs_root.iterdir()):
+            if entry != job_work_dir:
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    if job_work_dir.exists():
+        # Move out of job_work_dir before recreating it cleanly (when bootstrap launched with cwd=job_work_dir)
+        try:
+            os.chdir(str(work))
+        except OSError:
+            pass
+        shutil.rmtree(job_work_dir, ignore_errors=True)
+
     _ensure_disk_headroom(work, job_work_dir, cache_dir)
     for d in (input_dir, output_dir, cache_dir, custom_mod_dir):
         d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chdir(str(job_work_dir))
+    except OSError:
+        pass
 
     job_input_alias = work / "job_input"
     job_output_alias = work / "job_output"
@@ -980,12 +1014,27 @@ def run_job(
                 sentry_mod.flush(timeout=5.0)
             except Exception:
                 pass
+        if prev_cwd and Path(prev_cwd).exists():
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+        else:
+            try:
+                os.chdir(str(work))
+            except OSError:
+                pass
         _cleanup_job_alias(job_input_alias, input_dir)
         _cleanup_job_alias(job_output_alias, output_dir)
         shutil.rmtree(job_work_dir, ignore_errors=True)
         try:
             if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink()
+        except OSError:
+            pass
+        try:
+            if jid_file.exists() and jid_file.read_text(encoding="utf-8").strip() == job_id:
+                jid_file.unlink()
         except OSError:
             pass
 

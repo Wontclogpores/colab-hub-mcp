@@ -10,6 +10,8 @@ export const GPU_PROFILES = [
   "a100_highmem",
 ] as const;
 export type GpuProfile = (typeof GPU_PROFILES)[number];
+export const LOCKABLE_CPU_PROFILES = ["cpu", "cpu_highram"] as const;
+export type LockableCpuProfile = (typeof LOCKABLE_CPU_PROFILES)[number];
 export const LOCKABLE_GPU_PROFILES = [
   "t4",
   "t4_highmem",
@@ -20,6 +22,7 @@ export const LOCKABLE_GPU_PROFILES = [
   "a100_highmem",
 ] as const;
 export type LockableGpuProfile = (typeof LOCKABLE_GPU_PROFILES)[number];
+export type LockableRuntimeProfile = LockableCpuProfile | LockableGpuProfile;
 export type PoolType = "cpu" | "gpu";
 
 export type JobStatus =
@@ -78,6 +81,7 @@ export type TgActionType =
   | "oauth_state"
   | "release_runtime_confirm"
   | "lock_gpu_select"
+  | "lock_cpu_select"
   | "lock_checkin_keep"
   | "cleanup_unowned_and_retry";
 
@@ -275,6 +279,16 @@ export interface GpuLockRequest {
   profile: LockableGpuProfile;
   candidate_profiles?: LockableGpuProfile[];
   any_gpu?: boolean;
+  request_id: string;
+  requested_at: number;
+  hunt_until?: number;
+  unowned_alerted_at?: number;
+  attempts: number;
+  next_try_at: number;
+}
+
+export interface CpuLockRequest {
+  profile: LockableCpuProfile;
   request_id: string;
   requested_at: number;
   hunt_until?: number;

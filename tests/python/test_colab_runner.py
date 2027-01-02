@@ -639,6 +639,84 @@ class TestColabRunner(unittest.TestCase):
         self.assertFalse((work_root / "job_output").exists())
         self.assertFalse((work_root / "job_input").exists())
 
+    def test_reused_vm_isolates_per_job_config_cwd_and_sweeps_stale_job_dirs(self):
+        recipe_dir = Path(self.tmp.name) / "recipes_iso"
+        recipe_dir.mkdir()
+        work_root = Path(self.tmp.name) / "work_iso"
+        stale_dir = work_root / "colab_hub_jobs" / "job_prev_aborted" / "output"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "stale_leak.txt").write_text("LEAK_FROM_JOB_1", encoding="utf-8")
+
+        # Recipe writes a relative file in cwd and a marker in ctx.output_dir
+        (recipe_dir / "iso_probe.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "def run(ctx):\n"
+            "    Path('relative_scratch.txt').write_text(ctx.job_id, encoding='utf-8')\n"
+            "    (ctx.output_dir / 'result.txt').write_text(f'ok:{ctx.job_id}:{Path.cwd().name}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+
+        def run_one(jid: str):
+            cfg_path = work_root / f"job_config_{jid}.json"
+            work_root.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps({
+                    "job_id": jid,
+                    "job_secret": f"sec_{jid}",
+                    "worker_base_url": self.base_url,
+                    "recipe": "iso_probe",
+                    "params": {},
+                    "drive_input": None,
+                    "drive_folder_ids": {
+                        "root": "f_root",
+                        "inbox": "f_inbox",
+                        "outputs": "f_out",
+                        "cache": "f_cache",
+                        "corpora": "f_corp",
+                        "models": "f_mod",
+                        "custom_modules": "f_cmod",
+                        "job_output": "f_job",
+                    },
+                    "resume_from_checkpoint": False,
+                    "max_runtime_sec": 300,
+                    "cache_hf_to_drive": False,
+                    "recipe_repo_raw_url": "",
+                }),
+                encoding="utf-8",
+            )
+            prev_env = os.environ.get("COLAB_HUB_JOB_CONFIG")
+            os.environ["COLAB_HUB_JOB_CONFIG"] = str(cfg_path)
+            try:
+                colab_runner.run_job(
+                    recipes_dir=str(recipe_dir),
+                    work_root=str(work_root),
+                    drive_api_base=f"{self.base_url}/drive/v3",
+                    drive_upload_base=f"{self.base_url}/upload/drive/v3",
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("COLAB_HUB_JOB_CONFIG", None)
+                else:
+                    os.environ["COLAB_HUB_JOB_CONFIG"] = prev_env
+            return cfg_path
+
+        cfg1 = run_one("job_cpu_run_1")
+        self.assertFalse(cfg1.exists())
+        # Stale sibling directory from aborted prior job was swept immediately
+        self.assertFalse((work_root / "colab_hub_jobs" / "job_prev_aborted").exists())
+        self.assertFalse((work_root / "colab_runner.pid").exists())
+        self.assertFalse((work_root / "colab_runner.job_id").exists())
+
+        self.state.uploaded_files.clear()
+        cfg2 = run_one("job_cpu_run_2")
+        self.assertFalse(cfg2.exists())
+        uploaded_map = {f["name"]: f["bytes"].decode("utf-8") for f in self.state.uploaded_files}
+        self.assertIn("result.txt", uploaded_map)
+        self.assertEqual(uploaded_map["result.txt"], "ok:job_cpu_run_2:job_cpu_run_2")
+        self.assertNotIn("stale_leak.txt", uploaded_map)
+        self.assertFalse((work_root / "colab_hub_jobs" / "job_cpu_run_2").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
