@@ -97,7 +97,7 @@ _VARIANT_NOTE_LINE_RE = re.compile(
     r")"
 )
 _BRACKET_REFERENCE_RE = re.compile(
-    rf"\s*\[[^\[\]\n]{{2,70}}[:\uFF1A]\s*[{_DIGITS_CLASS}][{_DIGITS_CLASS}:\uFF1A/\u060C,\-\s]*\]"
+    rf"\s*\[[^\[\]\n]{{2,70}}[:\uFF1A]\s*[{_DIGITS_CLASS}][^\[\]\n]{{0,45}}\]"
 )
 _EDITORIAL_BRACKET_RE = re.compile(
     r"\s*\[\s*(?:انظر|راجع|ينظر|سبق|تقدم|سيأتي|كذا\s+في|بياض\s+في|سقط\s+من|زيادة\s+من|تصحيح|في\s+الأصل|في\s+المطبوعة)[^\[\]\n]{0,80}\]"
@@ -110,6 +110,62 @@ _INLINE_APPARATUS_RE = re.compile(
     r"|(?:^|(?<=[\s،.؛\-]))في\s+المطبوعة\s+غير\s+منسوب(?:\s*[.\u060C؛])?"
     rf"|(?:^|(?<=[\s،.؛]))[{_DIGITS_CLASS}]{{1,3}}\s+«[^»\n]{{1,40}}»[^\n]{{0,120}})"
 )
+_ARABIC_INDIC_DIGITS = r"\u0660-\u0669\u06F0-\u06F9"
+_INLINE_PAREN_FOOTNOTE_RE = re.compile(
+    rf"\s*[\(\[\uFF08]\s*[{_DIGITS_CLASS}]{{1,2}}\s*[\)\]\uFF09]"
+)
+_INLINE_FN_PROTECTED_PREV = frozenset(
+    {
+        "سنة",
+        "عام",
+        "رقم",
+        "ص",
+        "ج",
+        "جزء",
+        "باب",
+        "فصل",
+        "نحو",
+        "من",
+        "في",
+        "الي",
+        "علي",
+        "عن",
+        "بعد",
+        "قبل",
+    }
+)
+_INLINE_FN_PROTECTED_NEXT_RE = re.compile(
+    r"^\s*(?:هـ|ه(?=\s|$|[.،؛:؟!,;])|م(?=\s|$|[.،؛:؟!,;])|سنة|عام|ترجمة|يوم(?:ا|ًا)?|ليلة|شهر(?:ا|ًا)?|بيت(?:ا|ًا)?)(?=\s|$|[.،؛:؟!,;])"
+)
+_INLINE_FN_PREV_WORD_RE = re.compile(r"([\u0621-\u064A\u0671\u064B-\u065F\u0640]+)[.:]?\s*$")
+_INLINE_POST_QUOTE_AR_FN_RE = re.compile(
+    rf"(?<=[»\"”])[ \t]*[{_ARABIC_INDIC_DIGITS}]{{1,2}}(?![{_DIGITS_CLASS}])(?=[ \t]*[.،؛:؟!,;\)\]]|[ \t]|$)"
+)
+_INLINE_PRE_PUNCT_AR_FN_RE = re.compile(
+    rf"(?:(?<=[\u0600-\u065F\u066A-\u06FF»\"”])|[ \t]+)[{_ARABIC_INDIC_DIGITS}]{{1,2}}(?![{_DIGITS_CLASS}])(?=[ \t]*[.،؛:؟!,;])"
+)
+
+
+def _strip_inline_arabic_indic_footnotes(line: str) -> str:
+    """Remove 1-2 digit Arabic-Indic inline footnote markers after quotes or before clause punctuation,
+    while preserving dates and quantified numbers."""
+
+    def _maybe_strip(m: "re.Match[str]") -> str:
+        after = line[m.end() :]
+        if _INLINE_FN_PROTECTED_NEXT_RE.match(after):
+            return m.group(0)
+        before = line[: m.start()]
+        pm = _INLINE_FN_PREV_WORD_RE.search(before)
+        if pm is not None:
+            prev_word = _TASHKIL_AND_TATWIL_RE.sub("", pm.group(1))
+            prev_word = _ALIF_RE.sub("ا", prev_word).replace("ى", "ي")
+            if prev_word in _INLINE_FN_PROTECTED_PREV:
+                return m.group(0)
+        return ""
+
+    out = _INLINE_POST_QUOTE_AR_FN_RE.sub(_maybe_strip, line)
+    out = _INLINE_PRE_PUNCT_AR_FN_RE.sub(_maybe_strip, out)
+    return out
 
 
 def strip_muhaqqiq_footnotes(text: str) -> str:
@@ -118,7 +174,8 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
     Drops (1) everything below a Shamela footnote divider, (2) numbered footnote lines such as
     ``١ الخبر والشعر في الأغاني ...`` or ``١ «أحشد»...``, (3) variant/apparatus lines (``في ج:``,
     ``في المطبوعة``, ``في الأصل``, ``نسب الرجز`` ...), (4) inline bracket references like
-    ``[المغني: ١٦: ١٩٧]`` and ``[انظر ما مضى]``, and (5) dangling footnote markers like ``»٤ -``.
+    ``[المغني: ١٦: ١٩٧ - ١٩٩ وما بعدها]`` and ``[انظر ما مضى]``, (5) dangling footnote markers like
+    ``»٤ -``, and (6) inline 1-2 digit footnote markers such as ``(١)`` or ``عجيبًا»٢.``.
     Author matn lines are never touched.
     """
     if not text:
@@ -141,6 +198,8 @@ def strip_muhaqqiq_footnotes(text: str) -> str:
         cleaned_line = _EDITORIAL_BRACKET_RE.sub("", cleaned_line)
         cleaned_line = _INLINE_APPARATUS_RE.sub("", cleaned_line)
         cleaned_line = _DANGLING_FOOTNOTE_MARKER_RE.sub("", cleaned_line)
+        cleaned_line = _INLINE_PAREN_FOOTNOTE_RE.sub("", cleaned_line)
+        cleaned_line = _strip_inline_arabic_indic_footnotes(cleaned_line)
         cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).strip()
         if cleaned_line:
             kept.append(cleaned_line)
@@ -171,18 +230,20 @@ _EDITOR_HEADING_MARKERS: Tuple[str, ...] = tuple(
 )
 _EDITOR_ROLE_RE = re.compile(
     r"(?:\u0627\u0644\u062F\u0643\u062A\u0648\u0631|\u0623\.?\s*\u062F\.|\u062D\u0642\u0642\u0647|\u062D\u0642\u0642\s+\u0647\u0630\u0627|\u0627\u0644\u0645\u062D\u0642\u0642|"
-    r"\u0642\u062F\u0645\s+\u0644\u0647|\u0642\u062F\u0645\u062A\s+\u0644\u0647\u0630\u0627|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u0623\u0648\u0644\u0649|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u062B\u0627\u0646\u064A\u0629)"
+    r"\u0642\u062F\u0645\s+\u0644\u0647|\u0642\u062F\u0645\u062A\s+\u0644\u0647\u0630\u0627|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u0623\u0648\u0644\u0649|\u0627\u0644\u0637\u0628\u0639\u0629\s+\u0627\u0644\u062B\u0627\u0646\u064A\u0629|"
+    r"الأستاذ|الاستاذ|وستنفيلد|رشيد\s+رضا|المستشرق|صاحب\s+هذه\s+الطبعة)"
 )
 _EDITOR_PUBLISHER_RE = re.compile(
     r"(?:\u062F\u0627\u0631\s+\u0627\u0644\u0645\u0639\u0627\u0631\u0641|\u0645\u0643\u062A\u0628\u0629\s+\u0627\u0644\u062E\u0627\u0646\u062C\u064A|\u0645\u0624\u0633\u0633\u0629\s+\u0627\u0644\u0631\u0633\u0627\u0644\u0629|"
-    r"\u062F\u0627\u0631\s+\u0627\u0644\u0643\u062A\u0628\s+\u0627\u0644\u0639\u0644\u0645\u064A\u0629|\u062F\u0627\u0631\s+\u0627\u0644\u0641\u0643\u0631|\u0627\u0644\u0642\u0627\u0647\u0631\u0629|\u0628\u064A\u0631\u0648\u062A|\u062F\u0645\u0634\u0642|\u0627\u0644\u0631\u064A\u0627\u0636)"
+    r"\u062F\u0627\u0631\s+\u0627\u0644\u0643\u062A\u0628\s+\u0627\u0644\u0639\u0644\u0645\u064A\u0629|\u062F\u0627\u0631\s+\u0627\u0644\u0641\u0643\u0631|\u0627\u0644\u0642\u0627\u0647\u0631\u0629|\u0628\u064A\u0631\u0648\u062A|\u062F\u0645\u0634\u0642|\u0627\u0644\u0631\u064A\u0627\u0636|"
+    r"غوطا|نسخة\s*«|النسخ\s+الأخرى|النسخ\s+الاخرى|عدد\s+تراجم|في\s+هذه\s+الطبعة)"
 )
 _MODERN_YEAR_RE = re.compile(
     rf"(?:(?:19|20)\d{{2}}|[1\u0661][9\u0669\u0660\u06F9][{_DIGITS_CLASS}]{{2}}|[2\u0662][0\u0660][{_DIGITS_CLASS}]{{2}})\s*\u0645"
 )
-# Abjad pagination markers used exclusively in modern editor muqaddimah: "- أ -", "- ب -", "- هـ -", "- ز -", etc.
+# Abjad pagination markers used exclusively in modern editor muqaddimah: "- أ -", "- ب -", "- هـ -", "- و-", etc.
 _ABJAD_PAGE_MARKER_RE = re.compile(
-    r"(?:^|\n)\s*[-\u2013\u2014]\s*(?:[أابجدهوزحطيكلمنسعفصقرشتثخذضظغ]|هـ)\s*[-\u2013\u2014]\s*(?:\n|$)"
+    r"(?:^|[\s\n])[-\u2013\u2014]\s*(?:[أابجدهوزحطيكلمنسعفصقرشتثخذضظغ]|هـ)\s*[-\u2013\u2014](?=[\s\n]|$)"
 )
 _ABJAD_PAGE_LABEL_RE = re.compile(r"^\s*[-\u2013\u2014]?\s*(?:[أابجدهوزحطيكلمنسعفصقرشتثخذضظغ]|هـ)\s*[-\u2013\u2014]?\s*$")
 _EDITOR_BIO_UNCERTAIN_DATE_RE = re.compile(
@@ -307,9 +368,18 @@ def filter_frontmatter_pages(
         prev_page_was_fm = False
         skipped_chapters: set[str] = set()
 
-        for idx in indices:
+        for pos, idx in enumerate(indices):
             rec = records[idx]
             chap_norm = _normalize_for_frontmatter_match(str(rec.get("chapter") or ""))
+            raw_text = str(rec.get("text") or rec.get("content") or "")
+            head_norm = _normalize_for_frontmatter_match(raw_text[:80])
+            has_classical_opening = bool(head_norm and _CLASSICAL_OPENING_RE.match(head_norm))
+            page_num = _coerce_int(rec.get("page"))
+            page_str = str(rec.get("page_label") or rec.get("page") or "")
+            in_early_pages = (
+                (page_num is not None and page_num <= 20)
+                or (page_num is None and (pos < 20 or bool(page_str and _ABJAD_PAGE_LABEL_RE.match(page_str))))
+            )
             if in_leading_frontmatter:
                 is_fm = bool(rec.get("is_frontmatter")) or is_modern_frontmatter_page(rec)
                 if not is_fm and chap_norm and chap_norm in skipped_chapters:
@@ -322,6 +392,12 @@ def filter_frontmatter_pages(
                         skipped_chapters.add(chap_norm)
                     continue
                 in_leading_frontmatter = False
+            elif in_early_pages and not has_classical_opening:
+                if _ABJAD_PAGE_MARKER_RE.search(raw_text) or is_modern_frontmatter_page(rec):
+                    prev_page_was_fm = True
+                    if chap_norm:
+                        skipped_chapters.add(chap_norm)
+                    continue
             if bool(rec.get("is_backmatter")) or bool(rec.get("is_frontmatter")):
                 continue
             book_kept.append(idx)
@@ -663,10 +739,19 @@ def mark_frontmatter_pages(
         in_leading = True
         prev_page_was_fm = False
         skipped_chapters: set[str] = set()
-        for idx in indices:
+        for pos, idx in enumerate(indices):
             rec = out[idx]
             existing = rec.get("is_frontmatter")
             chap_norm = _normalize_for_frontmatter_match(str(rec.get("chapter") or ""))
+            raw_text = str(rec.get("text") or rec.get("content") or "")
+            head_norm = _normalize_for_frontmatter_match(raw_text[:80])
+            has_classical_opening = bool(head_norm and _CLASSICAL_OPENING_RE.match(head_norm))
+            page_num = _coerce_int(rec.get("page"))
+            page_str = str(rec.get("page_label") or rec.get("page") or "")
+            in_early_pages = (
+                (page_num is not None and page_num <= 20)
+                or (page_num is None and (pos < 20 or bool(page_str and _ABJAD_PAGE_LABEL_RE.match(page_str))))
+            )
             if in_leading:
                 is_fm = True if existing is True else is_modern_frontmatter_page(rec)
                 if not is_fm and chap_norm and chap_norm in skipped_chapters:
@@ -680,6 +765,13 @@ def mark_frontmatter_pages(
                         skipped_chapters.add(chap_norm)
                     continue
                 in_leading = False
+            elif in_early_pages and not has_classical_opening:
+                if _ABJAD_PAGE_MARKER_RE.search(raw_text) or is_modern_frontmatter_page(rec):
+                    prev_page_was_fm = True
+                    rec["is_frontmatter"] = True
+                    if chap_norm:
+                        skipped_chapters.add(chap_norm)
+                    continue
             if is_toc_page(rec):
                 rec["is_backmatter"] = True
                 rec["is_frontmatter"] = True

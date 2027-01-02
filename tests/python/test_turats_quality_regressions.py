@@ -1055,6 +1055,322 @@ class TestWave2PolishRegressions(unittest.TestCase):
         self.assertIn("جني", m_nodes)
         self.assertIn(("الطبري", "إبراهيم"), m_edges)
 
+    def test_bug9_inline_abjad_early_pages_extended_brackets_and_inline_footnotes(self):
+        # 1. Inline abjad markers (- د - / - و-) and modern editor signals on early pages (page <= 20)
+        pages = [
+            {"book_id": "b1", "page": 1, "text": "كلمة تمهيدية غير معنونة عن الكتاب ونسخه."},
+            {"book_id": "b1", "page": 2, "text": "وفي هذه الصفحة - د - شرح منهج المؤلف في التأليف."},
+            {"book_id": "b1", "page": 3, "text": "استمر الشرح - و- دون توقف في المقدمة."},
+            {
+                "book_id": "b1",
+                "page": 4,
+                "text": "اعتمد الأستاذ رشيد رضا على نسخة «غوطا» ومقارنة النسخ الأخرى في هذه الطبعة.",
+            },
+            {
+                "book_id": "b1",
+                "page": 5,
+                "text": "بسم الله الرحمن الرحيم. قال المؤلف: هذا باب البيان الفصيح في كلام العرب.",
+            },
+            {
+                "book_id": "b1",
+                "page": 35,
+                "text": "قال المستشرق وستنفيلد في حاشية متأخرة نقلها القارئ في الصفحة الخامسة والثلاثين.",
+            },
+        ]
+        self.assertTrue(corpus_utils.is_modern_frontmatter_page(pages[1]))
+        self.assertTrue(corpus_utils.is_modern_frontmatter_page(pages[2]))
+        self.assertTrue(corpus_utils.is_modern_frontmatter_page(pages[3]))
+        self.assertFalse(corpus_utils.is_modern_frontmatter_page(pages[4]))
+
+        kept = corpus_utils.filter_frontmatter_pages(pages, group_key="book_id")
+        kept_pages = [p["page"] for p in kept]
+        self.assertNotIn(2, kept_pages)
+        self.assertNotIn(3, kept_pages)
+        self.assertNotIn(4, kept_pages)
+        self.assertIn(5, kept_pages)
+        self.assertIn(35, kept_pages)
+
+        # 2. Extended bracket references + inline parenthetical & Arabic-Indic footnote cleanup
+        noisy = (
+            "قال ابن قدامة في المسألة [المغني: ١٩٨ وما قبله] وتابعه غيره [المغني: ١٦: ١٩٧ - ١٩٩ وما بعدها].\n"
+            "فقد تخالعوا (١) وذكروا خبرًا «عجيبًا»٢. ثم زادت الحركة ٤، وقال له ٤: أمر وخيم ١.\n"
+            "طبع الكتاب سنة (١٩٥٠) وتوفي في سنة ٥٠ هـ، في باب ٣، ص ١٥، بعد ١٠ يوما."
+        )
+        cleaned = corpus_utils.strip_muhaqqiq_footnotes(noisy)
+        self.assertNotIn("المغني", cleaned)
+        self.assertNotIn("وما قبله", cleaned)
+        self.assertNotIn("وما بعدها", cleaned)
+        self.assertNotIn("(١)", cleaned)
+        self.assertNotIn("»٢", cleaned)
+        self.assertIn("عجيبًا».", cleaned)
+        self.assertNotIn("الحركة ٤", cleaned)
+        self.assertIn("الحركة،", cleaned)
+        self.assertNotIn("له ٤:", cleaned)
+        self.assertIn("له:", cleaned)
+        self.assertNotIn("وخيم ١.", cleaned)
+        self.assertIn("وخيم.", cleaned)
+        # Preserve 4-digit years and protected dates/quantities/citations
+        self.assertIn("(١٩٥٠)", cleaned)
+        self.assertIn("سنة ٥٠ هـ", cleaned)
+        self.assertIn("باب ٣", cleaned)
+        self.assertIn("ص ١٥", cleaned)
+        self.assertIn("١٠ يوما", cleaned)
+
+    def test_bug11_two_line_citations_and_consistent_paragraph_bidi_direction(self):
+        # 1. Meja E: 2-line format (LTR metadata header + pure single-line RTL quote)
+        aw = {
+            "sense_id": 2,
+            "cluster_size": 14,
+            "first_book": "الخصائص",
+            "first_volume": 1,
+            "first_page": 18,
+            "first_citation": "[الخصائص، ج 1 / ص 18]",
+            "first_context": "اللغة أصوات يعبر بها\nكل قوم عن أغراضهم",
+        }
+        e_lines = lab_diachronic_lexicon.format_awwal_istimal_pdf_lines("لغة", aw)
+        self.assertEqual(len(e_lines), 2)
+        self.assertEqual(e_lines[0], "- Term: لغة | Sense 2 (n=14) | الخصائص (j. 1 / p. 18)")
+        self.assertEqual(e_lines[1], "اللغة أصوات يعبر بها كل قوم عن أغراضهم")
+        self.assertTrue(reporting._needs_ltr_base(e_lines[0]))
+        self.assertFalse(reporting._needs_ltr_base(e_lines[1]))
+
+        # 2. Meja G: 2-line format (LTR metadata header + pure single-line RTL quote)
+        c_rec = {
+            "construction_type": "hal",
+            "subtype": "hal_mufrad",
+            "trigger": "راكبا",
+            "book_title": "الخصائص",
+            "citation": "[الخصائص، ج 1 / ص 18]",
+            "sentence": "جاء زيد\nراكبا إلى المسجد",
+        }
+        g_lines = lab_nahwu_syntax_profiler.format_cited_construction_pdf_lines(c_rec)
+        self.assertEqual(len(g_lines), 2)
+        self.assertEqual(g_lines[0], "- [hal/hal_mufrad] (راكبا) | الخصائص (j. 1 / p. 18)")
+        self.assertEqual(g_lines[1], "جاء زيد راكبا إلى المسجد")
+        self.assertTrue(reporting._needs_ltr_base(g_lines[0]))
+        self.assertFalse(reporting._needs_ltr_base(g_lines[1]))
+
+        # 3. Bracketed Arabic numeric citation isolated as 1 RTL unit inside unflipped brackets
+        class _FakeReshaper:
+            @staticmethod
+            def reshape(s: str) -> str:
+                return s
+
+        def _fake_get_display(s: str, base_dir=None) -> str:
+            return s[::-1]
+
+        mixed_cit = "- [hal/hal_mufrad] [الخصائص، ج 1 / ص 18] (راكبا)"
+        shaped_cit = reporting._shape_bidi_line(mixed_cit, _FakeReshaper, _fake_get_display)
+        self.assertTrue(shaped_cit.startswith("- [hal/hal_mufrad] ["))
+        self.assertIn("[" + "الخصائص، ج 1 / ص 18"[::-1] + "]", shaped_cit)
+        self.assertTrue(shaped_cit.endswith(")"))
+
+        # 4. _write_line locks paragraph LTR/RTL direction across wrapped continuation chunks & right-aligns pure Arabic
+        recorded_calls: list[tuple[str, str, str]] = []
+
+        class _FakeFPDF:
+            def __init__(self, *args, **kwargs):
+                self.epw = 60.0
+                self.l_margin = 10.0
+                self.b_margin = 15.0
+                self.page_break_trigger = 280.0
+                self.auto_page_break = True
+                self._y = 20.0
+                self._dir = "ltr"
+
+            def set_auto_page_break(self, auto, margin=15):
+                self.auto_page_break = auto
+                self.b_margin = margin
+
+            def set_margins(self, *args):
+                pass
+
+            def add_page(self):
+                self._y = 20.0
+
+            def add_font(self, *args, **kwargs):
+                pass
+
+            def set_font(self, *args, **kwargs):
+                pass
+
+            def set_text_shaping(self, use_shaping_engine=False, direction="ltr", **kwargs):
+                self._dir = direction if use_shaping_engine else "shaped_ltr"
+
+            def get_string_width(self, txt):
+                return len(txt) * 1.5
+
+            def get_y(self):
+                return self._y
+
+            def set_y(self, y):
+                self._y = y
+
+            def set_x(self, x):
+                pass
+
+            def ln(self, h=5.0):
+                self._y += h
+
+            def multi_cell(self, w, h, txt="", align="L", **kwargs):
+                recorded_calls.append((txt, align, self._dir))
+                self._y += h
+
+            def output(self, dest):
+                Path(dest).write_bytes(b"%PDF-1.4\n%fake\n")
+
+        import types
+
+        fake_fpdf_mod = types.SimpleNamespace(FPDF=_FakeFPDF)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_font = out_dir / "Amiri-Regular.ttf"
+            fake_font.write_bytes(b"\x00\x01\x00\x00fakefont")
+            long_ltr_para = (
+                "- Term: لغة | Sense 0 (n=5) | "
+                "كتاب الخصائص في أصول العربية وفقه اللغة الكلاسيكية القديمة (j. 1 / p. 18)"
+            )
+            pure_ar_quote = "اللغة أصوات يعبر بها كل قوم عن أغراضهم ومقاصدهم في الخطاب العربي"
+            with mock.patch.dict(sys.modules, {"fpdf": fake_fpdf_mod}), mock.patch.object(
+                reporting, "_find_latin_fallback_font", return_value=None
+            ), mock.patch.object(
+                reporting.importlib.util, "find_spec", return_value=object()
+            ), mock.patch.object(
+                reporting,
+                "shape_arabic_text",
+                side_effect=lambda s, force_ltr=None: f"<LTR:{force_ltr}>{s}",
+            ):
+                ok = reporting._render_pdf_fpdf2(
+                    out_dir / "report.pdf",
+                    title="Test BiDi",
+                    sections=[("Citations", f"{long_ltr_para}\n{pure_ar_quote}")],
+                    image_paths=None,
+                    rtl=True,
+                    font_path=fake_font,
+                )
+            self.assertTrue(ok)
+
+        ltr_chunks = [c for c in recorded_calls if "<LTR:True>" in c[0]]
+        self.assertGreaterEqual(len(ltr_chunks), 2)
+        for _txt, al, direction in ltr_chunks:
+            self.assertEqual(al, "L")
+            self.assertEqual(direction, "shaped_ltr")
+
+        rtl_chunks = [c for c in recorded_calls if "أصوات" in c[0] or "الخطاب" in c[0]]
+        self.assertGreaterEqual(len(rtl_chunks), 1)
+        for _txt, al, direction in rtl_chunks:
+            self.assertEqual(al, "R")
+            self.assertEqual(direction, "rtl")
+
+    def test_bug12_stanza_mwt_hal_qulub_qawl_and_remaining_taqdim_fps(self):
+        detect = lab_nahwu_syntax_profiler.detect_constructions
+
+        # 1. Stanza MWT split: ناقت (NOUN) + ه (PRON) in فنحر لهم ناقته -> rejected as hal
+        hal_mwt_naqa = [
+            {"id": 1, "text": "فنحر", "lemma": "نحر", "upos": "VERB", "feats": "", "head": 0, "deprel": "root", "start_char": 0, "end_char": 4},
+            {"id": 2, "text": "لهم", "lemma": "ل", "upos": "ADP", "feats": "", "head": 1, "deprel": "obl", "start_char": 5, "end_char": 8},
+            {"id": 3, "text": "ناقت", "lemma": "ناقة", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "xcomp", "start_char": 9, "end_char": 14},
+            {"id": 4, "text": "ه", "lemma": "هو", "upos": "PRON", "feats": "", "head": 3, "deprel": "nmod", "start_char": 9, "end_char": 14},
+        ]
+        self.assertEqual(detect(hal_mwt_naqa, enabled=("hal",)), [])
+
+        # 2. Af'al al-qulub & tahwil: ولا يراه مقصورًا, خال السؤال محرما, لم يترك محلاً, لا يزال معيدا
+        hal_yara = [
+            {"id": 1, "text": "لا", "lemma": "لا", "upos": "PART", "feats": "", "head": 2, "deprel": "advmod"},
+            {"id": 2, "text": "يراه", "lemma": "رأى", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+            {"id": 3, "text": "مقصورًا", "lemma": "مقصور", "upos": "ADJ", "feats": "Case=Acc", "head": 2, "deprel": "xcomp"},
+        ]
+        self.assertEqual(detect(hal_yara, enabled=("hal",)), [])
+
+        hal_khala = [
+            {"id": 1, "text": "خال", "lemma": "خال", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "السؤال", "lemma": "سؤال", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "obj"},
+            {"id": 3, "text": "محرما", "lemma": "محرم", "upos": "ADJ", "feats": "Case=Acc", "head": 1, "deprel": "xcomp"},
+        ]
+        self.assertEqual(detect(hal_khala, enabled=("hal",)), [])
+
+        hal_taraka = [
+            {"id": 1, "text": "لم", "lemma": "لم", "upos": "PART", "feats": "", "head": 2, "deprel": "advmod"},
+            {"id": 2, "text": "يترك", "lemma": "ترك", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+            {"id": 3, "text": "محلاً", "lemma": "محل", "upos": "NOUN", "feats": "Case=Acc", "head": 2, "deprel": "xcomp"},
+        ]
+        self.assertEqual(detect(hal_taraka, enabled=("hal",)), [])
+
+        # 3. Maqul al-qawl: يقول الحزن يزداد -> rejected as hal_clause
+        hal_qawl = [
+            {"id": 1, "text": "يقول", "lemma": "قال", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "الحزن", "lemma": "حزن", "upos": "NOUN", "feats": "Case=Nom", "head": 3, "deprel": "nsubj"},
+            {"id": 3, "text": "يزداد", "lemma": "ازداد", "upos": "VERB", "feats": "Aspect=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(hal_qawl, enabled=("hal",)), [])
+
+        # 4. Fi'il amr (Mood=Imp) & madhi without قد (Aspect=Perf) rejected as hal_clause
+        hal_amr = [
+            {"id": 1, "text": "جاء", "lemma": "جاء", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "اكتب", "lemma": "كتب", "upos": "VERB", "feats": "Mood=Imp", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(hal_amr, enabled=("hal",)), [])
+
+        hal_madhi_no_qad = [
+            {"id": 1, "text": "خرج", "lemma": "خرج", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "ضحك", "lemma": "ضحك", "upos": "VERB", "feats": "Aspect=Perf", "head": 1, "deprel": "advcl"},
+        ]
+        self.assertEqual(detect(hal_madhi_no_qad, enabled=("hal",)), [])
+
+        # 5. Non-musytaq NOUN xcomp without other obj (صنع معروفًا) -> rejected as hal
+        hal_sanaa = [
+            {"id": 1, "text": "صنع", "lemma": "صنع", "upos": "VERB", "feats": "", "head": 0, "deprel": "root"},
+            {"id": 2, "text": "معروفًا", "lemma": "معروف", "upos": "NOUN", "feats": "Case=Acc", "head": 1, "deprel": "xcomp"},
+        ]
+        self.assertEqual(detect(hal_sanaa, enabled=("hal",)), [])
+
+        # 6. Taqdim: vocalized 1-letter start fragment rejects ENTIRE sentence (even w_idx_tq > 1)
+        taqdim_bu = [
+            {"id": 1, "text": "بُ", "lemma": "ب", "upos": "NOUN", "feats": "", "head": 2, "deprel": "nmod"},
+            {"id": 2, "text": "الجدِّ", "lemma": "جد", "upos": "NOUN", "feats": "Case=Gen", "head": 4, "deprel": "nmod"},
+            {"id": 3, "text": "به", "lemma": "ب", "upos": "PRON", "feats": "", "head": 4, "deprel": "obl"},
+            {"id": 4, "text": "يستسقي", "lemma": "استسقى", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+            {"id": 5, "text": "الغمام", "lemma": "غمام", "upos": "NOUN", "feats": "Case=Nom", "head": 4, "deprel": "nsubj"},
+        ]
+        self.assertEqual(detect(taqdim_bu, enabled=("taqdim",)), [])
+
+        # 7. Taqdim: dependent with upos == VERB (على تعمل ... لم يقع) -> rejected
+        taqdim_verb_dep = [
+            {"id": 1, "text": "على", "lemma": "على", "upos": "ADP", "feats": "", "head": 2, "deprel": "case"},
+            {"id": 2, "text": "تعمل", "lemma": "عمل", "upos": "VERB", "feats": "Aspect=Imp", "head": 4, "deprel": "obl"},
+            {"id": 3, "text": "لم", "lemma": "لم", "upos": "PART", "feats": "", "head": 4, "deprel": "advmod"},
+            {"id": 4, "text": "يقع", "lemma": "وقع", "upos": "VERB", "feats": "Aspect=Imp", "head": 0, "deprel": "root"},
+        ]
+        self.assertEqual(detect(taqdim_verb_dep, enabled=("taqdim",)), [])
+
+    def test_bug16_trailing_bin_nasab_jinni_hamzah_and_coordinated_split(self):
+        norm = lab_turats_network.normalize_arabic_entity
+
+        # 1. Trailing بن / ابن after stop-word trimming or truncation must NEVER survive
+        self.assertEqual(norm("أبو بكر محمد بن قال", "PERSON"), "")
+        self.assertEqual(norm("أبو بكر محمد بن", "PERSON"), "")
+        long_5tok = norm("أبو بكر محمد بن الحسن", "PERSON")
+        self.assertFalse(long_5tok.endswith(" بن"))
+        self.assertEqual(long_5tok, "أبو بكر محمد")
+
+        # 2. Expanded NASAB_LEFT_BLOCKLIST & standalone جنى/جني rejection
+        self.assertEqual(norm("وكان بن جنى", "PERSON"), "ابن جنى")
+        self.assertEqual(norm("ذكره بن جني", "PERSON"), "ابن جني")
+        self.assertEqual(norm("جنى", "PERSON"), "")
+        self.assertEqual(norm("جني", "PERSON"), "")
+
+        # 3. Common classical name hamzah normalization
+        self.assertEqual(norm("ابراهيم النديم الموصلي", "PERSON"), "إبراهيم النديم الموصلي")
+        self.assertEqual(norm("احمد بن اسحاق", "PERSON"), "أحمد بن إسحاق")
+        self.assertEqual(norm("اسماعيل بن ابي بكر", "PERSON"), "إسماعيل بن أبي بكر")
+
+        # 4. Coordinated multi-entity splitting (LOC & PERSON) while protecting initial-waw names
+        split_fn = lab_turats_network._split_coordinated_entity
+        self.assertEqual(split_fn("مكة واليمن", "LOC"), ["مكة", "اليمن"])
+        self.assertEqual(split_fn("البصرة والكوفة", "LOC"), ["البصرة", "الكوفة"])
+        self.assertEqual(split_fn("سيبويه والخليل", "PERSON"), ["سيبويه", "الخليل"])
+        self.assertEqual(split_fn("أبو وليد", "PERSON"), ["أبو وليد"])
+
 
 if __name__ == "__main__":
     unittest.main()

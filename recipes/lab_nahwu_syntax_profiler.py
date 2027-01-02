@@ -77,7 +77,15 @@ _ISTITHNA_SAWA_VERB_NEXT = frozenset({
     "بين", "بينهم", "بينهما", "بيننا", "بينكم", "في", "فيها", "فيه", "فيهم",
     "علي", "من", "الي", "له", "لها", "لهم", "به", "بها",
 })
-_HAL_SYARAH_OPENER_VERBS = frozenset({"يقول", "تقول", "اقول", "نقول", "قال", "قالت", "افاد", "يفيد"})
+_HAL_SYARAH_OPENER_VERBS = frozenset({
+    "يقول", "تقول", "اقول", "نقول", "قال", "قالت", "افاد", "يفيد",
+    "اراد", "يريد", "تريد", "نريد", "يعني", "عني", "تعني",
+    "اجمع", "اجمعوا", "اطلب", "طلب", "يطلب", "نطلب",
+})
+_HAL_QAWL_HEAD_VERBS = frozenset({
+    "قال", "يقول", "قالت", "تقول", "اقول", "نقول",
+    "روي", "يروي", "روت", "اخبر", "يخبر", "اخبرت", "ذكر", "يذكر", "ذكرت",
+})
 _HAL_MARKERS = frozenset({"و", "قد", "وقد", "بينما", "اذ", "اذما"})
 _HAL_NAQISAH_MUQARABAH_SHURU = frozenset({
     # كان وأخواتها (21 lemmas + inflections + masdar كون)
@@ -111,11 +119,51 @@ _HAL_NAQISAH_MUQARABAH_SHURU = frozenset({
 _HAL_ZALA_JUSSIVE_FORMS = frozenset({"ازل", "يزل", "تزل", "نزل"})
 _HAL_ZALA_LEMMAS = frozenset({"زال", "يزال", "مازال", "لازال"})
 _HAL_NEG_PARTICLES = frozenset({"لم", "لا", "ما", "لن"})
-_HAL_EXCLUDED_HEAD_VERBS = _HAL_NAQISAH_MUQARABAH_SHURU | frozenset({
-    "قام", "يقوم",
-    "ظن", "يظن", "حسب", "يحسب", "خال", "يخال", "زعم", "يزعم", "راي", "يري",
-    "علم", "يعلم", "وجد", "يجد", "قال", "يقول",
+_HAL_QULUB_TAHWIL_VERBS = frozenset({
+    "ظن", "يظن", "تظن", "اظن", "نظن", "ظنت", "ظننت",
+    "حسب", "يحسب", "تحسب", "احسب", "نحسب", "حسبت",
+    "خال", "يخال", "تخال", "اخال", "نخال", "خالت", "خلت",
+    "زعم", "يزعم", "تزعم", "ازعم", "نزعم", "زعمت",
+    "راي", "يري", "تري", "اري", "نري", "يرا", "ترا", "رايت", "رات",
+    "علم", "يعلم", "تعلم", "اعلم", "نعلم", "علمت",
+    "وجد", "يجد", "تجد", "اجد", "نجد", "وجدت",
+    "الفي", "يلفي", "تلفي", "الفيت",
+    "دري", "يدري", "تدري", "ادري", "ندري", "دريت",
+    "جعل", "يجعل", "تجعل", "اجعل", "نجعل", "جعلت",
+    "صير", "يصير", "تصير", "اصير", "نصير", "صيرت",
+    "اتخذ", "يتخذ", "تتخذ", "اتخذت",
+    "ترك", "يترك", "تترك", "اترك", "نترك", "تركت",
+    "رتب", "يرتب", "ترتب", "رتبت",
+    "عد", "يعد", "تعد", "اعد", "نعد", "عدت",
+    "سمي", "يسمي", "تسمي", "اسمي", "نسمي", "سميت",
+    "زال", "يزال", "تزال", "ازال", "نزال", "زالت", "مازال", "لازال",
 })
+_HAL_EXCLUDED_HEAD_VERBS = _HAL_NAQISAH_MUQARABAH_SHURU | _HAL_QULUB_TAHWIL_VERBS | frozenset({
+    "قام", "يقوم",
+    "قال", "يقول",
+})
+_HAL_PARTICIPLE_MUSYTAQ_RE = re.compile(
+    r"^(?:[\u0621-\u064A]ا[\u0621-\u064A]{2,3}|م[\u0621-\u064A]{2}و[\u0621-\u064A]|م(?:ست|نت|ت)?[\u0621-\u064A]{3,5})(?:ة|ا|ين|ون)?$"
+)
+
+
+def _strip_verb_enclitic_norm(tok_norm: str) -> str:
+    """Strip common pronominal enclitics from a normalized verb surface form (e.g. يراه -> يرا)."""
+    for suf in ("هما", "كما", "هم", "هن", "كم", "كن", "ها", "نا", "ني", "ه", "ك"):
+        if tok_norm.endswith(suf) and len(tok_norm) - len(suf) >= 2:
+            return tok_norm[: -len(suf)]
+    return tok_norm
+
+
+def _is_musytaq_mansub_noun(raw_text: str, clean_text: str, feats: str) -> bool:
+    """True when a NOUN xcomp candidate is an overt participle (musytaq) marked accusative/tanwin."""
+    if "VerbForm=Part" in feats:
+        return True
+    has_mansub = ("\u064b" in raw_text) or ("Case=Acc" in feats)
+    if not has_mansub:
+        return False
+    norm_clean = normalize_arabic_token(clean_text)
+    return bool(_HAL_PARTICIPLE_MUSYTAQ_RE.match(norm_clean))
 _HAL_HARF_JAR = frozenset({"في", "من", "الي", "علي", "ب", "ل", "عن", "ك"})
 _HAL_SHILAH_MARKERS = frozenset({
     "فيما", "كما", "مما", "عما", "بما",
@@ -303,6 +351,34 @@ def _format_citation(rec: Dict[str, Any], book_title: str, fallback_id: str) -> 
     return f"[{book_title}، {fallback_id}]" if book_title else f"[{fallback_id}]"
 
 
+_CIT_VOL_RE = re.compile(r"ج\s*([0-9\u0660-\u0669]+)")
+_CIT_PAGE_RE = re.compile(r"ص\s*([0-9\u0660-\u0669]+)")
+
+
+def format_cited_construction_pdf_lines(c: Dict[str, Any]) -> List[str]:
+    """Format a cited Nahwu construction as 2 BiDi-safe lines: LTR metadata header + pure RTL Arabic quote."""
+    ctype = str(c.get("construction_type") or "")
+    subtype = str(c.get("subtype") or "")
+    trigger = re.sub(r"\s+", " ", str(c.get("trigger") or "")).strip()
+    book_title = re.sub(r"\s+", " ", str(c.get("book_title") or c.get("group_key") or "كتاب")).strip()
+    citation = str(c.get("citation") or "")
+    vol_val = c.get("volume")
+    page_val = c.get("page")
+    vol = str(vol_val).strip() if vol_val is not None and str(vol_val).strip() else ""
+    page = str(page_val).strip() if page_val is not None and str(page_val).strip() else ""
+    if not vol and citation:
+        mv = _CIT_VOL_RE.search(citation)
+        if mv:
+            vol = mv.group(1)
+    if not page and citation:
+        mp = _CIT_PAGE_RE.search(citation)
+        if mp:
+            page = mp.group(1)
+    header = f"- [{ctype}/{subtype}] ({trigger}) | {book_title} (j. {vol or '-'} / p. {page or '-'})"
+    clean_sent = re.sub(r"\s+", " ", str(c.get("sentence") or "")).strip()[:220]
+    return [header, clean_sent] if clean_sent else [header]
+
+
 def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     m = _FRONTMATTER_RE.match(raw)
     if not m:
@@ -422,6 +498,8 @@ def load_corpus_sentences(
                     "author": author,
                     "death_ah": rec.get("death_ah"),
                     "century_h": cent,
+                    "volume": rec.get("volume"),
+                    "page": rec.get("page"),
                     "citation": citation,
                     "text": s_text,
                 }
@@ -1366,24 +1444,67 @@ def detect_constructions(
                 continue
             is_waw_hal = _has_clause_initial_waw(wid, int(head.get("id") or 0), by_id, children_of)
             head_is_verb = str(head.get("upos") or "").upper() == "VERB"
-            if dep == "xcomp" and (head_norm in _HAL_CONTROL_VERBS or normalize_arabic_token(str(head.get("text") or "")) in _HAL_CONTROL_VERBS):
+            head_text_norm = normalize_arabic_token(str(head.get("text") or ""))
+            head_text_base = _strip_verb_enclitic_norm(head_text_norm)
+            if dep == "xcomp" and (
+                head_norm in _HAL_CONTROL_VERBS
+                or head_text_norm in _HAL_CONTROL_VERBS
+                or head_text_base in _HAL_CONTROL_VERBS
+            ):
                 continue
             if not is_waw_hal:
                 # khabar mubtada' / nominal predicate head: never a hal
                 if not head_is_verb:
                     continue
-                # Commentary/syarah opener verbs (يقول، أفاد...) without waw al-hal are not circumstantial clauses
+                # Maqul al-qawl: verbal complement under قال/يقول/روى/أخبر/ذكر is reported speech, not hal
+                if upos == "VERB" and (
+                    head_norm in _HAL_QAWL_HEAD_VERBS
+                    or head_text_norm in _HAL_QAWL_HEAD_VERBS
+                    or head_text_base in _HAL_QAWL_HEAD_VERBS
+                ):
+                    continue
+                # Commentary/syarah opener verbs (يقول، أفاد، أراد، يعني...) without waw al-hal are not circumstantial clauses
                 if w_tok_norm in _HAL_SYARAH_OPENER_VERBS or w_lemma_norm in _HAL_SYARAH_OPENER_VERBS:
                     continue
                 # Sequential فـ-clauses (e.g. فنحر لهم ناقته) are never hal
                 if w_text_clean.startswith("ف") and len(w_text_clean) >= 4 and upos == "VERB" and not w_lemma_norm.startswith("ف"):
                     continue
-                # Possessed concrete nouns acting as direct objects (e.g. ناقته in فنحر لهم ناقته) are not hal
+                # Stanza MWT pronoun split & possessed concrete nouns (e.g. ناقت + ه / تزين + ها): mudhaf/maf'ul bih, not hal
+                if upos != "VERB":
+                    has_enclitic_pron_child = any(
+                        str(c.get("upos") or "").upper() == "PRON"
+                        and _base_deprel(str(c.get("deprel") or "")) in ("nmod", "det")
+                        and int(c.get("head") or 0) == wid
+                        for c in w_children
+                    )
+                    next_is_enclitic_pron = False
+                    if next_w_tok is not None and str(next_w_tok.get("upos") or "").upper() == "PRON":
+                        nw_sc = next_w_tok.get("start_char")
+                        w_sc_h, w_ec_h = w.get("start_char"), w.get("end_char")
+                        same_mwt_span = isinstance(nw_sc, int) and isinstance(w_sc_h, int) and (
+                            nw_sc == w_sc_h or (isinstance(w_ec_h, int) and nw_sc == w_ec_h)
+                        )
+                        if (
+                            same_mwt_span
+                            or int(next_w_tok.get("head") or 0) == wid
+                            or (next_raw_clean in _ENCLITIC_PRONS and nw_sc is None)
+                        ):
+                            next_is_enclitic_pron = True
+                    if has_enclitic_pron_child or next_is_enclitic_pron:
+                        continue
                 if dep == "xcomp" and upos != "VERB" and (
                     w_text_clean.endswith(("ته", "تها", "تهم", "تهن"))
                     or (any(w_text_clean.endswith(suf) for suf in ("ه", "ها", "هم", "هن")) and "Definite=" not in feats and "VerbForm=Part" not in feats)
                 ):
                     continue
+                # Non-musytaq NOUN xcomp or head verb lacking another obj (e.g. صنع معروفًا / لم يترك محلاً) -> maf'ul bih
+                if dep == "xcomp" and upos == "NOUN":
+                    head_has_other_obj = any(
+                        _base_deprel(str(hc.get("deprel") or "")) == "obj" and int(hc.get("id") or 0) != wid
+                        for hc in children_of.get(int(head.get("id") or 0), [])
+                    )
+                    if not head_has_other_obj or not _is_musytaq_mansub_noun(str(w.get("text") or ""), w_text_clean, feats):
+                        continue
                 # hal is mansub; a marfu' word here is a khabar/na'at, not a hal
                 if "Case=Nom" in feats and upos in ("ADJ", "NOUN", "PROPN"):
                     continue
@@ -1412,9 +1533,16 @@ def detect_constructions(
                 c_norms = {normalize_arabic_token(str(c.get("text") or "")) for c in w_children}
                 if c_norms & _SYART_PARTICLES:
                     continue
+                has_qad_marker = bool(c_norms & {"قد", "وقد"}) or prev_norm in ("قد", "وقد")
                 is_imperfect = (
                     "Aspect=Imp" in feats
-                    or (upos == "VERB" and len(w_text_clean) >= 4 and w_text_clean[0] in ("ي", "ت", "ن", "أ"))
+                    or (
+                        upos == "VERB"
+                        and "Aspect=Perf" not in feats
+                        and "Mood=Imp" not in feats
+                        and len(w_text_clean) >= 4
+                        and w_text_clean[0] in ("ي", "ت", "ن", "أ")
+                    )
                 )
                 has_initial_waw = _has_clause_initial_waw(wid, int(head.get("id") or 0), by_id, children_of)
                 has_nsubj = any(_base_deprel(str(c.get("deprel") or "")) in ("nsubj", "csubj") for c in w_children)
@@ -1426,21 +1554,31 @@ def detect_constructions(
                 if has_initial_waw and (
                     upos == "ADJ"
                     or is_imperfect
-                    or (upos == "VERB" and bool(c_norms & {"قد", "وقد"}))
+                    or (upos == "VERB" and has_qad_marker)
                     or (upos in ("NOUN", "PROPN") and has_nsubj and "Case=Gen" not in feats)
                 ):
                     hal_hit = {"type": "hal", "subtype": "waw_al_hal", "trigger": str(w.get("text") or "")}
                     break
-                if not has_initial_waw and upos in ("VERB", "ADJ") and (upos == "ADJ" or is_imperfect):
-                    hal_hit = {"type": "hal", "subtype": "hal_clause", "trigger": str(w.get("text") or "")}
-                    break
+                if not has_initial_waw and upos in ("VERB", "ADJ"):
+                    if upos == "VERB" and ("Mood=Imp" in feats or ("Aspect=Perf" in feats and not has_qad_marker)):
+                        continue
+                    if upos == "ADJ" or is_imperfect or (upos == "VERB" and has_qad_marker):
+                        hal_hit = {"type": "hal", "subtype": "hal_clause", "trigger": str(w.get("text") or "")}
+                        break
             if (
                 dep == "xcomp"
                 and upos in ("ADJ", "VERB")
                 and str(head.get("upos") or "").upper() == "VERB"
                 and head_norm not in _HAL_EXCLUDED_HEAD_VERBS
+                and head_text_norm not in _HAL_EXCLUDED_HEAD_VERBS
+                and head_text_base not in _HAL_EXCLUDED_HEAD_VERBS
                 and "Case=Nom" not in feats
             ):
+                if upos == "VERB":
+                    c_norms_x = {normalize_arabic_token(str(c.get("text") or "")) for c in w_children}
+                    has_qad_x = bool(c_norms_x & {"قد", "وقد"}) or prev_norm in ("قد", "وقد")
+                    if "Mood=Imp" in feats or ("Aspect=Perf" in feats and not has_qad_x):
+                        continue
                 hal_hit = {"type": "hal", "subtype": "hal_mufrad", "trigger": str(w.get("text") or "")}
                 break
         if hal_hit:
@@ -1589,7 +1727,17 @@ def detect_constructions(
 
     # 4. Taqdim wa Ta'khir (Fronting: obj/obl before main VERB with verified linear order)
     if "taqdim" in enabled_set and not has_syart_clause:
-        for w in words:
+        # Reject entire sentence as taqdim candidate when words[0] is a truncated 1-letter fragment
+        # carrying harakat (e.g. "بُ الجدِّ يستسقي الغمام به") or non-clitic single letter.
+        taqdim_sentence_truncated = False
+        if words:
+            w0_raw_tq = str(words[0].get("text") or "").strip()
+            w0_bare_tq = _HARAKAT_TATWIL_RE.sub("", w0_raw_tq).strip()
+            if len(w0_bare_tq) == 1 and (
+                w0_raw_tq != w0_bare_tq or w0_bare_tq not in ("و", "ف", "ب", "ل", "ك")
+            ):
+                taqdim_sentence_truncated = True
+        for w in ([] if taqdim_sentence_truncated else words):
             dep = _base_deprel(str(w.get("deprel") or ""))
             if dep not in ("obj", "obl"):
                 continue
@@ -1601,7 +1749,14 @@ def detect_constructions(
             if not head:
                 continue
             w_upos = str(w.get("upos") or "").upper()
-            if w_upos not in ("NOUN", "PRON", "PROPN", "DET", "ADJ", "NUM"):
+            w_feats_tq = str(w.get("feats") or "")
+            if (
+                w_upos == "VERB"
+                or w_upos not in ("NOUN", "PRON", "PROPN", "DET", "ADJ", "NUM")
+                or "VerbForm=Fin" in w_feats_tq
+                or "Aspect=" in w_feats_tq
+                or "Mood=" in w_feats_tq
+            ):
                 continue
             head_upos = str(head.get("upos") or "").upper()
             head_dep = _base_deprel(str(head.get("deprel") or ""))
@@ -1628,7 +1783,6 @@ def detect_constructions(
             if not head_is_main_tq:
                 continue
             w_idx_tq = idx_map.get(wid)
-            w_feats_tq = str(w.get("feats") or "")
             if "Case=Nom" in w_feats_tq:
                 continue
             if dep == "obj" and any(
@@ -1638,14 +1792,6 @@ def detect_constructions(
                 continue
             if len(dep_norm) <= 1:
                 continue
-            # Reject truncated 1-letter word fragments at sentence start (e.g. "بُ الجدِّ")
-            if words:
-                w0_raw_tq = str(words[0].get("text") or "").strip()
-                w0_bare_tq = _HARAKAT_TATWIL_RE.sub("", w0_raw_tq).strip()
-                if len(w0_bare_tq) == 1 and w_idx_tq is not None and w_idx_tq <= 1 and (
-                    w0_raw_tq != w0_bare_tq or w0_bare_tq not in ("و", "ف", "ب", "ل", "ك")
-                ):
-                    continue
             if w_idx_tq is not None:
                 if _has_near_inna_before(words, w_idx_tq):
                     continue
@@ -1815,9 +1961,9 @@ def detect_constructions(
                 )
                 if not is_main_verb:
                     continue
-                # Reject obl_before_verb if leading token of fronted phrase has POS VERB (e.g. passive conditional كفي -> دخل)
-                if w_upos == "VERB" or (
-                    phrase_tokens and str(phrase_tokens[0].get("upos") or "").upper() == "VERB"
+                # Reject obl_before_verb if dependent or any token in fronted phrase has POS VERB (e.g. على تعمل ... لم يقع)
+                if w_upos == "VERB" or any(
+                    str(pt.get("upos") or "").upper() == "VERB" for pt in phrase_tokens
                 ):
                     continue
                 # Reject obl_before_verb if immediately preceded by conditional particle (من / إن / إذا / لو / متى)
@@ -1933,6 +2079,8 @@ def profile_parsed_sentences(
                         "book_title": item.get("book_title", ""),
                         "author": item.get("author", ""),
                         "century_h": item.get("century_h"),
+                        "volume": item.get("volume"),
+                        "page": item.get("page"),
                         "citation": item.get("citation", ""),
                         "sentence": item.get("text", ""),
                     }
@@ -2336,9 +2484,13 @@ def run(
         f"Global syntactic complexity: Mean MDD={summary['global_mean_mdd']:.3f}, Mean Tree Depth={summary['global_mean_tree_depth']:.2f}.",
         f"Extracted constructions: {summary['constructions_extracted'] or 'none'}.",
     ]
-    sample_lines = [
+    selected_samples = _select_balanced_construction_samples(constructions_out, VALID_CONSTRUCTIONS, max_total=12)
+    sample_lines: List[str] = []
+    for c in selected_samples:
+        sample_lines.extend(format_cited_construction_pdf_lines(c))
+    md_sample_lines = [
         f"- [{c['construction_type']}/{c['subtype']}] {c['citation']} ({c['trigger']}): {c['sentence'][:150]}"
-        for c in _select_balanced_construction_samples(constructions_out, VALID_CONSTRUCTIONS, max_total=12)
+        for c in selected_samples[:5]
     ]
 
     render_report_pdf(
@@ -2373,6 +2525,6 @@ def run(
             "global_ismiyyah_ratio": summary["global_ismiyyah_ratio"],
             "global_mean_mdd": summary["global_mean_mdd"],
         },
-        highlights=highlights + sample_lines[:5],
+        highlights=highlights + md_sample_lines,
     )
     ctx.report_progress(96, "Meja G (lab_nahwu_syntax_profiler) selesai.")

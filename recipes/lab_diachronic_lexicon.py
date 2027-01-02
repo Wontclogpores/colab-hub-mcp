@@ -202,6 +202,33 @@ def _format_citation(rec: Dict[str, Any], book_title: str, fallback_id: str) -> 
     return f"[{book_title}، {fallback_id}]" if book_title else f"[{fallback_id}]"
 
 
+_CIT_VOL_RE = re.compile(r"ج\s*([0-9\u0660-\u0669]+)")
+_CIT_PAGE_RE = re.compile(r"ص\s*([0-9\u0660-\u0669]+)")
+
+
+def format_awwal_istimal_pdf_lines(term: str, aw: Dict[str, Any]) -> List[str]:
+    """Format an Awwal Isti'mal entry as 2 BiDi-safe lines: LTR metadata header + pure RTL Arabic quote."""
+    sid = aw.get("sense_id", 0)
+    n = aw.get("cluster_size", 0)
+    book_title = re.sub(r"\s+", " ", str(aw.get("first_book") or aw.get("first_group") or "كتاب")).strip()
+    citation = str(aw.get("first_citation") or "")
+    vol_val = aw.get("first_volume")
+    page_val = aw.get("first_page")
+    vol = str(vol_val).strip() if vol_val is not None and str(vol_val).strip() else ""
+    page = str(page_val).strip() if page_val is not None and str(page_val).strip() else ""
+    if not vol and citation:
+        mv = _CIT_VOL_RE.search(citation)
+        if mv:
+            vol = mv.group(1)
+    if not page and citation:
+        mp = _CIT_PAGE_RE.search(citation)
+        if mp:
+            page = mp.group(1)
+    header = f"- Term: {term} | Sense {sid} (n={n}) | {book_title} (j. {vol or '-'} / p. {page or '-'})"
+    clean_ctx = re.sub(r"\s+", " ", str(aw.get("first_context") or "")).strip()[:220]
+    return [header, clean_ctx] if clean_ctx else [header]
+
+
 def _parse_yaml_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
     m = _FRONTMATTER_RE.match(raw)
     if not m:
@@ -802,6 +829,8 @@ def find_term_occurrences(
                         "group_key": group_key,
                         "book_id": p.get("book_id", ""),
                         "book_title": p.get("book_title", ""),
+                        "volume": p.get("volume"),
+                        "page": p.get("page"),
                         "citation": p.get("citation", ""),
                         "century_h": p.get("century_h"),
                         "death_ah": p.get("death_ah"),
@@ -1538,6 +1567,8 @@ def compute_term_drift_and_awwal_istimal(
                 "top_surface_forms": top_tokens,
                 "first_group": eo["group_key"],
                 "first_book": eo["book_title"],
+                "first_volume": eo.get("volume"),
+                "first_page": eo.get("page"),
                 "first_century_h": eo_ch,
                 "first_death_ah": eo_dah,
                 "first_citation": eo["citation"],
@@ -2262,10 +2293,7 @@ def run(
             f"max JSD={_fmt_metric(tm['max_jsd'])}, max Cosine Drift={_fmt_metric(tm['max_cosine_drift'])}."
         )
         for aw in tm["awwal_istimal"][:3]:
-            awwal_lines.append(
-                f"- `{tm['term']}` [Sense {aw['sense_id']}, n={aw['cluster_size']}] "
-                f"Awwal Isti'mal: {aw['first_citation']} ({aw['first_group']}) — {aw['first_context'][:140]}"
-            )
+            awwal_lines.extend(format_awwal_istimal_pdf_lines(str(tm["term"]), aw))
 
     pdf_sections: List[Tuple[str, str]] = [
         ("Drift & Clustering Summary", "\n".join(highlights)),

@@ -133,8 +133,48 @@ NASAB_LEFT_BLOCKLIST = frozenset(
         "في",
         "بن",
         "ابن",
+        "كان",
+        "وكان",
+        "فكان",
+        "يقول",
+        "ويقول",
+        "فيقول",
+        "فسر",
+        "وفسر",
+        "حكى",
+        "وحكى",
+        "فحكى",
+        "روي",
+        "وروي",
+        "فروي",
+        "ذكره",
+        "وذكره",
+        "أشار",
+        "نقل",
+        "ونقل",
+        "استشهد",
+        "أنشد",
+        "وأنشد",
+        "أورد",
+        "وأورد",
+        "أخبر",
+        "وأخبر",
+        "حدث",
+        "وحدث",
     }
 )
+_LEADING_NASAB_STRIP = NASAB_LEFT_BLOCKLIST - frozenset({"بن", "ابن"})
+_TRAILING_DANGLING_CONNECTORS = frozenset({"بن", "ابن", "بنت", "أبو", "أبي", "أبا", "عبد"})
+_STANDALONE_REJECTED_PERSON_TOKENS = frozenset({"جني", "جنى"})
+_HAMZAH_NAME_TOKEN_MAP: Dict[str, str] = {
+    "ابراهيم": "إبراهيم",
+    "اسحاق": "إسحاق",
+    "اسماعيل": "إسماعيل",
+    "احمد": "أحمد",
+    "ابو": "أبو",
+    "ابي": "أبي",
+    "ابا": "أبا",
+}
 
 _DANGLING_PERSON_TOKENS = frozenset({"أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد", "عبيد", "أم", "بنت", "ذو"})
 
@@ -348,6 +388,32 @@ def resolve_passage_entities(
     return [(n, t) for n, t in entities if not (t == "PERSON" and n in dropped)]
 
 
+def _split_coordinated_entity(raw_text: str, etype: str) -> List[str]:
+    """Split 2-token coordinated multi-entities (e.g. 'مكة واليمن' -> ['مكة', 'اليمن'], 'البصرة والكوفة' -> ['البصرة', 'الكوفة'])."""
+    s = strip_diacritics(raw_text or "").replace("##", "")
+    s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    if not s:
+        return []
+    tokens = s.split()
+    if len(tokens) == 2:
+        t0, t1 = tokens[0], tokens[1]
+        if t1.startswith("و") and len(t1) >= 4:
+            cand = t1[1:]
+            if t1 not in _PROTECTED_PERSON_INITIALS and cand not in _PROTECTED_PERSON_INITIALS:
+                et = (etype or "PERSON").upper()
+                if et == "LOC":
+                    if t1 not in _CANONICAL_LOC_SET and (cand in _CANONICAL_LOC_SET or cand.startswith("ال")):
+                        return [t0, cand]
+                elif et == "PERSON":
+                    stem_keys = {canonical_entity_key(st) for st in _COMMON_CLASSICAL_PERSON_STEMS}
+                    if t0 not in _DANGLING_PERSON_TOKENS and (
+                        cand in _COMMON_CLASSICAL_PERSON_STEMS or canonical_entity_key(cand) in stem_keys
+                    ):
+                        return [t0, cand]
+    return [raw_text]
+
+
 def normalize_arabic_entity(
     name: str,
     entity_type: str = "PERSON",
@@ -365,11 +431,9 @@ def normalize_arabic_entity(
     # Reject full clauses mistakenly tagged by NER (e.g. 6+ word sentences)
     if len(tokens) > 5:
         return ""
-    # Drop truncated nasab fragments ending with dangling 'بن' or 'ابن' (e.g. "أبو بكر محمد بن")
-    if entity_type == "PERSON" and tokens and tokens[-1] in ("بن", "ابن"):
-        return ""
-    # Trim trailing stop words accidentally captured by regex/NER
-    while tokens and (tokens[-1] in _STOP_NAME_WORDS or tokens[-1] in _DANGLING_PERSON_TOKENS):
+    # Trim trailing stop words accidentally captured by regex/NER (preserve trailing nasab connectors
+    # here so truncated fragments like "أبو بكر محمد بن قال" are caught and rejected cleanly).
+    while tokens and tokens[-1] in _STOP_NAME_WORDS:
         tokens.pop()
     while tokens and tokens[0] in _STOP_NAME_WORDS:
         tokens.pop(0)
@@ -377,16 +441,23 @@ def normalize_arabic_entity(
         return ""
 
     if entity_type == "PERSON":
-        # Strip leading isnad/narrative verbs & particles before proclitic stripping (e.g. "وقال ثعلب", "ترجمته ...")
-        while tokens and (tokens[0] in NASAB_LEFT_BLOCKLIST or tokens[0] in _STOP_NAME_WORDS):
+        # Strip leading isnad/narrative verbs & particles before proclitic stripping (e.g. "وقال ثعلب", "وكان بن جنى")
+        while tokens and (tokens[0] in _LEADING_NASAB_STRIP or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
         if not tokens:
             return ""
         tokens[0] = _strip_person_proclitic(tokens[0], corpus_person_counts=corpus_person_counts)
         tokens[-1] = _strip_person_pronominal_suffix(tokens[-1])
-        while tokens and (tokens[0] in NASAB_LEFT_BLOCKLIST or tokens[0] in _STOP_NAME_WORDS):
+        while tokens and (tokens[0] in _LEADING_NASAB_STRIP or tokens[0] in _STOP_NAME_WORDS):
             tokens.pop(0)
+        while tokens and tokens[-1] in _STOP_NAME_WORDS:
+            tokens.pop()
         if not tokens:
+            return ""
+        # Normalize common bare-alif classical name tokens (ابراهيم -> إبراهيم, احمد -> أحمد, ابو -> أبو, ...)
+        tokens = [_HAMZAH_NAME_TOKEN_MAP.get(tok, tok) for tok in tokens]
+        # Reject truncated nasab/kunyah fragments ending with a dangling connector (e.g. "أبو بكر محمد بن قال")
+        if tokens[-1] in _TRAILING_DANGLING_CONNECTORS:
             return ""
         # Reject kunyah/nasab followed by stop word/particle or non-theophoric verb (e.g. "أبو إذا", "عبد يعمل")
         if len(tokens) >= 2 and tokens[0] in ("أبو", "أبي", "أبا", "ابو", "ابي", "ابا", "بن", "ابن", "عبد"):
@@ -394,9 +465,10 @@ def normalize_arabic_entity(
                 return ""
             if tokens[0] == "عبد" and tokens[1] not in _THEOPHORIC_SECOND_PARTS and tokens[1].startswith(("ي", "ت", "ن")) and len(tokens[1]) >= 4:
                 return ""
-        # Reject dangling single kunyah/nasab/theophoric tokens (e.g. standalone "أبو", "بن", "عبد")
+        # Reject dangling single kunyah/nasab/theophoric tokens & standalone 'جني'/'جنى' fragments
         if len(tokens) == 1 and (
             tokens[0] in _DANGLING_PERSON_TOKENS
+            or tokens[0] in _STANDALONE_REJECTED_PERSON_TOKENS
             or tokens[0] in _THEOPHORIC_SECOND_PARTS
             or tokens[0] in NASAB_LEFT_BLOCKLIST
             or tokens[0] in _STOP_NAME_WORDS
@@ -416,13 +488,30 @@ def normalize_arabic_entity(
         for idx in range(1, len(tokens) - 1):
             if tokens[idx] == "ابن":
                 tokens[idx] = "بن"
-        # Trim trailing dangling connector
-        while tokens and (tokens[-1] in _DANGLING_PERSON_TOKENS or tokens[-1] in _STOP_NAME_WORDS):
-            tokens.pop()
-        if not tokens or (len(tokens) == 1 and (tokens[0] in _DANGLING_PERSON_TOKENS or tokens[0] in _STOP_NAME_WORDS)):
-            return ""
+        # Cap overly long spans while guaranteeing zero trailing dangling connectors after truncation
         if len(tokens) > 4:
             tokens = tokens[:4]
+            while tokens and (tokens[-1] in _TRAILING_DANGLING_CONNECTORS or tokens[-1] in _DANGLING_PERSON_TOKENS or tokens[-1] in _STOP_NAME_WORDS):
+                tokens.pop()
+            if len(tokens) < 2:
+                return ""
+        # Final guard: never emit any entity ending with a dangling nasab/kunyah connector or rejected 1-token fragment
+        if (
+            not tokens
+            or tokens[-1] in _TRAILING_DANGLING_CONNECTORS
+            or tokens[-1] in _DANGLING_PERSON_TOKENS
+            or tokens[-1] in _STOP_NAME_WORDS
+            or (
+                len(tokens) == 1
+                and (
+                    tokens[0] in _DANGLING_PERSON_TOKENS
+                    or tokens[0] in _STANDALONE_REJECTED_PERSON_TOKENS
+                    or tokens[0] in _STOP_NAME_WORDS
+                    or tokens[0] in NASAB_LEFT_BLOCKLIST
+                )
+            )
+        ):
+            return ""
         return " ".join(tokens)
 
     if entity_type == "LOC":
@@ -1245,17 +1334,18 @@ def run(
             etype = str(ent.get("type") or "PERSON").upper()
             if etype == "LOC" and not include_locations:
                 continue
-            canon = normalize_arabic_entity(
-                str(ent.get("text") or ""),
-                etype,
-                corpus_loc_counts=corpus_loc_counts,
-                corpus_person_counts=corpus_person_counts,
-            )
-            if not canon or len(canon) < 2:
-                continue
-            if canon not in seen_in_passage:
-                seen_in_passage.add(canon)
-                raw_passage_entities.append((canon, etype))
+            for part_text in _split_coordinated_entity(str(ent.get("text") or ""), etype):
+                canon = normalize_arabic_entity(
+                    part_text,
+                    etype,
+                    corpus_loc_counts=corpus_loc_counts,
+                    corpus_person_counts=corpus_person_counts,
+                )
+                if not canon or len(canon) < 2:
+                    continue
+                if canon not in seen_in_passage:
+                    seen_in_passage.add(canon)
+                    raw_passage_entities.append((canon, etype))
 
         # Span-merge sub-names (e.g. drop زيد when أبو زيد is present in same passage)
         passage_entities = resolve_passage_entities(raw_passage_entities)

@@ -104,6 +104,7 @@ def ensure_arabic_shaping_libs(auto_install: bool = False) -> bool:
 
 _ARABIC_CHARS = r"\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
 _ARABIC_RUN_RE = re.compile(rf"[{_ARABIC_CHARS}]+(?:[ \t]+[{_ARABIC_CHARS}]+)*")
+_ARABIC_BRACKET_CIT_RE = re.compile(rf"\[(?=[^\]]*[{_ARABIC_CHARS}])([^\[\]\n]+)\]")
 _LTR_META_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s*\[|Term\s+|Figure\s+\d+|\[[A-Za-z0-9_/\-]+\])")
 _LTR_STRUCTURAL_OP_RE = re.compile(r"(?:->|<-|=>|\|)")
 _PDF_RENDER_PIP_SPECS: Tuple[str, ...] = ("fpdf2>=2.7.9,<3.0.0", "uharfbuzz>=0.39.0,<1.0.0")
@@ -144,22 +145,46 @@ def _bidi_display(reshaped: str, get_display: Any, base_dir: Optional[str] = Non
     return str(get_display(reshaped))
 
 
-def _shape_bidi_line(line: str, reshaper: Any, get_display: Any) -> str:
+def _shape_bidi_line(
+    line: str,
+    reshaper: Any,
+    get_display: Any,
+    *,
+    force_ltr: Optional[bool] = None,
+) -> str:
     """Shape one logical line into visual order without flipping Latin tokens, brackets, or arrows.
 
     - Pure Arabic lines without LTR metadata/operators: reshape + BiDi with an RTL base.
     - Mixed Arabic-Latin lines, ASCII metadata lines (`- [...]`, `Term ...`, `Figure ...`), or lines
-      containing ASCII structural arrows (`->`, `<-`): keep an LTR base and isolate each contiguous
-      Arabic run so Latin words, digits, `=`, `:`, `->`, and `[...]` stay in logical LTR order.
+      containing ASCII structural arrows (`->`, `<-`): keep an LTR base, isolate bracketed Arabic
+      numeric citations (`[الخصائص، ج 1 / ص 18]`) as one RTL unit inside unflipped brackets, and
+      isolate each remaining contiguous Arabic run so Latin words, digits, `=`, `:`, `->`, and
+      `(j. 1 / p. 18)` stay in logical LTR order.
     """
     if not _HAS_ARABIC_RE.search(line):
         return line
-    if _needs_ltr_base(line):
+    use_ltr = _needs_ltr_base(line) if force_ltr is None else force_ltr
+    if use_ltr:
 
         def _isolate(match: "re.Match[str]") -> str:
             return _bidi_display(reshaper.reshape(match.group(0)), get_display, base_dir="R")
 
-        return _ARABIC_RUN_RE.sub(_isolate, line)
+        def _shape_ltr_segment(seg: str) -> str:
+            if not seg or not _HAS_ARABIC_RE.search(seg):
+                return seg
+            return _ARABIC_RUN_RE.sub(_isolate, seg)
+
+        if _ARABIC_BRACKET_CIT_RE.search(line):
+            parts: List[str] = []
+            last = 0
+            for m in _ARABIC_BRACKET_CIT_RE.finditer(line):
+                parts.append(_shape_ltr_segment(line[last : m.start()]))
+                parts.append("[" + _bidi_display(reshaper.reshape(m.group(1)), get_display, base_dir="R") + "]")
+                last = m.end()
+            parts.append(_shape_ltr_segment(line[last:]))
+            return "".join(parts)
+
+        return _shape_ltr_segment(line)
     return _bidi_display(reshaper.reshape(line), get_display, base_dir="R")
 
 
@@ -173,37 +198,43 @@ def wrap_and_shape_bidi_lines(
     """Wrap logical text FIRST, then apply Arabic reshaping + BiDi per wrapped line.
 
     Wrapping in logical order before BiDi guarantees natural line order (line 1 -> line 2 -> line 3)
-    so the beginning of an Arabic sentence never falls onto a later line.
+    so the beginning of an Arabic sentence never falls onto a later line, while locking the LTR/RTL
+    base direction at the paragraph level so continuation chunks never flip mid-paragraph.
     """
     if not text:
         return [""]
-    logical_lines: List[str] = []
+    logical_lines: List[Tuple[str, bool]] = []
     safe_width = max(12, int(width))
     for para in str(text).split("\n"):
         if not para.strip():
-            logical_lines.append("")
+            logical_lines.append(("", False))
         else:
+            para_is_ltr = _needs_ltr_base(para)
             wrapped = textwrap.wrap(
                 para,
                 width=safe_width,
                 break_long_words=False,
                 break_on_hyphens=False,
             )
-            logical_lines.extend(wrapped or [para])
+            for chunk in wrapped or [para]:
+                logical_lines.append((chunk, para_is_ltr))
 
     out: List[str] = []
-    for ln in logical_lines:
+    for ln, para_is_ltr in logical_lines:
         if not rtl or not _HAS_ARABIC_RE.search(ln):
             out.append(ln)
         elif native_bidi:
             # Matplotlib >= 3.11 runs native HarfBuzz/FriBidi: keep logical text, prepend LRM for LTR-led metadata.
-            out.append(("\u200E" + ln) if _needs_ltr_base(ln) else ln)
+            out.append(("\u200E" + ln) if para_is_ltr else ln)
         else:
-            out.append(shape_arabic_text(ln))
+            try:
+                out.append(shape_arabic_text(ln, force_ltr=para_is_ltr))
+            except TypeError:
+                out.append(shape_arabic_text(ln))
     return out
 
 
-def shape_arabic_text(text: str) -> str:
+def shape_arabic_text(text: str, *, force_ltr: Optional[bool] = None) -> str:
     """Reshape and apply BiDi display ordering to (possibly mixed Arabic-Latin) text when optional libs exist."""
     if not text:
         return ""
@@ -215,7 +246,10 @@ def shape_arabic_text(text: str) -> str:
         except ImportError:
             from bidi import get_display  # type: ignore
 
-        return "\n".join(_shape_bidi_line(ln, arabic_reshaper, get_display) for ln in s.split("\n"))
+        return "\n".join(
+            _shape_bidi_line(ln, arabic_reshaper, get_display, force_ltr=force_ltr)
+            for ln in s.split("\n")
+        )
     except Exception:
         return s
 
@@ -798,7 +832,12 @@ def _render_pdf_fpdf2(
         lat_cnt = len(_LATIN_CHAR_RE.findall(text))
         return ar_cnt >= lat_cnt
 
-    def _select_font_and_prepare(text: str, font_size: float) -> str:
+    def _select_font_and_prepare(
+        text: str,
+        font_size: float,
+        *,
+        force_ltr: Optional[bool] = None,
+    ) -> str:
         has_ar = bool(_HAS_ARABIC_RE.search(text))
         if not has_ar and has_latin_fallback and fallback_has_ipa and any(
             ch in text for ch in ("\u02e4", "\u2194", "\u2205", "\u0295", "\u0294")
@@ -810,7 +849,8 @@ def _render_pdf_fpdf2(
         pdf.set_font("ArabicFont", size=font_size)
         safe_txt = sanitize_pdf_ipa_text(text, font_path)
         if rtl and has_ar:
-            if has_harfbuzz and not _needs_ltr_base(safe_txt):
+            use_ltr = _needs_ltr_base(safe_txt) if force_ltr is None else force_ltr
+            if has_harfbuzz and not use_ltr:
                 # Pure Arabic without LTR metadata/operators: HarfBuzz RTL shaping handles ordering natively.
                 pdf.set_text_shaping(use_shaping_engine=True, direction="rtl", script="arab", language="ara")
                 return safe_txt
@@ -818,7 +858,10 @@ def _render_pdf_fpdf2(
             # and emit explicit visual order with isolated Arabic runs so Latin tokens & brackets never flip.
             if has_harfbuzz:
                 pdf.set_text_shaping(use_shaping_engine=False)
-            return shape_arabic_text(safe_txt)
+            try:
+                return shape_arabic_text(safe_txt, force_ltr=use_ltr)
+            except TypeError:
+                return shape_arabic_text(safe_txt)
         if has_harfbuzz:
             pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
         return safe_txt
@@ -828,7 +871,13 @@ def _render_pdf_fpdf2(
         if pdf.get_y() + min_h > pdf.page_break_trigger:
             pdf.add_page()
 
-    def _wrap_logical_for_width(text: str, max_mm: float, font_size: float) -> List[str]:
+    def _wrap_logical_for_width(
+        text: str,
+        max_mm: float,
+        font_size: float,
+        *,
+        force_ltr: Optional[bool] = None,
+    ) -> List[str]:
         """Wrap logical text BEFORE BiDi/shaping so line 1 -> 2 -> 3 stay in natural reading order."""
         est_chars = max(18, int(max_mm / max(1.2, font_size * 0.215)))
         lines: List[str] = []
@@ -844,7 +893,7 @@ def _render_pdf_fpdf2(
             ) or [para]
             # Tighten wrap width if a shaped line still exceeds `max_mm` so multi_cell never re-wraps BiDi text.
             for chunk in wrapped:
-                shaped_probe = _select_font_and_prepare(chunk, font_size)
+                shaped_probe = _select_font_and_prepare(chunk, font_size, force_ltr=force_ltr)
                 try:
                     w_mm = float(pdf.get_string_width(shaped_probe))
                 except Exception:
@@ -869,7 +918,14 @@ def _render_pdf_fpdf2(
         if not clean_line.strip():
             pdf.ln(line_h * 0.6)
             return
-        logical_chunks = _wrap_logical_for_width(clean_line, float(pdf.epw), font_size)
+        line_is_ltr = _needs_ltr_base(clean_line)
+        is_pure_arabic_rtl = bool(rtl and (not line_is_ltr) and _HAS_ARABIC_RE.search(clean_line))
+        logical_chunks = _wrap_logical_for_width(
+            clean_line,
+            float(pdf.epw),
+            font_size,
+            force_ltr=line_is_ltr,
+        )
         n_lines = max(1, len(logical_chunks))
         avail_lines = int(max(0.0, pdf.page_break_trigger - pdf.get_y()) // line_h)
         if n_lines > avail_lines and (n_lines <= 4 or avail_lines < 2):
@@ -882,9 +938,10 @@ def _render_pdf_fpdf2(
                 pdf.ln(line_h * 0.5)
                 continue
             _ensure_space(line_h)
-            rendered = _select_font_and_prepare(chunk, font_size)
+            rendered = _select_font_and_prepare(chunk, font_size, force_ltr=line_is_ltr)
             pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(pdf.epw, line_h, rendered, new_x="LMARGIN", new_y="NEXT")
+            cell_align = "R" if is_pure_arabic_rtl else "L"
+            pdf.multi_cell(pdf.epw, line_h, rendered, align=cell_align, new_x="LMARGIN", new_y="NEXT")
             if has_harfbuzz:
                 pdf.set_text_shaping(use_shaping_engine=True, direction="ltr")
 
