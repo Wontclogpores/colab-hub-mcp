@@ -394,26 +394,79 @@ class TestWave3Bug22And23MejaA(unittest.TestCase):
 
 class TestWave3Bug24_25_33BidiAndCharts(unittest.TestCase):
     def test_bidi_idempotency_and_pair_order_preservation(self) -> None:
+        # Always verify idempotency and unified RTL pair shaping deterministically even on minimal CI
+        # environments without arabic_reshaper/python-bidi installed.
+        reshape_calls: list[str] = []
+
+        def _mock_reshape(s: str) -> str:
+            reshape_calls.append(s)
+            # Emit a Presentation Forms-B marker alongside text so idempotency guard triggers on 2nd call
+            return "\uFE8D" + s
+
+        def _mock_get_display(s: str, base_dir=None) -> str:
+            return s[::-1]
+
+        fake_ar = types.ModuleType("arabic_reshaper")
+        fake_ar.reshape = _mock_reshape
+        fake_bidi = types.ModuleType("bidi")
+        fake_bidi.get_display = _mock_get_display
+        fake_bidi_alg = types.ModuleType("bidi.algorithm")
+        fake_bidi_alg.get_display = _mock_get_display
+
         word = "نظم"
-        with patch.object(plot_utils, "_matplotlib_has_native_bidi", return_value=False):
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "arabic_reshaper": fake_ar,
+                    "bidi": fake_bidi,
+                    "bidi.algorithm": fake_bidi_alg,
+                },
+            ),
+            patch.object(plot_utils, "_matplotlib_has_native_bidi", return_value=False),
+        ):
             once_ar = plot_utils.ar(word)
+            calls_after_first = len(reshape_calls)
             twice_ar = plot_utils.ar(once_ar)
             self.assertEqual(once_ar, twice_ar)
+            self.assertEqual(len(reshape_calls), calls_after_first)
 
-        once_sh = reporting.shape_arabic_text(word)
-        twice_sh = reporting.shape_arabic_text(once_sh)
-        self.assertEqual(once_sh, twice_sh)
+            once_sh = reporting.shape_arabic_text(word)
+            calls_after_sh = len(reshape_calls)
+            twice_sh = reporting.shape_arabic_text(once_sh)
+            self.assertEqual(once_sh, twice_sh)
+            self.assertEqual(len(reshape_calls), calls_after_sh)
 
-        # Pair order preservation on LTR-led line: `الرحيم / القديم` must NOT invert into `القديم / الرحيم`
-        ltr_line = "- [tibaq/tibaq_ijab] [Kitab]: الرحيم / القديم — Kontras"
-        shaped_pair = reporting.shape_arabic_text(ltr_line, force_ltr=True)
-        # In visual RTL for `الرحيم / القديم`, `القديم` sits to the left of `/` and `الرحيم` to the right of `/`,
-        # so the Arabic reader reading right-to-left reads `الرحيم` first, then `/`, then `القديم`!
-        shaped_rahim = reporting.shape_arabic_text("الرحيم", force_ltr=False)
-        shaped_qadim = reporting.shape_arabic_text("القديم", force_ltr=False)
-        self.assertIn(shaped_rahim, shaped_pair)
-        self.assertIn(shaped_qadim, shaped_pair)
-        self.assertLess(shaped_pair.index(shaped_qadim), shaped_pair.index(shaped_rahim))
+            # Pair order preservation on LTR-led line: `الرحيم / القديم` must be shaped as ONE RTL unit
+            # so `القديم` sits left of `/` and `الرحيم` sits right of `/` (reading R->L: الرحيم / القديم).
+            ltr_line = "- [tibaq/tibaq_ijab] [Kitab]: الرحيم / القديم — Kontras"
+            shaped_pair = reporting.shape_arabic_text(ltr_line, force_ltr=True)
+            self.assertIn("الرحيم / القديم", reshape_calls)
+            rev_rahim = "الرحيم"[::-1]
+            rev_qadim = "القديم"[::-1]
+            self.assertIn(rev_rahim, shaped_pair)
+            self.assertIn(rev_qadim, shaped_pair)
+            self.assertLess(shaped_pair.index(rev_qadim), shaped_pair.index(rev_rahim))
+
+        # Also verify with real arabic_reshaper + python-bidi when installed in environment
+        try:
+            import arabic_reshaper  # noqa: F401
+            import bidi  # noqa: F401
+        except ImportError:
+            return
+
+        with patch.object(plot_utils, "_matplotlib_has_native_bidi", return_value=False):
+            real_once = plot_utils.ar(word)
+            self.assertEqual(real_once, plot_utils.ar(real_once))
+        real_sh = reporting.shape_arabic_text(word)
+        self.assertEqual(real_sh, reporting.shape_arabic_text(real_sh))
+        real_pair = reporting.shape_arabic_text(
+            "- [tibaq/tibaq_ijab] [Kitab]: الرحيم / القديم — Kontras",
+            force_ltr=True,
+        )
+        real_rahim = reporting.shape_arabic_text("الرحيم", force_ltr=False)
+        real_qadim = reporting.shape_arabic_text("القديم", force_ltr=False)
+        self.assertLess(real_pair.index(real_qadim), real_pair.index(real_rahim))
 
     def test_no_matplotlib_recipe_calls_shape_arabic_text_directly(self) -> None:
         recipes_dir = ROOT / "recipes"
