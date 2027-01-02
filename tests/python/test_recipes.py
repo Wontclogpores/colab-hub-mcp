@@ -564,6 +564,10 @@ class TestAuditBugFixes3To8(unittest.TestCase):
         def fake_waraqa_run(cmd, **kwargs):
             in_pdf = Path(cmd[1])
             n_pages = ocr_pdf_to_drive._count_pdf_pages(in_pdf) or 0
+            if "--pages" in cmd:
+                rng = cmd[cmd.index("--pages") + 1]
+                lo_s, hi_s = rng.split("-", 1)
+                n_pages = min(n_pages, max(0, int(hi_s) - int(lo_s) + 1))
             observed_input_pages.append(n_pages)
             out_idx = cmd.index("-o") + 1
             work_out = Path(cmd[out_idx])

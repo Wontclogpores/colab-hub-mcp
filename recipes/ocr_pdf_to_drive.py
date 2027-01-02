@@ -302,6 +302,68 @@ def _slice_pdf_pages(
         except Exception:
             pass
 
+    # Pure-Python fallback for simple uncompressed single-Pages-node PDF-1.4 files (e.g. minimal CI envs)
+    try:
+        raw = src.read_bytes()
+        m_pages = re.search(
+            rb"(\d+)\s+0\s+obj\s*<<(?P<body>[^>]*?/Type\s*/Pages\b[^>]*?)>>\s*endobj",
+            raw,
+            re.DOTALL,
+        )
+        if m_pages:
+            body = m_pages.group("body")
+            m_kids = re.search(rb"/Kids\s*\[\s*([^\]]+)\]", body, re.DOTALL)
+            if m_kids:
+                kid_refs = re.findall(rb"(\d+)\s+0\s+R", m_kids.group(1))
+                clamped_end = min(len(kid_refs), end_page)
+                if kid_refs and start_page <= clamped_end:
+                    kept_refs = kid_refs[start_page - 1 : clamped_end]
+                    dropped_ids = set(kid_refs) - set(kept_refs)
+                    new_kids = b"/Kids [" + b" ".join(ref + b" 0 R" for ref in kept_refs) + b"]"
+                    new_body = re.sub(rb"/Kids\s*\[[^\]]+\]", new_kids, body, count=1, flags=re.DOTALL)
+                    new_body = re.sub(
+                        rb"/Count\s+\d+",
+                        f"/Count {len(kept_refs)}".encode("ascii"),
+                        new_body,
+                        count=1,
+                    )
+                    pages_obj_num = m_pages.group(1)
+                    objs: List[Tuple[int, bytes]] = []
+                    for obj_m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)endobj", raw, re.DOTALL):
+                        oid_b = obj_m.group(1)
+                        if oid_b in dropped_ids:
+                            continue
+                        if oid_b == pages_obj_num:
+                            obj_bytes = oid_b + b" 0 obj\n<<" + new_body + b">>\nendobj\n"
+                        else:
+                            obj_bytes = obj_m.group(0) + b"\n"
+                        objs.append((int(oid_b), obj_bytes))
+                    if objs:
+                        max_id = max(oid for oid, _ in objs)
+                        buf = bytearray(b"%PDF-1.4\n")
+                        off_map: Dict[int, int] = {}
+                        for oid, ob in objs:
+                            off_map[oid] = len(buf)
+                            buf.extend(ob)
+                        xref_pos = len(buf)
+                        buf.extend(f"xref\n0 {max_id + 1}\n0000000000 65535 f \n".encode("ascii"))
+                        for oid in range(1, max_id + 1):
+                            if oid in off_map:
+                                buf.extend(f"{off_map[oid]:010d} 00000 n \n".encode("ascii"))
+                            else:
+                                buf.extend(b"0000000000 65535 f \n")
+                        m_root = re.search(rb"/Root\s+\d+\s+0\s+R", raw)
+                        root_ref = m_root.group(0) if m_root else b"/Root 1 0 R"
+                        buf.extend(
+                            f"trailer\n<< /Size {max_id + 1} ".encode("ascii")
+                            + root_ref
+                            + f" >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+                        )
+                        dst.write_bytes(bytes(buf))
+                        return dst.is_file() and dst.stat().st_size > 0
+    except Exception:
+        pass
+
     return False
 
 
