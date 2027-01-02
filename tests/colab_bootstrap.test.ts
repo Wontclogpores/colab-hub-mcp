@@ -440,4 +440,46 @@ describe("Base64 detached bootstrap generator", () => {
     expect(pyT4).toContain("/tmp/colab_runner.job_id");
     expect(pyT4).toContain("_same_job_alive");
   });
+
+  it("resolves latest commit SHA and adds cache-busting query/headers for raw.githubusercontent.com fetches", () => {
+    const cfg: BootstrapConfig = {
+      job_id: "job_fresh_sha_1",
+      job_secret: "sec",
+      worker_base_url: "https://hub.example.workers.dev",
+      recipe: "download_to_drive",
+      params: {},
+      drive_input: null,
+      drive_folder_ids: {
+        root: "f_root",
+        inbox: "f_inbox",
+        outputs: "f_out",
+        cache: "f_cache",
+        corpora: "f_corp",
+        models: "f_mod",
+        custom_modules: "f_cmod",
+        job_output: "f_job",
+      },
+      resume_from_checkpoint: false,
+      max_runtime_sec: 1800,
+      cache_hf_to_drive: true,
+      recipe_repo_raw_url: "https://raw.githubusercontent.com/o/r/main",
+    };
+
+    const pyNoGh = buildBootstrapPython(cfg, {
+      recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main",
+    });
+    expect(pyNoGh).toContain("_CB = \"job_fresh_sha_1\"");
+    expect(pyNoGh).toContain("application/vnd.github.sha");
+    expect(pyNoGh).toContain("/commits/{_bref}");
+    expect(pyNoGh).toContain("?cb={_CB}");
+    expect(pyNoGh).toContain("'Cache-Control': 'no-cache'");
+
+    const pyWithGh = buildBootstrapPython(cfg, {
+      recipeRepoRawUrl: "https://raw.githubusercontent.com/o/r/main",
+      githubToken: "ghp_test_token_123",
+    });
+    expect(pyWithGh).toContain("application/vnd.github.sha");
+    expect(pyWithGh).toContain("?cb={_CB}");
+    expect(pyWithGh).toContain("del _gh_tok");
+  });
 });

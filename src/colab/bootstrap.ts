@@ -117,19 +117,43 @@ export function buildBootstrapPython(
     "with open('/tmp/job_config.json', 'wb') as _f:",
     "    _f.write(base64.b64decode(_CFG_B64))",
     `_BASE = ${pyQuote(baseUrl)}`,
+    `_CB = ${pyQuote(safeJobId)}`,
   ];
 
   if (hasGh) {
     lines.push(`_gh_tok = ${pyQuote(opts.githubToken!)}`);
+  }
+
+  // Resolve branch ref to immutable commit SHA once per job to bypass raw.githubusercontent.com 5-min Fastly CDN cache
+  lines.push("if _BASE.startswith('https://raw.githubusercontent.com/'):");
+  lines.push("    _bparts = _BASE.replace('https://raw.githubusercontent.com/', '').split('/')");
+  lines.push("    if len(_bparts) >= 3:");
+  lines.push("        _bref = '/'.join(_bparts[2:])");
+  lines.push("        _sha_url = f'https://api.github.com/repos/{_bparts[0]}/{_bparts[1]}/commits/{_bref}'");
+  lines.push(
+    hasGh
+      ? "        _sha_hdrs = {'Accept': 'application/vnd.github.sha', 'User-Agent': 'colab-hub-mcp', 'Cache-Control': 'no-cache', 'Authorization': f'Bearer {_gh_tok}'}"
+      : "        _sha_hdrs = {'Accept': 'application/vnd.github.sha', 'User-Agent': 'colab-hub-mcp', 'Cache-Control': 'no-cache'}"
+  );
+  lines.push("        try:");
+  lines.push("            with urllib.request.urlopen(urllib.request.Request(_sha_url, headers=_sha_hdrs), timeout=8) as _sr:");
+  lines.push("                _sha = _sr.read().decode('utf-8', 'ignore').strip()");
+  lines.push("            if len(_sha) >= 7 and all(_c in '0123456789abcdefABCDEF' for _c in _sha):");
+  lines.push("                _BASE = f'https://raw.githubusercontent.com/{_bparts[0]}/{_bparts[1]}/{_sha}'");
+  lines.push("        except Exception:");
+  lines.push("            pass");
+
+  if (hasGh) {
     lines.push("def _dl(rel, dst, optional=False):");
-    lines.push("    urls = [f'{_BASE}/{rel}']");
+    lines.push("    urls = [f'{_BASE}/{rel}?cb={_CB}']");
     lines.push("    if _BASE.startswith('https://raw.githubusercontent.com/'):");
     lines.push("        _parts = _BASE.replace('https://raw.githubusercontent.com/', '').split('/')");
     lines.push("        if len(_parts) >= 3:");
-    lines.push("            urls.insert(0, f'https://api.github.com/repos/{_parts[0]}/{_parts[1]}/contents/{rel}?ref={\"/\".join(_parts[2:])}')");
+    lines.push("            _ref = '/'.join(_parts[2:])");
+    lines.push("            urls.insert(0, f'https://api.github.com/repos/{_parts[0]}/{_parts[1]}/contents/{rel}?ref={_ref}')");
     lines.push("    last_err = None");
     lines.push("    for u in urls:");
-    lines.push("        hdrs = {'Authorization': f'Bearer {_gh_tok}', 'User-Agent': 'colab-hub-mcp'}");
+    lines.push("        hdrs = {'Authorization': f'Bearer {_gh_tok}', 'User-Agent': 'colab-hub-mcp', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}");
     lines.push("        if 'api.github.com' in u: hdrs['Accept'] = 'application/vnd.github.raw+json'");
     lines.push("        try:");
     lines.push("            with urllib.request.urlopen(urllib.request.Request(u, headers=hdrs), timeout=20) as r, open(dst, 'wb') as out:");
@@ -140,8 +164,9 @@ export function buildBootstrapPython(
     lines.push("    if not optional and last_err is not None: raise last_err");
   } else {
     lines.push("def _dl(rel, dst, optional=False):");
+    lines.push("    _hdrs = {'User-Agent': 'colab-hub-mcp', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}");
     lines.push("    try:");
-    lines.push("        with urllib.request.urlopen(f'{_BASE}/{rel}', timeout=20) as r, open(dst, 'wb') as out:");
+    lines.push("        with urllib.request.urlopen(urllib.request.Request(f'{_BASE}/{rel}?cb={_CB}', headers=_hdrs), timeout=20) as r, open(dst, 'wb') as out:");
     lines.push("            out.write(r.read())");
     lines.push("    except Exception:");
     lines.push("        if not optional: raise");
